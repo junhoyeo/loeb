@@ -21,6 +21,7 @@ test: check-fixtures
 	.build/loeb check examples/Tactic.lean
 	.build/loeb check examples/Apply.lean
 	.build/loeb import reference/identity.proof
+	.build/loeb import reference/dependencies.proof
 
 check-fixtures: build
 	.build/loeb import reference/mathlib/Mathlib.Tactic.GCongr.imp_mono.proof
@@ -36,6 +37,16 @@ verify: test
 	$(LEAN) .build/ExportIdentity.lean > .build/identity.proof
 	cmp reference/identity.proof .build/identity.proof
 	.build/loeb import .build/identity.proof
+	cat reference/Bundle.lean examples/Dependencies.lean > .build/Dependencies.lean
+	printf '\n#loeb_bundle LoebSample.prepend\n' >> .build/Dependencies.lean
+	$(LEAN) .build/Dependencies.lean > .build/dependencies.proof
+	cmp reference/dependencies.proof .build/dependencies.proof
+	cat reference/Bundle.lean reference/BundleExamples.lean > .build/BundleExamples.lean
+	$(LEAN) .build/BundleExamples.lean > .build/bundle-examples.proof
+	.build/loeb import .build/bundle-examples.proof
+	cat reference/Bundle.lean reference/PrimitiveTypes.lean > .build/PrimitiveTypes.lean
+	$(LEAN) .build/PrimitiveTypes.lean > .build/primitive-types.proof
+	.build/loeb import .build/primitive-types.proof
 
 verify-mathlib: check-fixtures
 	test -n "$(MATHLIB)"
