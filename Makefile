@@ -5,7 +5,7 @@ MATHLIB_REV := 56a005855ea17e0b0958f73ec801ae140b0a1679
 MATHLIB_PROOFS := reference/mathlib/Mathlib.Tactic.GCongr.imp_mono.proof \
                   reference/mathlib/BAll.imp_left.proof reference/mathlib/BAll.imp_right.proof
 
-.PHONY: build test verify verify-mathlib check-fixtures
+.PHONY: build test verify verify-mathlib check-fixtures benchmark
 
 build:
 	mkdir -p .build
@@ -29,6 +29,7 @@ check-fixtures: build
 	.build/loeb import reference/mathlib/BAll.imp_right.proof
 
 verify: test
+	python3 bench/mathlib/benchmark.py --self-test
 	$(LEAN) reference/Kernel.lean
 	$(LEAN) examples/Term.lean
 	$(LEAN) examples/Tactic.lean
@@ -54,3 +55,7 @@ verify-mathlib: check-fixtures
 	python3 reference/mathlib_source.py "$(MATHLIB)" .build/CheckMathlib.lean > .build/lean-path
 	LEAN_PATH="$$(cat .build/lean-path)" $(LEAN) .build/CheckMathlib.lean > .build/mathlib.proof
 	cat $(MATHLIB_PROOFS) | cmp - .build/mathlib.proof
+
+benchmark: build
+	test -n "$(MATHLIB)"
+	python3 bench/mathlib/benchmark.py --mathlib "$(MATHLIB)" --output .build/report.json
