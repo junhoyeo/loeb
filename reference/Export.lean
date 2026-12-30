@@ -76,8 +76,11 @@ private def declParts : ConstantInfo → Except String (List Name × Expr × Exp
 
 /-- Wire lines for one theorem or definition. -/
 def exportConstantInfo (info : ConstantInfo) : Except String (Array String) := do
-  if info.name.toString.any Char.isWhitespace then
-    throw s!"declaration name `{info.name}` contains whitespace"
+  let segmentOK := fun (s : String) => match s.toList with
+    | [] => false
+    | c :: cs => (c.isAlpha || c == '_') && cs.all (fun x => x.isAlphanum || x == '_')
+  unless (info.name.toString.splitOn ".").all segmentOK do
+    throw s!"declaration name `{info.name}` is not a dotted ASCII identifier"
   let (levelParams, type, value) ← declParts info
   let program : EmitM (Array String) := do
     emit "blean 1"
@@ -87,7 +90,10 @@ def exportConstantInfo (info : ConstantInfo) : Except String (Array String) := d
     emit "end"
     get
   match program.run #[] with
-  | .ok lines _ => .ok lines
+  | .ok lines _ =>
+    if lines.size > 1024 + 3 || lines.foldl (fun n s => n + s.utf8ByteSize + 1) 0 > 65536 then
+      throw "declaration exceeds Blean v1 importer limits"
+    .ok lines
   | .error msg _ => .error msg
 
 /-- Wire lines for the theorem or definition with the exact name `declName`. -/

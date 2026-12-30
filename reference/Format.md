@@ -18,7 +18,10 @@ input below was pushed first. `L` denotes a level, `E` an expression.
 | `let` | type, value, body | `E` |
 | `end` | exactly type, value | checked declaration |
 
-`N` is an unsigned decimal integer: a parameter ordinal or a de Bruijn index
+Names are dot-separated ASCII identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
+The prototype importer accepts up to 1,024 opcodes and 65,536 bytes per file.
+Use one space before an operand and no blank lines or comments.
+`N` is an unsigned decimal integer without leading zeros: a parameter ordinal or a de Bruijn index
 (0 is the nearest binder). The stack contains no pointers or environment IDs.
 For example, this file checks `Prop : Type`:
 
