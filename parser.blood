@@ -43,7 +43,13 @@ priv struct Parser {
     /// binder annotations, so this is where application learns which
     /// arguments are implicit.
     implicit: Vec<u64> = [],
+    /// The `let` definitions in scope, innermost last.
+    defs: Vec<LocalDef> = [],
 }
+
+/// A `let` name while its body is parsed: the value, and the binder depth at
+/// which the value was written.
+priv struct LocalDef { name: str, value: u64, depth: u64 }
 
 /// One parsed binder: its type at the depth of its name, and whether it was
 /// written `{}`.
@@ -86,6 +92,8 @@ priv struct Binding { ty: u64, implicit: bool }
 /// metavariable is built as before and left unchecked. Every binder also
 /// enters the kernel's local context while its body is parsed, so that the
 /// kernel can infer the types of terms under it; nothing stays after a parse.
+/// A `let` name is not a binder there: it stands for its value in the body,
+/// so inference sees through it. The result keeps the `let` and its type.
 ///
 /// Outside the subset: untyped binders, `[]` and `⦃⦄` binders, `_` outside an
 /// argument position, constants, and numerals other than universe levels (at
@@ -367,8 +375,7 @@ priv fn atom(mut k: Kernel, mut p: Parser) -> u64 fails { Error } {
         } else if name == "Type" || name == "Sort" {
             sort_term(mut k, mut p, name)?
         } else {
-            let index = resolve(p.scope, name)?
-            k.term(.Var { index })?
+            named(mut k, p, name)?
         }
     } else {
         fail .BadTerm
@@ -517,32 +524,42 @@ priv fn let_term(mut k: Kernel, mut p: Parser) -> u64 fails { Error } {
     } else if !(p.toks[p.at].nl_before) {
         fail .BadTerm
     }
-    let depth = push_scope(mut k, mut p, move names, ty)
+    // The name stands for its value while the body is parsed, so the kernel
+    // sees through the definition when the elaborator infers a type, as Lean
+    // does. The `Let` node stays: the kernel still checks the value against
+    // its type. Its body no longer mentions the binder and moves under it.
+    let saved = p.defs.len()
+    p.defs.push(LocalDef { name: names[0].clone(), value, depth: p.scope.len() })
     let body = term(mut k, mut p)?
-    pop_scope(mut k, mut p, depth)
-    k.term(.Let { ty, value, body })?
+    p.defs.truncate(saved)
+    let under = lift(mut k.nodes, body, 1, 0)
+    k.term(.Let { ty, value, body: under })?
 }
 
-/// De Bruijn index of the innermost binder called `name`: the number of
-/// binders entered since it. Identifiers are never empty, so anonymous slots
-/// never match.
-priv fn resolve(scope: Vec<str>, name: str) -> u64 fails { Error } {
-    loop (i: u64 = scope.len()) {
-        if i == 0 { fail .BadTerm }
-        if scope[i - 1] == name { break scope.len() - i }
+/// The term `name` stands for: the innermost binder or `let` called `name`,
+/// whichever was entered last. A binder gives its de Bruijn variable, the
+/// number of binders entered since it. A `let` gives its value, lifted over
+/// the binders entered since the value was written. Identifiers are never
+/// empty, so anonymous slots never match.
+priv fn named(mut k: Kernel, p: Parser, name: str) -> u64 fails { Error } {
+    let n = p.scope.len()
+    // The slot of the innermost binder called `name`, or `n` for none.
+    let slot = loop (i: u64 = n) {
+        if i == 0 { break n }
+        if p.scope[i - 1] == name { break i - 1 }
         continue(i - 1)
     }
-}
-
-/// Enters `names` as binders of type `ty`, in the scope and in the kernel's
-/// local context, and returns the previous scope size.
-priv fn push_scope(mut k: Kernel, mut p: Parser, move names: Vec<str>, ty: u64) -> u64 {
-    let depth = p.scope.len()
-    for n in move names {
-        p.scope.push(n)
-        k.locals.push(ty)
+    let j = p.defs.len()
+    while j > 0 {
+        j -= 1
+        if p.defs[j].name == name {
+            // A binder in a slot at or above the definition's depth came later.
+            if slot != n && slot >= p.defs[j].depth { break }
+            return lift(mut k.nodes, p.defs[j].value, n - p.defs[j].depth, 0)
+        }
     }
-    depth
+    if slot == n { fail .BadTerm }
+    k.term(.Var { index: n - 1 - slot })?
 }
 
 /// Leaves the binders entered after the scope had `depth` names.
@@ -944,4 +961,28 @@ test "dependent grouped domains stay scoped to the outer context" {
     let proof = parse_term(mut k, "fun (P : Prop) (p q : P) => q")?
     let ty = parse_term(mut k, "forall (P : Prop), P -> P -> P")?
     k.check(proof, ty)?
+}
+
+test "a let name stands for its value, and the nearest binder or let wins" {
+    let k = Kernel.new(10000)
+    // Inference sees through the alias: p : T is a proposition for f.
+    let alias = parse_term(mut k, "let T : Type := Prop; fun (f : Prop -> Prop -> Prop) (p : T) => (f p) p")?
+    k.check(alias, parse_term(mut k, "(Prop -> Prop -> Prop) -> Prop -> Prop")?)?
+    // Unification sees through it too: A is Prop, from Prop -> T.
+    let solved = parse_term(mut k,
+        "let T : Type := Prop; fun (f : forall {A : Type}, (A -> A) -> A) (g : Prop -> T) => f g")?
+    k.check(solved, parse_term(mut k, "(forall {A : Type}, (A -> A) -> A) -> (Prop -> Prop) -> Prop")?)?
+    // The kernel still checks the value against the written type.
+    let ill_typed = parse_term(mut k, "let T : Prop := Prop; fun (p : Prop) => p")?
+    assert (try k.infer(ill_typed)) is .Err(.TypeMismatch)
+    // The nearest name wins, whether it is a binder or a let.
+    k.check(parse_term(mut k, "let x : Type := Prop; fun (x : Prop) => x")?, parse_term(mut k, "Prop -> Prop")?)?
+    k.check(parse_term(mut k, "fun (x : Prop) => let x : Type := Prop; x")?, parse_term(mut k, "Prop -> Type")?)?
+    k.check(parse_term(mut k, "let x : Type := Prop; let x : Type 1 := Type; x")?, parse_term(mut k, "Type 1")?)?
+    // A value written under binders moves with its use: q is p, two binders up.
+    k.check(parse_term(mut k, "fun (P : Prop) (p : P) => let q : P := p; fun (R : Prop) (r : R) => q")?,
+        parse_term(mut k, "forall (P : Prop), P -> forall (R : Prop), R -> P")?)?
+    // The name ends with the body.
+    assert (try parse_term(mut k, "(let x : Type := Prop; x) -> x")) is .Err(.BadTerm)
+    assert k.locals.len() == 0
 }

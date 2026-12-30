@@ -23,6 +23,7 @@ test: check-fixtures
 	.build/loeb check examples/Implicit.lean
 	.build/loeb check examples/ImplicitBinder.lean
 	.build/loeb check examples/Explicit.lean
+	.build/loeb check examples/Let.lean
 	.build/loeb import reference/identity.proof
 	.build/loeb import reference/dependencies.proof
 
@@ -40,6 +41,7 @@ verify: test
 	$(LEAN) examples/Implicit.lean
 	$(LEAN) examples/ImplicitBinder.lean
 	$(LEAN) examples/Explicit.lean
+	$(LEAN) examples/Let.lean
 	cat reference/Export.lean reference/Examples.lean > .build/ExportIdentity.lean
 	$(LEAN) .build/ExportIdentity.lean > .build/identity.proof
 	cmp reference/identity.proof .build/identity.proof
