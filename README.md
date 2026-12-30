@@ -2,121 +2,171 @@
 
 **Our goal is 100% compatibility with Lean 4.**
 
-Löb (ASCII: Loeb), named after Martin Löb, is an experimental implementation
-of Lean 4 in [Anomaly Blood](https://github.com/anomalyco/blood). It reads
-`.lean` source, not a separate programming language. Today it checks a subset
-of Lean theorems and proof terms exported from Lean 4.35.0. It does not yet
-accept arbitrary Lean files, `.olean` files, or the standard `lean4export`
-format. The `.proof` files are internal interchange fixtures, not source.
+Löb (ASCII: Loeb) is named after Martin Löb. It is an implementation of Lean 4
+written in [Anomaly Blood](https://github.com/anomalyco/blood). It reads `.lean`
+source. It is not a separate language.
+
+The goal is not reached yet. The table separates what is verified today from
+what is missing. Each verified entry has a command below that reproduces it.
+
+## Status
+
+| Area | Verified today | Missing |
+| --- | --- | --- |
+| Proof kernel | Dependent types, universe levels with `max` and `imax`, β, δ, ζ and ι reduction, function η, proof irrelevance, the K rule for `Eq` | Lazy unfolding, unfolding of theorems, structure η, fast `Nat` arithmetic |
+| Lean primitives | 37 constants of `Eq`, `And`, `Or`, `Iff`, `Exists`, `True`, `False`, `Nat`, `Bool` and `List`. Lean 4.35.0 supplies each type and the kernel checks that its own type is the same. | Arbitrary `inductive` declarations, structures and classes, quotients, the axioms `propext`, `Classical.choice` and `Quot.sound` |
+| Proofs exported by Lean | A declaration with all its dependencies, at any universe levels | `.olean` files and the `lean4export` format |
+| Mathlib v4.35.0 | 181 of the 1,139 public theorems in 12 modules. The kernel accepted every theorem that Lean could export. | The other 958 need a missing feature and are not exported. See [Mathlib benchmark](#mathlib-benchmark). |
+| `.lean` source | One `theorem` per file: typed and implicit binders, `@`, `_` arguments, four tactics | Imports, definitions, constants, notation, type classes, pattern matching, the tactic framework |
+
+Löb is a research prototype. Do not use it as a trusted proof checker.
 
 ## Run
 
 Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28),
 pinned in `package.blood`. If you use the Blood launcher, run
-`blood toolchain install 0.0.28` first. No package dependencies are needed.
+`blood toolchain install 0.0.28` first. The package has no dependencies.
 
 ```sh
 make build
-.build/loeb check examples/Term.lean
 .build/loeb check examples/Tactic.lean
-.build/loeb import reference/identity.proof
+.build/loeb import reference/dependencies.proof
 ```
 
-`make test` runs the Blood type checker, linter, VM and native suites, demo,
-and CLI examples. `make verify` also uses `elan` and Lean 4.35.0 to check the
-same source examples and regenerate the proof export before importing it.
+`check` reads Lean source. `import` reads a proof that Lean exported. Both
+print `checked: FILE` and exit with 0 only when the kernel accepted every
+declaration. A rejected file prints the kernel error and exits with 1.
 
-The [demo](demo.blood) constructs the proposition `∀ P : Prop, P → P`.
-It checks `fun (P : Prop) (p : P) => p` and requires the checker to reject
-`fun (P : Prop) (p : P) => P` with `TypeMismatch`. In the second term the
-body is a proposition of type `Prop`, not a proof of `P`.
+| Command | What it verifies | Needs |
+| --- | --- | --- |
+| `make test` | Blood type checker and linter, the test suite on the VM and native engines, the demo, the source examples and the committed proof fixtures | Blood |
+| `make verify` | `make test`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. | Lean 4.35.0 through `elan`, Python 3 |
+| `make verify-mathlib MATHLIB=DIR` | Lean regenerates the three [Mathlib fixtures](reference/Mathlib.md) from a built checkout. | A built Mathlib v4.35.0 checkout |
+| `make benchmark MATHLIB=DIR` | The [Mathlib benchmark](#mathlib-benchmark) | A built Mathlib v4.35.0 checkout |
 
-[Lean reference cases](reference/Kernel.lean) are handwritten comparisons.
-The [exporter](reference/Export.lean) is a separate test: it reads the type
-and body of a declaration from Lean's environment and Löb checks the
-exported terms independently.
+## Kernel
 
-## The kernel fragment
+The kernel is the trusted part. Parsers, tactics and importers build terms,
+and the kernel checks the final term in every case.
 
-1. **Syntax and substitution.** `Expr` has sorts, de Bruijn variables,
-   constants, applications, lambdas, dependent products and typed lets.
-   Index zero denotes the innermost binder. Lifting and instantiation avoid
-   capture, including in nested let bodies. Universes have zero, parameters,
-   successor, maximum and impredicative maximum (`imax`).
-2. **Dependent checking.** `Kernel.infer` synthesizes a closed term's type.
-   `Kernel.check` also checks the expected type is a type. Variable lookup
-   lifts through the local context, application substitutes into the result
-   type, and a product lives in `Sort (imax u v)`. In particular, a product
-   returning a proposition stays in `Prop` regardless of its domain.
-3. **Conversion.** `Kernel.whnf` reduces head applications (β), lets (ζ) and
-   transparent definitions (δ). `Kernel.defeq` checks types before conversion,
-   compares under binders and handles function η and proof irrelevance.
-   `Kernel.define` checks both type and body against earlier declarations;
-   opaque definitions have no unfolding rule.
-4. **First-order inductives.** `Kernel.inductive` registers a fresh family in
-   `Type`, its constructors and a dependent recursor with a chosen motive
-   universe. Pass one field list per constructor. For example, `[[], []]`
-   describes Bool and `[[], [.Direct]]` describes Nat. A `.Fixed(ty)` field
-   must be a closed, previously available small type. Recursive fields must
-   be `.Direct`: strict positivity follows from the representation, not from
-   an analysis of arbitrary user-supplied type expressions. The ι rule passes
-   the selected case its fields, then induction hypotheses for each direct
-   recursive field. Opaque major premises stay stuck. See the [Nat and
-   branching tree tests](inductive_tests.blood).
+1. **Terms and universes.** `Expr` has sorts, de Bruijn variables, constants,
+   applications, lambdas, dependent products and typed lets. Index zero is the
+   innermost binder. Lifting and instantiation avoid capture. Universe levels
+   have zero, parameters, successor, `max` and `imax`.
+2. **Type checking.** `Kernel.infer` synthesizes the type of a closed term.
+   `Kernel.check` also checks that the expected type is a type. A product
+   lives in `Sort (imax u v)`, so a product that returns a proposition stays
+   in `Prop`.
+3. **Conversion.** `Kernel.whnf` reduces applications (β), lets (ζ),
+   transparent definitions (δ) and recursors on constructors (ι).
+   `Kernel.defeq` checks types first, compares under binders and handles
+   function η and proof irrelevance. `Eq.rec` also reduces when both endpoints
+   are definitionally equal, and `True.rec` reduces for any proof, as in Lean.
+4. **Primitives.** [builtin.blood](builtin.blood) lists the 37 Lean constants
+   that the kernel knows. The kernel generates their types and reduction
+   rules. A proof file cannot supply or replace them. `Or.rec` and
+   `Exists.rec` eliminate only into `Prop`. The other recursors eliminate into
+   any sort.
+5. **First-order inductives.** `Kernel.inductive` registers a new family in
+   `Type` with its constructors and a dependent recursor. Fields are a closed
+   earlier type or the family itself. See the
+   [Nat and tree tests](inductive_tests.blood). This API does not read Lean
+   `inductive` declarations.
 
-## Checking source and exported terms
+## Lean source
 
-`check` accepts one named `theorem` per file, with an explicit proposition
-and either a term or `by` script. There are no imports, attributes or preceding
-commands. For example:
+`check` accepts one `theorem` per file, with a stated proposition and a term
+or a `by` script. For example:
 
 ```lean
-theorem tacticIdentity : forall (P : Prop), P -> P := by
-  intro P; intro p; exact p
+theorem forward : forall (P Q : Prop), (P -> Q) -> P -> Q := by
+  intro P; intro Q; intro f; intro p; apply f; assumption
 ```
 
-The [term parser](parser.blood) handles `Prop`, `Type`, `Sort`, typed
-binders, `forall`/`∀`, `fun`/`λ`, arrows, application and typed lets. Names
-resolve to the nearest enclosing binder. It does not resolve constants or
-infer omitted binder annotations. [Scripts](tactics.blood) use `intro`,
-`exact`, `apply`, and `assumption`, separated by semicolons. `apply` can open
-multiple goals but does not solve implicit arguments by unification. The
-kernel checks the final term even when every tactic succeeded.
+The [parser](parser.blood) reads `Prop`, `Type`, `Sort`, `forall`/`∀`,
+`fun`/`λ`, arrows, application and typed lets. Binders are `(x : T)` or
+implicit `{x : T}`. The [elaborator](elaborate.blood) inserts an argument for
+each implicit binder and solves it by first-order unification from the types
+of the other arguments. `@f` passes every argument explicitly and `_` asks
+for an inferred argument:
 
-`import` reads [Löb v1](reference/Format.md). It never treats the name in
-the file as evidence for the theorem. A successful check installs the value as
-an opaque definition in a fresh kernel. Source checking and importing do not
-require Lean at runtime.
+```lean
+theorem inferredIdentity :
+    (forall {A : Prop}, A -> A) -> forall (P : Prop), P -> P :=
+  fun (f : forall {A : Prop}, A -> A) (P : Prop) (p : P) => f p
+```
 
-### Mathlib compatibility sample
+An argument that unification cannot determine is an error. Binders need
+their types, and source terms cannot name constants yet.
+[Scripts](tactics.blood) use `intro`, `exact`, `apply` and `assumption`,
+separated by semicolons. Tactics do not insert implicit arguments.
 
-`make test` checks three [committed proof streams](reference/mathlib) from
-Mathlib v4.35.0: `Mathlib.Tactic.GCongr.imp_mono`, `BAll.imp_left` and
-`BAll.imp_right`. These are actual elaborated declarations, not statements
-proved again by Löb. They require no constant references. See the
-[reproduction instructions](reference/Mathlib.md) to compare against a local
-Mathlib checkout. This does not establish compatibility with other theorems.
+Lean checks every `.lean` file in [examples](examples) as part of `make verify`.
 
-## API and limits
+## Proofs exported by Lean
 
-`Kernel.new(budget)` starts an empty environment with universe zero at ID 0.
-Use `parameter`, `successor`, `maximum` and `imaximum` to create levels, and
-`term` to append expressions. Only previously allocated children are valid.
-Term, level and declaration IDs are local to one kernel. They are all `u64`;
-do not mix them. `expr` inspects an expression. `define` returns a **term**
-ID for the new constant. Failed checks do not install declarations.
+Append `#loeb_bundle Name` to a Lean file that contains the
+[exporter](reference/Bundle.lean). Lean prints the declaration after all the
+definitions and theorems it depends on. `import` checks each declaration
+before the next one can use it. [Format.md](reference/Format.md) describes
+the format.
 
-Each top-level query resets its budget. Inference, conversion and weak-head
-reduction consume fuel; `OutOfFuel` is an inconclusive error, not inequality.
-The demo uses 10,000 steps and the CLI uses 100,000. The CLI accepts at most
-64 KiB and 1,024 source tokens or interchange opcodes. Universe numerals in
-source are capped at 1,024. The arena retains intermediate terms. Fuel does
-not bound allocation, recursion depth, universe comparison or substitution.
-Use small, trusted inputs. This is not a production proof checker.
+[This Lean file](examples/Dependencies.lean) proves a fact about `List.cons`
+through a universe-polymorphic definition that is used at two levels. Its
+[export](reference/dependencies.proof) is checked without Lean:
 
-Universe parameters are symbolic within a kernel, not declarations with
-per-use universe instantiation. Equality of unresolved symbolic `imax`
-expressions is conservative and can miss equivalent levels. The inductive
-API does not implement mutual, nested, indexed or parameterized families.
-There are no quotients or structures, no general metaprogramming runtime,
-and no general support for importing Mathlib.
+```sh
+.build/loeb import reference/dependencies.proof
+```
+
+The importer rejects forward references, cycles, repeated names, axioms and
+constants that are not primitives. Theorems are opaque and definitions unfold.
+When a reference uses new universe levels, the kernel substitutes them in the
+exported declaration and checks the result again. A failed import installs
+nothing. The older [single-term format](reference/Export.lean) remains for
+terms without constants.
+
+## Mathlib benchmark
+
+`make benchmark MATHLIB=DIR` scans the public theorems of 12 built modules of
+Mathlib v4.35.0. Lean exports each theorem from the compiled library with its
+dependencies, and the kernel checks the export. Nothing is stated again by
+hand. The list of modules is in [benchmark.py](bench/mathlib/benchmark.py).
+
+| Result | Theorems |
+| --- | --- |
+| Scanned | 1,139 |
+| Exported by Lean | 181 |
+| Accepted by the kernel | 181 |
+| Rejected by the kernel | 0 |
+| Checker crashes | 0 |
+
+None of the 181 theorems depends on an axiom. The other 958 theorems are not
+exported, because a declaration they depend on needs a missing feature. The
+first such declaration decides the group:
+
+| Missing feature | Theorems | Most frequent |
+| --- | --- | --- |
+| Inductive types and structures that are not primitives | 859 | `Decidable` 217, `PUnit` 68, `Membership` 64, `LE` 54, `BEq` 41 |
+| The axiom `propext` | 43 | |
+| Quotients | 34 | `Quot` |
+| Structure projections | 22 | `And` |
+
+These numbers are for 12 modules of basic logic and functions. They are not
+an estimate for all of Mathlib.
+
+## Limits
+
+- Each kernel query has a step budget. `OutOfFuel` means the check is not
+  complete. It does not mean the terms are different. The demo uses 10,000
+  steps and the CLI uses 100,000.
+- The budget does not bound memory, recursion depth or substitution. Source
+  files and single-term proofs are limited to 64 KiB and 1,024 tokens.
+  Bundles have [their own limits](reference/Format.md). Use small inputs
+  from a source you trust.
+- Theorems never unfold. Lean can unfold a theorem when a recursor needs a
+  constructor. This matters only for elimination into a type, not for proofs.
+- Equality of universe levels with an unresolved `imax` is conservative. It
+  can miss levels that are equal.
+- Term, level and declaration IDs are `u64` values of one `Kernel`. Do not mix
+  them between kernels.
