@@ -1,25 +1,54 @@
-const menu = document.querySelector('.mobile');
-menu.addEventListener('click', (event) => {
-  if (event.target.closest('a')) menu.open = false;
-});
-document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && menu.open) {
-    menu.open = false;
-    menu.querySelector('summary').focus();
-  }
-});
+document.documentElement.classList.add('js');
 
-const choices = document.querySelector('.choices');
-if (choices) {
-  const buttons = choices.querySelectorAll('button');
-  function show(example) {
-    for (const button of buttons) {
-      const active = button === example;
-      button.setAttribute('aria-pressed', String(active));
-      document.getElementById(button.getAttribute('aria-controls')).hidden = !active;
-    }
+function reveal(pages, shown) {
+  pages.dataset.live = '';
+  for (const page of pages.children) page.toggleAttribute('data-shown', page === shown);
+}
+
+function choose(tab, focus) {
+  for (const other of tab.parentElement.children) {
+    const current = other === tab;
+    other.setAttribute('aria-selected', String(current));
+    other.tabIndex = current ? 0 : -1;
   }
-  for (const button of buttons) button.addEventListener('click', () => show(button));
-  show(buttons[0]);
-  choices.hidden = false;
+  const page = document.getElementById(tab.getAttribute('aria-controls'));
+  reveal(page.parentElement, page);
+  if (focus) tab.focus();
+}
+
+for (const list of document.querySelectorAll('[role=tablist]')) {
+  const tabs = [...list.children];
+  list.hidden = false;
+  choose(tabs[0]);
+  for (const tab of tabs) tab.addEventListener('click', () => choose(tab));
+  list.addEventListener('keydown', event => {
+    const move = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    if (!move) return;
+    event.preventDefault();
+    choose(tabs[(tabs.indexOf(document.activeElement) + move + tabs.length) % tabs.length], true);
+  });
+}
+
+for (const button of document.querySelectorAll('[data-go]')) {
+  button.addEventListener('click', () => {
+    choose(document.getElementById(`tab-${button.dataset.go}`));
+    const page = document.getElementById(button.dataset.go);
+    const next = button.classList.contains('letter') ? '.letter' : '.chain [data-picked]';
+    page.querySelector(next).focus({ preventScroll: true });
+  });
+}
+
+for (const stepper of document.querySelectorAll('.stepper')) {
+  const steps = [...stepper.querySelectorAll('.track button')];
+  const states = stepper.querySelector('.states');
+  function go(index) {
+    steps.forEach((step, i) => {
+      step.toggleAttribute('data-done', i < index);
+      if (i === index) step.setAttribute('aria-current', 'step');
+      else step.removeAttribute('aria-current');
+    });
+    reveal(states, states.children[index]);
+  }
+  steps.forEach((step, i) => step.addEventListener('click', () => go(i)));
+  go(1);
 }
