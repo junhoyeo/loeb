@@ -1,0 +1,730 @@
+namespace blean
+
+/// Largest universe numeral accepted after `Type` or `Sort`. The kernel
+/// compares levels by structural recursion, which both Blood engines stop
+/// supporting a few thousand `succ`s deep.
+priv const MAX_LEVEL: u64 = 1024
+
+@derive(Eq)
+priv enum Tok {
+    Ident { name: str },
+    Num { value: u64 },
+    Forall,
+    Fun,
+    Let,
+    Colon,
+    ColonEq,
+    FatArrow,
+    Arrow,
+    Comma,
+    Semi,
+    LParen,
+    RParen,
+    Eof,
+}
+
+/// One lexed token. `nl_before` records a line break (even inside a comment)
+/// since the previous token; it separates a `let` value from its body.
+priv struct Token { tok: Tok, nl_before: bool, start: u64 }
+
+priv struct Parser {
+    toks: Vec<Token>,
+    at: u64,
+    /// One slot per binder in scope, innermost last, so its length is the
+    /// binder depth. Arrows and `_` binders are anonymous and hold `""`.
+    scope: Vec<str>,
+    /// Inside the value of a `let`, where Lean ends the term at a line
+    /// break. Parentheses and binder types lift it for their contents.
+    line_bounded: bool,
+}
+
+
+/// Parses one closed Lean-style term into `k` and returns its term id. The
+/// result is well scoped but unchecked: run `Kernel.check` or `Kernel.infer`
+/// on it. A failed parse may leave unused nodes in the arena.
+///
+/// Juxtaposition is application, `->`/`→` is right-associative and binds
+/// looser than application, and `fun`, `forall` and `let` extend as far
+/// right as they can, as in Lean:
+///
+/// ```text
+/// term   := (`forall` | `∀`) binder+ `,` term
+///         | (`fun` | `λ`) binder+ (`=>` | `↦`) term
+///         | `let` ident `:` term `:=` term (`;` | newline) term
+///         | app (`->` | `→`) term
+/// binder := `(` ident+ `:` term `)` | ident+ `:` term
+/// app    := atom+ | atom+ (`fun` | `λ`) binder+ (`=>` | `↦`) term
+/// atom   := `(` term `)` | `Prop` | `Type` [num] | `Sort` num | ident
+/// ```
+///
+/// A name resolves to the innermost binder that carries it, as a de Bruijn
+/// index. Each binder group sees the groups before it, but a type never sees
+/// its own names. As in Lean, the value of a `let` ends at a line break, so
+/// its body may start on the next line without a `;`. `--` line comments and
+/// nested `/- -/` block comments are skipped. Every parse error, including a
+/// name no binder introduces, is `Error.BadTerm`.
+///
+/// Outside the subset: untyped binders, `{}` and `[]` binders, `_` in an
+/// expression, constants, and numerals other than universe levels (at most
+/// 1024). A `let` needs its type, because the parser cannot infer the type of
+/// an open value.
+pub fn parse_term(mut k: Kernel, source: str) -> u64 fails { Error } {
+    let toks = lex(source)?
+    let p = Parser { toks: move toks, at: 0, scope: [], line_bounded: false }
+    let result = term(mut k, mut p)?
+    if p.toks[p.at].tok is .Eof {
+        result
+    } else {
+        fail .BadTerm
+    }
+}
+
+// ---------------------------------------------------------------- lexer
+
+/// Splits `source` into tokens, ending with `Eof`. Any other input fails.
+priv fn lex(source: str) -> Vec<Token> fails { Error } {
+    if source.len() > 65536 { fail .BadTerm }
+    let toks: Vec<Token> = []
+    let at: u64 = 0
+    let nl = false
+    while at < source.len() {
+        let start = at
+        let b = source.byte(at)
+        let d = std.text.decode_char(source, at)
+        let c: u32 = d.c
+        if b == '\n' {
+            at += 1
+            nl = true
+        } else if b == ' ' || b == '\t' || b == '\r' {
+            at += 1
+        } else if b == '-' && byte_at(source, at + 1) == '-' {
+            at += 2
+            while at < source.len() && source.byte(at) != '\n' { at += 1 }
+        } else if b == '/' && byte_at(source, at + 1) == '-' {
+            skip_block_comment(source, mut at, mut nl)?
+        } else if b == '-' && byte_at(source, at + 1) == '>' {
+            emit(mut toks, start, .Arrow, mut nl)
+            at += 2
+        } else if b == '=' && byte_at(source, at + 1) == '>' {
+            emit(mut toks, start, .FatArrow, mut nl)
+            at += 2
+        } else if b == ':' && byte_at(source, at + 1) == '=' {
+            emit(mut toks, start, .ColonEq, mut nl)
+            at += 2
+        } else if b == ':' {
+            emit(mut toks, start, .Colon, mut nl)
+            at += 1
+        } else if b == ',' {
+            emit(mut toks, start, .Comma, mut nl)
+            at += 1
+        } else if b == ';' {
+            emit(mut toks, start, .Semi, mut nl)
+            at += 1
+        } else if b == '(' {
+            emit(mut toks, start, .LParen, mut nl)
+            at += 1
+        } else if b == ')' {
+            emit(mut toks, start, .RParen, mut nl)
+            at += 1
+        } else if c == 0x2200 {
+            // ∀
+            emit(mut toks, start, .Forall, mut nl)
+            at += d.len
+        } else if c == 0x03BB {
+            // λ
+            emit(mut toks, start, .Fun, mut nl)
+            at += d.len
+        } else if c == 0x2192 {
+            // →
+            emit(mut toks, start, .Arrow, mut nl)
+            at += d.len
+        } else if c == 0x21A6 {
+            // ↦
+            emit(mut toks, start, .FatArrow, mut nl)
+            at += d.len
+        } else if std.text.is_ascii_digit(b) {
+            let n = scan_num(source, mut at)?
+            emit(mut toks, start, .Num { value: n }, mut nl)
+        } else if ident_start(source, at) {
+            scan_ident(source, mut at)
+            emit(mut toks, start, keyword(source[start..at].clone()), mut nl)
+        } else {
+            fail .BadTerm
+        }
+    }
+    if toks.len() > 1024 { fail .BadTerm }
+    toks.push(Token { tok: .Eof, nl_before: nl, start: at })
+    toks
+}
+
+/// Pushes `tok` and clears the pending newline flag.
+priv fn emit(mut toks: Vec<Token>, start: u64, move tok: Tok, mut nl: bool) {
+    toks.push(Token { tok, nl_before: nl, start })
+    nl = false
+}
+
+/// The byte at `i`, or 0 past the end.
+priv fn byte_at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+/// Whether an identifier starts at `at`: a letter (ASCII or Unicode) or `_`.
+priv fn ident_start(s: str, at: u64) -> bool {
+    let b = s.byte(at)
+    if b < 0x80 { return std.text.is_ascii_alpha(b) || b == '_' }
+    std.text.is_alphabetic(std.text.decode_char(s, at).c)
+}
+
+/// Advances `at` over identifier continuation characters: letters, digits,
+/// `_` and `'`, in ASCII or Unicode.
+priv fn scan_ident(s: str, mut at: u64) {
+    while at < s.len() {
+        let b = s.byte(at)
+        if b < 0x80 {
+            if !(std.text.is_ascii_alnum(b) || b == '_' || b == '\'') { break }
+            at += 1
+        } else {
+            let d = std.text.decode_char(s, at)
+            if !std.text.is_alphanumeric(d.c) { break }
+            at += d.len
+        }
+    }
+}
+
+/// `forall`, `fun` and `let` are keywords; any other identifier stays itself.
+priv fn keyword(move name: str) -> Tok {
+    if name == "forall" { return .Forall }
+    if name == "fun" { return .Fun }
+    if name == "let" { return .Let }
+    .Ident { name }
+}
+
+/// Reads a decimal numeral at most `MAX_LEVEL`; a larger one is not a term.
+priv fn scan_num(s: str, mut at: u64) -> u64 fails { Error } {
+    let n: u64 = 0
+    while at < s.len() && std.text.is_ascii_digit(s.byte(at)) {
+        let d = s.byte(at).to_u64() - '0'
+        if n > (MAX_LEVEL - d) / 10 { fail .BadTerm }
+        n = n * 10 + d
+        at += 1
+    }
+    n
+}
+
+/// Skips a `/- -/` comment starting at `at`, nesting included. An
+/// unterminated comment fails.
+priv fn skip_block_comment(s: str, mut at: u64, mut nl: bool) fails { Error } {
+    at += 2
+    let depth: u64 = 1
+    while depth > 0 {
+        if at >= s.len() { fail .BadTerm }
+        let b = s.byte(at)
+        if b == '\n' { nl = true }
+        if b == '/' && byte_at(s, at + 1) == '-' {
+            depth += 1
+            at += 2
+        } else if b == '-' && byte_at(s, at + 1) == '/' {
+            depth -= 1
+            at += 2
+        } else if b >= 0x80 {
+            at += std.text.decode_char(s, at).len
+        } else {
+            at += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- parser
+
+priv fn term(mut k: Kernel, mut p: Parser) -> u64 fails { Error } {
+    match p.toks[p.at].tok {
+        .Forall => pi_term(mut k, mut p)?,
+        .Fun => lam_term(mut k, mut p)?,
+        .Let => let_term(mut k, mut p)?,
+        _ => arrow(mut k, mut p)?,
+    }
+}
+
+/// `app`, optionally followed by `-> term`; the right side may bind. The arrow
+/// is a `Pi` with an anonymous binder, so names inside the right side shift by
+/// one.
+priv fn arrow(mut k: Kernel, mut p: Parser) -> u64 fails { Error } {
+    let lhs = app(mut k, mut p)?
+    if p.toks[p.at].tok is .Arrow && continues(p) {
+        p.at += 1
+        let depth = p.scope.len()
+        p.scope.push("")
+        let rhs = term(mut k, mut p)?
+        pop_scope(mut p, depth)
+        k.term(.Pi { domain: lhs, body: rhs })?
+    } else {
+        lhs
+    }
+}
+
+/// Juxtaposition, left-associative. As in Lean, a `fun` may end an
+/// application: it is the last argument and takes everything to its right.
+priv fn app(mut k: Kernel, mut p: Parser) -> u64 fails { Error } {
+    let first = atom(mut k, mut p)?
+    loop (head: u64 = first) {
+        if starts_atom(p) && continues(p) {
+            let arg = atom(mut k, mut p)?
+            continue(k.term(.App { fun: head, arg })?)
+        }
+        if p.toks[p.at].tok is .Fun && continues(p) {
+            let arg = lam_term(mut k, mut p)?
+            break k.term(.App { fun: head, arg })?
+        }
+        break head
+    }
+}
+
+/// Whether the term may continue with the next token: always, except across
+/// a line break inside the value of a `let`.
+priv fn continues(p: Parser) -> bool {
+    !(p.line_bounded && p.toks[p.at].nl_before)
+}
+
+/// Whether the next token can open an atom: a name, a sort or `(`.
+priv fn starts_atom(p: Parser) -> bool {
+    match p.toks[p.at].tok {
+        .Ident { .. } | .LParen => true,
+        _ => false,
+    }
+}
+
+/// A parenthesized term, a sort, or a name resolved against the binders.
+priv fn atom(mut k: Kernel, mut p: Parser) -> u64 fails { Error } {
+    if p.toks[p.at].tok is .LParen {
+        p.at += 1
+        in_parens(mut k, mut p)?
+    } else if p.toks[p.at].tok is .Ident { name } {
+        p.at += 1
+        if name == "Prop" {
+            // `Kernel.new` stores universe zero at level id 0.
+            k.term(.Sort { level: 0 })?
+        } else if name == "Type" || name == "Sort" {
+            sort_term(mut k, mut p, name)?
+        } else {
+            let index = resolve(p.scope, name)?
+            k.term(.Var { index })?
+        }
+    } else {
+        fail .BadTerm
+    }
+}
+
+/// Parses the rest of a parenthesized term (after `(`) and its `)`. Inside,
+/// line breaks do not end the term.
+priv fn in_parens(mut k: Kernel, mut p: Parser) -> u64 fails { Error } {
+    let outer = p.line_bounded
+    p.line_bounded = false
+    let inner = term(mut k, mut p)?
+    p.line_bounded = outer
+    expect(mut p, .RParen)?
+    inner
+}
+
+/// Consumes the sort name and reads its level: `Type` is `Sort 1`, `Type n`
+/// is `Sort (n + 1)`, and `Sort` needs an explicit level.
+priv fn sort_term(mut k: Kernel, mut p: Parser, name: str) -> u64 fails { Error } {
+    let n: u64 = 0
+    if p.toks[p.at].tok is .Num { value } {
+        n = value
+        p.at += 1
+    } else if name == "Sort" {
+        fail .BadTerm
+    }
+    if name == "Type" { n += 1 }
+    let level = loop (level: u64 = 0, i: u64 = 0) {
+        if i == n { break level }
+        continue(k.successor(level)?, i + 1)
+    }
+    k.term(.Sort { level })?
+}
+
+/// `forall`/`∀` binders `,` body: one `Pi` per binder, outermost first.
+priv fn pi_term(mut k: Kernel, mut p: Parser) -> u64 fails { Error } {
+    p.at += 1
+    let depth = p.scope.len()
+    let binders = binder_groups(mut k, mut p)?
+    expect(mut p, .Comma)?
+    let body = term(mut k, mut p)?
+    pop_scope(mut p, depth)
+    wrap(mut k, binders, body, true)?
+}
+
+/// `fun`/`λ` binders `=>` body: one `Lam` per binder, outermost first.
+priv fn lam_term(mut k: Kernel, mut p: Parser) -> u64 fails { Error } {
+    p.at += 1
+    let depth = p.scope.len()
+    let binders = binder_groups(mut k, mut p)?
+    expect(mut p, .FatArrow)?
+    let body = term(mut k, mut p)?
+    pop_scope(mut p, depth)
+    wrap(mut k, binders, body, false)?
+}
+
+/// Wraps `body` in one `Pi` (or `Lam`) per binder, from the innermost out.
+priv fn wrap(mut k: Kernel, binders: Vec<u64>, body: u64, pi: bool) -> u64 fails { Error } {
+    loop (i: u64 = binders.len(), wrapped: u64 = body) {
+        if i == 0 { break wrapped }
+        let ty = binders[i - 1]
+        let inner = if pi { k.term(.Pi { domain: ty, body: wrapped })? }
+            else { k.term(.Lam { domain: ty, body: wrapped })? }
+        continue(i - 1, inner)
+    }
+}
+
+/// One or more `(x y : T)` or `x y : T` groups, each name paired with its
+/// type. A group needs a type: there is no inference for untyped binders. The
+/// names enter scope once their type is parsed, so a type never sees its own
+/// names but later groups do.
+priv fn binder_groups(mut k: Kernel, mut p: Parser) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    while starts_atom(p) {
+        let paren = p.toks[p.at].tok is .LParen
+        if paren { p.at += 1 }
+        let names = binder_names(mut p)?
+        expect(mut p, .Colon)?
+        let outer = p.line_bounded
+        p.line_bounded = false
+        let ty = term(mut k, mut p)?
+        p.line_bounded = outer
+        if paren { expect(mut p, .RParen)? }
+        // In (x y : T), the second copy of T lives under x. Its free
+        // variables still refer to the binders outside this group.
+        let depth = p.scope.len()
+        for n in move names {
+            out.push(lift(mut k.nodes, ty, p.scope.len() - depth, 0))
+            p.scope.push(n)
+        }
+    }
+    if out.is_empty() { fail .BadTerm }
+    out
+}
+
+/// One or more binder names, `_` included as the anonymous `""`. `Prop`,
+/// `Type` and `Sort` stay sort names.
+priv fn binder_names(mut p: Parser) -> Vec<str> fails { Error } {
+    let names: Vec<str> = []
+    while p.toks[p.at].tok is .Ident { name } {
+        if name == "Prop" || name == "Type" || name == "Sort" { fail .BadTerm }
+        names.push(if name == "_" { "" } else { name.clone() })
+        p.at += 1
+    }
+    if names.is_empty() { fail .BadTerm }
+    names
+}
+
+/// `let x : T := v; body`. A line break also separates `v` from the body, as
+/// in Lean, so `v` ends there: it takes no argument or arrow from the next
+/// line, even inside a `fun` in `v`, but may inside parentheses. The type is
+/// required: the parser cannot infer the type of an open `v`.
+priv fn let_term(mut k: Kernel, mut p: Parser) -> u64 fails { Error } {
+    p.at += 1
+    let names = binder_names(mut p)?
+    if names.len() != 1 { fail .BadTerm }
+    expect(mut p, .Colon)?
+    let ty = term(mut k, mut p)?
+    expect(mut p, .ColonEq)?
+    let outer = p.line_bounded
+    p.line_bounded = true
+    let value = term(mut k, mut p)?
+    p.line_bounded = outer
+    if p.toks[p.at].tok is .Semi {
+        p.at += 1
+    } else if !(p.toks[p.at].nl_before) {
+        fail .BadTerm
+    }
+    let depth = push_scope(mut p, move names)
+    let body = term(mut k, mut p)?
+    pop_scope(mut p, depth)
+    k.term(.Let { ty, value, body })?
+}
+
+/// De Bruijn index of the innermost binder called `name`: the number of
+/// binders entered since it. Identifiers are never empty, so anonymous slots
+/// never match.
+priv fn resolve(scope: Vec<str>, name: str) -> u64 fails { Error } {
+    loop (i: u64 = scope.len()) {
+        if i == 0 { fail .BadTerm }
+        if scope[i - 1] == name { break scope.len() - i }
+        continue(i - 1)
+    }
+}
+
+/// Enters `names` as binders and returns the previous scope size.
+priv fn push_scope(mut p: Parser, move names: Vec<str>) -> u64 {
+    let depth = p.scope.len()
+    for n in move names { p.scope.push(n) }
+    depth
+}
+
+/// Leaves the binders entered after the scope had `depth` names.
+priv fn pop_scope(mut p: Parser, depth: u64) {
+    while p.scope.len() > depth { let _ = p.scope.pop() ?? "" }
+}
+
+/// Consumes `tok`, or fails.
+priv fn expect(mut p: Parser, tok: Tok) fails { Error } {
+    if p.toks[p.at].tok == tok {
+        p.at += 1
+    } else {
+        fail .BadTerm
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+/// Index of a `Var` node, for structural assertions.
+priv fn var_index(k: Kernel, id: u64) -> u64 fails { Error } {
+    let e = k.expr(id)?
+    match e {
+        .Var { index } => index,
+        _ => fail .BadTerm,
+    }
+}
+
+/// The two children of a `Lam`, `Pi` or `App` node, for structural assertions.
+priv fn children(k: Kernel, id: u64) -> (u64, u64) fails { Error } {
+    let e = k.expr(id)?
+    match e {
+        .Lam { domain, body } => (domain, body),
+        .Pi { domain, body } => (domain, body),
+        .App { fun, arg } => (fun, arg),
+        _ => fail .BadTerm,
+    }
+}
+
+/// `var_index` of both children.
+priv fn indices(k: Kernel, id: u64) -> (u64, u64) fails { Error } {
+    let (a, b) = children(k, id)?
+    (var_index(k, a)?, var_index(k, b)?)
+}
+
+test "the goal and its proof parse, and the kernel checks them" {
+    let k = Kernel.new(10000)
+    let goal = parse_term(mut k, "forall (P : Prop), P -> P")?
+    let proof = parse_term(mut k, "fun (P : Prop) (p : P) => p")?
+    k.check(proof, goal)?
+    // The Unicode spellings denote the same terms.
+    assert k.defeq(goal, parse_term(mut k, "∀ (P : Prop), P → P")?)?
+    let unicode = parse_term(mut k, "λ (P : Prop) (p : P) ↦ p")?
+    assert k.defeq(k.infer(proof)?, k.infer(unicode)?)?
+    // The proof that returns P instead of p parses, but does not check.
+    let wrong = parse_term(mut k, "fun (P : Prop) (p : P) => P")?
+    assert (try k.check(wrong, goal)) is .Err(.TypeMismatch)
+    // Proofs of one proposition are all defeq, so compare non-proof terms
+    // structurally as well.
+    let id_type = parse_term(mut k, "fun (P : Type) (p : P) => p")?
+    assert k.defeq(id_type, parse_term(mut k, "λ (P : Type) (p : P) ↦ p")?)?
+}
+
+test "arrows are anonymous binders that shift the names under them" {
+    let k = Kernel.new(10000)
+    // forall (P : Prop), P -> P  is  Pi(Prop, Pi(Var 0, Var 1)).
+    let goal = parse_term(mut k, "forall (P : Prop), P -> P")?
+    let (sort, arrow) = children(k, goal)?
+    assert k.defeq(sort, parse_term(mut k, "Prop")?)?
+    assert indices(k, arrow)? == (0, 1)
+    // fun (P : Prop) (Q : P) => fun (R : Q) => R
+    let nested = parse_term(mut k, "fun (P : Prop) (Q : P) => fun (R : Q) => R")?
+    let (outer, lam_q) = children(k, nested)?
+    assert k.defeq(outer, parse_term(mut k, "Prop")?)?
+    let (q_ty, inner) = children(k, lam_q)?
+    assert var_index(k, q_ty)? == 0
+    let (r_ty, body) = children(k, inner)?
+    assert var_index(k, r_ty)? == 0 && var_index(k, body)? == 0
+    // Each arrow shifts the references under it by one more.
+    // forall (P : Prop), (P -> P) -> P -> P
+    let shifted = parse_term(mut k, "forall (P : Prop), (P -> P) -> P -> P")?
+    let (_, arrow1) = children(k, shifted)?
+    let (p_arrow, arrow2) = children(k, arrow1)?
+    assert indices(k, p_arrow)? == (0, 1)
+    assert indices(k, arrow2)? == (1, 2)
+    k.check(shifted, parse_term(mut k, "Prop")?)?
+}
+
+test "names resolve to the innermost binder" {
+    let k = Kernel.new(10000)
+    // fun (x : Prop) (x : x -> x) => x
+    let proof = parse_term(mut k, "fun (x : Prop) (x : x -> x) => x")?
+    let (outer, inner) = children(k, proof)?
+    assert k.defeq(outer, parse_term(mut k, "Prop")?)?
+    let (inner_ty, body) = children(k, inner)?
+    // The inner type sees only the outer x, twice.
+    assert indices(k, inner_ty)? == (0, 1)
+    // The body is the inner x.
+    assert var_index(k, body)? == 0
+    k.check(proof, parse_term(mut k, "forall (x : Prop), (x -> x) -> (x -> x)")?)?
+    // Binders closed earlier are gone when later names resolve:
+    // fun (Q : Prop) => (fun (Q : Prop) => Q) Q
+    let applied = parse_term(mut k, "fun (Q : Prop) => (fun (Q : Prop) => Q) Q")?
+    let (_, app) = children(k, applied)?
+    let (fun_id, arg) = children(k, app)?
+    let (_, inner_body) = children(k, fun_id)?
+    assert var_index(k, arg)? == 0 && var_index(k, inner_body)? == 0
+    k.check(applied, parse_term(mut k, "forall (Q : Prop), Prop")?)?
+}
+
+test "binder groups, bare typed binders and underscore" {
+    let k = Kernel.new(10000)
+    let two = parse_term(mut k, "Prop -> Prop -> Prop")?
+    k.check(parse_term(mut k, "fun P Q : Prop => P")?, two)?
+    k.check(parse_term(mut k, "fun (P Q : Prop) => P")?, two)?
+    k.check(parse_term(mut k, "fun(P:Prop)(Q:Prop)=>P")?, two)?
+    assert k.defeq(parse_term(mut k, "forall P Q : Prop, Prop")?,
+        parse_term(mut k, "∀ (P : Prop) (Q : Prop), Prop")?)?
+    // A later name in one group wins, as in Lean.
+    let (first, second) = children(k, parse_term(mut k, "fun (P P : Prop) => P")?)?
+    assert k.defeq(first, parse_term(mut k, "Prop")?)?
+    let (_, body) = children(k, second)?
+    assert var_index(k, body)? == 0
+    // Later groups see earlier ones, and their types may depend on them.
+    let dep = parse_term(mut k,
+        "fun (P : Prop) (Q : P -> Prop) (p : P) (q : Q p) => q")?
+    k.check(dep, parse_term(mut k, "forall (P : Prop) (Q : P -> Prop) (p : P), Q p -> Q p")?)?
+    k.check(parse_term(mut k, "fun (_p : Prop) => _p")?, parse_term(mut k, "Prop -> Prop")?)?
+    k.check(parse_term(mut k, "fun (_ : Prop) => Prop")?, parse_term(mut k, "Prop -> Type")?)?
+}
+
+test "application binds tighter than arrows, which associate right" {
+    let k = Kernel.new(10000)
+    let poly = parse_term(mut k, "fun (A : Type) (f : A -> A -> A) (x : A) => f x (f x x)")?
+    k.check(poly, parse_term(mut k, "forall (A : Type), (A -> A -> A) -> A -> A")?)?
+    let arrows = parse_term(mut k, "Prop -> Prop -> Prop")?
+    assert k.defeq(arrows, parse_term(mut k, "forall (_ : Prop), Prop -> Prop")?)?
+    assert !k.defeq(arrows, parse_term(mut k, "(Prop -> Prop) -> Prop")?)?
+    // A binder body extends over the arrow: forall P : Prop, P -> P is forall P : Prop, (P -> P).
+    let inner_arrow = parse_term(mut k, "forall P : Prop, P -> P")?
+    assert k.defeq(inner_arrow, parse_term(mut k, "∀ (P : Prop), (P → P)")?)?
+    assert !k.defeq(inner_arrow, parse_term(mut k, "forall (P : Prop), P"))?
+    // Arrow right sides may bind, and an arrow is a `forall` with an unused name.
+    let rhs_binds = parse_term(mut k, "Prop -> forall (Q : Prop), Q -> Q")?
+    assert k.defeq(rhs_binds, parse_term(mut k, "forall (_ : Prop), forall (Q : Prop), Q -> Q")?)?
+    assert !k.defeq(rhs_binds, parse_term(mut k, "Prop -> (Prop -> Prop) -> Prop")?)?
+    // As in Lean, a `fun` may end an application and takes everything to its right.
+    k.check(parse_term(mut k, "(fun (f : Prop -> Prop) => f) fun (Q : Prop) => Q")?,
+        parse_term(mut k, "Prop -> Prop")?)?
+    // f f f is (f f) f, left-associative.
+    let body = parse_term(mut k, "fun (A : Type) (f : A -> A) => f f f")?
+    let (_, lam_f) = children(k, body)?
+    let (_, applied) = children(k, lam_f)?
+    let (ff, last) = children(k, applied)?
+    assert indices(k, ff)? == (0, 0) && var_index(k, last)? == 0
+}
+
+test "sorts and universe numerals" {
+    let k = Kernel.new(10000)
+    let prop = parse_term(mut k, "Prop")?
+    let type0 = parse_term(mut k, "Type")?
+    assert k.defeq(type0, parse_term(mut k, "Type 0")?)?
+    assert k.defeq(type0, parse_term(mut k, "Sort 1")?)?
+    assert k.defeq(k.infer(prop)?, type0)?
+    assert k.defeq(k.infer(type0)?, parse_term(mut k, "Type 1")?)?
+    assert k.defeq(k.infer(parse_term(mut k, "Sort 7")?)?, parse_term(mut k, "Sort 8")?)?
+    assert k.defeq(parse_term(mut k, "Sort 5")?, parse_term(mut k, "Type 4")?)?
+    assert k.defeq(parse_term(mut k, "Type 1023")?, parse_term(mut k, "Sort 1024")?)?
+    assert !k.defeq(parse_term(mut k, "Type 1")?, type0)?
+    k.check(prop, type0)?
+    k.check(type0, parse_term(mut k, "Type 1")?)?
+    for bad in ["Sort", "Sort x", "Sort -1", "Type -1", "Type x", "Type1", "Type 1 2", "Type 1025", "Sort 1025",
+        "Sort 99999999999999999999999"] {
+        assert (try parse_term(mut k, bad)) is .Err(.BadTerm)
+    }
+}
+
+test "let binds a typed local for its body" {
+    let k = Kernel.new(10000)
+    let ty = parse_term(mut k, "Prop -> Prop")?
+    let semi = parse_term(mut k, "let A : Type := Prop; fun (x : A) => x")?
+    let newline = parse_term(mut k, "let A : Type := Prop\n  fun (x : A) => x")?
+    k.check(semi, ty)?
+    k.check(newline, ty)?
+    assert k.defeq(semi, parse_term(mut k, "fun (x : Prop) => x")?)?
+    k.check(parse_term(mut k, "let f : Prop -> Prop := fun (x : Prop) => x; f")?, ty)?
+    k.check(parse_term(mut k, "fun (P : Prop) (p : P) => let x : P := p; x")?,
+        parse_term(mut k, "forall (P : Prop), P -> P")?)?
+    // Parsing does not type check: the kernel rejects this well-scoped term.
+    let ill_typed = parse_term(mut k, "let x : Prop := Prop; x")?
+    assert (try k.infer(ill_typed)) is .Err(.TypeMismatch)
+    for bad in ["let A := Prop; A", "let A : Type := Prop", "let A : Type := Prop\n", "let x, y : Type := Prop; x",
+        "let x : Type := Prop; x; x"] {
+        assert (try parse_term(mut k, bad)) is .Err(.BadTerm)
+    }
+}
+
+test "a line break ends a let value, as in Lean" {
+    let k = Kernel.new(10000)
+    let ty = parse_term(mut k, "Prop -> Prop")?
+    // The value is the `fun`; the next line is the body.
+    k.check(parse_term(mut k, "let f : Prop -> Prop := fun (x : Prop) => x\n  f")?, ty)?
+    // An application on the same line stays in the value.
+    k.check(parse_term(mut k,
+        "let g : Prop -> Prop := (fun (f : Prop -> Prop) => f) (fun (x : Prop) => x)\n  g")?, ty)?
+    // The next line is never an argument of the value: the body is `Prop -> Prop`.
+    k.check(parse_term(mut k, "let A : Type := Prop\n  Prop -> Prop")?, parse_term(mut k, "Type")?)?
+    // Inside parentheses the value continues across the line break.
+    let paren = parse_term(mut k, "let A : Type := (Prop\n  -> Prop); A")?
+    k.check(paren, parse_term(mut k, "Type")?)?
+    assert k.defeq(paren, parse_term(mut k, "Prop -> Prop")?)?
+    // Outside a let value, an application may cross a line break.
+    k.check(parse_term(mut k, "(fun (f : Prop -> Prop) => f)\n  (fun (x : Prop) => x)")?, ty)?
+}
+
+test "comments and whitespace are skipped" {
+    let k = Kernel.new(10000)
+    let plain = parse_term(mut k, "forall (P : Prop), P -> P")?
+    let commented = parse_term(mut k,
+        "-- goal\n/- outer /- nested -/ still comment -/ forall (P : Prop), -- note\n  P -> P -- trailing")?
+    assert k.defeq(plain, commented)?
+    // A line break inside a comment separates a let value from its body too.
+    k.check(parse_term(mut k, "let A : Type := Prop -- the value\n  (fun (x : A) => x)")?,
+        parse_term(mut k, "Prop -> Prop")?)?
+    for bad in ["/- unterminated", "-- only a comment", "   ", "", "-/ Prop", "/ Prop", "Prop - > Prop"] {
+        assert (try parse_term(mut k, bad)) is .Err(.BadTerm)
+    }
+}
+
+test "unicode identifiers" {
+    let k = Kernel.new(10000)
+    k.check(parse_term(mut k, "fun (α : Prop) (β : α) => β")?, parse_term(mut k, "∀ α : Prop, α → α")?)?
+    k.check(parse_term(mut k, "fun (p' : Prop) => p'")?, parse_term(mut k, "Prop -> Prop")?)?
+    k.check(parse_term(mut k, "fun (P₀ : Prop) (_x : P₀) => _x")?, parse_term(mut k, "∀ P₀ : Prop, P₀ → P₀")?)?
+    // λ glued to a name is still the keyword, as in Lean.
+    assert (try parse_term(mut k, "fun (λx : Prop) => λx")) is .Err(.BadTerm)
+}
+
+test "malformed terms fail with BadTerm" {
+    let k = Kernel.new(10000)
+    let bad = [
+        "foo", "P", "fun (P : Prop) => Q", "fun (P : Prop) => p",
+        "fun P => P", "forall P, P", "∀ P, P -> P", "fun (P) => P",
+        "fun (P : Prop) (p : P) =>", "forall (P : Prop)", "∀ (P : Prop)",
+        "fun (P : Prop), p", "forall (P : Prop) => P", "fun (P : Prop) (p : P) =>, p",
+        "Prop ->", "-> Prop", "=> Prop", "↦ Prop", "(Prop", "Prop)", "()", "(Prop -> Prop",
+        "Prop ; Prop", "Prop, Prop", "Prop := Prop", "Prop = Prop",
+        "forall (P : Prop), P -> P extra", "fun (P : Prop) => P; Prop",
+        "fun (P Prop) => P", "fun (P :) => P", "fun (: Prop) => P", "fun (P : Prop)",
+        "fun (Prop : Type) => Prop", "fun (Type : Type) => Type", "fun (Sort : Type) => Sort",
+        "fun (forall : Type) => forall", "fun (let : Type) => let", "fun (fun : Type) => fun",
+        "fun {P : Prop} => P", "∀ [P : Prop], P", "fun ⦃P : Prop⦄ => P",
+        "fun (P : Prop) => _", "fun (P : Prop) => P ->", "fun (P : Prop) => P then P",
+        "λ", "∀", "let", "fun", "forall", "-", "Prop ⇔ Prop", "Prop × Prop", "1", "Prop 1",
+        "fun (P : Prop) (p : P) => p p p extra", "fun (P : Prop) (p : P) => p => p",
+    ]
+    for src in bad {
+        assert (try parse_term(mut k, src)) is .Err(.BadTerm)
+    }
+    // The kernel, not the parser, rejects well-scoped but ill-typed terms.
+    let self_apply = parse_term(mut k, "fun (P : Prop) => P P")?
+    assert (try k.infer(self_apply)) is .Err(.ExpectedFunction)
+}
+
+test "dependent grouped domains stay scoped to the outer context" {
+    let k = Kernel.new(10000)
+    let proof = parse_term(mut k, "fun (P : Prop) (p q : P) => q")?
+    let ty = parse_term(mut k, "forall (P : Prop), P -> P -> P")?
+    k.check(proof, ty)?
+}
