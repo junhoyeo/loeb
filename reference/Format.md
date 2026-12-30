@@ -58,7 +58,7 @@ structure projections, string literals and `Nat` literals above 256. Smaller
 
 Limits: 2 MiB per bundle, 256 blocks, 32 universe parameters per block, 512
 input tree levels, 4,096 instructions per block and 65,536 in total. Uncached
-specialization is limited by the kernel's work budget and 64 nested requests.
+specialization is limited by the kernel's work budget and 256 nested requests.
 These limits are for small trusted proof streams, not a sandbox for arbitrary
 input.
 
