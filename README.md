@@ -1,9 +1,13 @@
-# Blean
+# Löb — Lean in Blood
 
-Blean is an experimental Lean-style dependent type kernel written in
-[Anomaly Blood](https://github.com/anomalyco/blood). It checks a small subset of Lean theorem
-source and a versioned stream of terms exported from Lean 4.35.0. It does not
-accept arbitrary Lean files, `.olean` files, or the standard `lean4export` format.
+**Our goal is 100% compatibility with Lean 4.**
+
+Löb (ASCII: Loeb), named after Martin Löb, is an experimental implementation
+of Lean 4 in [Anomaly Blood](https://github.com/anomalyco/blood). It reads
+`.lean` source, not a separate programming language. Today it checks a subset
+of Lean theorems and proof terms exported from Lean 4.35.0. It does not yet
+accept arbitrary Lean files, `.olean` files, or the standard `lean4export`
+format. The `.proof` files are internal interchange fixtures, not source.
 
 ## Run
 
@@ -13,9 +17,9 @@ pinned in `package.blood`. If you use the Blood launcher, run
 
 ```sh
 make build
-.build/blean check examples/Term.lean
-.build/blean check examples/Tactic.lean
-.build/blean import reference/identity.blean
+.build/loeb check examples/Term.lean
+.build/loeb check examples/Tactic.lean
+.build/loeb import reference/identity.proof
 ```
 
 `make test` runs the Blood type checker, linter, VM and native suites, demo,
@@ -29,7 +33,7 @@ body is a proposition of type `Prop`, not a proof of `P`.
 
 [Lean reference cases](reference/Kernel.lean) are handwritten comparisons.
 The [exporter](reference/Export.lean) is a separate test: it reads the type
-and body of a declaration from Lean's environment and Blean checks the
+and body of a declaration from Lean's environment and Löb checks the
 exported terms independently.
 
 ## The kernel fragment
@@ -79,7 +83,7 @@ infer omitted binder annotations. [Scripts](tactics.blood) use `intro`,
 multiple goals but does not solve implicit arguments by unification. The
 kernel checks the final term even when every tactic succeeded.
 
-`import` reads [Blean v1](reference/Format.md). It never treats the name in
+`import` reads [Löb v1](reference/Format.md). It never treats the name in
 the file as evidence for the theorem. A successful check installs the value as
 an opaque definition in a fresh kernel. Source checking and importing do not
 require Lean at runtime.
@@ -89,7 +93,7 @@ require Lean at runtime.
 `make test` checks three [committed proof streams](reference/mathlib) from
 Mathlib v4.35.0: `Mathlib.Tactic.GCongr.imp_mono`, `BAll.imp_left` and
 `BAll.imp_right`. These are actual elaborated declarations, not statements
-proved again by Blean. They require no constant references. See the
+proved again by Löb. They require no constant references. See the
 [reproduction instructions](reference/Mathlib.md) to compare against a local
 Mathlib checkout. This does not establish compatibility with other theorems.
 

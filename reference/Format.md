@@ -1,8 +1,8 @@
-# Blean interchange v1
+# Löb interchange v1
 
-The Lean command `#blean_export Name` serializes one declaration. Importing
+The Lean command `#loeb_export Name` serializes one declaration. Importing
 this format is different from parsing a source file. The header contains
-`blean 1` and then `name IDENT` on separate lines. Instructions follow, one
+`loeb 1` and then `name IDENT` on separate lines. Instructions follow, one
 per line, in postfix order on an initially empty typed stack. The leftmost
 input below was pushed first. `L` denotes a level, `E` an expression.
 
@@ -26,7 +26,7 @@ Use one space before an operand and no blank lines or comments.
 For example, this file checks `Prop : Type`:
 
 ```text
-blean 1
+loeb 1
 name propExample
 zero
 succ
