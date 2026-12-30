@@ -1,6 +1,6 @@
-# Genuine Mathlib theorems in the Blean core fragment
+# Genuine Mathlib theorems in the Löb core fragment
 
-These three Mathlib theorems have a type and a value that use only what Blean's kernel
+These three Mathlib theorems have a type and a value that use only what Löb's kernel
 has: sorts, de Bruijn variables, lambda, pi, let and application. No constants,
 so nothing needs unfolding (not even `id`). They are exported from the real
 declarations that Lean loads from the Mathlib `.olean` files; nothing is restated.

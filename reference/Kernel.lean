@@ -1,6 +1,6 @@
-/- Hand-written counterparts of Blean regression cases, not a proof of equivalence.
+/- Hand-written counterparts of Loeb regression cases, not a proof of equivalence.
    Run with Lean 4.35.0. No Mathlib dependency. -/
-namespace BleanReference
+namespace LoebReference
 universe u v
 
 def identity (A : Sort u) (x : A) : A := x
@@ -28,4 +28,4 @@ example : True := by
 
 example (A : Sort u) (B : A → Sort v) : Sort (imax u v) := ∀ a, B a
 example (A : Sort u) : Sort (max u u) := A
-end BleanReference
+end LoebReference

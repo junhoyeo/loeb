@@ -1,6 +1,6 @@
 /- Append after Export.lean with the two Mathlib imports first. The examples
    come from imported declarations, not restated terms. See Mathlib.md. -/
-namespace BleanMathlib
+namespace LoebMathlib
 open Lean Elab Command
 
 /-- Verify that each positive example is a theorem from the expected module,
@@ -18,7 +18,7 @@ def checkTheorem (n module : Name) : CommandElabM Unit := do
 
 /-- Missing declarations and other failures are not successful rejections. -/
 def expectUnsupported (n : Name) : CommandElabM Unit := do
-  match Blean.Export.exportDecl (← getEnv) n with
+  match Loeb.Export.exportDecl (← getEnv) n with
   | .ok _ => throwError "{n}: expected an unsupported constant"
   | .error reason =>
     unless reason.startsWith "unsupported: constant" do throwError "{n}: {reason}"
@@ -29,8 +29,8 @@ run_cmd do
   checkTheorem ``BAll.imp_right `Mathlib.Basic.Logic.Basic
   expectUnsupported ``Mathlib.Tactic.GCongr.and_mono
   expectUnsupported ``bex_def
-end BleanMathlib
+end LoebMathlib
 
-#blean_export Mathlib.Tactic.GCongr.imp_mono
-#blean_export BAll.imp_left
-#blean_export BAll.imp_right
+#loeb_export Mathlib.Tactic.GCongr.imp_mono
+#loeb_export BAll.imp_left
+#loeb_export BAll.imp_right

@@ -1,10 +1,10 @@
 /-
-Blean interchange v1 exporter for Lean 4.35.
+Loeb interchange v1 exporter for Lean 4.35.
 
-`#blean_export DeclName` prints one closed theorem or definition as a UTF-8
+`#loeb_export DeclName` prints one closed theorem or definition as a UTF-8
 postfix stack program, one opcode per line, and nothing else:
 
-    blean 1
+    loeb 1
     name DECL.NAME
     <opcodes that leave the type on the stack, then the value>
     end
@@ -26,7 +26,7 @@ Nothing is printed unless the whole export succeeds.
 -/
 import Lean
 
-namespace Blean.Export
+namespace Loeb.Export
 
 open Lean Elab Command
 
@@ -83,7 +83,7 @@ def exportConstantInfo (info : ConstantInfo) : Except String (Array String) := d
     throw s!"declaration name `{info.name}` is not a dotted ASCII identifier"
   let (levelParams, type, value) ← declParts info
   let program : EmitM (Array String) := do
-    emit "blean 1"
+    emit "loeb 1"
     emit s!"name {info.name}"
     exprOps levelParams type
     exprOps levelParams value
@@ -92,7 +92,7 @@ def exportConstantInfo (info : ConstantInfo) : Except String (Array String) := d
   match program.run #[] with
   | .ok lines _ =>
     if lines.size > 1024 + 3 || lines.foldl (fun n s => n + s.utf8ByteSize + 1) 0 > 65536 then
-      throw "declaration exceeds Blean v1 importer limits"
+      throw "declaration exceeds Loeb v1 importer limits"
     .ok lines
   | .error msg _ => .error msg
 
@@ -101,7 +101,7 @@ def exportDecl (env : Environment) (declName : Name) : Except String (Array Stri
   let some info := env.find? declName | throw s!"unknown declaration `{declName}`"
   exportConstantInfo info
 
-syntax (name := bleanExport) "#blean_export " ident : command
+syntax (name := loebExport) "#loeb_export " ident : command
 
 /-- `DeclName` resolved against the current namespace and `open` declarations. -/
 private def resolveDeclName (declName : Name) : CommandElabM Name := do
@@ -113,11 +113,11 @@ private def resolveDeclName (declName : Name) : CommandElabM Name := do
   | [n] => return n
   | _ => throwError "ambiguous declaration `{declName}`: {String.intercalate ", " (found.map toString)}"
 
-/-- Print `DeclName` in the blean interchange v1 wire format (see the module comment). -/
-@[command_elab bleanExport] def bleanExportElab : CommandElab := fun stx => do
+/-- Print `DeclName` in the loeb interchange v1 wire format (see the module comment). -/
+@[command_elab loebExport] def loebExportElab : CommandElab := fun stx => do
   let declName ← resolveDeclName (stx[1].getId)
   match exportDecl (← getEnv) declName with
   | .error msg => throwError msg
   | .ok lines => for line in lines do IO.println line
 
-end Blean.Export
+end Loeb.Export
