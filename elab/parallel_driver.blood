@@ -12,6 +12,24 @@ priv struct ParallelRun {
     /// The rows that are printed, and the auxiliaries of finished proofs. Those are on a branch of
     /// their own in Lean, so no later command sees them.
     printed: u64 = 0, hidden: Map<u64,u64> = Map.new(), reported: Set<u64> = Set.new(),
+    /// The kernel as it was after the last command that waited for all proofs. A worker starts from
+    /// it: which of the later proofs are finished already depends on the time.
+    settled: Bridge,
+}
+
+/// The state of a worker does not depend on which proofs are finished.
+priv fn parallel_forget_finished(mut s: State) {
+    for id in s.env.open_values.keys_view().to_vec() { let _ = s.env.open_proofs.insert(id) }
+    s.env.open_trusted = true
+}
+
+/// After all proofs are joined, their auxiliaries are visible as in the sequential run.
+priv fn parallel_reveal(mut s: State, mut run: ParallelRun) {
+    let hidden = std.mem.replace(mut run.hidden,Map.new())
+    for i in 0..hidden.len() {
+        let n = hidden.keys_view()[i]
+        if !s.env.by_name.contains(n) { s.env.by_name.insert(n,hidden.values_view()[i]) }
+    }
 }
 
 /// The run is abandoned and the file starts again without workers. The result is never wrong, only late.
@@ -68,7 +86,7 @@ priv fn parallel_new_constants(s: State, first: u64) -> Vec<u64> {
 /// In the worker: the whole command, as the sequential run elaborates it.
 priv fn parallel_work(mut s: State, mut b: Bridge, mut rt: FileRuntime, cmd: u64) -> Vec<u8>
     needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError } {
-    s.env.open_trusted = true
+    parallel_forget_finished(mut s)
     parallel_clear(mut s)
     let start = std.sys.Clock.now()
     let first = command_replay_tactics(mut s,mut b,mut rt,cmd)?
@@ -186,7 +204,7 @@ priv fn parallel_join(mut s: State, mut b: Bridge, mut run: ParallelRun, all: bo
 
 priv fn parallel_running(run: ParallelRun) -> u64 { run.workers.count { w => w.code.is_none() } }
 
-priv fn parallel_theorem(mut s: State, mut b: Bridge, mut rt: FileRuntime, mut run: ParallelRun, cmd: u64, parse_ns: u64) -> bool
+priv fn parallel_theorem(mut s: State, mut rt: FileRuntime, mut run: ParallelRun, cmd: u64, parse_ns: u64) -> bool
     needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId,ForkSys } fails { ElabError,std.sys.IoError } {
     // Every worker would start the machine for itself, so it starts here, with all earlier commands.
     if rt.blocked.is_none() && (rt.session.is_some() || parallel_names_tactic(s,cmd)) {
@@ -199,7 +217,7 @@ priv fn parallel_theorem(mut s: State, mut b: Bridge, mut rt: FileRuntime, mut r
         .Child { fd } => {
             // The first number says whether the proof or the reason of a failure follows.
             let message: Vec<u8> = []
-            match (try parallel_work(mut s,mut b,mut rt,cmd)) {
+            match (try parallel_work(mut s,mut run.settled,mut rt,cmd)) {
                 .Ok(bytes) => { pack_num(mut message,1); message.append_move(bytes.clone()) },
                 .Err(e) => { pack_num(mut message,0); pack_text(mut message,command_status(e)) },
             }
@@ -244,7 +262,7 @@ priv fn parallel_commands(source: str, search: Vec<str>, module_name: str, file:
         let parse_ns = std.sys.Clock.now()-begin
         if s.stx_kind(cmd) == s.name("Lean.Parser.Command.eoi") { break }
         if next <= offset || next > source.len() { fail parallel_give_up("invalid command boundary") }
-        if parallel_is_theorem(s,cmd) && parallel_theorem(mut s,mut b,mut rt,mut run,cmd,parse_ns)? {
+        if parallel_is_theorem(s,cmd) && parallel_theorem(mut s,mut rt,mut run,cmd,parse_ns)? {
             parallel_join(mut s,mut b,mut run,false)?
             continue(next)
         }
@@ -258,7 +276,9 @@ priv fn parallel_commands(source: str, search: Vec<str>, module_name: str, file:
             run.items.push(.Printed { text: move text })
         } else {
             parallel_join(mut s,mut b,mut run,true)?
+            parallel_reveal(mut s,mut run)
             if !command_run_at(mut s,mut b,mut rt,[0],cmd,parse_ns,false)? { code = 1 }
+            run.settled = b.clone()
             run.printed += 1
         }
         continue(next)
@@ -272,7 +292,7 @@ pub fn parallel_elab_file(file: str, search: Vec<str>, options: Vec<(str,str)>, 
     needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId,ForkSys } fails { std.sys.IoError,std.Malformed } {
     let source = std.sys.Fs.read_text(file)?
     let module_name = module_of_file(file,search)?
-    let run = ParallelRun { jobs: std.num.max(jobs,1) }
+    let run = ParallelRun { jobs: std.num.max(jobs,1),settled: Bridge.new(KERNEL_BUDGET) }
     let why = ""
     let done = try { Option.Some(parallel_commands(source,search,module_name,file,options,mut run)?) } catch {
         ElabError.Unsupported { what } => { why = what.clone(); Option.None<u8> },
