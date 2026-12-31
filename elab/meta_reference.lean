@@ -1,0 +1,37 @@
+import Lean
+open Lean Meta
+
+run_meta do
+  let nat := mkConst `Nat
+  let f ← mkFreshExprMVar (← mkArrow nat nat)
+  withLocalDeclD `x nat fun x => do
+    let id ← mkLambdaFVars #[x] x
+    let ty ← inferType id
+    let m ← mkFreshExprMVar ty
+    m.mvarId!.assign id
+    let a ← instantiateMVars (mkApp m x)
+    let b ← instantiateMVars (mkApp id x)
+    unless a == x && b == mkApp id x do throwError "head beta mismatch"
+    let pending ← mkFreshExprSyntheticOpaqueMVar nat
+    let closure ← mkLambdaFVars #[x] pending
+    pending.mvarId!.assign x
+    unless (← instantiateMVars closure) == id do throwError "delayed assignment mismatch"
+    unless ← isDefEq (mkApp f x) x do throwError "pattern failed"
+    logInfo m!"pattern assignment: {← instantiateMVars f}"
+    let p ← mkFreshExprMVar nat
+    let cyc ← isDefEq p (mkApp (mkConst `Nat.succ) p)
+    unless !cyc && !(← p.mvarId!.isAssigned) do throwError "occurs check"
+    logInfo m!"cycle: {cyc}, assigned: {← p.mvarId!.isAssigned}"
+  let n ← whnf (mkApp2 (mkConst `Nat.add) (mkNatLit 18446744073709551615) (mkNatLit 1))
+  logInfo m!"sum: {repr n}"
+  unless n == mkRawNatLit 18446744073709551616 do throwError "wrong raw natural literal"
+  withLocalDeclD `p (mkSort Level.zero) fun p =>
+    withLocalDeclD `h p fun h =>
+      withLocalDeclD `k p fun k => do
+        unless ← isDefEq h k do throwError "proof irrelevance"
+  let u ← mkFreshLevelMVar
+  let param := Level.param `u
+  unless ← isDefEq (mkSort param) (mkSort (mkLevelMax param u)) do throwError "universe equation"
+  unless ← processPostponed false do throwError "unsolved universe constraint"
+  unless (← instantiateLevelMVars u) == param do throwError "unexpected universe assignment"
+  logInfo m!"universe assignment: {← instantiateLevelMVars u}"
