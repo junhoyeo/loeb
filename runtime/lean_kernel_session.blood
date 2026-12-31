@@ -1,0 +1,88 @@
+namespace loeb.rt
+
+// Lean's `addDecl` in the VM asks a kernel for its answer. This is not the kernel that decides what
+// Loeb accepts: the driver checks every term itself, and nothing goes from here to there. So a
+// mistake here can change what a tactic does, but never let a wrong term pass.
+//
+// The session keeps the checked dependencies between two calls. A name can mean another constant in
+// another environment, after a rollback for example. So a constant counts only when the environment
+// of the call has the same `ConstantInfo` object for it. The session owns a reference to each one, so
+// no other object can get its id. When something differs, and after each rejection, it starts empty.
+//
+// The object test covers what a declaration names itself. The constants behind these are the ones that
+// were there when `addDecl` made the object, and environments only grow by `addDecl`.
+
+/// For one declaration. It does not depend on the fuel that the VM has left.
+priv const SESSION_BUDGET: u64 = 1000000000
+
+pub struct KernelSession {
+    s: loeb.elab.State = loeb.elab.State.new(),
+    bridge: loeb.elab.Bridge = loeb.elab.Bridge.new(SESSION_BUDGET),
+    held: Map<u64,Value> = Map.new(),
+}
+
+/// Forget all constants.
+priv fn session_end(mut vm: Vm) fails { RtError } {
+    let .Some(old) = std.mem.replace(mut vm.kernel_session,.None) else { return }
+    for ci in old.held.values() { vm.dec(ci,1)? }
+}
+
+/// Check one safe declaration of the kind `tag` against `kenv`. It is part of the session after that,
+/// with `ci` as the object that the environment will have.
+priv fn session_add(mut vm: Vm,kenv: Value,tag: u64,val: Value,ci: Value) fails { RtError } {
+    let ses = std.mem.replace(mut vm.kernel_session,.None) ?? KernelSession {}
+    let result = try session_check(mut vm,mut ses,kenv,tag,val)
+    if result is .Ok(.Some(name)) {
+        vm.inc(ci,1)?
+        ses.held.insert(name,ci)
+        vm.kernel_session = .Some(move ses)
+        return
+    }
+    let fresh = ses.held.is_empty()
+    vm.kernel_session = .Some(move ses)
+    session_end(mut vm)?
+    if result is .Err(e) { fail e.clone() }
+    if fresh { fail .Panic }
+    session_add(mut vm,kenv,tag,val,ci)?
+}
+
+/// The name of the declaration, or none when the session has another constant for a name.
+priv fn session_check(mut vm: Vm,mut ses: KernelSession,kenv: Value,tag: u64,val: Value) -> Option<u64> fails { RtError } {
+    ses.s.fuel = vm.fuel
+    let info = kernel_info(vm,mut ses.s,tag,val)?
+    let own = info.name
+    if ses.s.env.by_name.contains(own) { return .None }
+    let id = ses.s.add_const(move info)
+    let direct = loeb.elab.rt_kernel_deps(mut ses.s,id)?
+    // First of all, because the walk below can meet such a name behind another one.
+    for dep in direct {
+        if dep != own && ses.s.env.by_name.contains(dep) && !session_same(mut vm,ses,kenv,dep)? { return .None }
+    }
+    let stack: Vec<(u64,bool)> = [(n,false) for n in direct]
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(own)
+    while !stack.is_empty() {
+        let (dep,behind) = stack.pop() ?? (fail .Panic)
+        if !visited.insert(dep) { continue }
+        // What is behind a constant of the session was loaded with it.
+        if ses.s.env.by_name.contains(dep) { continue }
+        if kernel_load_one(mut vm,kenv,mut ses.s,dep,behind)? is .Some(ci) { ses.held.insert(dep,ci) }
+        let cid = ses.s.env.by_name.get_cloned(dep) ?? (fail .Panic)
+        for n in loeb.elab.rt_kernel_deps(mut ses.s,cid)? { stack.push((n,true)) }
+    }
+    if (try loeb.elab.rt_admit(mut ses.bridge,mut ses.s,id)) is .Err(e) { fail add_failed(e) }
+    .Some(own)
+}
+
+priv fn session_same(mut vm: Vm,ses: KernelSession,kenv: Value,name: u64) -> bool fails { RtError } {
+    let .Some(now) = kernel_find(mut vm,kenv,ses.s,name)? else { return false }
+    vm.dec(now,1)?
+    ses.held.get_cloned(name) == .Some(now)
+}
+
+namespace loeb.elab
+
+pub fn rt_admit(mut b: Bridge,mut s: State,id: u64) fails { ElabError } {
+    let seen: Set<u64> = Set.new()
+    command_admit_tree(mut b,mut s,id,mut seen)?
+}
