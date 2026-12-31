@@ -28,7 +28,8 @@ def analyze(source, origins, reference, commands, verdicts, exit_code):
             return i+1
         return None
 
-    failed = failures(source,commands)
+    named = {id(c): origins[i]["names"] for c in commands if c["status"]!="ok" and (i:=match(c)) is not None}
+    failed = failures(source,commands,named)
     events = []
     ids = {}
     def event(row, name, span):
