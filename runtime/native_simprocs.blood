@@ -1,0 +1,233 @@
+namespace loeb.elab
+
+// Lean's builtin simprocs on numerals: Lean.Meta.Tactic.Simp.BuiltinSimprocs.Nat and Int.
+// `done: false` is Lean's `.visit`, which simplifies the result again.
+
+priv enum NatOffset { Const { n: std.bigint.BigInt }, Offset { base: u64, shift: u64, n: std.bigint.BigInt } }
+
+priv fn native_nat(mut s: State,n: std.bigint.BigInt) -> u64 { match_nat_lit(mut s,n.to_str()) }
+
+priv fn native_nat_op(mut s: State,class: str,inst: str,op: str,x: u64,y: u64) -> u64 fails { ElabError } {
+    let nat = meta_const(mut s,"Nat")
+    let i = tactic_constant_app(mut s,class,[0],[nat,meta_const(mut s,inst)])?
+    tactic_constant_app(mut s,op,[0,0,0],[nat,nat,nat,i,x,y])?
+}
+
+priv fn native_nat_add(mut s: State,x: u64,y: u64) -> u64 fails { ElabError } { native_nat_op(mut s,"instHAdd","instAddNat","HAdd.hAdd",x,y)? }
+priv fn native_nat_sub(mut s: State,x: u64,y: u64) -> u64 fails { ElabError } { native_nat_op(mut s,"instHSub","instSubNat","HSub.hSub",x,y)? }
+
+priv fn native_nat_rel(mut s: State,strict: bool,x: u64,y: u64) -> u64 fails { ElabError } {
+    let nat = meta_const(mut s,"Nat")
+    let inst = meta_const(mut s,if strict {"instLTNat"} else {"instLENat"})
+    tactic_constant_app(mut s,if strict {"LT.lt"} else {"LE.le"},[0],[nat,inst,x,y])?
+}
+
+/// One step of `NatOffset.asOffset`: the base and the added numeral.
+priv fn native_offset_step(mut s: State,e: u64) -> Option<(u64,std.bigint.BigInt)> fails { ElabError } {
+    let .Const {name,..} = s.terms.at(s.terms.head(e)) else { return .None }
+    let a = s.terms.args(e)
+    let n = s.names.show(name)
+    if n == "Nat.succ" && a.len() == 1 { return .Some((a[0],std.bigint.BigInt.one())) }
+    let nat = meta_const(mut s,"Nat")
+    if n == "HAdd.hAdd" && a.len() == 6 {
+        let inst = tactic_constant_app(mut s,"instHAdd",[0],[nat,meta_const(mut s,"instAddNat")])?
+        if !is_def_eq(mut s,a[3],inst,.Instances)? { return .None }
+    } else if n == "Add.add" && a.len() == 4 {
+        if !is_def_eq(mut s,a[1],meta_const(mut s,"instAddNat"),.Instances)? { return .None }
+    } else if !(n == "Nat.add" && a.len() == 2) { return .None }
+    let .Some(k) = tactic_proc_number(mut s,a[a.len()-1],"Nat")? else { return .None }
+    .Some((a[a.len()-2],k))
+}
+
+priv fn native_offset(mut s: State,e: u64,inc: u64) -> Option<NatOffset> fails { ElabError } {
+    let sum = std.bigint.BigInt.from_u64(inc)
+    if tactic_proc_number(mut s,e,"Nat")? is .Some(n) { return .Some(.Const {n:n.add(sum)}) }
+    let base = e
+    while native_offset_step(mut s,base)? is .Some((b,k)) {
+        s.tick()?
+        base = b
+        sum = sum.add(k)
+    }
+    if sum.is_zero() { return .None }
+    .Some(.Offset {base,shift:native_nat(mut s,sum),n:move sum})
+}
+
+/// `decide p = b` by reduction, as a proof of `p = True` or `p = False`.
+priv fn native_decided(mut s: State,p: u64,yes: bool) -> TacticSimpStep fails { ElabError } {
+    let (inst,refl) = native_decision(mut s,p,yes)?
+    let pr = tactic_constant_app(mut s,if yes {"eq_true_of_decide"} else {"eq_false_of_decide"},[],[p,inst,refl])?
+    TacticSimpStep {expr:meta_const(mut s,if yes {"True"} else {"False"}),proof:.Some(pr),done:true}
+}
+
+priv fn native_decision(mut s: State,p: u64,yes: bool) -> (u64,u64) fails { ElabError } {
+    let goal = tactic_constant_app(mut s,"Decidable",[],[p])?
+    let .Some(inst) = synth_instance(mut s,goal)? else { fail .Unsupported("numeric simproc decision instance") }
+    let v = meta_const(mut s,if yes {"Bool.true"} else {"Bool.false"})
+    (inst,tactic_eq_proof(mut s,v,TacticSimpStep {expr:v})?)
+}
+
+priv fn native_holds(mut s: State,strict: bool,x: u64,y: u64) -> u64 fails { ElabError } {
+    let p = native_nat_rel(mut s,strict,x,y)?
+    let (inst,refl) = native_decision(mut s,p,true)?
+    tactic_constant_app(mut s,"of_decide_eq_true",[],[p,inst,refl])?
+}
+
+/// `applySimprocConst`: nothing happens while the lemma is not imported.
+priv fn native_by_lemma(mut s: State,expr: u64,lemma: str,args: Vec<u64>,done: bool = false) -> Option<TacticSimpStep> fails { ElabError } {
+    if find_const(mut s,s.name(lemma))?.is_none() { return .None }
+    .Some(TacticSimpStep {expr,proof:.Some(tactic_constant_app(mut s,lemma,[],args)?),done})
+}
+
+priv fn native_eq_diff(mut s: State,e: u64,x: u64,y: u64) -> Option<TacticSimpStep> fails { ElabError } {
+    let .Some(a) = native_offset(mut s,x,0)? else { return .None }
+    let .Some(b) = native_offset(mut s,y,0)? else { return .None }
+    let nat = meta_const(mut s,"Nat")
+    let one = s.terms.level(.Succ {of:0})
+    let falsum = meta_const(mut s,"False")
+    match (a,b) {
+        (.Const {n:m},.Const {n}) => .Some(native_decided(mut s,e,m == n)?),
+        (.Offset {base,shift,n:m},.Const {n}) => {
+            if m > n { return native_by_lemma(mut s,falsum,"Nat.Simproc.add_eq_gt",[base,shift,y,native_holds(mut s,true,y,shift)?],true)? }
+            let eq = tactic_constant_app(mut s,"Eq",[one],[nat,base,native_nat(mut s,n.sub(m))])?
+            native_by_lemma(mut s,eq,"Nat.Simproc.add_eq_le",[base,shift,y,native_holds(mut s,false,shift,y)?])?
+        },
+        (.Const {n:m},.Offset {base,shift,n}) => {
+            if n > m { return native_by_lemma(mut s,falsum,"Nat.Simproc.eq_add_gt",[x,base,shift,native_holds(mut s,true,x,shift)?],true)? }
+            let eq = tactic_constant_app(mut s,"Eq",[one],[nat,base,native_nat(mut s,m.sub(n))])?
+            native_by_lemma(mut s,eq,"Nat.Simproc.eq_add_le",[x,base,shift,native_holds(mut s,false,shift,x)?])?
+        },
+        (.Offset {base:xb,shift:xo,n:m},.Offset {base:yb,shift:yo,n}) => {
+            let up = m <= n
+            let l = if up { xb } else { native_nat_add(mut s,xb,native_nat(mut s,m.sub(n)))? }
+            let r = if up && m != n { native_nat_add(mut s,yb,native_nat(mut s,n.sub(m)))? } else { yb }
+            let h = if up { native_holds(mut s,false,xo,yo)? } else { native_holds(mut s,false,yo,xo)? }
+            let eq = tactic_constant_app(mut s,"Eq",[one],[nat,l,r])?
+            native_by_lemma(mut s,eq,if up {"Nat.Simproc.add_eq_add_le"} else {"Nat.Simproc.add_eq_add_ge"},[xb,yb,xo,yo,h])?
+        },
+    }
+}
+
+priv fn native_le_diff(mut s: State,e: u64,x: u64,y: u64) -> Option<TacticSimpStep> fails { ElabError } {
+    let .Some(a) = native_offset(mut s,x,0)? else { return .None }
+    let .Some(b) = native_offset(mut s,y,0)? else { return .None }
+    match (a,b) {
+        (.Const {n:m},.Const {n}) => .Some(native_decided(mut s,e,m <= n)?),
+        (.Offset {base,shift,n:m},.Const {n}) => {
+            if m > n { return native_by_lemma(mut s,meta_const(mut s,"False"),"Nat.Simproc.add_le_gt",[base,shift,y,native_holds(mut s,true,y,shift)?])? }
+            let le = native_nat_rel(mut s,false,base,native_nat(mut s,n.sub(m)))?
+            native_by_lemma(mut s,le,"Nat.Simproc.add_le_le",[base,shift,y,native_holds(mut s,false,shift,y)?])?
+        },
+        (.Const {n:m},.Offset {base,shift,n}) => {
+            if m <= n { return native_by_lemma(mut s,meta_const(mut s,"True"),"Nat.Simproc.le_add_le",[x,base,shift,native_holds(mut s,false,x,shift)?])? }
+            let le = native_nat_rel(mut s,false,native_nat(mut s,m.sub(n)),base)?
+            native_by_lemma(mut s,le,"Nat.Simproc.le_add_ge",[x,base,shift,native_holds(mut s,false,shift,x)?])?
+        },
+        (.Offset {base:xb,shift:xo,n:m},.Offset {base:yb,shift:yo,n}) => {
+            if m <= n {
+                let r = if m == n { yb } else { native_nat_add(mut s,yb,native_nat(mut s,n.sub(m)))? }
+                return native_by_lemma(mut s,native_nat_rel(mut s,false,xb,r)?,"Nat.Simproc.add_le_add_le",[xb,yb,xo,yo,native_holds(mut s,false,xo,yo)?])?
+            }
+            let l = native_nat_add(mut s,xb,native_nat(mut s,m.sub(n)))?
+            native_by_lemma(mut s,native_nat_rel(mut s,false,l,yb)?,"Nat.Simproc.add_le_add_ge",[xb,yb,xo,yo,native_holds(mut s,false,yo,xo)?])?
+        },
+    }
+}
+
+priv fn native_sub_diff(mut s: State,p: u64,q: u64) -> Option<TacticSimpStep> fails { ElabError } {
+    let .Some(a) = native_offset(mut s,p,0)? else { return .None }
+    let .Some(b) = native_offset(mut s,q,0)? else { return .None }
+    let zero = std.bigint.BigInt.zero()
+    match (a,b) {
+        (.Const {n:m},.Const {n}) => {
+            let v = native_nat(mut s,if m < n { zero } else { m.sub(n) })
+            .Some(TacticSimpStep {expr:v,proof:.Some(tactic_eq_proof(mut s,v,TacticSimpStep {expr:v})?),done:true})
+        },
+        (.Offset {base,shift,n:m},.Const {n}) => {
+            if m <= n {
+                let v = if m == n { base } else { native_nat_sub(mut s,base,native_nat(mut s,n.sub(m)))? }
+                return native_by_lemma(mut s,v,"Nat.Simproc.add_sub_le",[base,shift,q,native_holds(mut s,false,shift,q)?])?
+            }
+            let v = native_nat_add(mut s,base,native_nat(mut s,m.sub(n)))?
+            native_by_lemma(mut s,v,"Nat.add_sub_assoc",[shift,q,native_holds(mut s,false,q,shift)?,base])?
+        },
+        (.Const {n:m},.Offset {base,shift,n}) => {
+            let v = native_nat_sub(mut s,native_nat(mut s,if m < n { zero } else { m.sub(n) }),base)?
+            native_by_lemma(mut s,v,"Nat.Simproc.sub_add_eq_comm",[p,base,shift])?
+        },
+        (.Offset {base:pb,shift:po,n:m},.Offset {base:nb,shift:no,n}) => {
+            if m <= n {
+                let r = if m == n { nb } else { native_nat_add(mut s,nb,native_nat(mut s,n.sub(m)))? }
+                return native_by_lemma(mut s,native_nat_sub(mut s,pb,r)?,"Nat.Simproc.add_sub_add_le",[pb,nb,po,no,native_holds(mut s,false,po,no)?])?
+            }
+            let l = native_nat_add(mut s,pb,native_nat(mut s,m.sub(n)))?
+            native_by_lemma(mut s,native_nat_sub(mut s,l,nb)?,"Nat.Simproc.add_sub_add_ge",[pb,nb,po,no,native_holds(mut s,false,no,po)?])?
+        },
+    }
+}
+
+priv fn native_int(mut s: State,v: std.bigint.BigInt) -> u64 fails { ElabError } {
+    let zero = std.bigint.BigInt.zero()
+    let neg = v < zero
+    let raw = s.terms.nat((if neg { zero.sub(v) } else { v.clone() }).to_str())
+    let int = meta_const(mut s,"Int")
+    let lit = tactic_constant_app(mut s,"OfNat.ofNat",[0],[int,raw,tactic_constant_app(mut s,"instOfNat",[],[raw])?])?
+    if !neg { return lit }
+    tactic_constant_app(mut s,"Neg.neg",[0],[int,meta_const(mut s,"Int.instNegInt"),lit])?
+}
+
+priv fn native_simproc(mut s: State,nm: str,e: u64,defeq: bool) -> Option<TacticSimpStep> fails { ElabError } {
+    let .Const {name:op,..} = s.terms.at(s.terms.head(e)) else { return .None }
+    let a = s.terms.args(e)
+    let f = s.names.show(op)
+    let k = a.len()
+    match nm {
+        "Nat.reduceEqDiff" => if defeq || f != "Eq" || k != 3 { .None } else { native_eq_diff(mut s,e,a[1],a[2])? },
+        "Nat.reduceLeDiff" => if defeq || f != "LE.le" || k != 4 { .None } else { native_le_diff(mut s,e,a[2],a[3])? },
+        "Nat.reduceSubDiff" => if defeq || f != "HSub.hSub" || k != 6 { .None } else { native_sub_diff(mut s,a[4],a[5])? },
+        "Nat.reduceSucc" => {
+            if f != "Nat.succ" || k != 1 { return .None }
+            let .Some(n) = tactic_proc_number(mut s,a[0],"Nat")? else { return .None }
+            .Some(TacticSimpStep {expr:native_nat(mut s,n.add(std.bigint.BigInt.one())),done:true})
+        },
+        "Nat.reducePow" | "Int.reducePow" => {
+            if f != "HPow.hPow" || k != 6 { return .None }
+            let ty = if nm == "Nat.reducePow" {"Nat"} else {"Int"}
+            let .Some(b) = tactic_proc_integer(mut s,a[4],ty)? else { return .None }
+            let .Some(m) = tactic_proc_number(mut s,a[5],"Nat")? else { return .None }
+            let limit = s.scope.options.get_cloned(s.name("exponentiation.threshold")) ?? "256"
+            if m > (std.bigint.BigInt.parse(limit) ?? (fail .Unsupported("exponentiation threshold"))) { return .None }
+            let v = std.bigint.BigInt.one()
+            for _ in 0..(m.to_u64_checked() ?? (fail .Timeout)) { s.tick()?; v = v.mul(b) }
+            .Some(TacticSimpStep {expr:if ty == "Nat" { native_nat(mut s,v) } else { native_int(mut s,v)? },done:true})
+        },
+        "Int.reduceEq" | "Int.reduceNe" => {
+            if defeq || f != (if nm == "Int.reduceEq" {"Eq"} else {"Ne"}) || k != 3 { return .None }
+            let .Some(x) = tactic_proc_integer(mut s,a[1],"Int")? else { return .None }
+            let .Some(y) = tactic_proc_integer(mut s,a[2],"Int")? else { return .None }
+            .Some(native_decided(mut s,e,(x == y) == (nm == "Int.reduceEq"))?)
+        },
+        "Int.reduceAdd" | "Int.reduceSub" | "Int.reduceMul" => {
+            let want = match nm { "Int.reduceAdd" => "HAdd.hAdd", "Int.reduceSub" => "HSub.hSub", _ => "HMul.hMul" }
+            if f != want || k != 6 { return .None }
+            let .Some(x) = tactic_proc_integer(mut s,a[4],"Int")? else { return .None }
+            let .Some(y) = tactic_proc_integer(mut s,a[5],"Int")? else { return .None }
+            let v = match nm { "Int.reduceAdd" => x.add(y), "Int.reduceSub" => x.sub(y), _ => x.mul(y) }
+            .Some(TacticSimpStep {expr:native_int(mut s,v)?,done:true})
+        },
+        "Int.reduceNeg" => {
+            if f != "Neg.neg" || k != 3 { return .None }
+            if s.terms.at(s.terms.head(a[2])) is .Const {name,..} && name == s.name("OfNat.ofNat") && s.terms.args(a[2]).len() == 3 {
+                return .Some(TacticSimpStep {expr:e,done:true})
+            }
+            let .Some(x) = tactic_proc_integer(mut s,a[2],"Int")? else { return .None }
+            .Some(TacticSimpStep {expr:native_int(mut s,std.bigint.BigInt.zero().sub(x))?,done:true})
+        },
+        "Int.reduceNatCast" | "Int.reduceNatCast'" => {
+            if f != (if nm == "Int.reduceNatCast" {"NatCast.natCast"} else {"Nat.cast"}) || k != 3 { return .None }
+            if a[1] != meta_const(mut s,"instNatCastInt") { return .None }
+            let .Some(n) = tactic_proc_number(mut s,a[2],"Nat")? else { return .None }
+            .Some(TacticSimpStep {expr:native_int(mut s,n)?,done:true})
+        },
+        _ => fail .Unsupported("simproc: $nm"),
+    }
+}
