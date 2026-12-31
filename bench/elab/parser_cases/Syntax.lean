@@ -64,3 +64,12 @@ local macro "kl " x:term : term => `($x)
 #check kl 1
 end A
 #check 1
+section
+macro (priority := low - 1) "zz " t:term : term => `($t)
+macro (priority := low) "zz " t:term " ;;" : term => `($t)
+syntax:(max+1) "yy " term:(max - 1) : term
+syntax (priority := (default + 1)) "zz " num : term
+#check zz 1
+#check zz 1 ;;
+#check_failure `(yy x y)
+end
