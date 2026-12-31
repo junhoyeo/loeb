@@ -61,8 +61,7 @@ def main():
     problems, host = judge(vm, native)
     for p in problems:
         print(p)
-    n = sum(host.values())
-    print(f"{native['picked']} tests: {native['picked']-n} on both engines, {n} native only "
+    print(f"{native['picked']} tests: {vm['executed']} on both engines, {sum(host.values())} native only "
           f"({', '.join(f'{k} {v}' for k, v in sorted(host.items())) or 'none'}); {len(problems)} problems")
     return int(bool(problems))
 

@@ -23,6 +23,12 @@ class Engines(unittest.TestCase):
         problems, host = judge(VM, NATIVE)
         self.assertEqual((problems, dict(host)), ([], {"elab": 1}))
 
+    def test_only_the_replay_probe_of_bench_may_need_the_host(self):
+        for path, folder in ("bench/replay/p.blood", "bench/replay"), ("bench/hostile/p.blood", None), ("replayed/p.blood", None):
+            files = ["kernel/a.blood", path]
+            problems, host = judge(report("vm", [(files[0], ""), (path, REASON)]), report("native", [(f, "") for f in files]))
+            self.assertEqual((len(problems), dict(host)), (0, {folder: 1}) if folder else (1, {}), path)
+
     def test_failures(self):
         lost = copy.deepcopy(NATIVE)
         lost.update(picked=1, executed=1, passed=1, choices=lost["choices"][:1])
