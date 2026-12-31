@@ -7,6 +7,7 @@ import json
 import hashlib
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -44,6 +45,17 @@ def split_stream(rows, file):
             raise ValueError("invalid import_ms")
     if any(not isinstance(c.get("name"), str) or not isinstance(c.get("status"), str) for c in rows):
         raise ValueError("command rows require string name and status")
+    for cmd in rows:
+        entries = cmd.get("missing_generated", [])
+        if not isinstance(entries, list):
+            raise ValueError("missing_generated must be an array")
+        for entry in entries:
+            if (not isinstance(entry, dict) or
+                    not all(isinstance(entry.get(k), str) and entry[k] for k in ("declaration", "attribute")) or
+                    "name" not in entry or not (entry["name"] is None or isinstance(entry["name"], str) and entry["name"]) or
+                    not isinstance(entry.get("status"), str) or not entry["status"].startswith("unsupported:") or
+                    not entry["status"].partition(":")[2].strip() or entry["name"] == entry["declaration"]):
+                raise ValueError("invalid missing_generated entry")
     return header, rows
 
 
@@ -123,6 +135,7 @@ def compare(reference, commands, verify):
     out, extra, pending = {}, [], {}
     indexed = {}
     by_id = {}
+    missing_generated = []
     for r in reference:
         if r["name"] in indexed:
             raise ValueError("ambiguous reference name: " + r["name"])
@@ -130,6 +143,9 @@ def compare(reference, commands, verify):
         by_id[json_key(r["id"])] = r["name"]
     for cmd in commands:
         name, status = cmd["name"], cmd["status"]
+        missing = cmd.get("missing_generated", [])
+        missing_generated.extend(missing)
+        missing_names = {entry["name"] for entry in missing}
         records = cmd.get("declarations", [])
         if not isinstance(records, list):
             raise ValueError("declarations must be an array")
@@ -138,11 +154,11 @@ def compare(reference, commands, verify):
             if not isinstance(names, list) or any(not isinstance(n, str) for n in names):
                 raise ValueError("names must be an array of constant names")
             present = {r["name"] for r in records}
-            records = [*records, *({"name": n} for n in names if n not in present)]
+            records = [*records, *({"name": n} for n in names if n not in present and n not in missing_names)]
             if any(n not in names for n in present) or len(set(names)) != len(names):
                 extra.append({"name": name, "status": "inconsistent declaration list"})
-        if not records:
-            if name in indexed:
+        if not records and not (missing and "names" in cmd and status == "ok"):
+            if name in indexed and name not in missing_names:
                 records = [{"name": name}]
             elif status not in ("ok", "success", "accepted") or (name and not {"names", "declarations"}.intersection(cmd)):
                 extra.append({"name": name, "status": status, "reason": cmd.get("reason", "")})
@@ -188,6 +204,20 @@ def compare(reference, commands, verify):
                         pending[n] = rec
                 except (KeyError, ValueError, TypeError, IndexError) as exc:
                     out[n] = ("error", "missing or malformed declaration evidence: " + str(exc))
+    # A missing sibling has no roots to compare. Attribute only its exact
+    # oracle name, after all command rows, so contradictory evidence cannot win
+    # merely by appearing earlier or later in the stream.
+    generated_results = {}
+    for entry in missing_generated:
+        n = entry["name"]
+        if n not in indexed:
+            continue
+        if n in out:
+            generated_results[n] = ("error", "declaration reported both emitted and missing")
+            pending.pop(n, None)
+        else:
+            generated_results.setdefault(n, ("unsupported", entry["status"].partition(":")[2].strip()))
+    out.update(generated_results)
     if pending:
         lookup = {json_key(r['id']): n for n, r in pending.items()}
         for result in verify(list(pending.values())):
@@ -198,7 +228,25 @@ def compare(reference, commands, verify):
             out[n] = (CHECKED, "") if result["accepted"] is True else ("error", result["reason"])
     rows = [dict(name=n, result=c, reason=why) for n in indexed
             for c, why in [out.get(n, ("not reached", ""))]]
-    return rows, extra
+    return rows, extra, missing_generated
+
+
+def declaration_causes(rows):
+    """Count one observed blocker per named oracle declaration, in frequency order."""
+    causes = Counter()
+    for row in rows:
+        result = row["result"]
+        if result in (*SAME_TERMS, CHECKED, "not reached"):
+            continue
+        reason = row["reason"]
+        if result == "error":
+            # Command messages include byte offsets; kernel failures include the
+            # affected constant name. Neither identifies a distinct failure mode.
+            reason = re.sub(r"^error: (?:[0-9]+: )?", "", reason)
+            reason = re.sub(r"^kernel rejected .*: (Error\.[^:]+)$", r"kernel rejected: \1", reason)
+        causes[(result, reason)] += 1
+    return [dict(result=status, reason=reason, declarations=n)
+            for (status, reason), n in sorted(causes.items(), key=lambda item: (-item[1], item[0]))]
 
 
 def module_name(file, mathlib):
@@ -260,18 +308,20 @@ def report(file, exe, mathlib=None, evidence=None, trust_olean=False):
             path.write_text("".join(json_key(c) + "\n" for c in candidates))
             return lean(["--check", file, mod, path])
 
-    rows, extra = compare(reference, cmds, verify)
+    rows, extra, missing_generated = compare(reference, cmds, verify)
     counts = Counter(r["result"] for r in rows)
     blockers = Counter(c["status"].partition(":")[2].strip() or c.get("reason") or c.get("what") or "unspecified"
                        for c in cmds if c["status"] == "unsupported" or c["status"].startswith("unsupported:"))
     return {"command_evidence_id": evidence_id(cmds), "verified": [r for r in rows if r["result"] in (*SAME_TERMS, CHECKED)][:20],
             "module": mod, "file": str(file), "import_ms": header["import_ms"] if header else None, "total": len(rows),
             "counts": {k: counts[k] for k in CLASSES},
+            "missing_generated": missing_generated,
+            "declaration_causes": declaration_causes(rows),
             "unsupported_commands": blockers.most_common(20),
             "unsupported": Counter(r["reason"] for r in rows if r["result"] == "unsupported").most_common(20),
             "first_differences": [r for r in rows if r["result"] not in SAME_TERMS][:10],
             "driver_error": issue, "unmatched_commands": extra, "declarations": rows,
-            "all_same": bool(rows) and not issue and not extra and sum(counts[k] for k in SAME_TERMS) == len(rows)}
+            "all_same": bool(rows) and not issue and not extra and not missing_generated and sum(counts[k] for k in SAME_TERMS) == len(rows)}
 
 
 def absolute(s):
