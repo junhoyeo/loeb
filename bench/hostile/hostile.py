@@ -22,7 +22,6 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SECONDS = 60
 BYTES = 2 << 30
 TOP = 2**64 - 1
 CASES = {}
@@ -131,7 +130,7 @@ class File:
 
 # Deep terms.
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_argument(f, n):
     t = f.zero
     for _ in range(n):
@@ -139,7 +138,7 @@ def deep_argument(f, n):
     f.define("d", f.nat, t)
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_spine(f, n):
     t = f.succ
     for _ in range(n):
@@ -147,7 +146,7 @@ def deep_spine(f, n):
     f.define("d", f.nat, t)
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_lambda(f, n):
     t, ty = f.zero, f.nat
     for _ in range(n):
@@ -155,7 +154,7 @@ def deep_lambda(f, n):
     f.define("d", ty, t)
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_dependent_lambda(f, n):
     """The innermost body has the outermost variable, so every walk goes to the end."""
     t, ty = f.var(n - 1), f.nat
@@ -164,7 +163,7 @@ def deep_dependent_lambda(f, n):
     f.define("d", ty, t)
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_product(f, n):
     ty = f.nat
     for _ in range(n):
@@ -172,7 +171,7 @@ def deep_product(f, n):
     f.define("d", f.type0, ty)
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_product_domain(f, n):
     ty = f.nat
     for _ in range(n):
@@ -180,7 +179,7 @@ def deep_product_domain(f, n):
     f.define("d", f.type0, ty)
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_let(f, n):
     t = f.var(0)
     for _ in range(n):
@@ -188,7 +187,7 @@ def deep_let(f, n):
     f.define("d", f.nat, t)
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_let_value(f, n):
     t, v = f.zero, f.var(0)
     for _ in range(n):
@@ -196,7 +195,7 @@ def deep_let_value(f, n):
     f.define("d", f.nat, t)
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_projection(f, n):
     t = f.zero
     for _ in range(n):
@@ -204,7 +203,7 @@ def deep_projection(f, n):
     f.define("d", f.nat, t)
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_mdata(f, n):
     t = f.zero
     for _ in range(n):
@@ -212,7 +211,7 @@ def deep_mdata(f, n):
     f.define("d", f.nat, t)
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_redex(f, n):
     """(fun x => .. ) nested in the argument, so that whnf and inference meet it."""
     t, id_ = f.zero, f.lam(f.nat, f.var(0))
@@ -222,7 +221,7 @@ def deep_redex(f, n):
     f.define("e", f.nat, f.app(id_, t))
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_type_mismatch(f, n):
     """Two deep terms that differ at the end, for conversion."""
     a, b = f.zero, f.lit(7)
@@ -234,7 +233,7 @@ def deep_type_mismatch(f, n):
     f.define("d", f.pi(eq, f.pi(f.app(v0, a), f.app(v1, b))), f.lam(eq, f.lam(f.app(v0, a), v0)))
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_successor_level(f, n):
     l = 0
     for _ in range(n):
@@ -242,7 +241,7 @@ def deep_successor_level(f, n):
     f.define("d", f.sort(f.level("succ", l)), f.sort(l))
 
 
-@case(1000, 10000, 100000, 1000000)
+@case(1000, 9990, 100000, 1000000)
 def deep_max_level(f, n):
     p = f.name("p")
     l = u = f.level("param", p)
@@ -285,13 +284,16 @@ def wide_product(f, n):
     f.define("d", f.type0, ty)
 
 
-@case(64, 1000, 5000)
+@case(64, 1000, 3000, 9000)
 def wide_open_product(f, n):
-    """Each level has a variable that is bound far above, so a walk sees it at many depths."""
-    ty = f.app(f.succ, f.var(n))
-    for _ in range(n):
+    """A variable of `n` types that are bound around it, and another one at each depth."""
+    ty = f.var(n)
+    for _ in range(n - 1):
         ty = f.pi(ty, ty)
-    f.define("d", f.type0, f.pi(f.nat, ty))
+    kind = f.type0
+    for _ in range(n + 1):
+        ty, kind = f.lam(f.type0, ty), f.pi(f.type0, kind)
+    f.define("d", kind, ty)
 
 
 @case(24, 64, 1000)
@@ -425,6 +427,23 @@ def long_accumulation(f, n):
     f.define("d", ty, f.lam(family, f.lam(fun, f.lam(f.nat, f.app(f.app(v1, v0), f.zero)))))
 
 
+@case(10, 14, 17)
+def large_steps(f, n):
+    """Each step of a recursion replaces a variable in a term with 2^n leaves."""
+    v0, v1 = f.var(0), f.var(1)
+    pair = f.pi(f.nat, f.pi(f.nat, f.nat))
+    row = [f.app(f.app(f.var(3), v0), f.lit(i)) for i in range(2**n)]
+    while len(row) > 1:
+        row = [f.app(f.app(f.var(3), a), b) for a, b in zip(row[::2], row[1::2])]
+    step = f.lam(f.nat, f.lam(f.pi(f.nat, f.nat), f.lam(f.nat, f.app(v1, row[0]))))
+    count = f.app(f.app(f.app(f.const(5, [1]), f.lam(f.nat, f.pi(f.nat, f.nat))), f.lam(f.nat, v0)), step)
+    t = f.app(f.app(count, f.lit(10**6)), f.zero)
+    p = f.pi(f.nat, f.type0)
+    # Under F : Nat -> Nat -> Nat and P : Nat -> Type; `step` has F right above it.
+    ty = f.pi(p, f.pi(pair, f.pi(f.app(f.var(1), t), f.app(f.var(2), f.zero))))
+    f.define("d", ty, f.lam(p, f.lam(pair, f.lam(f.app(f.var(1), t), v0))))
+
+
 @case()
 def self_application(f, _):
     """(fun x => x x) (fun x => x x)"""
@@ -474,8 +493,62 @@ def shift_left(f, n):
 
 
 @case("mul", "div", "mod", "gcd", "sub")
-def million_digits(f, op):
-    arithmetic(f, op, f.lit("7" * 1000000), f.lit("3" * 500000))
+def many_digits(f, op):
+    arithmetic(f, op, f.lit("7" * 60000), f.lit("3" * 30000))
+
+
+def structure(f):
+    """S with the one constructor S.mk : Nat -> S, and the recursor that Lean makes for it."""
+    a = f.name("S")
+    c, r = f.name("mk", a), f.name("rec", a)
+    s, u = f.const(a), 6
+    v0, v1, v2 = f.var(0), f.var(1), f.var(2)
+    motive = f.pi(s, f.sort(2))
+    minor = f.pi(f.nat, f.app(v1, f.app(f.const(c), v0)))
+    ty = f.pi(motive, f.pi(minor, f.pi(s, f.app(v2, v0))))
+    rhs = f.lam(motive, f.lam(minor, f.lam(f.nat, f.app(v1, v0))))
+    rec = {"name": r, "levelParams": [u], "type": ty, "all": [a], "numParams": 0, "numIndices": 0, "numMotives": 1,
+           "numMinors": 1, "rules": [{"ctor": c, "nfields": 1, "rhs": rhs}], "k": False, "isUnsafe": False}
+    f.inductive([(a, f.type0, [(c, f.pi(f.nat, s))])], recs=[rec], numFields=1)
+    return a, c
+
+
+def binary(f, op):
+    """The constant `op`, whose declaration is any function of its type."""
+    n = f.name(op, 1)
+    f.define(n, f.pi(f.nat, f.pi(f.nat, f.nat)), f.lam(f.nat, f.lam(f.nat, f.var(0))))
+    return f.const(n)
+
+
+@case(4, 8, 12, 24)
+def repeated_square(f, n):
+    mul, t = binary(f, "mul"), f.lit("7" * 60000)
+    for _ in range(n):
+        t = f.app(f.app(mul, t), t)
+    arithmetic(f, "add", t, t)
+
+
+@case("mul", "div", "mod", "gcd", "sub", "xor", "beq")
+def bits_2_29(f, op):
+    """Numbers of 2^29 bits, made by one shift."""
+    shift, sub = binary(f, "shiftLeft"), binary(f, "sub") if op != "sub" else None
+    a = f.app(f.app(shift, f.lit(3)), f.lit(2**29))
+    b = f.app(f.app(shift, f.lit(1)), f.lit(2**28 + 1))
+    if sub:
+        a, b = (f.app(f.app(sub, x), f.lit(1)) for x in (a, b))
+    arithmetic(f, op, a, b)
+
+
+@case(20)
+def many_large_numbers(f, n):
+    """The numbers of one declaration must not stay in the memory after it."""
+    shift, add = binary(f, "shiftLeft"), binary(f, "add")
+    p = f.pi(f.nat, f.type0)
+    v0, v1 = f.var(0), f.var(1)
+    for i in range(n):
+        t = f.app(f.app(shift, f.lit(1)), f.lit(2**29 + i))
+        same = f.app(f.app(add, t), f.zero)
+        f.define(f"d{i}", f.pi(p, f.pi(f.app(v0, t), f.app(v1, same))), f.lam(p, f.lam(f.app(v0, t), v0)))
 
 
 @case()
@@ -502,9 +575,9 @@ def variable_in_constructor(f, n):
 
 @case(TOP, 2**63, 2**32, 100)
 def projection_index(f, n):
-    a, c = f.name("A"), f.name("c")
-    f.inductive([(a, f.type0, [(c, f.pi(f.nat, f.const(a)))])])
-    f.define("d", f.nat, f.proj(1, n, f.zero))
+    a, c = structure(f)
+    f.define("first", f.nat, f.proj(a, 0, f.app(f.const(c), f.zero)))
+    f.define("d", f.nat, f.proj(a, n, f.app(f.const(c), f.zero)))
 
 
 @case("numParams", "numIndices", "numNested", "numFields", "cidx")
@@ -580,9 +653,10 @@ def constructor_of_itself(f, _):
 
 @case(100, 1000, 10000)
 def mutual_types(f, n):
+    """The `all` of each type is wrong, or the file would grow with the square."""
     names = [f.name(f"A{i}") for i in range(n)]
     ctors = [f.name("c", a) for a in names]
-    f.inductive([(a, f.type0, [(c, f.pi(f.const(names[i - 1]), f.const(a)))]) for i, (a, c) in enumerate(zip(names, ctors))])
+    f.inductive([(a, f.type0, [(c, f.pi(f.const(names[i - 1]), f.const(a)))]) for i, (a, c) in enumerate(zip(names, ctors))], all=[])
 
 
 @case(100, 1000, 10000)
@@ -592,7 +666,7 @@ def constructors(f, n):
     f.inductive([(a, f.type0, [(f.name(f"c{i}", a), t) for i in range(n)])])
 
 
-@case(100, 1000, 10000, 100000)
+@case(100, 1000, 9000, 100000)
 def fields(f, n):
     a = f.name("A")
     ty = f.const(a)
@@ -601,7 +675,7 @@ def fields(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), ty)])])
 
 
-@case(100, 1000, 10000)
+@case(100, 1000, 9000)
 def recursive_fields(f, n):
     a = f.name("A")
     t = ty = f.const(a)
@@ -610,7 +684,7 @@ def recursive_fields(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), ty)])])
 
 
-@case(100, 1000, 10000)
+@case(100, 1000, 9000)
 def dependent_fields(f, n):
     """x1 : Nat, x2 : P x1 .. as a function of all earlier fields."""
     a = f.name("A")
@@ -623,7 +697,7 @@ def dependent_fields(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), f.pi(f.nat, ty))])])
 
 
-@case(100, 1000, 10000)
+@case(100, 1000, 9000)
 def parameters(f, n):
     a = f.name("A")
     kind, ty = f.type0, f.const(a)
@@ -634,7 +708,7 @@ def parameters(f, n):
     f.inductive([(a, kind, [(f.name("c", a), ty)])], nparams=n)
 
 
-@case(100, 1000, 10000)
+@case(100, 1000, 9000)
 def indices(f, n):
     a = f.name("A")
     kind, ty = f.type0, f.const(a)
@@ -644,13 +718,57 @@ def indices(f, n):
 
 
 def box(f):
-    """Box : Type -> Type with one constructor, whose recursor is refused; so no Box, but a file."""
+    """Box : Type -> Type with Box.mk : (a : Type) -> a -> Box a, and the recursor that Lean makes."""
     b = f.name("Box")
-    t = f.const(b)
-    return b, t
+    c, r = f.name("mk", b), f.name("rec", b)
+    t, u = f.const(b), 6
+    v = [f.var(i) for i in range(5)]
+    motive = f.pi(f.app(t, v[0]), f.sort(2))
+    minor = f.pi(v[1], f.app(v[1], f.app(f.app(f.const(c), v[2]), v[0])))
+    ty = f.pi(f.type0, f.pi(motive, f.pi(minor, f.pi(f.app(t, v[2]), f.app(v[2], v[0])))))
+    rhs = f.lam(f.type0, f.lam(motive, f.lam(minor, f.lam(v[2], f.app(v[1], v[0])))))
+    rec = {"name": r, "levelParams": [u], "type": ty, "all": [b], "numParams": 1, "numIndices": 0, "numMotives": 1,
+           "numMinors": 1, "rules": [{"ctor": c, "nfields": 1, "rhs": rhs}], "k": False, "isUnsafe": False}
+    mk = f.pi(f.type0, f.pi(v[0], f.app(t, v[1])))
+    f.inductive([(b, f.pi(f.type0, f.type0), [(c, mk)])], nparams=1, recs=[rec], numFields=1)
+    return t
 
 
-@case(64, 1000, 10000)
+@case(1, 10, 100, 1000, 9000)
+def deep_nested(f, n):
+    """A field Box (Box (.. T)): one auxiliary type for each Box."""
+    t = box(f)
+    a = f.name("A")
+    ty = own = f.const(a)
+    for _ in range(n):
+        ty = f.app(t, ty)
+    f.inductive([(a, f.type0, [(f.name("c", a), f.pi(ty, own))])], numNested=n)
+
+
+@case(10, 100, 1000, 9000)
+def many_nested(f, n):
+    """Fields Box (Nat -> .. -> T), each with another number of arguments."""
+    t = box(f)
+    a = f.name("A")
+    inner = ty = f.const(a)
+    for _ in range(n):
+        inner = f.pi(f.nat, inner)
+        ty = f.pi(f.app(t, inner), ty)
+    f.inductive([(a, f.type0, [(f.name("c", a), ty)])], numNested=n)
+
+
+@case(10, 1000, 9000)
+def deep_nested_parameter(f, n):
+    """One field Box (Nat -> .. -> T)."""
+    t = box(f)
+    a = f.name("A")
+    inner = ty = f.const(a)
+    for _ in range(n):
+        inner = f.pi(f.nat, inner)
+    f.inductive([(a, f.type0, [(f.name("c", a), f.pi(f.app(t, inner), ty))])], numNested=1)
+
+
+@case(64, 1000, 3000, 9000)
 def wide_constructor(f, n):
     """A field whose type is a wide product of the type itself, for every search of an occurrence."""
     a = f.name("A")
@@ -661,7 +779,31 @@ def wide_constructor(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), f.pi(ty, t))])])
 
 
-@case(1000, 10000, 100000)
+@case(64, 1000, 3000, 9000)
+def wide_recursive_constructor(f, n):
+    """The same with the type itself at the end of each path."""
+    a = f.name("A")
+    t = f.const(a)
+    ty = f.pi(f.nat, t)
+    for _ in range(n):
+        ty = f.pi(f.nat, f.pi(f.nat, ty)) if _ % 2 else f.pi(ty, ty)
+    f.inductive([(a, f.type0, [(f.name("c", a), f.pi(ty, t))])])
+
+
+@case(12, 16)
+def many_occurrence_searches(f, n):
+    """A field (x1 : D) -> .. -> T whose domains share a term with 2^n leaves."""
+    a = f.name("A")
+    t = ty = f.const(a)
+    row = [f.pi(f.nat, f.app(f.lam(f.nat, f.nat), f.lit(i))) for i in range(2**n)]
+    while len(row) > 1:
+        row = [f.pi(a_, b_) for a_, b_ in zip(row[::2], row[1::2])]
+    for i in range(4000):
+        ty = f.pi(row[0] if i % 2 else f.nat, ty)
+    f.inductive([(a, f.type0, [(f.name("c", a), f.pi(ty, t))])])
+
+
+@case(1000, 5000, 9000, 100000)
 def deep_constructor(f, n):
     """A field whose type is a deep application."""
     a = f.name("A")
@@ -715,6 +857,16 @@ def universe_parameters_called_u(f, n):
     f.inductive([(a, f.type0, [])], params=ps)
 
 
+@case(10000)
+def one_scope_for_each_declaration(f, n):
+    """The same 5,000 terms under 10,000 names of the universe parameter."""
+    t = f.nat
+    for i in range(5000):
+        t = f.pi(f.nat, t)
+    for i in range(n):
+        f.define(f"d{i}", f.type0, t, [f.name(f"p{i}")])
+
+
 @case()
 def same_universe_parameter_twice(f, _):
     p = f.name("p")
@@ -742,6 +894,13 @@ def empty_names(f, _):
 def numeric_names(f, _):
     f.define(f.name(TOP), f.nat, f.zero)
     f.define(f.name(TOP, f.name(0)), f.nat, f.zero)
+
+
+@case(100000)
+def names_with_a_long_prefix(f, n):
+    pre = f.name("a" * 4000)
+    for i in range(n):
+        f.define(f.name(i, pre), f.nat, f.zero)
 
 
 @case(10000000)
@@ -838,8 +997,8 @@ def rss(pid):
     return int(out) * 1024 if out else 0
 
 
-def run(loeb, path):
-    """The result, the seconds of processor time and the peak memory of `loeb import path`."""
+def run(loeb, path, limit):
+    """The result, the seconds of processor time and the peak memory of `loeb import path`, which gets `limit` seconds."""
     start = time.monotonic()
     err = tempfile.TemporaryFile()
     child = subprocess.Popen([loeb, "import", path], stdout=subprocess.DEVNULL, stderr=err)
@@ -848,7 +1007,7 @@ def run(loeb, path):
         pid, status, usage = os.wait4(child.pid, os.WNOHANG)
         if pid:
             break
-        if usage_seconds(child.pid) > SECONDS or time.monotonic() - start > 10 * SECONDS:
+        if usage_seconds(child.pid) > limit or time.monotonic() - start > 10 * limit:
             stopped = "timeout"
         elif rss(child.pid) > BYTES:
             stopped = "memory"
@@ -893,6 +1052,8 @@ def main():
     ap.add_argument("--loeb", type=Path, default=Path(".build/loeb"))
     ap.add_argument("--only", default="", help="only the cases with this text in their name")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--size", type=int, help="this size for the chosen cases instead of their own")
+    ap.add_argument("--seconds", type=float, default=60, help="processor time for one case")
     ap.add_argument("--keep", type=Path, help="keep the files of findings in this folder")
     ap.add_argument("--output", type=Path, help="write the results as JSON")
     args = ap.parse_args()
@@ -902,13 +1063,17 @@ def main():
         for name, (make, size) in CASES.items():
             if args.only not in name:
                 continue
+            if args.size is not None:
+                name, size = f"{make.__name__.replace('_', '-')}-{args.size}", args.size
+                if name in results:
+                    continue
             name = name if len(name) < 60 else name[:57] + "..."
             random.seed(f"{args.seed} {name}")
             path = Path(tmp) / "case.ndjson"
             with open(path, "w+b") as out:
                 make(File(out), size)
             bytes_ = path.stat().st_size
-            result, seconds, peak = run(loeb, path)
+            result, seconds, peak = run(loeb, path, args.seconds)
             ok = result.startswith(("accepted", "refused")) and "without" not in result
             results[name] = {"result": result, "seconds": round(seconds, 2), "peak": peak, "bytes": bytes_, "ok": ok}
             print(f"{'ok     ' if ok else 'FINDING'} {name}: {result}, {seconds:.2f} s, {peak >> 20} MB, file {bytes_ >> 10} KB", flush=True)

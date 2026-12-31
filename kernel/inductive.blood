@@ -38,6 +38,8 @@ priv struct Block {
     params: Vec<u64> = [],
     nindices: Vec<u64> = [],
     result_level: u64 = 0,
+    /// The number of terms before the check, for `MAX_NEW_TERMS`.
+    first_term: u64,
 }
 
 /// A constructor that the declaration adds. `decl` is its id while the declaration is checked.
@@ -82,15 +84,18 @@ pub fn Kernel.finish_inductive(mut k: Kernel, ctors: Vec<Vec<CtorSpec>>, elim_ra
     k.remaining = k.budget
     let result = try finish_pending(mut k, ctors, elim_rank)
     k.arity = .None
-    if result.is_err() { abort_pending(mut k) }
+    // Work without a `tick` after it can have used up the fuel.
+    if result.is_err() || k.remaining == 0 { abort_pending(mut k) }
     k.pending = .None
-    result?
+    let r = result?
+    if k.remaining == 0 { fail .OutOfFuel }
+    r
 }
 
 /// `check_inductive_types` of the first half, without the types that a nested declaration adds.
 priv fn check_types(mut k: Kernel, arity: u64, nparams: u64, types: Vec<TypeSpec>) fails { Error } {
     if types.is_empty() { fail .BadInductive }
-    let block = Block { nparams, levels: parameters(mut k, arity), types: [], consts: [] }
+    let block = Block { nparams, levels: parameters(mut k, arity), types: [], consts: [], first_term: k.nodes.len() }
     let names = Set.new<str>()
     for t in types {
         // Lean reads these names as type annotations when it builds the locals of a recursor. That
@@ -112,7 +117,7 @@ priv fn finish_pending(mut k: Kernel, specs: Vec<Vec<CtorSpec>>, elim_rank: u64)
     if specs.len() != types.len() { fail .BadInductive }
     if elim_rank > arity { fail .BadLevel }
 
-    let block = Block { nparams, levels: parameters(mut k, arity), types: [], consts: [] }
+    let block = Block { nparams, levels: parameters(mut k, arity), types: [], consts: [], first_term: k.nodes.len() }
     for i in 0..types.len() {
         let decl = types[i]
         let ty = k.env[decl].ty
@@ -128,6 +133,8 @@ priv fn finish_pending(mut k: Kernel, specs: Vec<Vec<CtorSpec>>, elim_rank: u64)
         add_block_type(mut k, mut block, k.env[decl].name.clone(), ty, decl, move ctors)
     }
     check_uniform_ind_occs(k, block)?
+    // Each type and recursor has the list of all types.
+    if !spend(mut k, types.len() * types.len() / 1024) { fail .OutOfFuel }
 
     // What follows makes many terms, and for a nested declaration auxiliary declarations. Only
     // the new constructors and recursors stay.
@@ -289,9 +296,9 @@ priv fn check_inductive_type(mut k: Kernel, mut b: Block, ty: u64) fails { Error
     while k.nodes[t] is .Pi { domain, body } {
         let arg = if i >= b.nparams {
             nindices += 1
-            local_for(mut k, domain)
+            local_for(mut k, b, domain)?
         } else if first {
-            let param = local_for(mut k, domain)
+            let param = local_for(mut k, b, domain)?
             b.params.push(param)
             param
         } else {
@@ -308,8 +315,10 @@ priv fn check_inductive_type(mut k: Kernel, mut b: Block, ty: u64) fails { Error
     b.nindices.push(nindices)
 }
 
-/// Lean's `mk_local_decl_for`: a free variable for a binder with this domain.
-priv fn local_for(mut k: Kernel, domain: u64) -> u64 {
+/// Lean's `mk_local_decl_for`: a free variable for a binder with this domain. The walks over long
+/// products copy what is left of them at each binder, so the number of terms is checked here.
+priv fn local_for(mut k: Kernel, b: Block, domain: u64) -> u64 fails { Error } {
+    if k.nodes.len() > b.first_term + MAX_NEW_TERMS || k.remaining == 0 { fail .OutOfFuel }
     let ty = consume_type_annotations(k, domain)
     fresh_fvar(mut k, ty)
 }
@@ -327,26 +336,22 @@ priv fn declare_inductive_types(mut k: Kernel, b: Block, nnested: u64) {
 }
 
 /// Lean's `is_rec`: a type of the block occurs in the domain of a constructor.
-priv fn is_rec(k: Kernel, b: Block) -> bool {
-    for t in b.types {
-        for c in t.ctors {
-            let ty = c.ty
-            while k.nodes[ty] is .Pi { domain, body } {
-                if has_ind_occ(k, b, domain) { return true }
-                ty = body
-            }
-        }
-    }
-    false
-}
+priv fn is_rec(k: Kernel, b: Block) -> bool { occurs_in_domain(k, b, false) }
 
 /// Lean's `is_reflexive`: a constructor takes a function that mentions a type of the block.
-priv fn is_reflexive(k: Kernel, b: Block) -> bool {
+priv fn is_reflexive(k: Kernel, b: Block) -> bool { occurs_in_domain(k, b, true) }
+
+/// Whether a type of the block occurs in the domain of a constructor, or in one that is a
+/// product.
+priv fn occurs_in_domain(k: Kernel, b: Block, only_products: bool) -> bool {
+    let seen = Set.new<u64>()
     for t in b.types {
         for c in t.ctors {
             let ty = c.ty
             while k.nodes[ty] is .Pi { domain, body } {
-                if k.nodes[domain] is .Pi { .. } && has_ind_occ(k, b, domain) { return true }
+                if !only_products || k.nodes[domain] is .Pi { .. } {
+                    if (find(k, domain, mut seen) { e => e is .Const { id, .. } && is_block_type(b.types, id) }) { return true }
+                }
                 ty = body
             }
         }
@@ -355,24 +360,24 @@ priv fn is_reflexive(k: Kernel, b: Block) -> bool {
 }
 
 /// Lean's `has_ind_occ`: `t` mentions a type of the block.
-priv fn has_ind_occ(k: Kernel, b: Block, t: u64) -> bool {
-    mentions_types(k, b.types, t)
+priv fn has_ind_occ(mut k: Kernel, b: Block, t: u64) -> bool {
+    mentions_types(mut k, b.types, t)
 }
 
 /// Lean's `is_valid_ind_app(t, i)`: `t` is type `i` of the block at its levels, applied to the
 /// parameters and to indices that do not mention a type of the block.
-priv fn is_ind_app_of(k: Kernel, b: Block, t: u64, i: u64) -> bool {
+priv fn is_ind_app_of(mut k: Kernel, b: Block, t: u64, i: u64) -> bool {
     let (head, n) = spine(k, t)
     if head != b.consts[i] || n != b.nparams + b.nindices[i] { return false }
     let args = spine_args(k, t, n)
     for j in 0..b.nparams { if args[j] != b.params[j] { return false } }
-    for j in b.nparams..n { if has_ind_occ(k, b, args[j]) { return false } }
+    for j in b.nparams..n { if has_ind_occ(mut k, b, args[j]) { return false } }
     true
 }
 
 /// Lean's `is_valid_ind_app(t)`: which type of the block `t` is a valid application of.
-priv fn valid_ind_app(k: Kernel, b: Block, t: u64) -> Option<u64> {
-    for i in 0..b.types.len() { if is_ind_app_of(k, b, t, i) { return .Some(i) } }
+priv fn valid_ind_app(mut k: Kernel, b: Block, t: u64) -> Option<u64> {
+    for i in 0..b.types.len() { if is_ind_app_of(mut k, b, t, i) { return .Some(i) } }
     .None
 }
 
@@ -380,22 +385,22 @@ priv fn valid_ind_app(k: Kernel, b: Block, t: u64) -> Option<u64> {
 priv fn is_rec_argument(mut k: Kernel, b: Block, ty: u64) -> bool fails { Error } {
     let t = tc_whnf(mut k, ty)?
     while k.nodes[t] is .Pi { domain, body } {
-        let x = local_for(mut k, domain)
+        let x = local_for(mut k, b, domain)?
         t = tc_whnf(mut k, inst1(mut k, body, x))?
     }
-    valid_ind_app(k, b, t).is_some()
+    valid_ind_app(mut k, b, t).is_some()
 }
 
 /// Lean's `check_positivity`: the block occurs in the type `ty` of a field only as the result.
 priv fn check_positivity(mut k: Kernel, b: Block, ty: u64) fails { Error } {
     let t = tc_whnf(mut k, ty)?
-    while has_ind_occ(k, b, t) {
+    while has_ind_occ(mut k, b, t) {
         let .Pi { domain, body } = k.nodes[t] else {
-            if valid_ind_app(k, b, t).is_none() { fail .NonPositive }
+            if valid_ind_app(mut k, b, t).is_none() { fail .NonPositive }
             return
         }
-        if has_ind_occ(k, b, domain) { fail .NonPositive }
-        let x = local_for(mut k, domain)
+        if has_ind_occ(mut k, b, domain) { fail .NonPositive }
+        let x = local_for(mut k, b, domain)?
         t = tc_whnf(mut k, inst1(mut k, body, x))?
     }
 }
@@ -416,12 +421,12 @@ priv fn check_constructors(mut k: Kernel, b: Block) fails { Error } {
                     let level = type_level(mut k, domain)?
                     if !level_geq(mut k.levels, b.result_level, level) && !in_prop { fail .UniverseTooSmall }
                     check_positivity(mut k, b, domain)?
-                    local_for(mut k, domain)
+                    local_for(mut k, b, domain)?
                 }
                 t = inst1(mut k, body, arg)
                 i += 1
             }
-            if !is_ind_app_of(k, b, t, idx) { fail .BadInductive }
+            if !is_ind_app_of(mut k, b, t, idx) { fail .BadInductive }
         }
     }
 }
@@ -467,7 +472,7 @@ priv fn elim_only_at_universe_zero(mut k: Kernel, b: Block) -> bool fails { Erro
     let i: u64 = 0
     let to_check: Vec<u64> = []
     while k.nodes[t] is .Pi { domain, body } {
-        let x = local_for(mut k, domain)
+        let x = local_for(mut k, b, domain)?
         if i >= b.nparams {
             let level = type_level(mut k, domain)?
             if !normalizes_to_zero(k.levels, level) { to_check.push(x) }
@@ -491,15 +496,25 @@ priv fn is_K_target(k: Kernel, b: Block) -> bool {
 /// is applied to the universe parameters and to the parameters. Later phases look at these types
 /// after reduction, which can erase an occurrence.
 priv fn check_uniform_ind_occs(k: Kernel, b: Block) fails { Error } {
-    let seen = Set.new<(u64, u64)>()
+    let u = UniformCheck { seen: Set.new(), occurs: Map.new() }
     for t in b.types {
-        for c in t.ctors { check_uniform_at(k, b, c.ty, 0, mut seen)? }
+        for c in t.ctors { check_uniform_at(k, b, c.ty, 0, mut u)? }
     }
 }
 
-/// `check_uniform_ind_occs` under `depth` binders.
-priv fn check_uniform_at(k: Kernel, b: Block, t: u64, depth: u64, mut seen: Set<(u64, u64)>) fails { Error } {
-    if !seen.insert((t, depth)) { return }
+priv struct UniformCheck {
+    /// The terms that are right under a number of binders.
+    seen: Set<(u64, u64)>,
+    /// Whether a type of the block occurs in a term.
+    occurs: Map<u64, bool>,
+}
+
+/// `check_uniform_ind_occs` under `depth` binders. A term without an occurrence is right under
+/// any number of them, and so is every term when there are no parameters. An occurrence at the
+/// parameters is right under one number only, so a shared term is not checked many times.
+priv fn check_uniform_at(k: Kernel, b: Block, t: u64, depth: u64, mut u: UniformCheck) fails { Error } {
+    if !block_occurs(k, b, t, mut u.occurs) { return }
+    if !u.seen.insert((t, if b.nparams == 0 { 0 } else { depth })) { return }
     let (head, n) = spine(k, t)
     if n <= b.nparams && k.nodes[head] is .Const { id, .. } && is_block_type(b.types, id) {
         if n < b.nparams || depth < b.nparams || !b.consts.contains(head) { fail .BadInductive }
@@ -512,21 +527,38 @@ priv fn check_uniform_at(k: Kernel, b: Block, t: u64, depth: u64, mut seen: Set<
     }
     match k.nodes[t] {
         .Lam { domain, body } | .Pi { domain, body } => {
-            check_uniform_at(k, b, domain, depth, mut seen)?
-            check_uniform_at(k, b, body, depth + 1, mut seen)?
+            check_uniform_at(k, b, domain, depth, mut u)?
+            check_uniform_at(k, b, body, depth + 1, mut u)?
         }
         .Let { ty, value, body } => {
-            check_uniform_at(k, b, ty, depth, mut seen)?
-            check_uniform_at(k, b, value, depth, mut seen)?
-            check_uniform_at(k, b, body, depth + 1, mut seen)?
+            check_uniform_at(k, b, ty, depth, mut u)?
+            check_uniform_at(k, b, value, depth, mut u)?
+            check_uniform_at(k, b, body, depth + 1, mut u)?
         }
         .App { fun, arg } => {
-            check_uniform_at(k, b, fun, depth, mut seen)?
-            check_uniform_at(k, b, arg, depth, mut seen)?
+            check_uniform_at(k, b, fun, depth, mut u)?
+            check_uniform_at(k, b, arg, depth, mut u)?
         }
-        .Proj { value, .. } => check_uniform_at(k, b, value, depth, mut seen)?
+        .Proj { value, .. } => check_uniform_at(k, b, value, depth, mut u)?
         _ => ()
     }
+}
+
+/// `has_ind_occ` that remembers the answer for each part of `t`.
+priv fn block_occurs(k: Kernel, b: Block, t: u64, mut occurs: Map<u64, bool>) -> bool {
+    if occurs.lookup(t) is .Some(r) { return r }
+    let r = match k.nodes[t] {
+        .Const { id, .. } => is_block_type(b.types, id)
+        .Sort(_) | .Var(_) | .FVar(_) | .NatLit(_) | .StrLit(_) => false
+        .App { fun, arg } => block_occurs(k, b, fun, mut occurs) || block_occurs(k, b, arg, mut occurs)
+        .Lam { domain, body } | .Pi { domain, body } =>
+            block_occurs(k, b, domain, mut occurs) || block_occurs(k, b, body, mut occurs)
+        .Let { ty, value, body } => block_occurs(k, b, ty, mut occurs) || block_occurs(k, b, value, mut occurs)
+            || block_occurs(k, b, body, mut occurs)
+        .Proj { value, .. } => block_occurs(k, b, value, mut occurs)
+    }
+    occurs.insert(t, r)
+    r
 }
 
 /// Declare an inductive type without its data, which `declare_inductive_types` fills in.
