@@ -1,0 +1,143 @@
+namespace loeb.elab
+
+/// Internal syntax references are allocated here only; source nodes cannot refer to an expression id.
+priv fn term_ref(mut s: State, stx: u64, expr: u64) -> u64 {
+    let node = s.stx_node(0, [], s.stx[stx].start, s.stx[stx].end)
+    s.terms_elab.references.insert(node, expr)
+    node
+}
+
+priv fn term_ctor(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let .Some(e) = expected else { fail .Postpone }
+    let ty = whnf(mut s, e, .SemiReducible)?
+    let head = s.terms.at(s.terms.head(ty))
+    if head is .MVar { .. } { fail .Postpone }
+    let .Const { name, .. } = head else { fail .Message { text: "expected an inductive type", pos: s.stx[stx].start } }
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("missing inductive") }
+    let .Inductive { ctors, .. } = s.env.consts[id].kind else { fail .Unsupported("expected inductive constructor") }
+    if ctors.len() != 1 { fail .Message { text: "expected exactly one constructor", pos: s.stx[stx].start } }
+    let ctor_name = ctors[0]
+    let .Some(ci) = find_const(mut s, ctor_name)? else { fail .Unsupported("missing constructor") }
+    let .Constructor { nparams, .. } = s.env.consts[ci].kind else { fail .Unsupported("invalid constructor metadata") }
+    let ds = s.env.consts[ci].ty
+    let n = 0u64
+    let fields = 0u64
+    while s.terms.at(ds) is .Pi { info, body, .. } {
+        if n >= nparams && info == .Default { fields += 1 }
+        n += 1
+        ds = body
+    }
+    if n < nparams { fail .Unsupported("constructor type telescope") }
+    let seq = s.stx_arg(stx, 1)
+    let elems = term_children(s, seq)
+    let args: Vec<u64> = []
+    let i = 0u64
+    while i < elems.len() { args.push(elems[i]); i += 2 }
+    if args.len() < fields || (fields == 0 && !args.is_empty()) {
+        fail .Message { text: "incorrect constructor field count", pos: s.stx[stx].start }
+    }
+    if args.len() > fields {
+        if fields <= 1 { fail .Unsupported("nested anonymous constructor with one field") }
+        let tail = elems.slice(2 * (fields - 1), elems.len())
+        let nested = s.stx_node(s.stx_kind(seq), move tail, s.stx[seq].start, s.stx[seq].end)
+        let node = s.stx_node(s.stx_kind(stx), [s.stx_arg(stx, 0), nested, s.stx_arg(stx, 2)], s.stx[stx].start, s.stx[stx].end)
+        args.truncate(fields - 1)
+        args.push(node)
+    }
+    let f = term_const(mut s, ctor_name, [], stx)?
+    term_apply(mut s, f, args, expected, false)?
+}
+
+priv fn term_field(mut s: State, receiver: u64, field: u64, idx: Option<u64>, args: Vec<u64>,
+        expected: Option<u64>, explicit: bool, stx: u64) -> u64 fails { ElabError } {
+    let ty = instantiate_mvars(mut s, infer_type(mut s, receiver)?)?
+    let head = s.terms.at(s.terms.head(ty))
+    if head is .MVar { .. } { fail .Postpone }
+    let .Const { name: strukt, .. } = head else { fail .Unsupported("field through a type alias or coercion") }
+    let name = field
+    if idx is .Some(i) {
+        if i == 0 { fail .Message { text: "projection indices start at 1", pos: s.stx[stx].start } }
+        if s.env.structures.get_view(strukt) is .Some(info) {
+            if i > info.fields.len() { fail .Message { text: "projection index out of range", pos: s.stx[stx].start } }
+            name = info.fields[i-1]
+        } else {
+            let .Some(id) = find_const(mut s, strukt)? else { fail .Unsupported("projection receiver type") }
+            let .Inductive { ctors, nindices, .. } = s.env.consts[id].kind else { fail .Unsupported("inductive projection") }
+            if ctors.len() != 1 || nindices != 0 { fail .Unsupported("projection from indexed or multi-constructor type") }
+            let proj = s.terms.mk(.Proj { strukt, index: i-1, value: receiver })
+            let field_ty = infer_type(mut s, proj)?
+            if term_type_level(mut s, ty)? == 0 && term_type_level(mut s, field_ty)? != 0 {
+                fail .Message { text: "cannot project data from a proposition", pos: s.stx[stx].start }
+            }
+            return term_apply(mut s, proj, args, expected, explicit)?
+        }
+    }
+    let full = if s.names.parent(name) == strukt { name } else { s.names.append(strukt, name) }
+    if find_const(mut s, full)?.is_none() { fail .Unsupported("inherited or unresolved field") }
+    let f = term_const(mut s, full, [], stx)?
+    let ref = term_ref(mut s, stx, receiver)
+    let ann = infer_type(mut s, f)?
+    let prefix: Vec<u64> = []
+    let user_pos: Vec<u64> = []
+    let user_named: Map<u64, u64> = Map.new()
+    for arg in args {
+        if term_kind(s, arg) == "Lean.Parser.Term.namedArgument" {
+            user_named.insert(term_id(s, s.stx_arg(arg, 1))?, arg)
+            prefix.push(arg)
+        } else { user_pos.push(arg) }
+    }
+    let pos = 0u64
+    let projection = s.env.projections.get_cloned(full)
+    let binder = 0u64
+    let seen: Set<u64> = Set.new()
+    while s.terms.at(ann) is .Pi { name: param, ty: dom, info, body } {
+        let consumed = user_named.remove(param).is_some()
+        let matches = if projection is .Some(p) { binder == p.nparams }
+            else if s.terms.at(s.terms.head(dom)) is .Const { name: base, .. } { base == strukt } else { false }
+        if matches && !consumed {
+            if pos <= user_pos.len() && (explicit || info == .Default) {
+                for p in user_pos.slice(0, pos) { prefix.push(p) }
+                prefix.push(ref)
+                for p in user_pos.slice(pos, user_pos.len()) { prefix.push(p) }
+            } else {
+                if param == 0 || seen.contains(param) { fail .Unsupported("unnamable receiver argument") }
+                s.stx.push(SyntaxNode { node: .Ident { name: param, raw: s.names.last(param), scopes: [] }, start: 0, end: 0 })
+                let key = s.stx.len() - 1
+                let named = s.stx_node(s.name("Lean.Parser.Term.namedArgument"), [0,key,0,ref,0], 0, 0)
+                prefix.push(named)
+                for p in user_pos { prefix.push(p) }
+            }
+            return term_apply(mut s, f, prefix, expected, explicit)?
+        }
+        if projection.is_some() && (explicit || info == .Default) && !consumed { fail .Unsupported("projection with explicit structure parameters") }
+        if !consumed && (explicit || info == .Default) { pos += 1 }
+        let _ = seen.insert(param)
+        binder += 1
+        ann = body
+    }
+    fail .Unsupported("generalized field receiver type")
+}
+
+priv fn term_dotted(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let .Some(e) = expected else { fail .Postpone }
+    let name = term_id(s, s.stx_arg(stx, 1))?
+    if s.names.parent(name) != 0 { fail .Message { text: "atomic dotted identifier expected", pos: s.stx[stx].start } }
+    let ty = instantiate_mvars(mut s, e)?
+    while s.terms.at(ty) is .Pi { body, .. } { ty = body }
+    let h = s.terms.at(s.terms.head(ty))
+    if h is .MVar { .. } { fail .Postpone }
+    let .Const { name: base, .. } = h else { fail .Unsupported("dotted identifier expected type") }
+    let full = s.names.append(base, name)
+    if find_const(mut s, full)?.is_none() { fail .Unsupported("dotted identifier via alias") }
+    term_const(mut s, full, [], stx)?
+}
+
+priv fn term_if(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let cond = elab_term(mut s, s.stx_arg(stx, 1), .None)?
+    let ty = instantiate_mvars(mut s, infer_type(mut s, cond)?)?
+    if s.terms.at(ty) is .MVar { .. } { fail .Postpone }
+    let f = term_const(mut s, s.name("ite"), [], stx)?
+    let c = term_ref(mut s, s.stx_arg(stx, 1), cond)
+    term_apply(mut s, f, [c, s.stx_arg(stx, 3), s.stx_arg(stx, 5)], expected, false)?
+}
+

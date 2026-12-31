@@ -1,0 +1,132 @@
+namespace loeb.elab
+
+priv fn tactic_depends(mut s: State, term: u64, xs: Vec<u64>) -> bool fails { ElabError } {
+    if xs.is_empty() { return false }
+    let t = instantiate_mvars(mut s, term)?
+    if s.terms.facts[t].mvar { fail .Unsupported("context change with unassigned metavariables") }
+    s.terms.abstract_over(t, xs) != t
+}
+
+priv fn tactic_clear_revert(mut s: State, goal: u64, stx: u64, revert: bool) -> u64 fails { ElabError } {
+    let d = s.mvars[tactic_id(s, goal)?]
+    let vars = s.stx_arg(stx, 1)
+    let requested: Set<u64> = Set.new()
+    for i in 0..tactic_arity(s, vars) {
+        let arg = s.stx_arg(vars, i)
+        let e = if s.stx[arg].node is .Ident { .. } { term_head(mut s, arg)? }
+            else { elab_term_and_synthesize(mut s, arg, .None)? }
+        let .FVar { id } = s.terms.at(e) else { fail tactic_err(s, arg, "expected local variable") }
+        if !requested.insert(id) { fail .Unsupported("duplicate context change argument") }
+    }
+    let xs: Vec<u64> = []
+    let explicit: Vec<u64> = []
+    let new_ctx = 0u64
+    for id in s.locals(d.ctx) {
+        let local = s.fvars[id]
+        let remove = requested.contains(id)
+        if !remove && (tactic_depends(mut s, local.ty, xs)? ||
+            (local.value is .Some(v) && tactic_depends(mut s, v, xs)?)) {
+            if !revert { fail tactic_err(s, stx, "dependent local declaration") }
+            remove = true
+        }
+        if remove {
+            if local.hidden { fail .Unsupported("reverting an implementation detail") }
+            let x = s.terms.mk(.FVar { id })
+            xs.push(x)
+            if local.value.is_none() { explicit.push(x) }
+        } else {
+            s.contexts.push(Context { parent: new_ctx, fvar: id })
+            new_ctx = s.contexts.len() - 1
+        }
+    }
+    let ty = if revert { mk_pi(mut s, xs, d.ty)? } else {
+        if tactic_depends(mut s, d.ty, xs)? { fail tactic_err(s, stx, "dependent target") }
+        d.ty
+    }
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = new_ctx
+    let sub = mk_mvar(mut s, ty, .SyntheticOpaque, d.user)?
+    s.ctx = old
+    let v = if revert { s.terms.apps(sub, explicit) } else { sub }
+    tactic_assign(mut s, goal, v, stx)?
+    sub
+}
+
+priv fn tactic_change(mut s: State, goal: u64, pattern: u64, stx: u64) -> u64 fails { ElabError } {
+    let d = s.mvars[tactic_id(s, goal)?]
+    let ty = infer_type(mut s, d.ty)?
+    let start = s.terms_elab.pending.len()
+    let named = s.terms_elab.named_holes.len()
+    defer s.terms_elab.pending.truncate(start)
+    defer s.terms_elab.named_holes.truncate(named)
+    let p = term_checked(mut s, pattern, .Some(ty))?
+    let _ = is_def_eq(mut s, p, d.ty, .SemiReducible)?
+    term_synthesize(mut s, start)?
+    if !is_def_eq(mut s, p, d.ty, .SemiReducible)? { fail tactic_err(s, stx, "target does not match") }
+    let t = instantiate_mvars(mut s, p)?
+    if t == instantiate_mvars(mut s, d.ty)? { return goal }
+    if s.terms.facts[t].mvar { fail .Unsupported("target change with remaining holes") }
+    let sub = mk_mvar(mut s, t, .SyntheticOpaque, d.user)?
+    let hint = term_builtin(mut s, "id", [term_type_level(mut s, d.ty)?])?
+    tactic_assign(mut s, goal, s.terms.apps(hint, [d.ty, sub]), stx)?
+    sub
+}
+
+priv fn tactic_tag_suffix(ns: Names, tag: u64, goal: u64) -> bool {
+    let a = tag
+    let b = goal
+    while a != 0 {
+        match (ns.node(a), ns.node(b)) {
+            (.Str { parent: p, text: x }, .Str { parent: q, text: y }) if x == y => { a = p; b = q },
+            (.Num { parent: p, value: x }, .Num { parent: q, value: y }) if x == y => { a = p; b = q },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn tactic_case(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let alts = s.stx_arg(stx, 1)
+    let i = 0u64
+    while i < tactic_arity(s, alts) {
+        let alt = s.stx_arg(alts, i)
+        if tactic_arity(s, s.stx_arg(alt, 1)) != 0 { fail .Unsupported("case variable names") }
+        let tag_stx = s.stx_arg(s.stx_arg(alt, 0), 0)
+        let tag = if s.stx[tag_stx].node is .Ident { name, scopes, .. } {
+            if !scopes.is_empty() { fail .Unsupported("macro-scoped case tag") }
+            name
+        } else if s.names.show(s.stx_kind(tag_stx)) == "Lean.Parser.Term.hole" { 0u64 }
+        else { fail .Unsupported("case tag syntax") }
+        let found = f.goals.len()
+        for pass in 0..3u64 {
+            for j in 0..f.goals.len() {
+                let gtag = s.mvars[tactic_id(s, f.goals[j])?].user
+                let matches = if pass == 0 { tag == 0 || tag == gtag } else if pass == 1 {
+                    tactic_tag_suffix(s.names, tag, gtag)
+                } else {
+                    let p = gtag
+                    while p != 0 && p != tag { p = s.names.parent(p) }
+                    p == tag
+                }
+                if matches { found = j; break }
+            }
+            if found != f.goals.len() { break }
+        }
+        if found == f.goals.len() { fail tactic_err(s, stx, "case tag not found") }
+        let rest: Vec<u64> = []
+        for j in 0..f.goals.len() { if j != found { rest.push(f.goals[j]) } }
+        let g = f.goals[found]
+        let id = tactic_id(s, g)?
+        let old_tag = s.mvars[id].user
+        defer s.mvars[id].user = old_tag
+        s.mvars[id].user = 0
+        f.goals = [g]
+        tactic_eval(mut s, mut f, s.stx_arg(stx, 3))?
+        tactic_prune(s, mut f)?
+        tactic_done(s, f, stx)?
+        f.goals = move rest
+        tactic_prune(s, mut f)?
+        i += 2
+    }
+}
