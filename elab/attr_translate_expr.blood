@@ -1,0 +1,290 @@
+namespace loeb.elab
+
+priv struct TranslateVisit {
+    dual: bool = false,
+    cache: Map<u64,u64> = Map.new(),
+    fixed: Set<u64> = Set.new(),
+    used: Set<u64> = Set.new(),
+}
+
+/// Translate.shouldTranslate follows only the designated argument of an applied type.
+/// A bare type is fixed unless it has its own translation.
+priv fn translate_should(mut s: State, mut v: TranslateVisit, term: u64) -> bool fails { ElabError } {
+    let e = term
+    while true {
+        s.tick()?
+        e = meta_whnf_core(mut s,e,.SemiReducible,false)?
+        let h = s.terms.head(e)
+        match s.terms.at(h) {
+            .Sort { .. } => return false,
+            .FVar { .. } => {
+                if v.fixed.contains(h) { return false }
+                let _ = v.used.insert(h)
+                return true
+            },
+            .Const { name,.. } => {
+                if translate_fixed(s,v.dual,name) { return false }
+                let args = s.terms.args(e)
+                let i = 0u64
+                if translate_rule(s,v.dual,name) is .Some(rule) {
+                    if args.is_empty() { return true }
+                    let .Some(index) = rule.relevant else { return true }
+                    i = index
+                } else if args.is_empty() { return false }
+                if i >= args.len() { return true }
+                e = args[i]
+            },
+            .Pi { body,.. } | .Lam { body,.. } => e = body,
+            _ => return true,
+        }
+    }
+    true
+}
+
+priv fn translate_eta(mut s: State, e: u64, count: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let ty = infer_type(mut s,e)?
+    let xs: Vec<u64> = []
+    for _ in 0..count {
+        let .Pi { name,info,ty:domain,body } = s.terms.at(whnf(mut s,ty,.SemiReducible)?) else {
+            fail .Unsupported("to_additive eta expansion")
+        }
+        let x = s.push_local(LocalDecl { name,info,ty:domain })
+        xs.push(x)
+        ty = s.terms.instantiate(body,[x])
+    }
+    let body = s.terms.apps(e,xs)
+    mk_lambda(mut s,xs,body)?
+}
+
+priv fn translate_app(mut s: State, mut v: TranslateVisit, term: u64) -> u64 fails { ElabError } {
+    let h = s.terms.head(term)
+    let args = s.terms.args(term)
+    let f = h
+    match s.terms.at(h) {
+        .Const { name,levels } => {
+            let numeral = !v.dual && args.len() >= 2 && (name == s.name("OfNat") || name == s.name("OfNat.ofNat"))
+                && args[1] == s.terms.nat("1") && translate_should(mut s,mut v,args[0])?
+            if numeral { args[1] = s.terms.nat("0") }
+            else if translate_find(mut s,v.dual,name)? is .Some(rule) {
+                let translate = true
+                if rule.relevant is .Some(i) && i < args.len() { translate = translate_should(mut s,mut v,args[i])? }
+                if translate {
+                    let count = translate_order_range(rule.order)
+                    if args.len() < count {
+                        let eta = translate_eta(mut s,term,count-args.len())?
+                        return translate_visit(mut s,mut v,eta)?
+                    }
+                    let us = s.terms.list_at(levels)
+                    translate_permute(mut us,rule.universes)?
+                    for (i,sub) in rule.order.inner { args[i] = translate_reorder(mut s,sub,args[i],true)? }
+                    translate_permute(mut args,rule.order.cycles)?
+                    let ls = s.terms.list(move us)
+                    f = s.terms.mk(.Const { name:rule.target,levels:ls })
+                    if rule.unfold {
+                        for i in 0..args.len() { args[i] = translate_visit(mut s,mut v,args[i])? }
+                        return translate_unfold(mut s,s.terms.apps(f,args))?
+                    }
+                }
+            }
+        },
+        .Proj { strukt,index,value } => {
+            if s.env.structures.get_view(strukt) is .Some(st) && index < st.fields.len()
+                && st.field_projections.get_cloned(st.fields[index]) is .Some(proj)
+                && translate_rule(s,v.dual,proj).is_some() {
+                let ty = infer_type(mut s,value)?
+                let ty = whnf(mut s,ty,.SemiReducible)?
+                let .Const { name,levels } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("to_additive projection type") }
+                if name != strukt { fail .Unsupported("to_additive projection structure") }
+                let p = s.terms.mk(.Const { name:proj,levels })
+                let params = s.terms.args(ty)
+                params.push(value)
+                let app = s.terms.apps(p,params)
+                let full = s.terms.apps(app,args)
+                return translate_visit(mut s,mut v,full)?
+            }
+            let b = translate_visit(mut s,mut v,value)?
+            f = s.terms.mk(.Proj { strukt,index,value:b })
+        },
+        .Lam { .. } => f = translate_binders(mut s,mut v,h,args,[])?.0,
+        _ => f = translate_visit(mut s,mut v,h)?,
+    }
+    for i in 0..args.len() { args[i] = translate_visit(mut s,mut v,args[i])? }
+    s.terms.apps(f,args)
+}
+
+priv fn translate_visit(mut s: State, mut v: TranslateVisit, e: u64) -> u64 fails { ElabError } {
+    if v.cache.get_cloned(e) is .Some(r) { return r }
+    s.tick()?
+    let result = match s.terms.at(e) {
+        .Const { .. } | .App { .. } | .Proj { .. } => translate_app(mut s,mut v,e)?,
+        .Pi { .. } | .Lam { .. } => translate_binders(mut s,mut v,e,[],[])?.0,
+        .Let { name,ty,value,body,nondep } => {
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let d = translate_visit(mut s,mut v,ty)?
+            let a = translate_visit(mut s,mut v,value)?
+            let x = s.push_local(LocalDecl { name,info:.Default,ty,value:.Some(value),nondep })
+            let open_body = s.terms.instantiate(body,[x])
+            let r = translate_visit(mut s,mut v,open_body)?
+            let b = s.terms.abstract_over(r,[x])
+            s.terms.mk(.Let { name,ty:d,value:a,body:b,nondep })
+        },
+        _ => e,
+    }
+    v.cache.insert(e,result)
+    result
+}
+
+/// Open the telescope with original domains for inference, but close it with translated
+/// domains. Applied lambdas retain the original arguments as local definitions.
+priv fn translate_binders(mut s: State, mut v: TranslateVisit, term: u64, values: Vec<u64>, fixed: Vec<u64>) -> (u64,Option<u64>) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let lambda = s.terms.at(term) is .Lam { .. }
+    let xs: Vec<u64> = []
+    let ds: Vec<LocalDecl> = []
+    let e = term
+    while true {
+        let (name,info,ty,body) = match s.terms.at(e) {
+            .Pi { name,info,ty,body } if !lambda => (name,info,ty,body),
+            .Lam { name,info,ty,body } if lambda => (name,info,ty,body),
+            _ => break,
+        }
+        let ty = s.terms.instantiate(ty,xs)
+        let d = translate_visit(mut s,mut v,ty)?
+        let x = s.push_local(LocalDecl { name,info,ty,value:values.get_cloned(xs.len()) })
+        if fixed.contains(xs.len()) { let _ = v.fixed.insert(x) }
+        xs.push(x)
+        ds.push(LocalDecl { name,info,ty:d })
+        e = body
+    }
+    let opened = s.terms.instantiate(e,xs)
+    let result = translate_visit(mut s,mut v,opened)?
+    let relevant: Option<u64> = .None
+    let i = xs.len()
+    while i > 0 {
+        i -= 1
+        if v.used.contains(xs[i]) { relevant = .Some(i) }
+        let b = s.terms.abstract_over(result,[xs[i]])
+        let d = ds[i]
+        result = if lambda { s.terms.mk(.Lam { name:d.name,info:d.info,ty:d.ty,body:b }) }
+            else { s.terms.mk(.Pi { name:d.name,info:d.info,ty:d.ty,body:b }) }
+    }
+    (result,relevant)
+}
+
+/// unfoldDefinition for the constant of `to_dual_for`.
+priv fn translate_unfold(mut s: State, e: u64) -> u64 fails { ElabError } {
+    let .Const { name,levels } = s.terms.at(s.terms.head(e)) else { return e }
+    let .Some(id) = find_const(mut s,name)? else { return e }
+    let .Definition { value,.. } = s.env.consts[id].kind else { fail .Unsupported("unfolding of ${s.names.show(name)}") }
+    let us = s.terms.list_at(levels)
+    let body = s.terms.instantiate_params(value,s.env.consts[id].params,us)
+    meta_beta_apps(mut s.terms,body,s.terms.args(e))
+}
+
+/// applyReplacementForall, and applyReplacementLambda if `lambda`.
+priv fn translate_term(mut s: State, dual: bool, term: u64, lambda: bool, fixed: Vec<u64>) -> (u64,Option<u64>) fails { ElabError } {
+    let visit = TranslateVisit { dual }
+    let binders = if lambda { s.terms.at(term) is .Lam { .. } } else { s.terms.at(term) is .Pi { .. } }
+    if binders { return translate_binders(mut s,mut visit,term,[],fixed)? }
+    (translate_visit(mut s,mut visit,term)?,.None)
+}
+
+priv fn translate_value(c: ConstInfo) -> Option<u64> {
+    match c.kind {
+        .Definition { value,.. } | .Theorem(value) | .Opaque(value) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn translate_rename(mut s: State, dual: bool, ty: u64, rename: Map<u64,u64>) -> u64 {
+    let .Pi { name,info,ty:d,body } = s.terms.at(ty) else { return ty }
+    let b = translate_rename(mut s,dual,body,rename)
+    let n = translate_binder(mut s,dual,name,rename)
+    s.terms.mk(.Pi { name:n,info,ty:d,body:b })
+}
+
+/// updateDecl: the translated declaration and its relevant argument, with casts if `bound`.
+priv fn translate_copy(mut s: State, dual: bool, bound: bool, src: ConstInfo, target: u64, order: TranslateOrder, fixed: Vec<u64>, rename: Map<u64,u64>) -> (ConstInfo,Option<u64>) fails { ElabError } {
+    let .Some(value) = translate_value(src) else { fail .Unsupported("translation of a declaration without a value") }
+    let done: Map<u64,u64> = Map.new()
+    let value = translate_bound(mut s,bound,value,.Some(src.ty))?
+    let (plain,a) = translate_term(mut s,dual,value,true,fixed)?
+    let body = translate_unbound(mut s,bound,translate_reorder(mut s,order,plain,true)?,mut done)?
+    let named = translate_rename(mut s,dual,translate_bound(mut s,bound,src.ty,.None)?,rename)
+    let (plain,b) = translate_term(mut s,dual,named,false,fixed)?
+    let ty = translate_unbound(mut s,bound,translate_reorder(mut s,order,plain,false)?,mut done)?
+    let kind: ConstKind = match src.kind {
+        .Theorem(_) => .Theorem(body),
+        .Opaque(_) => .Opaque(body),
+        .Definition { height,abbreviation,.. } => .Definition { value:body,height,abbreviation },
+        _ => fail .Unsupported("translation of this kind of declaration"),
+    }
+    let relevant = a
+    if b is .Some(i) && i < (a ?? std.u64.MAX) { relevant = b }
+    (ConstInfo { name:target,ty,kind:move kind,params:src.params.clone(),safety:src.safety,opaque_hint:src.opaque_hint },relevant)
+}
+
+/// The declarations that declUnfoldSimpAuxLemmas unfolds.
+priv fn translate_aux_lemma(ns: Names, name: u64) -> bool {
+    if !(ns.node(name) is .Str { .. }) { return false }
+    let s = ns.last(name)
+    if s.starts_with("_simp_") || s.starts_with("_gcongr_") || s == "congr_simp" { return true }
+    s.starts_with("hcongr_") && s.len() > 7 && translate_digits(s,7,false)
+}
+
+priv fn translate_digits(s: str, from: u64, underscore: bool) -> bool {
+    for i in from..s.len() { if (s.byte(i) < 48 || s.byte(i) > 57) && !(underscore && s.byte(i) == 95) { return false } }
+    true
+}
+
+/// deltaExpand for the auxiliary lemmas.
+priv fn translate_unfold_aux(mut s: State, e: u64, mut cache: Map<u64,u64>) -> u64 fails { ElabError } {
+    if cache.get_cloned(e) is .Some(r) { return r }
+    s.tick()?
+    let result = e
+    if s.terms.at(s.terms.head(e)) is .Const { name,levels } && translate_aux_lemma(s.names,name) {
+        let _ = translate_realize(mut s,name)?
+        let .Some(id) = find_const(mut s,name)? else { fail .Unsupported("auxiliary lemma ${s.names.show(name)}") }
+        if translate_value(s.env.consts[id]) is .Some(value) {
+            let us = s.terms.list_at(levels)
+            let body = s.terms.instantiate_params(value,s.env.consts[id].params,us)
+            result = translate_unfold_aux(mut s,meta_beta_apps(mut s.terms,body,s.terms.args(e)),mut cache)?
+            cache.insert(e,result)
+            return result
+        }
+    }
+    match s.terms.at(e) {
+        .App { fun,arg } => {
+            let f = translate_unfold_aux(mut s,fun,mut cache)?
+            let a = translate_unfold_aux(mut s,arg,mut cache)?
+            result = s.terms.mk(.App { fun:f,arg:a })
+        },
+        .Lam { name,info,ty,body } => {
+            let d = translate_unfold_aux(mut s,ty,mut cache)?
+            let b = translate_unfold_aux(mut s,body,mut cache)?
+            result = s.terms.mk(.Lam { name,info,ty:d,body:b })
+        },
+        .Pi { name,info,ty,body } => {
+            let d = translate_unfold_aux(mut s,ty,mut cache)?
+            let b = translate_unfold_aux(mut s,body,mut cache)?
+            result = s.terms.mk(.Pi { name,info,ty:d,body:b })
+        },
+        .Let { name,ty,value,body,nondep } => {
+            let d = translate_unfold_aux(mut s,ty,mut cache)?
+            let v = translate_unfold_aux(mut s,value,mut cache)?
+            let b = translate_unfold_aux(mut s,body,mut cache)?
+            result = s.terms.mk(.Let { name,ty:d,value:v,body:b,nondep })
+        },
+        .Proj { strukt,index,value } => {
+            let v = translate_unfold_aux(mut s,value,mut cache)?
+            result = s.terms.mk(.Proj { strukt,index,value:v })
+        },
+        _ => (),
+    }
+    cache.insert(e,result)
+    result
+}
