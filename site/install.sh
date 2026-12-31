@@ -38,6 +38,10 @@ main() {
   mkdir -p "$HOME/.loeb/bin"
   mv "$name/loeb" "$HOME/.loeb/bin/loeb"
   echo "installed Löb ${tag#v} to ~/.loeb/bin/loeb"
+  case ":$PATH:" in
+    *":$HOME/.loeb/bin:"*) ;;
+    *) echo "to run it, add this to your shell profile: export PATH=\"\$HOME/.loeb/bin:\$PATH\"" ;;
+  esac
 }
 
 main
