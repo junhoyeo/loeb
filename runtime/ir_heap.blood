@@ -1,0 +1,176 @@
+namespace loeb.rt
+
+// IR that Lean's compiler made in this VM, for a notation or a macro of the file for example.
+// A pointer in this code has the form of an .olean pointer: 2n+1 is the immediate n, and 2n is
+// slot n of the heap. The objects are persistent, so a slot keeps its meaning.
+priv const HEAP_IMAGE: u64 = 0xffffffffffffffffu64
+
+priv fn heap_ptr(v: Value) -> u64 fails { RtError } {
+    match v { .Tagged {n} => n*2+1, .Ref {id} => id*2, .Bits {..} => fail .Panic }
+}
+
+priv fn heap_ref(p: u64) -> Value { if p%2 == 1 { .Tagged(p/2) } else { .Ref(p/2) } }
+
+priv fn heap_nat(vm: Vm,v: Value,i: u64) -> u64 fails { RtError } {
+    let .Tagged {n} = vm.field(v,i)? else { fail .Panic }
+    n
+}
+
+priv fn heap_items(vm: Vm,v: Value) -> Vec<Value> fails { RtError } {
+    let .Array {items} = vm.heap[vm.object_id(v)?].obj else { fail .Panic }
+    items.clone()
+}
+
+priv fn heap_arg(vm: Vm,v: Value) -> u64 fails { RtError } { if v is .Tagged {..} { 0 } else { heap_nat(vm,v,0)? } }
+
+priv fn heap_args(vm: Vm,v: Value) -> Vec<u64> fails { RtError } {
+    let out: Vec<u64> = []
+    for a in heap_items(vm,v)? { out.push(heap_arg(vm,a)?) }
+    out
+}
+
+priv fn heap_params(vm: Vm,v: Value) -> (Vec<u64>,Vec<u64>) fails { RtError } {
+    let ps: Vec<u64> = []
+    let ts: Vec<u64> = []
+    for p in heap_items(vm,v)? { ps.push(heap_nat(vm,p,0)?); ts.push(vm.tag(vm.field(p,1)?)?) }
+    (move ps,move ts)
+}
+
+priv fn heap_ctor(vm: Vm,v: Value) -> Ctor fails { RtError } {
+    Ctor {tag:heap_nat(vm,v,1)?,fields:heap_nat(vm,v,2)?,words:heap_nat(vm,v,3)?,bytes:heap_nat(vm,v,4)?}
+}
+
+priv fn heap_fun(mut vm: Vm,v: Value) -> u64 fails { RtError } {
+    let ns = std.mem.replace(mut vm.ir.names,loeb.elab.Names.new())
+    let name = try name_from_vm(vm,mut ns,v)
+    vm.ir.names = move ns
+    match name { .Ok(n) => n, .Err(e) => fail e.clone() }
+}
+
+priv fn heap_op(mut vm: Vm,e: Value,ty: u64) -> Op fails { RtError } {
+    let tag = vm.tag(e)?
+    match tag {
+        0 => .Make {ctor:heap_ctor(vm,vm.field(e,0)?)?,args:heap_args(vm,vm.field(e,1)?)?},
+        1 => .Reset {count:heap_nat(vm,e,0)?,x:heap_nat(vm,e,1)?},
+        2 => .Reuse {x:heap_nat(vm,e,0)?,ctor:heap_ctor(vm,vm.field(e,1)?)?,tag:vm.scalar(e,3,0,1)? != 0,args:heap_args(vm,vm.field(e,2)?)?},
+        3 => .Proj {i:heap_nat(vm,e,0)?,x:heap_nat(vm,e,1)?},
+        4 => .Scalar {i:heap_nat(vm,e,0)?,offset:0,x:heap_nat(vm,e,1)?,ty:5},
+        5 => .Scalar {i:heap_nat(vm,e,0)?,offset:heap_nat(vm,e,1)?,x:heap_nat(vm,e,2)?,ty},
+        6 | 7 => {
+            let name = heap_fun(mut vm,vm.field(e,0)?)?
+            let args = heap_args(vm,vm.field(e,1)?)?
+            if tag == 6 { .Call {name,args:move args} } else { .Pap {name,args:move args} }
+        },
+        8 => .Apply {x:heap_nat(vm,e,0)?,args:heap_args(vm,vm.field(e,1)?)?},
+        9 => .Boxed {ty:vm.tag(vm.field(e,0)?)?,x:heap_nat(vm,e,1)?},
+        10 => .Unbox {x:heap_nat(vm,e,0)?,ty},
+        11 => {
+            let lit = vm.field(e,0)?
+            let v = vm.field(lit,0)?
+            if vm.tag(lit)? == 0 { .Num {digits:convert_nat_text(vm,v)?} } else { .String {text:extern_text(vm,v)?.to_owned()} }
+        },
+        12 => .Shared {x:heap_nat(vm,e,0)?},
+        _ => fail .Panic,
+    }
+}
+
+priv fn heap_step(mut vm: Vm,p: u64) -> Step fails { RtError } {
+    let b = heap_ref(p)
+    if b is .Tagged {..} { return .Unreachable }
+    let tag = vm.tag(b)?
+    match tag {
+        0 => {
+            let x = heap_nat(vm,b,0)?
+            let ty = vm.tag(vm.field(b,1)?)?
+            let op = heap_op(mut vm,vm.field(b,2)?,ty)?
+            let next = vm.field(b,3)?
+            let tail = next is .Ref {..} && vm.tag(next)? == 10 && heap_arg(vm,vm.field(next,0)?)? == x
+            .Let {x,ty,op:move op,next:heap_ptr(next)?,tail}
+        },
+        1 => {
+            let (params,_) = heap_params(vm,vm.field(b,1)?)?
+            .Join {j:heap_nat(vm,b,0)?,params:move params,body:heap_ptr(vm.field(b,2)?)?,next:heap_ptr(vm.field(b,3)?)?}
+        },
+        2 => .Set {x:heap_nat(vm,b,0)?,i:heap_nat(vm,b,1)?,y:heap_arg(vm,vm.field(b,2)?)?,next:heap_ptr(vm.field(b,3)?)?},
+        3 => .SetTag {x:heap_nat(vm,b,0)?,tag:heap_nat(vm,b,1)?,next:heap_ptr(vm.field(b,2)?)?},
+        4 => .ScalarSet {x:heap_nat(vm,b,0)?,i:heap_nat(vm,b,1)?,offset:0,y:heap_nat(vm,b,2)?,ty:5,next:heap_ptr(vm.field(b,3)?)?},
+        5 => .ScalarSet {x:heap_nat(vm,b,0)?,i:heap_nat(vm,b,1)?,offset:heap_nat(vm,b,2)?,y:heap_nat(vm,b,3)?,ty:vm.tag(vm.field(b,4)?)?,next:heap_ptr(vm.field(b,5)?)?},
+        6 | 7 => .Rc {x:heap_nat(vm,b,0)?,n:heap_nat(vm,b,1)?,inc:tag == 6,next:heap_ptr(vm.field(b,2)?)?},
+        8 => .Del {x:heap_nat(vm,b,0)?,next:heap_ptr(vm.field(b,1)?)?},
+        9 => {
+            let alts: Vec<(u64,u64)> = []
+            for alt in heap_items(vm,vm.field(b,3)?)? {
+                if vm.tag(alt)? == 1 { alts.push((std.u64.MAX,heap_ptr(vm.field(alt,0)?)?)) }
+                else { alts.push((heap_ctor(vm,vm.field(alt,0)?)?.tag,heap_ptr(vm.field(alt,1)?)?)) }
+            }
+            .Case {x:heap_nat(vm,b,1)?,alts:move alts}
+        },
+        10 => .Ret {x:heap_arg(vm,vm.field(b,0)?)?},
+        11 => .Jump {j:heap_nat(vm,b,0)?,args:heap_args(vm,vm.field(b,1)?)?},
+        _ => fail .Panic,
+    }
+}
+
+/// The functions that a body mentions.
+priv fn heap_calls(vm: Vm,body: Value) -> Vec<Value> fails { RtError } {
+    let out: Vec<Value> = []
+    let todo: Vec<Value> = [body]
+    while !todo.is_empty() {
+        let b = todo.pop() ?? Value.Tagged(0)
+        if b is .Tagged {..} { continue }
+        match vm.tag(b)? {
+            0 => {
+                let e = vm.field(b,2)?
+                let t = vm.tag(e)?
+                if t == 6 || t == 7 { out.push(vm.field(e,0)?) }
+                todo.push(vm.field(b,3)?)
+            },
+            1 => { todo.push(vm.field(b,2)?); todo.push(vm.field(b,3)?) },
+            2 | 4 => todo.push(vm.field(b,3)?),
+            3 | 6 | 7 => todo.push(vm.field(b,2)?),
+            5 => todo.push(vm.field(b,5)?),
+            8 => todo.push(vm.field(b,1)?),
+            9 => for alt in heap_items(vm,vm.field(b,3)?)? { todo.push(vm.field(alt,if vm.tag(alt)? == 1 {0u64} else {1u64})?) },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Make `name` and every function of the file that it calls callable, as they are in `env`. The
+/// names are borrowed. The result is false when `env` does not have `name`.
+priv fn heap_load(mut vm: Vm,env: Value,name: Value) -> bool fails { RtError } {
+    let .Some(lookup) = vm.ir.exports.get_cloned_str("lean_ir_find_env_decl") else { fail .Missing {name:"lean_ir_find_env_decl"} }
+    let todo: Vec<Value> = [name]
+    let seen: Set<u64> = Set.new()
+    let first = true
+    while !todo.is_empty() {
+        let n = todo.pop() ?? Value.Tagged(0)
+        let fun = heap_fun(mut vm,n)?
+        if !seen.insert(fun) || (!first && vm.ir.locs.contains(fun)) { continue }
+        vm.inc(env,1)?
+        vm.inc(n,1)?
+        let found = vm.call_boxed(lookup,[env,n])?
+        if found == .Tagged(0) {
+            if first { return false }
+            continue
+        }
+        first = false
+        if vm.ir.locs.contains(fun) { vm.dec(found,1)?; continue }
+        let d = vm.field(found,0)?
+        let slot = vm.object_id(d)?
+        if vm.ir.heap_decls.get_cloned(fun) != .Some(slot) {
+            if vm.tag(d)? != 0 { fail .Missing {name:"extern declaration of the file"} }
+            vm.persist(d)?
+            let (params,types) = heap_params(vm,vm.field(d,1)?)?
+            let result = vm.tag(vm.field(d,2)?)?
+            let body = heap_ptr(vm.field(d,3)?)?
+            vm.ir.decls.insert(fun,IrDecl {params:move params,types:move types,result,body,image:HEAP_IMAGE,ext:.None})
+            vm.ir.heap_decls.insert(fun,slot)
+            let _ = vm.constants.remove(fun)
+        }
+        todo.append_copy(heap_calls(vm,vm.field(d,3)?)?)
+        vm.dec(found,1)?
+    }
+    true
+}
