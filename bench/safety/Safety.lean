@@ -74,3 +74,39 @@ def part : List Declaration := [defn `part type prop .partial]
   accepted "an unsafe definition that uses it" (part ++ [defn `d type (c `part) .unsafe])
   refused "a field of an unsafe type" [defn `u type prop .unsafe,
     ind `I type [(`I.mk, .forallE `x (c `u) (c `I) .default)]]
+
+/-! Definitions that use themselves or each other. -/
+
+def block (ds : List DefinitionVal) : Declaration := .mutualDefnDecl ds
+def nat : Expr := .const ``Nat []
+def natFn : Expr := .forallE `n nat nat .default
+/-- `fun n => f n` -/
+def call (f : Name) : Expr := .lam `n nat (.app (c f) (.bvar 0)) .default
+
+#eval do
+  let loop : List Declaration := [defn `loop false' (c `loop) .unsafe]
+  accepted "an unsafe definition that uses itself" loop
+  refused "a theorem that uses it" (loop ++ [thm `t false' (c `loop)])
+  refused "a definition that uses itself" [defn `loop false' (c `loop)]
+  refused "a single partial definition that uses itself" [defn `loop false' (c `loop) .partial]
+  accepted "a partial block of one definition" [block [defVal `f natFn (call `f) .partial]]
+  let two (s s' : DefinitionSafety) := block [defVal `f natFn (call `g) s, defVal `g natFn (call `f) s']
+  accepted "a partial block" [two .partial .partial]
+  accepted "an unsafe block" [two .unsafe .unsafe]
+  refused "a safe block" [two .safe .safe]
+  refused "a safe block without a cycle" [block [defVal `d type prop .safe]]
+  refused "a block with mixed safety" [two .partial .unsafe]
+  refused "a block with mixed safety" [two .unsafe .partial]
+  refused "a block with a safe member" [two .partial .safe]
+  refused "an empty block" [block []]
+  refused "a block with the same name twice" [block [defVal `f type prop .partial, defVal `f type prop .partial]]
+  refused "a safe definition that uses a partial block" [two .partial .partial, defn `d natFn (c `f)]
+  accepted "a partial block that uses a partial one" [two .partial .partial, block [defVal `d natFn (c `f) .partial]]
+  refused "a partial block that uses an unsafe definition" (bad ++ [block [defVal `d false' (c `bad) .partial]])
+  refused "a wrong value" [block [defVal `f natFn (call `g) .partial, defVal `g natFn prop .partial]]
+  -- The value of `x` needs that `T` unfolds to `Prop`.
+  let unfold (value : Expr) := block [defVal `T type value .partial,
+    defVal `x type (.letE `z (c `T) (c ``True) prop false) .partial]
+  accepted "a value that needs the value of another member" [unfold prop]
+  refused "the same with another value" [unfold nat]
+  refused "a header that needs the header before it" [block [defVal `T type prop .partial, defVal `x (c `T) (c ``True) .partial]]
