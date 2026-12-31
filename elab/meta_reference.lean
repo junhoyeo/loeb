@@ -57,3 +57,12 @@ run_meta do
       else mkLevelMax (mkLevelSucc u) (mkLevelSucc v)
     unless (← instantiateMVars (mkConst `Eq [eqLevel])) == mkConst `Eq [expected] do
       throwError "lift equality universe order"
+
+run_meta do
+  withLocalDeclD `n (mkConst `Nat) fun n => do
+    let zero := mkConst `Nat.zero
+    let add := mkConst `Nat.add
+    let ready := mkApp2 add n zero
+    let blocked := mkApp2 add zero n
+    unless (← whnf ready) == n && (← whnf blocked) == blocked do throwError "smart whnf"
+    unless (← isDefEq ready n) && !(← isDefEq blocked n) do throwError "smart defeq"
