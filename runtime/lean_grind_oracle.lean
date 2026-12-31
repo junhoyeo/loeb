@@ -14,13 +14,26 @@ def vmRunGrind (goal : MVarId) (stx : Syntax) : MetaM Expr := goal.withContext d
 
 /-- Adapter for a native goal closed over its local variables. Introduce exactly
     those variables, run grind, and abstract them again for the native caller. -/
+private def withNativeLocals (target : Expr) (locals : Nat)
+    (k : Array Expr → Expr → MetaM Expr) (xs : Array Expr := #[]) : MetaM Expr := do
+  match locals with
+  | 0 => k xs target
+  | n+1 =>
+    match target with
+    | .forallE name ty body bi =>
+      withLocalDecl name bi ty fun x => withNativeLocals (body.instantiate1 x) n k (xs.push x)
+    | .letE name ty value body nondep =>
+      withLetDecl (nondep := nondep) name ty value fun x =>
+        withNativeLocals (body.instantiate1 x) n k (xs.push x)
+    | _ => throwError "goal has fewer local binders than its native context"
+
 def vmGrindClosed (env : Environment) (target : Expr) (locals : Nat) : IO Expr := do
   let stx ← IO.ofExcept (Parser.runParserCategory env `tactic "grind")
   let ctx : PPContext := { env }
-  ctx.runMetaM <| forallBoundedTelescope target (some locals) fun xs ty => do
+  ctx.runMetaM <| withNativeLocals target locals fun xs ty => do
     let hole ← mkFreshExprMVar ty .syntheticOpaque
     let proof ← vmRunGrind hole.mvarId! stx
-    let result ← mkLambdaFVars xs proof
+    let result ← mkLambdaFVars xs proof (usedLetOnly := false) (generalizeNondepLet := false)
     checkWithKernel result
     unless ← isDefEq target (← inferType result) do throwError "wrong closed grind proof"
     return result

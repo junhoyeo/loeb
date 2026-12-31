@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import compare
+from type_audit import ALARM, EQUAL, CASCADE, UNKNOWN, classify_types
 from blockers import rank_blockers
 
 
@@ -35,7 +36,10 @@ class WrongResults(unittest.TestCase):
 
             changed = copy.deepcopy(renamed)
             changed["nodes"][changed["type"]][2] = "default"  # {T} becomes (T)
-            self.assertEqual(check(changed)["counts"]["different type"], 1)
+            result = check(changed)
+            self.assertEqual(result["counts"]["different type"], 1)
+            self.assertEqual(result["type_audit"][0]["category"], EQUAL)
+            self.assertFalse(result["all_same"])
 
             changed = copy.deepcopy(renamed)
             local = next(row for row in changed["nodes"] if row[0] == "let")
@@ -156,6 +160,38 @@ class WrongResults(unittest.TestCase):
         self.assertEqual(top["seeds"], ["A", "B"])
         self.assertEqual((top["direct"], top["later"], top["reached"], top["not_reached"]), (2, 3, 2, 1))
 
+    def test_type_defeq_and_failed_autobinder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp)/"Conversion.lean"
+            file.write_text("abbrev Alias := Nat\ndef deltaProbe : Nat := 0\n"
+                            "axiom Missing : Type\naxiom usesMissing : Missing → Missing\n")
+            mod = "Conversion"
+            reference = compare.lean([file,mod])
+            by_name = {r["name"]:r for r in reference}
+            delta = copy.deepcopy(by_name["deltaProbe"])
+            delta["type"] = len(delta["nodes"])
+            delta["nodes"].append(["const",["Alias"],[]])
+            uses = copy.deepcopy(by_name["usesMissing"])
+            uses.update(type=4,nodes=[["zero"],["succ",0],["sort",1],["bvar",0],
+                                      ["pi",["Missing"],"implicit",2,3]])
+            cmds = [dict(name="Missing",status="unsupported: test",start=1),
+                    dict(name="deltaProbe",status="ok",start=2,declarations=[delta]),
+                    dict(name="usesMissing",status="ok",start=3,declarations=[uses])]
+            check=lambda: {v["name"]:v for v in compare.audit_types(
+                file,mod,{"deltaProbe","usesMissing"},cmds,reference)}
+            audit=check()
+            self.assertEqual(audit["deltaProbe"]["category"],EQUAL)
+            self.assertEqual(audit["usesMissing"]["category"],CASCADE)
+            self.assertEqual(audit["usesMissing"]["witness"],"Missing")
+            cmds[0]["start"]=9  # A later failure cannot explain an earlier type.
+            self.assertEqual(check()["usesMissing"]["category"],ALARM)
+
+        # Never interpret a timeout or missing target name as a kernel 'false'.
+        target = {"id":["x"],"meta":["axiom"]}
+        kernel = dict(kernel="check error",detail="timeout",reference_type_constants=[],
+                      candidate_type_constants=[],reference_implicit=[],candidate_implicit=[])
+        self.assertEqual(classify_types({"x":target},{"x":kernel},{"x":0},{})[0]["category"],UNKNOWN)
+
     def test_differential(self):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "Probe.lean"
@@ -196,6 +232,7 @@ class WrongResults(unittest.TestCase):
                 badType="different type", badValue="error", missing="error",
                 unimplemented="unsupported", sibling="unsupported", unseen="not reached", cycle="error"))
             self.assertEqual(r["unsupported"], [("test feature", 2)])
+            self.assertEqual([(v["name"],v["category"]) for v in r["type_audit"]], [("badType",ALARM)])
             causes = r["declaration_causes"]
             self.assertEqual(causes[0], dict(result="unsupported", reason="test feature", declarations=2))
             self.assertEqual(sum(c["declarations"] for c in causes), 6)

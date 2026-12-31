@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare frontend JSONL with declarations produced from the same source by Lean."""
 import argparse
+from type_audit import classify_types
 from functools import lru_cache
 from collections import Counter
 import json
@@ -269,6 +270,34 @@ def frontend(exe, file, mathlib=None):
         ["--mathlib", str(mathlib)] if mathlib else [])
 
 
+def audit_types(file, mod, wrong, cmds, reference):
+    if not wrong:
+        return []
+    records, positions, failed = {}, {}, {}
+    id_names = {json_key(v["id"]):v["name"] for v in reference}
+    for cmd in cmds:
+        at = cmd.get("start",0)
+        if cmd["status"] != "ok":
+            for name in [cmd["name"], *cmd.get("names",[])]:
+                failed.setdefault(name,at)
+        else:
+            for rec in cmd.get("declarations",[]):
+                n = id_names.get(json_key(rec.get("id")))
+                if n in wrong:
+                    records[n],positions[n] = rec,at
+        for entry in cmd.get("missing_generated",[]):
+            if entry["name"] is not None:
+                failed.setdefault(entry["name"],at)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)/"types.jsonl"
+        path.write_text("".join(json_key(rec)+"\n" for rec in records.values()))
+        checks = lean(["--types", file, mod, path])
+    kernel = {id_names[json_key(k["id"])]:k for k in checks}
+    if set(kernel)!=wrong or len(kernel)!=len(checks):
+        raise ValueError("incomplete kernel type comparison")
+    return classify_types(records,kernel,positions,failed)
+
+
 def report(file, exe, mathlib=None, evidence=None, trust_olean=False, *, reference=None, command_log=None):
     file = file.resolve()
     mod = module_name(file, mathlib)
@@ -312,6 +341,8 @@ def report(file, exe, mathlib=None, evidence=None, trust_olean=False, *, referen
     if command_log is not None:
         command_log.extend(cmds)
     rows, extra, missing_generated = compare(reference, cmds, verify)
+    wrong = {x["name"] for x in rows if x["result"]=="different type"}
+    type_audit = audit_types(file, mod, wrong, cmds, reference)
     counts = Counter(r["result"] for r in rows)
     # On a failed command the driver's recovery appendage consists only of a
     # name. Count these as diagnostic restorations, never as source emissions.
@@ -322,6 +353,7 @@ def report(file, exe, mathlib=None, evidence=None, trust_olean=False, *, referen
     return {"command_evidence_id": evidence_id(cmds), "verified": [r for r in rows if r["result"] in (*SAME_TERMS, CHECKED)][:20],
             "module": mod, "file": str(file), "import_ms": header["import_ms"] if header else None, "total": len(rows),
             "counts": {k: counts[k] for k in CLASSES},
+            "type_audit": type_audit,
             "restored_names": sorted(restored),
             "missing_generated": missing_generated,
             "declaration_causes": declaration_causes(rows),
