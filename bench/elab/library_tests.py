@@ -55,6 +55,15 @@ class Survey(unittest.TestCase):
         self.assertEqual(res["events"][0]["blocked"],2)
         self.assertEqual(res["unattributed"],1)
 
+    def test_explicit_failed_dependency_overrides_unrelated_source_mentions(self):
+        from roots import failures
+        source=b"def First := bad\ndef Other := bad\ndef Next := Other\n"
+        cmds=[dict(start=0,end=16,name="First",status="unsupported: generator"),
+              dict(start=17,end=33,name="Other",status="unsupported: notation"),
+              dict(start=34,end=len(source),name="Next",status="unsupported: depends on failed First.generated")]
+        origins={id(cmds[0]):["First","First.generated"]}
+        self.assertEqual(failures(source,cmds,origins)[2][2],{0})
+
     def test_runtime_routing(self):
         self.assertEqual(classify("unsupported","registered tactic elaborator: Demo.test")[0],"olean")
         self.assertEqual(classify("unsupported","stuck instance: Decidable")[0],"instances")
