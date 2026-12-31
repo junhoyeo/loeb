@@ -1,0 +1,325 @@
+namespace loeb
+
+// Lean's `elim_nested_inductive_fn`. A nested occurrence `J Ds is`, where `J` is an older
+// inductive type and the block occurs in the parameters `Ds`, becomes `Jaux As is` for a copy
+// `Jaux` of `J` at `Ds` that joins the block; `As` are the parameters of the block. The result
+// of `add_inductive` for the larger block is then translated back.
+
+/// An auxiliary type. Everything here is over the free variables `Nested.params`.
+priv struct AuxType {
+    decl: u64,
+    /// The type `J Ds` that it replaces.
+    nested: u64,
+    /// The constructors of `J`.
+    ctors: Vec<u64>,
+}
+
+/// Lean's `elim_nested_inductive_result`.
+priv struct Nested {
+    params: Vec<u64>,
+    aux: Vec<AuxType>,
+    next_idx: u64 = 1,
+    /// Why Lean rejects a nested occurrence that `replace_all_nested` came to.
+    failure: Option<Error> = .None,
+}
+
+/// What a constant of the auxiliary declaration becomes.
+@derive(Copy)
+priv enum Restored {
+    /// `aux[i].nested`.
+    Type { aux: u64 }
+    /// The constructor `ctor` of the type that `aux[i]` copies.
+    Ctor { aux: u64, ctor: u64 }
+}
+
+/// Lean's `elim_nested_inductive_fn::operator()`: replace the nested occurrences in the
+/// constructors of `b` and add the auxiliary types to `b`.
+priv fn elim_nested_inductive(mut k: Kernel, mut b: Block) -> Nested fails { Error } {
+    let (params, _) = written_params(mut k, b.types[0].ty, b.nparams)?
+    let n = Nested { params: move params, aux: [] }
+    let i: u64 = 0
+    while i < b.types.len() {
+        for j in 0..b.types[i].ctors.len() {
+            let (own, t) = written_params(mut k, b.types[i].ctors[j].ty, b.nparams)?
+            let new = replace_all_nested(mut k, mut b, mut n, own, t)
+            if n.failure is .Some(e) { fail e }
+            b.types[i].ctors[j].ty = pi_over(mut k, own, new)
+        }
+        i += 1
+    }
+    n
+}
+
+/// Lean's `get_params`: free variables for the first `nparams` products of `ty` as written, and
+/// the rest of `ty`.
+priv fn written_params(mut k: Kernel, ty: u64, nparams: u64) -> (Vec<u64>, u64) fails { Error } {
+    let params: Vec<u64> = []
+    let t = ty
+    for _ in 0..nparams {
+        let .Pi { domain, body } = k.nodes[t] else { fail .BadInductive }
+        let param = fresh_fvar(mut k, domain)
+        params.push(param)
+        t = inst1(mut k, body, param)
+    }
+    (move params, t)
+}
+
+/// Lean's `replace_all_nested`. `own` are the parameters of the constructor that has `t`.
+priv fn replace_all_nested(mut k: Kernel, mut b: Block, mut n: Nested, own: Vec<u64>, t: u64) -> u64 {
+    replace(mut k, t, 0, false) { k, x, _ => replace_if_nested(mut k, mut b, mut n, own, x) }
+}
+
+/// Lean's `replace_if_nested`: the auxiliary type for a nested occurrence `t`, which is made at
+/// the first occurrence with these parameters.
+priv fn replace_if_nested(mut k: Kernel, mut b: Block, mut n: Nested, own: Vec<u64>, t: u64) -> Option<u64> {
+    let .Some(info) = nested_inductive_app(mut k, b, mut n, t) else { return .None }
+    let (head, count) = spine(k, t)
+    let args = spine_args(k, t, count)
+    let nparams = k.inductives[info].nparams
+    let ds = args[0..nparams].to_vec()
+    let applied = mk_app(mut k, head, ds)
+    let nested = replace_fvars(mut k, applied, own, n.params)
+    let found: Option<u64> = .None
+    for a in n.aux {
+        if a.nested == nested {
+            found = .Some(a.decl)
+            break
+        }
+    }
+    let aux = found ?? add_aux_types(mut k, mut b, mut n, own, head, ds, info)
+    let ty = mk_app(mut k, intern(mut k, aux, b.levels.clone()), own)
+    .Some(mk_app(mut k, ty, args[nparams..count].to_vec()))
+}
+
+/// Lean's `is_nested_inductive_app`: the `InductiveInfo` of `J` when `t` is `J Ds is` with an
+/// older type `J`, and the block occurs in the parameters `Ds`.
+priv fn nested_inductive_app(mut k: Kernel, b: Block, mut n: Nested, t: u64) -> Option<u64> {
+    // Each application searches its arguments for the types of the block.
+    if k.remaining == 0 {
+        n.failure = .Some(.OutOfFuel)
+        return .None
+    }
+    let (head, count) = spine(k, t)
+    let .Const { id, .. } = k.nodes[head] else { return .None }
+    let .Inductive(info) = k.env[id].kind else { return .None }
+    let nparams = k.inductives[info].nparams
+    if count == 0 || nparams > count || is_block_type(b.types, id) { return .None }
+    let ds = spine_args(k, t, count)
+    let is_nested = false
+    let loose = false
+    for i in 0..nparams {
+        if loose_range(k, ds[i]) > 0 { loose = true }
+        if mentions_types(mut k, b.types, ds[i]) { is_nested = true }
+    }
+    if !is_nested { return .None }
+    // The parameters of a nested occurrence cannot depend on a variable that `t` is under.
+    if loose {
+        n.failure = .Some(.BadInductive)
+        return .None
+    }
+    .Some(info)
+}
+
+/// `t` with `to[i]` for the free variable `from[i]`.
+priv fn replace_fvars(mut k: Kernel, t: u64, from_vars: Vec<u64>, to: Vec<u64>) -> u64 {
+    inst_rev(mut k, abstract_fvars(mut k, t, from_vars), to)
+}
+
+/// The second half of `replace_if_nested`: copy every type that is mutual with the type of
+/// `info` at the parameters `ds` into the block. The result is the copy of `head`.
+priv fn add_aux_types(mut k: Kernel, mut b: Block, mut n: Nested, own: Vec<u64>, head: u64, ds: Vec<u64>, info: u64) -> u64 {
+    let .Const { id, levels } = k.nodes[head] else { return head }
+    let us = k.instances[levels].us.clone()
+    let result = id
+    for j in k.inductives[info].all.clone() {
+        let name = aux_name(k, mut n, k.env[j].name)
+        let ty = aux_type(mut k, mut n, own, j, us, ds)
+        // Lean checks this type before any type of the block exists.
+        if mentions_types(mut k, b.types, ty) { n.failure = .Some(.UnknownConstant) }
+        let decl = declare_type(mut k, "", b.levels.len(), ty)
+        let applied = mk_app(mut k, intern(mut k, j, us.clone()), ds)
+        let olds = if k.env[j].kind is .Inductive(i) { k.inductives[i].ctors.clone() } else { [] }
+        n.aux.push(AuxType { decl, nested: replace_fvars(mut k, applied, own, n.params), ctors: olds.clone() })
+        if j == id { result = decl }
+        let ctors: Vec<BlockCtor> = []
+        for c in olds {
+            // This type still mentions `J`; the main loop comes to it later.
+            let ctor_name = aux_ctor_name(mut n, k.env[c].name, k.env[j].name, name)
+            ctors.push(BlockCtor { name: ctor_name, ty: aux_type(mut k, mut n, own, c, us, ds) })
+        }
+        add_block_type(mut k, mut b, name, ty, decl, move ctors)
+    }
+    result
+}
+
+/// Lean's `mk_unique_name` on `_nested.J`.
+priv fn aux_name(k: Kernel, mut n: Nested, name: str) -> str {
+    loop {
+        let r = append_index_after("_nested.$name", n.next_idx)
+        n.next_idx += 1
+        if lookup(k, r).is_none() { return r }
+    }
+}
+
+/// Lean's `Name.appendIndexAfter`: `_N` at the end of the last component, or as a new component
+/// after a numeral. A name with macro scopes, `base._@.Module._hyg.N`, gets it at the end of its
+/// base. In the text of a name a component that contains `.`, `«` or `»`, that is empty, or that
+/// is a string of digits, stands between `«` and `»`, with each `»` in it doubled.
+priv fn append_index_after(name: str, index: u64) -> str {
+    let parts = name_parts(name)
+    let last = parts.len()
+    while last > 0 && is_numeral(parts[last - 1]) { last -= 1 }
+    let base = parts.len()
+    if last > 0 && parts[last - 1] == "_hyg" {
+        base = last
+        while base > 0 && parts[base - 1] != "_@" { base -= 1 }
+        base = if base > 0 { base - 1 } else { parts.len() }
+    }
+    let changed = parts[0..base].to_vec()
+    if base == 0 || is_numeral(parts[base - 1]) { changed.push("_$index") } else {
+        let part = parts[base - 1]
+        changed[base - 1] = if !part.starts_with("«") { "${part}_$index" } else {
+            // With `_N` the text is neither empty nor all digits.
+            let inner = part["«".len()..part.len() - "»".len()]
+            if inner.contains(".") || inner.contains("«") || inner.contains("»") { "«${inner}_$index»" } else { "${inner}_$index" }
+        }
+    }
+    for part in parts[base..parts.len()] { changed.push(part.clone()) }
+    std.text.join(changed, ".")
+}
+
+/// The components of the text of a name, as written.
+priv fn name_parts(name: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < name.len() {
+        if at == start && name[at..].starts_with("«") {
+            at += "«".len()
+            // The end is the first `»` that is not doubled.
+            while at < name.len() && !(name[at..].starts_with("»") && !name[at..].starts_with("»»")) {
+                at += if name[at..].starts_with("»»") { "»»".len() } else { std.text.decode_char(name, at).len }
+            }
+            at = std.num.min(at + "»".len(), name.len())
+        } else if name.byte(at) == '.' {
+            parts.push(name[start..at].clone())
+            at += 1
+            start = at
+        } else { at += std.text.decode_char(name, at).len }
+    }
+    parts.push(name[start..].clone())
+    parts
+}
+
+priv fn is_numeral(part: str) -> bool {
+    for i in 0..part.len() { if part.byte(i) < '0' || part.byte(i) > '9' { return false } }
+    !part.is_empty()
+}
+
+/// Lean's `replace_prefix`. A constructor whose name does not start with the name of its type
+/// keeps its name, and then Lean finds that this name is taken.
+priv fn aux_ctor_name(mut n: Nested, ctor: str, ty: str, aux: str) -> str {
+    if ctor.is_empty() { return "" }
+    if !ctor.starts_with("$ty.") {
+        n.failure = .Some(.BadDeclaration)
+        return ""
+    }
+    "$aux${ctor[ty.len()..ctor.len()]}"
+}
+
+/// The type of the declaration `decl` at the levels `us` with `ds` for its first parameters, as
+/// a function type over `own`.
+priv fn aux_type(mut k: Kernel, mut n: Nested, own: Vec<u64>, decl: u64, us: Vec<u64>, ds: Vec<u64>) -> u64 {
+    let t = instantiate_params(mut k, k.env[decl].ty, us)
+    for _ in ds {
+        let .Pi { body, .. } = k.nodes[t] else {
+            n.failure = .Some(.BadInductive)
+            return t
+        }
+        t = body
+    }
+    let instance = inst_rev(mut k, t, ds)
+    pi_over(mut k, own, instance)
+}
+
+/// The end of Lean's `add_inductive` for a nested declaration: translate the new constructors and
+/// recursors back. `b` has the auxiliary types after the first `ntypes` types.
+priv fn restore_new(
+    mut k: Kernel, b: Block, n: Nested, mut ctors: Vec<NewCtor>, mut recs: Vec<NewRecursor>, ntypes: u64, elim_rank: u64,
+) fails { Error } {
+    let restored = Map.new<u64, Restored>()
+    for i in 0..n.aux.len() {
+        restored.insert(n.aux[i].decl, .Type { aux: i })
+        let copies = b.types[ntypes + i].ctors
+        for j in 0..copies.len() { restored.insert(copies[j].decl, .Ctor { aux: i, ctor: n.aux[i].ctors[j] }) }
+    }
+    let nested = [a.nested for a in n.aux]
+    for c in mut ctors { c.ty = restore_nested(mut k, n.params, nested, restored, c.ty)? }
+
+    // The universe parameters have other numbers in the recursors.
+    let arity = b.levels.len()
+    let large = k.env[recs[0].decl].arity > arity
+    let ranks = recursor_ranks(arity, if large { .Some(elim_rank) } else { .None })
+    let rec_nested: Vec<u64> = []
+    for t in nested { rec_nested.push(renumber(mut k, t, ranks)) }
+    for r in mut recs {
+        r.ty = restore_nested(mut k, n.params, rec_nested, restored, r.ty)?
+        for rule in mut r.info.rules {
+            rule.rhs = restore_nested(mut k, n.params, rec_nested, restored, rule.rhs)?
+            if restored.lookup(rule.ctor) is .Some(.Ctor { ctor, .. }) { rule.ctor = ctor }
+        }
+    }
+}
+
+/// Lean's last checks of a nested declaration, in an environment without the auxiliary types:
+/// the nested types, which are closed here, and everything that `restore_nested` made.
+priv fn check_restored(mut k: Kernel, arity: u64, ctors: Vec<NewCtor>, recs: Vec<NewRecursor>, nested: Vec<u64>) fails { Error } {
+    let start = mark(k)
+    k.arity = .Some(arity)
+    for t in nested { let _ = tc_check(mut k, t)? }
+    for c in ctors { let _ = tc_check(mut k, c.ty)? }
+    k.arity = .Some(k.env[recs[0].decl].arity)
+    for r in recs {
+        let _ = tc_check(mut k, r.ty)?
+        for rule in r.info.rules { let _ = tc_check(mut k, rule.rhs)? }
+    }
+    rollback(mut k, start)
+}
+
+/// Lean's `restore_nested`. `nested[i]` is what `aux[i]` replaces, over the free variables
+/// `params`.
+priv fn restore_nested(mut k: Kernel, params: Vec<u64>, nested: Vec<u64>, restored: Map<u64, Restored>, e: u64) -> u64 fails { Error } {
+    let is_pi = k.nodes[e] is .Pi { .. }
+    let own: Vec<u64> = []
+    let t = e
+    for _ in params {
+        let (.Pi { domain, body } | .Lam { domain, body }) = k.nodes[t] else { fail .BadInductive }
+        let x = fresh_fvar(mut k, domain)
+        own.push(x)
+        t = inst1(mut k, body, x)
+    }
+    let at_own: Vec<u64> = []
+    for x in nested { at_own.push(replace_fvars(mut k, x, params, own)) }
+    let new = replace(mut k, t, 0, false) { k, x, _ => restore_head(mut k, own.len(), at_own, restored, x) }
+    if is_pi { pi_over(mut k, own, new) } else { lam_over(mut k, own, new) }
+}
+
+/// The function that Lean's `restore_nested` gives to `replace`.
+priv fn restore_head(mut k: Kernel, nparams: u64, nested: Vec<u64>, restored: Map<u64, Restored>, t: u64) -> Option<u64> {
+    let (head, n) = spine(k, t)
+    let .Const { id, .. } = k.nodes[head] else { return .None }
+    let .Some(r) = restored.lookup(id) else { return .None }
+    // It stays an unknown constant for `restore_kept`, where Lean throws at once.
+    if n < nparams { return .None }
+    let rest = spine_args(k, t, n)[nparams..n].to_vec()
+    match r {
+        .Type { aux } => .Some(mk_app(mut k, nested[aux], rest))
+        .Ctor { aux, ctor } => {
+            let (ind, m) = spine(k, nested[aux])
+            let .Const { levels: ls, .. } = k.nodes[ind] else { return .None }
+            let ds = spine_args(k, nested[aux], m)
+            let head = intern(mut k, ctor, k.instances[ls].us.clone())
+            .Some(mk_app(mut k, mk_app(mut k, head, ds), rest))
+        }
+    }
+}

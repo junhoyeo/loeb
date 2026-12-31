@@ -1,20 +1,262 @@
 namespace loeb
 
-/// `Const { id, levels }` is the declaration `id` at the universe levels of the instance
-/// `levels` of the kernel. `Kernel.constant` makes these terms.
-@derive(Copy)
+/// `Var` is a loose or bound de Bruijn variable and `FVar` a free variable, whose type is in
+/// `Kernel.fvars`. `Const { id, levels }` is the declaration `id` at the universe levels of the
+/// instance `levels` of the kernel; `Kernel.constant` makes these terms. `Proj` is the field
+/// `index` of `value`, a structure of the inductive type `strukt`. A literal is an index into
+/// `Kernel.nats` or `Kernel.strings`; `nat_lit` and `str_lit` make these terms.
+@derive(Copy, Eq)
 pub enum Expr {
     Sort { level: u64 },
     Var { index: u64 },
+    FVar { id: u64 },
     Const { id: u64, levels: u64 },
     App { fun: u64, arg: u64 },
     Lam { domain: u64, body: u64 },
     Pi { domain: u64, body: u64 },
     Let { ty: u64, value: u64, body: u64 },
+    Proj { strukt: u64, index: u64, value: u64 },
+    NatLit { id: u64 },
+    StrLit { id: u64 },
 }
 
-pub fn add(mut nodes: Vec<Expr>, e: Expr) -> u64 {
-    let id = nodes.len()
-    nodes.push(e)
+/// What the kernel knows of a term without a walk.
+@derive(Copy)
+priv struct Fact {
+    /// The term that stands for all terms equal to this one. The children of such a term stand
+    /// for themselves.
+    canon: u32,
+    /// 1 + the largest loose variable, or 0 without one. `MAX_RANGE` counts as any larger one.
+    range: u32,
+    fvars: bool,
+    /// A universe parameter occurs, or a constant that depends on one (`Declaration.open`).
+    params: bool,
+}
+
+priv const MAX_RANGE: u32 = std.u32.MAX
+
+/// The term `e`. Equal terms have equal ids, so all kernel code makes its terms here.
+priv fn mk(mut k: Kernel, e: Expr) -> u64 {
+    sync_terms(mut k)
+    let (own, fact) = canonical_form(mut k, e)
+    let hash = expr_hash(own)
+    if find_term(k, own, hash) is .Some(id) { return id }
+    push_term(mut k, own, fact, hash)
+}
+
+/// The term that `mk` gives for a term equal to `t`. Readers and the frontend append to
+/// `Kernel.nodes` without `mk`, so every entry to the type checker goes through this.
+priv fn canon(mut k: Kernel, t: u64) -> u64 {
+    sync_terms(mut k)
+    k.facts[t].canon.to_u64()
+}
+
+/// Gives a fact to each term that was appended without `mk`. The parser tells the function types
+/// with an implicit binder by their ids, so an appended `Pi` never stands for the terms equal
+/// to it.
+priv fn sync_terms(mut k: Kernel) {
+    let from = k.facts.len()
+    let to = k.nodes.len()
+    if from == to { return }
+    for _ in from..to { k.facts.push(Fact { canon: 0, range: 0, fvars: false, params: false }) }
+    for i in from..to {
+        let (own, fact) = canonical_form(mut k, k.nodes[i])
+        let hash = expr_hash(own)
+        let id = if find_term(k, own, hash) is .Some(id) { id }
+            else if own == k.nodes[i] && !(own is .Pi { .. }) {
+                index_insert(mut k.term_index, hash, i)
+                i
+            } else { push_term(mut k, own, fact, hash) }
+        k.facts[i] = Fact { canon: id.to_u32(), ..fact }
+    }
+}
+
+priv fn find_term(k: Kernel, e: Expr, hash: u64) -> Option<u64> {
+    index_find(k.term_index, hash, { id => k.nodes[id] == e })
+}
+
+priv fn push_term(mut k: Kernel, e: Expr, fact: Fact, hash: u64) -> u64 {
+    let id = k.nodes.len()
+    assert id < LOW
+    // A new term costs as much as a step: this bounds the memory of a check.
+    if k.remaining != 0 { k.remaining -= 1 }
+    k.nodes.push(e)
+    k.facts.push(Fact { canon: id.to_u32(), ..fact })
+    index_insert(mut k.term_index, hash, id)
     id
+}
+
+/// `e` with children that stand for themselves, and its fact without `canon`.
+priv fn canonical_form(mut k: Kernel, e: Expr) -> (Expr, Fact) {
+    let none = Fact { canon: 0, range: 0, fvars: false, params: false }
+    match e {
+        .Sort(level) => {
+            let own = canon_level(mut k, level)
+            (.Sort(own), Fact { params: k.level_facts[own].bound > 0, ..none })
+        },
+        .Var(index) => {
+            let range = if index < MAX_RANGE.to_u64() { index.to_u32() + 1 } else { MAX_RANGE }
+            (e, Fact { range, ..none })
+        },
+        .FVar(_) => (e, Fact { fvars: true, ..none }),
+        .Const { id, levels } => (e, Fact { params: k.instances[levels].params || k.env[id].open, ..none }),
+        .NatLit(_) | .StrLit(_) => (e, none),
+        .App { fun, arg } => {
+            let f = k.facts[fun]
+            let a = k.facts[arg]
+            (.App { fun: f.canon.to_u64(), arg: a.canon.to_u64() }, joined(f, a))
+        },
+        .Lam { domain, body } => {
+            let d = k.facts[domain]
+            let b = k.facts[body]
+            (.Lam { domain: d.canon.to_u64(), body: b.canon.to_u64() }, joined(d, under_binder(b)))
+        },
+        .Pi { domain, body } => {
+            let d = k.facts[domain]
+            let b = k.facts[body]
+            (.Pi { domain: d.canon.to_u64(), body: b.canon.to_u64() }, joined(d, under_binder(b)))
+        },
+        .Let { ty, value, body } => {
+            let t = k.facts[ty]
+            let v = k.facts[value]
+            let b = k.facts[body]
+            let own = Expr.Let { ty: t.canon.to_u64(), value: v.canon.to_u64(), body: b.canon.to_u64() }
+            (own, joined(joined(t, v), under_binder(b)))
+        },
+        .Proj { strukt, index, value } => {
+            let v = k.facts[value]
+            (.Proj { strukt, index, value: v.canon.to_u64() }, v)
+        },
+    }
+}
+
+priv fn joined(a: Fact, b: Fact) -> Fact {
+    Fact {
+        canon: 0, range: std.num.max(a.range, b.range), fvars: a.fvars || b.fvars, params: a.params || b.params,
+    }
+}
+
+priv fn under_binder(f: Fact) -> Fact {
+    if f.range == 0 || f.range == MAX_RANGE { f } else { Fact { range: f.range - 1, ..f } }
+}
+
+priv fn expr_hash(e: Expr) -> u64 {
+    match e {
+        .Sort(level) => hash3(1, level, 0),
+        .Var(index) => hash3(2, index, 0),
+        .FVar(id) => hash3(3, id, 0),
+        .Const { levels, .. } => hash3(4, levels, 0),
+        .App { fun, arg } => hash3(5, fun, arg),
+        .Lam { domain, body } => hash3(6, domain, body),
+        .Pi { domain, body } => hash3(7, domain, body),
+        .Let { ty, value, body } => hash3(8, pair_key(ty, value), body),
+        .Proj { strukt, index, value } => hash3(9, pair_key(strukt, value), index),
+        .NatLit(id) => hash3(10, id, 0),
+        .StrLit(id) => hash3(11, id, 0),
+    }
+}
+
+@derive(Copy)
+priv struct LevelFact {
+    /// The first level in the arena that is the same tree, for `level_same`.
+    canon: u32,
+    /// Lean's `get_undef_param` in O(1): 1 + the largest parameter, or 0 without one.
+    bound: u64,
+}
+
+/// The level that stands for all levels that are the same tree as `level`.
+priv fn canon_level(mut k: Kernel, level: u64) -> u64 {
+    for i in k.level_facts.len()..k.levels.len() {
+        let own = canonical_level(k, k.levels[i])
+        let hash = level_hash(own)
+        let found = index_find(k.level_index, hash, { id => canonical_level(k, k.levels[id]) == own })
+        if found.is_none() { index_insert(mut k.level_index, hash, i) }
+        k.level_facts.push(LevelFact { canon: (found ?? i).to_u32(), bound: level_bound(k, own) })
+    }
+    k.level_facts[level].canon.to_u64()
+}
+
+priv fn canonical_level(k: Kernel, l: Level) -> Level {
+    match l {
+        .Zero | .Param { .. } => l,
+        .Succ { x } => .Succ { x: k.level_facts[x].canon.to_u64() },
+        .Max { a, b } => .Max { a: k.level_facts[a].canon.to_u64(), b: k.level_facts[b].canon.to_u64() },
+        .IMax { a, b } => .IMax { a: k.level_facts[a].canon.to_u64(), b: k.level_facts[b].canon.to_u64() },
+    }
+}
+
+/// 1 + the largest parameter id of a level, or 0 without a parameter, from the facts of the
+/// children. A walk would take exponential time on a level that shares its parts.
+priv fn level_bound(k: Kernel, l: Level) -> u64 {
+    match l {
+        .Zero => 0,
+        .Param { id } => if id == std.u64.MAX { id } else { id + 1 },
+        .Succ { x } => k.level_facts[x].bound,
+        .Max { a, b } | .IMax { a, b } => std.num.max(k.level_facts[a].bound, k.level_facts[b].bound),
+    }
+}
+
+priv fn level_hash(l: Level) -> u64 {
+    match l {
+        .Zero => hash3(1, 0, 0),
+        .Param { id } => hash3(2, id, 0),
+        .Succ { x } => hash3(3, x, 0),
+        .Max { a, b } => hash3(4, a, b),
+        .IMax { a, b } => hash3(5, a, b),
+    }
+}
+
+/// The literal `n`. Equal numbers give the same term.
+priv fn nat_lit(mut k: Kernel, move n: BigNat) -> u64 {
+    if k.nat_terms.lookup(n) is .Some(term) { return term }
+    let term = mk(mut k, .NatLit(k.nats.len()))
+    k.nats.push(n.clone())
+    k.nat_terms.insert(move n, term)
+    term
+}
+
+/// The literal `s`. Equal strings give the same term.
+priv fn str_lit(mut k: Kernel, s: str) -> u64 {
+    if k.str_terms.lookup(s) is .Some(term) { return term }
+    let term = mk(mut k, .StrLit(k.strings.len()))
+    k.strings.push(s.clone())
+    k.str_terms.insert(s.clone(), term)
+    term
+}
+
+/// 1 + the largest loose variable of `t`, or 0 when `t` has none.
+priv fn loose_range(k: Kernel, t: u64) -> u64 { k.facts[t].range.to_u64() }
+
+priv fn has_fvars(k: Kernel, t: u64) -> bool { k.facts[t].fvars }
+
+/// Whether `t` or a declaration it names depends on a universe parameter.
+priv fn has_params(k: Kernel, t: u64) -> bool { k.facts[t].params }
+
+/// The head of an application and the number of its arguments.
+priv fn spine(k: Kernel, t: u64) -> (u64, u64) {
+    loop (head = t, count: u64 = 0) {
+        let .App { fun, .. } = k.nodes[head] else { break (head, count) }
+        continue(fun, count + 1)
+    }
+}
+
+/// The last `n` arguments of the application `t`, in order.
+priv fn spine_args(k: Kernel, t: u64, n: u64) -> Vec<u64> {
+    let out = Vec.filled<u64>(n, 0)
+    let cur = t
+    let i = n
+    while i > 0 {
+        let .App { fun, arg } = k.nodes[cur] else { break }
+        i -= 1
+        out[i] = arg
+        cur = fun
+    }
+    out
+}
+
+/// Lean's `mk_app`: `f args[0] .. args[n - 1]`.
+priv fn mk_app(mut k: Kernel, f: u64, args: Vec<u64>) -> u64 {
+    let t = f
+    for arg in args { t = mk(mut k, .App { fun: t, arg }) }
+    t
 }

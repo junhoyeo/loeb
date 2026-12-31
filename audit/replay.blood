@@ -1,232 +1,33 @@
 namespace loeb
 
-// Keep the boundary typed. Export IDs index a validated LeanExport, never the
-// kernel. Terms are built through the kernel's constructors and resolved
-// against the already checked prefix in a fresh kernel.
-priv enum ReplayIssue { Unsupported { reason: str }, Limit { reason: str } }
-
-priv const REPLAY_MAX_DEPTH: u64 = 128
-
-// Bound expanded trees, not just the number of distinct nodes in the DAG.
-// The depth check happens on descent, before calling any recursive checker.
-priv fn replay_count(mut size: u64) fails { ReplayIssue } {
-    if size >= 4096 { fail .Limit("expanded declaration size") }
-    size += 1
+/// `replay_theorem` on the bytes of a lean4export file.
+priv fn replay_export(bytes: [u8], target: str) -> AuditResult {
+    let file = read_export(bytes) catch {
+        reason => return AuditResult { status: .Unsupported, detail: "the file does not read as an export of Lean 4.35.0: $reason" },
+    }
+    replay_theorem(move file, target)
 }
 
-// Lean's kernel sorts universe parameters by name when it normalizes a level,
-// and a verdict can depend on that order. So `Param` holds the rank of a name,
-// as in reference/Format.md. Result i is the rank of params[i].
-priv fn replay_ranks(doc: LeanExport, params: Vec<u64>) -> Vec<u64> {
-    let ranks: Vec<u64> = []
-    for p in params {
-        let rank: u64 = 0
-        for q in params { if name_less(doc.names[q], doc.names[p]) { rank += 1 } }
-        ranks.push(rank)
+/// Admits the theorem `target` and everything it depends on into a fresh kernel. The kernel
+/// generates the constructors, recursors and quotients itself, and what the file says about
+/// them must agree. The other declarations of the file do not count.
+priv fn replay_theorem(move file: NdjsonExport, target: str) -> AuditResult {
+    let .Some(needed) = export_closure(file, target) else {
+        return AuditResult { status: .Unsupported, detail: "$target: not declared in the file" }
     }
-    ranks
-}
-
-/// `name::cmp` of Lean's kernel on names as the reader shows them: from the
-/// root, a numeric component before a string, numbers by value, strings by bytes.
-priv fn name_less(a: str, b: str) -> bool {
-    let xs = a.split(".")
-    let ys = b.split(".")
-    for i in 0..std.num.min(xs.len(), ys.len()) {
-        let x = xs[i].replace("«", "").replace("»", "")
-        let y = ys[i].replace("«", "").replace("»", "")
-        let x_number = is_number(xs[i])
-        let y_number = is_number(ys[i])
-        if x_number != y_number { return x_number }
-        if x == y { continue }
-        if x_number && x.len() != y.len() { return x.len() < y.len() }
-        return x < y
+    file.decls = move needed
+    let k = Kernel.new(EXPORT_BUDGET)
+    let outcome = load_export(mut k, file)
+    let .Some(failure) = outcome.failed else {
+        let detail = "checked proof and dependencies"
+        if !outcome.axioms.is_empty() { detail.push(" from the axioms ${std.text.join(outcome.axioms, ", ")}") }
+        return AuditResult { status: .Accepted, detail }
     }
-    xs.len() < ys.len()
-}
-
-priv fn is_number(text: str) -> bool {
-    for i in 0..text.len() {
-        if text.byte(i) < '0' || text.byte(i) > '9' { return false }
+    let name = failure.name
+    match failure.error {
+        .AxiomNotAllowed => AuditResult { status: .Unsupported, detail: "$name: axiom" },
+        .Unsupported => AuditResult { status: .Unsupported, detail: "$name: unsafe or partial declaration" },
+        .OutOfFuel => AuditResult { status: .Inconclusive, detail: "$name: replay fuel exhausted" },
+        error => AuditResult { status: .Rejected, detail: "$name: $error" },
     }
-    !text.is_empty()
-}
-
-/// The declaration whose terms are built: its universe parameters with their
-/// ranks, and whether only primitives may occur.
-priv struct ReplayScope { slot: u64, ranks: Vec<u64>, primitives_only: bool }
-
-priv fn replay_level(doc: LeanExport, mut k: Kernel, scope: ReplayScope, id: u64, depth: u64, mut size: u64) -> u64 fails { Error, ReplayIssue } {
-    if depth >= REPLAY_MAX_DEPTH { fail .Limit("expression or universe depth") }
-    replay_count(mut size)?
-    match doc.levels[id] {
-        .Zero => 0,
-        .Param(name) => {
-            let params = doc.decls[scope.slot].params
-            for i in 0..params.len() {
-                if params[i] == name { return k.parameter(scope.ranks[i]) }
-            }
-            fail .BadLevel
-        },
-        .Succ(level) => {
-            let x = replay_level(doc, mut k, scope, level, depth + 1, mut size)?
-            k.successor(x)?
-        },
-        .Max { a, b } => {
-            let x = replay_level(doc, mut k, scope, a, depth + 1, mut size)?
-            let y = replay_level(doc, mut k, scope, b, depth + 1, mut size)?
-            k.maximum(x, y)?
-        },
-        .IMax { a, b } => {
-            let x = replay_level(doc, mut k, scope, a, depth + 1, mut size)?
-            let y = replay_level(doc, mut k, scope, b, depth + 1, mut size)?
-            k.imaximum(x, y)?
-        },
-    }
-}
-
-priv fn replay_const(doc: LeanExport, mut k: Kernel, scope: ReplayScope, name: u64, us: u64, depth: u64, mut size: u64) -> u64 fails { Error, ReplayIssue } {
-    let .Some(dep) = export_slot(doc, name) else { fail .UnknownConstant }
-    if dep >= scope.slot { fail .UnknownConstant }
-    if doc.us[us].len() != doc.decls[dep].params.len() { fail .BadLevel }
-    let args: Vec<u64> = []
-    for level in doc.us[us] { args.push(replay_level(doc, mut k, scope, level, depth + 1, mut size)?) }
-    // A primitive takes its levels in the order of Lean's declaration.
-    if builtin_spec(doc.names[name]).is_some() { return k.builtin(doc.names[name], args)? }
-    if scope.primitives_only { fail .Unsupported("conflicting primitive type") }
-    let .Some(target) = lookup(k, doc.names[name]) else { fail .UnknownConstant }
-    let ranks = replay_ranks(doc, doc.decls[dep].params)
-    let ordered = Vec.filled<u64>(args.len(), 0)
-    for i in 0..args.len() { ordered[ranks[i]] = args[i] }
-    k.constant(target, ordered)?
-}
-
-priv fn replay_expr(doc: LeanExport, mut k: Kernel, scope: ReplayScope, id: u64, depth: u64, bound: u64, mut size: u64) -> u64 fails { Error, ReplayIssue } {
-    if depth >= REPLAY_MAX_DEPTH { fail .Limit("expression or universe depth") }
-    replay_count(mut size)?
-    let term: Expr = match doc.terms[id] {
-        .Var(index) => {
-            if index >= bound { fail .UnboundVariable }
-            .Var(index)
-        },
-        .Sort(level) => {
-            let u = replay_level(doc, mut k, scope, level, depth + 1, mut size)?
-            .Sort(u)
-        },
-        .Const { name, us } => return replay_const(doc, mut k, scope, name, us, depth, mut size)?,
-        .App { fun, arg } => {
-            let f = replay_expr(doc, mut k, scope, fun, depth + 1, bound, mut size)?
-            let a = replay_expr(doc, mut k, scope, arg, depth + 1, bound, mut size)?
-            .App { fun: f, arg: a }
-        },
-        .Lam { domain, body } => {
-            let d = replay_expr(doc, mut k, scope, domain, depth + 1, bound, mut size)?
-            let b = replay_expr(doc, mut k, scope, body, depth + 1, bound + 1, mut size)?
-            .Lam { domain: d, body: b }
-        },
-        .Pi { domain, body } => {
-            let d = replay_expr(doc, mut k, scope, domain, depth + 1, bound, mut size)?
-            let b = replay_expr(doc, mut k, scope, body, depth + 1, bound + 1, mut size)?
-            .Pi { domain: d, body: b }
-        },
-        .Let { ty, value, body } => {
-            let t = replay_expr(doc, mut k, scope, ty, depth + 1, bound, mut size)?
-            let v = replay_expr(doc, mut k, scope, value, depth + 1, bound, mut size)?
-            let b = replay_expr(doc, mut k, scope, body, depth + 1, bound + 1, mut size)?
-            .Let { ty: t, value: v, body: b }
-        },
-        .Proj { .. } => fail .Unsupported("projection"),
-        .Nat(_) => fail .Unsupported("natural number literal"),
-        .Str(_) => fail .Unsupported("string literal"),
-    }
-    k.term(term)?
-}
-
-priv fn spend(mut work: u64, size: u64) fails { Error } {
-    if size > work { fail .OutOfFuel }
-    work -= size
-}
-
-priv fn replay_decl(doc: LeanExport, slot: u64, mut k: Kernel, mut work: u64) fails { Error, ReplayIssue } {
-    let decl = doc.decls[slot]
-    let name = doc.names[decl.name]
-    if decl.kind == .Axiom || name == "sorryAx" { fail .Unsupported("axiom") }
-    let arity = decl.params.len()
-    if arity > 32 { fail .Limit("universe parameter count") }
-    for i in 0..arity {
-        for j in 0..i { if decl.params[i] == decl.params[j] { fail .BadLevel } }
-    }
-    let size: u64 = 0
-    if builtin_spec(name) is .Some(spec) {
-        // These V2 primitives are definitions with projection bodies in
-        // lean4export, not constructors. A name match cannot skip the body.
-        if name == "And.left" || name == "And.right" || name == "Iff.mp" || name == "Iff.mpr" {
-            fail .Unsupported("projection definition")
-        }
-        let expected_kind: ExportKind = if !name.contains(".") { .Inductive }
-            else if name.ends_with(".rec") { .Recursor } else { .Constructor }
-        if decl.kind != expected_kind || decl.value.is_some() || arity != spec.1 {
-            fail .Unsupported("conflicting primitive declaration")
-        }
-        // Only the kernel supplies primitive types and reductions. Check the
-        // exported signature at distinct symbolic universes against that fixed
-        // type; never import the exporter's recursor equations.
-        let us = parameters(mut k, arity)
-        let ranks: Vec<u64> = []
-        for i in 0..arity { ranks.push(i) }
-        let scope = ReplayScope { slot, ranks: move ranks, primitives_only: true }
-        let supplied = replay_expr(doc, mut k, scope, decl.ty, 0, 0, mut size)?
-        spend(mut work, size)?
-        let primitive = k.builtin(name, us)?
-        let expected = k.infer(primitive)?
-        if !k.defeq(supplied, expected)? { fail .Unsupported("conflicting primitive type") }
-        return
-    }
-    match decl.kind {
-        .Definition | .Theorem => (),
-        .Opaque => fail .Unsupported("opaque declaration"),
-        .Quotient => fail .Unsupported("quotient primitive"),
-        _ => fail .Unsupported("inductive family not implemented by the kernel"),
-    }
-    let .Some(value) = decl.value else { fail .Unsupported("missing body") }
-    let scope = ReplayScope { slot, ranks: replay_ranks(doc, decl.params), primitives_only: false }
-    let ty = replay_expr(doc, mut k, scope, decl.ty, 0, 0, mut size)?
-    let body = replay_expr(doc, mut k, scope, value, 0, 0, mut size)?
-    spend(mut work, size)?
-    let checked = declare_as(mut k, arity, ty, body, if decl.kind == .Theorem { .Theorem } else { .Definition })?
-    k.library.push(Named { name: name.clone(), decl: checked })
-}
-
-priv fn replay_export(doc: LeanExport, slot: u64) -> AuditResult {
-    if slot >= doc.decls.len() || doc.decls[slot].kind != .Theorem {
-        return AuditResult { status: .Unsupported, detail: "expected a theorem" }
-    }
-    let slots = try { audit_closure(doc, slot, false)? } catch {
-        AuditInputError.Limit => return AuditResult { status: .Inconclusive, detail: "dependency limit" },
-        reason => return AuditResult { status: .Unsupported, detail: "dependency closure: $reason" },
-    }
-    let k = Kernel.new(1000000)
-    let work: u64 = 65536
-    for i in 0..slots.len() {
-        let at = slots[i]
-        let name = doc.names[doc.decls[at].name]
-        if i >= 256 { return AuditResult { status: .Inconclusive, detail: "$name: declaration limit" } }
-        try {
-            replay_decl(doc, at, mut k, mut work)?
-        } catch {
-            ReplayIssue.Unsupported(why) => return AuditResult { status: .Unsupported, detail: "$name: $why" },
-            ReplayIssue.Limit(why) => return AuditResult { status: .Inconclusive, detail: "$name: $why limit" },
-            Error.OutOfFuel => return AuditResult { status: .Inconclusive, detail: "$name: replay fuel exhausted" },
-            reason => {
-                if builtin_spec(name).is_some() {
-                    return AuditResult { status: .Unsupported, detail: "$name: invalid primitive signature ($reason)" }
-                }
-                return AuditResult { status: .Rejected, detail: "$name: $reason" }
-            },
-        }
-    }
-    let signatures = slots.len() - k.library.len()
-    let detail = if signatures == 0 { "checked proof and dependencies" }
-        else { "checked proof, dependencies and $signatures primitive signatures; kernel reduction rules only" }
-    AuditResult { status: .Accepted, detail: move detail }
 }

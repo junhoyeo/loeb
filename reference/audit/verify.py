@@ -66,21 +66,24 @@ def verify(binary, toolchain, directory):
         ("order", "LT.lt", "false", "true"), ("cast", "Coe.coe", "2", "0"),
     ]:
         report = audit(name, 1)
-        assert report["replay"]["status"] == "Unsupported" and not report["axioms"]
+        # The proof is valid: it proves another statement than the text suggests.
+        assert report["replay"]["status"] == "Accepted" and not report["axioms"]
         [change] = [f for f in report["findings"] if f["status"] == "Different"]
         assert (change["rule"], change["expected"], change["actual"]) == (rule, expected, actual)
         assert change["instance"] and change["path"] and change["trace"]
 
     for name in ("ordinary", "transparent", "sum", "increasing", "conversion"):
-        report = audit(name, 2)
+        report = audit(name, 0)
         assert report["findings"] and all(f["status"] == "Match" for f in report["findings"])
-        assert report["replay"]["status"] == "Unsupported"
+        assert report["replay"]["status"] == "Accepted"
     for name in ("covered", "explicit"):
-        assert audit(name, 2)["coverage"]["unresolved"] == 1
+        report = audit(name, 2)
+        assert report["coverage"]["unresolved"] == 1 and report["replay"]["status"] == "Accepted"
 
     assert audit("via", 0)["declarations"] == 2  # Unrelated axioms must not count.
     assert audit("zero", 0)["reduced_equation"] == "0 = 0"
-    assert audit("indirect", 1)["axioms"] == ["AuditDemo.premise"]
+    report = audit("indirect", 1)
+    assert report["axioms"] == ["AuditDemo.premise"] and report["replay"]["status"] == "Unsupported"
     assert audit("keep", 0, "--against", prior)["comparison"]["status"] == "Match"
     assert audit("via", 0, "--against", prior, "--against-decl", "AuditDemo.keep")["comparison"]["status"] == "Match"
     for name in ("recorded", "numeral"):
