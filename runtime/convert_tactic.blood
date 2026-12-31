@@ -1,38 +1,17 @@
 namespace loeb.elab
 
-@derive(Copy)
-pub struct CompiledTacticRequest { syntax: u64,target: u64,ctx: u64,namespace_name: u64 }
-
-pub struct CompiledTacticState {
-    enabled: bool = false,
-    pending: Option<CompiledTacticRequest> = .None,
-    answer: Option<(CompiledTacticRequest,u64)> = .None,
-}
-
 priv fn is_compiled_tactic(s: State,stx: u64) -> bool {
+    if s.tactics.compiled.enabled { return s.stx[stx].node is .Node {..} }
     let kind = s.names.show(s.stx_kind(stx))
     kind == "Lean.Parser.Tactic.omega" || kind == "Lean.Parser.Tactic.grind"
 }
 
-/// Pure native elaboration never acquires host capabilities. A caller supplies
-/// a command-position environment to service a request and retries this tactic.
-/// The answer is single-use and bound to this syntax, local context and target.
 pub fn run_lean_tactic(mut s: State,goal: u64,stx: u64) fails { ElabError } {
-    if !s.tactics.compiled.enabled || !is_compiled_tactic(s,stx) {
-        fail .Unsupported(s.names.show(s.stx_kind(stx)))
-    }
+    if !s.tactics.compiled.enabled {fail .Unsupported(s.names.show(s.stx_kind(stx)))}
     let g = close_runtime_goal(mut s,goal)?
-    let req = CompiledTacticRequest {syntax:stx,target:g.target,ctx:g.ctx,namespace_name:s.scope.curr_namespace}
-    if s.tactics.compiled.answer is .Some((r,proof)) {
-        s.tactics.compiled.answer = .None
-        if r.syntax != stx || r.target != g.target || r.ctx != g.ctx || r.namespace_name != req.namespace_name {
-            fail .Unsupported("compiled tactic result belongs to a different goal")
-        }
-        assign_runtime_goal(mut s,g,proof)?
-        return
-    }
-    s.tactics.compiled.pending = .Some(req)
-    fail .Unsupported("compiled tactic requires current Lean environment")
+    let req = dispatch_request(mut s,.Tactic,stx,g,true,0)?
+    let (proof,_) = dispatch_next(mut s,move req)?
+    assign_runtime_goal(mut s,g,proof)?
 }
 
 /// Check the result in a separate kernel environment before publishing it to
@@ -75,26 +54,30 @@ pub fn run_lean_tactic_io(mut s: State,mut vm: loeb.rt.Vm,env: loeb.rt.Value,
                           mut bridge: Bridge,goal: u64,stx: u64)
     needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { ElabError } {
     if !is_compiled_tactic(s,stx) { fail .Unsupported(s.names.show(s.stx_kind(stx))) }
-    if !s.scope.opens.is_empty() || !s.scope.options.is_empty() { fail .Unsupported("compiled tactic open declarations or options") }
-    let original = std.mem.replace(mut s.tactics.compiled,CompiledTacticState {enabled:true})
+    let original = std.mem.replace(mut s.tactics.compiled,CompiledTranscript {})
     defer s.tactics.compiled = move original
-    let first = try run_tactic(mut s,goal,stx)
-    if first is .Ok(_) { return }
-    let .Some(req) = s.tactics.compiled.pending else {
-        match move first { .Err(e) => fail move e, _ => return }
+    compiled_begin_command(mut s,1)?
+    let result = try {
+        compiled_begin_attempt(mut s,1)?
+        let first = try run_tactic(mut s,goal,stx)
+        if first is .Err(e) {
+            if !compiled_needs_service(s,e) {fail e.clone()}
+            compiled_service_request(mut s,mut vm,env,mut bridge,1)?
+            compiled_begin_attempt(mut s,1)?
+            compiled_prepare_replay(mut s,vm,1)?
+            run_tactic(mut s,goal,stx)?
+        }
+        compiled_finish_attempt(s,1)?
     }
-    let closed = close_runtime_goal(mut s,goal)?
-    let proof = try { compiled_tactic_proof(mut s,mut vm,env,closed,stx)? }
-                catch { e => fail compiled_tactic_error(vm,e) }
-    compiled_kernel_check(mut s,mut bridge,closed.target,proof)?
-    s.tactics.compiled.pending = .None
-    s.tactics.compiled.answer = .Some((req,proof))
-    run_tactic(mut s,goal,stx)?
+    compiled_release_transcript(mut s,mut vm) ?? (fail .Unsupported("invalid compiled transcript ownership"))
+    if result is .Err(e) {fail e.clone()}
 }
 
-priv fn compiled_tactic_proof(mut s: State,mut vm: loeb.rt.Vm,env: loeb.rt.Value,
-                              g: RuntimeGoal,stx: u64) -> u64
+priv fn dispatch_vm_answer(mut s: State,mut vm: loeb.rt.Vm,env: loeb.rt.Value,
+                              req: DispatchRequest) -> (loeb.rt.Value,loeb.rt.Value,u64)
     needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { loeb.rt.RtError } {
+    let g = req.closed
+    let stx = req.syntax
     let target = loeb.rt.expr_to_vm(mut vm,s,g.target)?
     let source = vm.alloc(.String {text:s.parser.source.clone()})
     let known: Map<u64,u64> = Map.new()
@@ -103,12 +86,25 @@ priv fn compiled_tactic_proof(mut s: State,mut vm: loeb.rt.Vm,env: loeb.rt.Value
     vm.dec(source,1)?
     let flags = [loeb.rt.Value.Tagged(if h {1u64} else {0u64}) for h in g.hidden]
     let hidden = vm.alloc(.Array {items: move flags})
-    let ns = vm.lean_name(s.names,s.scope.curr_namespace)?
+    let scope = dispatch_scope(mut vm,s,req.scope)?
     vm.inc(env,1)?
-    let result = vm.call_boxed_io(vm.ir.names.of("Loeb.Runtime.runClosed"),[env,target,hidden,ns,input,.Tagged(0)])?
-    let value = vm.field(result,0)?
-    if vm.tag(result)? != 0 { vm.inc(value,1)?; vm.dec(result,1)?; fail .Lean(value) }
-    let term = try loeb.rt.expr_from_vm_for_kernel(vm,mut s,value)
+    let result = if req.kind==.Macro {
+        vm.dec(target,1)?; vm.dec(hidden,1)?
+        let decl = vm.lean_name(s.names,req.macro_decl)?
+        vm.call_boxed_io(vm.ir.names.of("Loeb.Runtime.runRegisteredMacro"),[env,scope,decl,input,.Tagged(0)])?
+    } else {
+        vm.call_boxed_io(vm.ir.names.of("Loeb.Runtime.runRegistered"),[env,target,hidden,scope,input,
+            .Tagged(if req.kind==.Term {1u64} else {0}),.Tagged(if req.expected {1u64} else {0}),.Tagged(0)])?
+    }
+    let pair = vm.field(result,0)?
+    if vm.tag(result)? != 0 { vm.inc(pair,1)?; vm.dec(result,1)?; fail .Lean(pair) }
+    let val = vm.field(pair,0)?
+    let ty = vm.field(pair,1)?
+    vm.inc(val,1)?; vm.inc(ty,1)?
     vm.dec(result,1)?
-    match move term { .Err(err) => fail move err, .Ok(id) => id }
+    if req.kind==.Macro {
+        let next = rt_macro_nat(ty)?
+        return (val,.Tagged(0),next)
+    }
+    (val,ty,0)
 }
