@@ -23,7 +23,9 @@ unsafe def beginFile (src path : String) (moduleName : Name)
   let (env, messages) ← processHeaderCore (HeaderSyntax.startPos header) (HeaderSyntax.imports header)
     (HeaderSyntax.isModule header) opts
     messages input (mainModule := moduleName) (arts := arts) (headerStx? := header)
-  if messages.hasErrors then throw (IO.userError "compiled import header rejected")
+  for msg in messages.toList do
+    if msg.severity matches .error then
+      throw (IO.userError s!"compiled import header rejected: {← msg.data.toString}")
   return ⟨input, Command.mkState env messages opts⟩
 
 def environment (s : Session) : Environment := s.cmd.env
