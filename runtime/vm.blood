@@ -1,0 +1,215 @@
+namespace loeb.rt
+
+priv struct Frame {
+    image: u64, pc: u64, vars: Vec<Value> = [.Tagged(0)],
+    joins: Map<u64,u64> = Map.new(), dest: u64 = 0, constant: Option<u64> = .None,
+    extra: Vec<Value> = [],
+}
+
+priv fn reg(f: Frame, i: u64) -> Value fails { RtError } {
+    if i >= f.vars.len() { fail .Panic }
+    f.vars[i]
+}
+
+priv fn put(mut f: Frame, i: u64, v: Value) fails { RtError } {
+    if i == 0 || i > 1048576 { fail .Panic }
+    while i >= f.vars.len() { f.vars.push(.Tagged(0)) }
+    f.vars[i] = v
+}
+
+priv fn arguments(f: Frame, ids: Vec<u64>) -> Vec<Value> fails { RtError } {
+    let xs: Vec<Value> = []
+    for i in ids { xs.push(reg(f,i)?) }
+    xs
+}
+
+priv enum Action {
+    Next, Return { v: Value }, Invoke { name: u64, args: Vec<Value>, dest: u64, tail: bool, extra: Vec<Value> },
+}
+
+priv fn make_ctor(mut vm: Vm, f: Frame, c: Ctor, ids: Vec<u64>) -> Value fails { RtError } {
+    if c.fields > 255 || ids.len() > c.fields || c.words > 128 || c.bytes > 1024 { fail .Panic }
+    let fields = arguments(f,ids)?
+    while fields.len() < c.fields { fields.push(.Tagged(0)) }
+    vm.ctor(c.tag,move fields,c.words*8+c.bytes)?
+}
+
+priv fn apply_closure(mut vm: Vm, fnv: Value, move args: Vec<Value>, dest: u64, tail: bool) -> Action fails { RtError } {
+    let id = vm.object_id(fnv)?
+    let .Closure { fun,captures } = vm.heap[id].obj else { fail .Panic }
+    let xs = captures.clone()
+    for v in xs { vm.inc(v,1)? }
+    vm.dec(fnv,1)?
+    xs.append_move(move args)
+    ir_decl(mut vm,fun)?
+    let .Some(d) = vm.ir.decls.get_view(fun) else { fail .Panic }
+    let arity = d.params.len()
+    if xs.len() < arity { return .Return { v: vm.alloc(.Closure { fun,captures: move xs }) } }
+    let extra = xs.slice(arity,xs.len())
+    xs.truncate(arity)
+    .Invoke { name: fun,args: move xs,dest,tail,extra: move extra }
+}
+
+priv fn expr(mut vm: Vm, f: Frame, op: Op, ty: u64, dest: u64, tail: bool) -> Action fails { RtError } {
+    let v = match op {
+        .Make { ctor,args } => make_ctor(mut vm,f,ctor,args)?,
+        .Reset { count,x } => {
+            let obj = reg(f,x)?
+            if vm.exclusive(obj)? {
+                for i in 0..count {
+                    let old = vm.field(obj,i)?
+                    vm_set(mut vm,obj,i,.Tagged(0))?
+                    vm.dec(old,1)?
+                }
+                obj
+            } else { vm.dec(obj,1)?; Value.Tagged(0) }
+        },
+        .Reuse { x,ctor,tag,args } => {
+            let obj = reg(f,x)?
+            if obj is .Tagged { .. } { make_ctor(mut vm,f,ctor,args)? }
+            else {
+                if tag { vm_set_tag(mut vm,obj,ctor.tag)? }
+                for i in 0..args.len() { vm_set(mut vm,obj,i,reg(f,args[i])?)? }
+                obj
+            }
+        },
+        .Proj { i,x } => vm.field(reg(f,x)?,i)?,
+        .Scalar { i,offset,x,ty: scalar_ty } => Value.Bits(vm.scalar(reg(f,x)?,i,offset,scalar_width(scalar_ty)?)?),
+        .Call { name,args } => return .Invoke { name,args: arguments(f,args)?,dest,tail,extra: [] },
+        .Pap { name,args } => vm.alloc(.Closure { fun: name,captures: arguments(f,args)? }),
+        .Apply { x,args } => return apply_closure(mut vm,reg(f,x)?,arguments(f,args)?,dest,tail)?,
+        .Boxed { ty: scalar_ty,x } => vm.box_scalar(scalar_ty,reg(f,x)?)?,
+        .Unbox { ty: scalar_ty,x } => vm.unbox_scalar(scalar_ty,reg(f,x)?)?,
+        .Num { digits } => vm_lit(mut vm,digits,ty)?,
+        .String { text } => vm.alloc(.String { text: text.clone() }),
+        .Shared { x } => Value.Bits(if vm.exclusive(reg(f,x)?)? { 0u64 } else { 1u64 }),
+    }
+    .Return { v }
+}
+
+priv fn run_step(mut vm: Vm, mut f: Frame) -> Action fails { RtError } {
+    let id = ir_step(mut vm,f.image,f.pc)?
+    let step = vm.ir.code[id]
+    match step {
+        .Let { x,ty,op,next,tail } => {
+            f.pc = next
+            let result = expr(mut vm,f,op,ty,x,tail)?
+            if result is .Return { v } { put(mut f,x,v)? }
+            else { return move result }
+        },
+        .Join { j,next, .. } => { f.joins.insert(j,id); f.pc = next },
+        .Set { x,i,y,next } => { vm_set(mut vm,reg(f,x)?,i,reg(f,y)?)?; f.pc = next },
+        .SetTag { x,tag,next } => { vm_set_tag(mut vm,reg(f,x)?,tag)?; f.pc = next },
+        .ScalarSet { x,i,offset,y,ty,next } => {
+            vm.put_scalar(reg(f,x)?,i,offset,scalar_width(ty)?,obj_bits(reg(f,y)?)?)?
+            f.pc = next
+        },
+        .Rc { x,n,inc,next } => {
+            let v = reg(f,x)?
+            if inc { vm.inc(v,n)? } else { vm.dec(v,n)? }
+            f.pc = next
+        },
+        .Del { x,next } => {
+            let obj = reg(f,x)?
+            let slot = vm.object_id(obj)?
+            if !vm.exclusive(obj)? { fail .Panic }
+            // IR del has transferred ownership of the fields; do not decrement them.
+            vm.heap[slot] = Slot { rc: 0,obj: .Dead }
+            vm.free.push(slot)
+            f.pc = next
+        },
+        .Case { x,alts } => {
+            let tag = vm.tag(reg(f,x)?)?
+            for alt in alts { if alt.0 == tag || alt.0 == std.u64.MAX { f.pc = alt.1; return .Next } }
+            fail .Panic
+        },
+        .Ret { x } => return .Return { v: reg(f,x)? },
+        .Jump { j,args } => {
+            let .Some(jid) = f.joins.get_cloned(j) else { fail .Panic }
+            let .Join { params,body, .. } = vm.ir.code[jid] else { fail .Panic }
+            if params.len() != args.len() { fail .Panic }
+            let xs = arguments(f,args)?
+            for i in 0..params.len() { put(mut f,params[i],xs[i])? }
+            f.pc = body
+        },
+        .Unreachable => fail .Panic,
+    }
+    .Next
+}
+
+/// Evaluate a fully applied IR function. Call frames live in a vector; a tail
+/// call replaces its caller. All instruction and call boundaries consume fuel.
+pub fn Vm.call(mut vm: Vm, name: u64, move args: Vec<Value>) -> Value fails { RtError } {
+    let frames: Vec<Frame> = []
+    let dest: u64 = 0
+    let extra: Vec<Value> = []
+    let action: Action = .Invoke { name,args: move args,dest: 0,tail: false,extra: [] }
+    errdefer { vm.active_constants.clear() }
+    while true {
+        if vm.fuel == 0 { fail .Timeout }
+        vm.fuel -= 1
+        vm.steps += 1
+        match move action {
+            .Next => {
+                if frames.is_empty() { fail .Panic }
+                action = run_step(mut vm,mut frames[frames.len()-1])?
+                if action is .Return { .. } {
+                    let frame = frames.pop() ?? Frame { image: 0,pc: 0 }
+                    if frame.constant is .Some(key) && action is .Return { v } {
+                        if v is .Ref { id } { vm.heap[id].rc = std.u64.MAX }
+                        vm.constants.insert(key,v)
+                        let _ = vm.active_constants.remove(key)
+                    }
+                    dest = frame.dest
+                    extra = frame.extra
+                }
+            },
+            .Invoke { name: fun,args: xs,dest: slot,tail,extra: more } => {
+                ir_decl(mut vm,fun)?
+                let .Some(d) = vm.ir.decls.get_view(fun) else { fail .Panic }
+                if d.params.len() != xs.len() { fail .Panic }
+                dest = slot
+                extra = move more
+                let parent_constant: Option<u64> = .None
+                if tail && !frames.is_empty() {
+                    let caller = frames[frames.len()-1]
+                    // Leave the return continuation in place for a cached nullary
+                    // declaration or a closure with unapplied trailing arguments.
+                    if caller.constant.is_none() && caller.extra.is_empty() {
+                        dest = caller.dest
+                        frames.truncate(frames.len()-1)
+                    }
+                }
+                if xs.is_empty() {
+                    if vm.constants.get_cloned(fun) is .Some(v) { action = .Return { v }; continue }
+                    if !vm.active_constants.insert(fun) { fail .Panic }
+                    parent_constant = .Some(fun)
+                }
+                if d.ext is .Some(id) {
+                    let v = call_extern(mut vm,id,xs)?
+                    if parent_constant.is_some() {
+                        if v is .Ref { id: ref_id } { vm.heap[ref_id].rc = std.u64.MAX }
+                        vm.constants.insert(fun,v)
+                        let _ = vm.active_constants.remove(fun)
+                    }
+                    action = .Return { v }
+                } else {
+                    if frames.len() >= 65536 { fail .Timeout }
+                    let f = Frame { image: d.image,pc: d.body,dest,extra: move extra,constant: parent_constant }
+                    for i in 0..xs.len() { put(mut f,d.params[i],xs[i])? }
+                    frames.push(move f)
+                    extra = []
+                    action = .Next
+                }
+            },
+            .Return { v } => {
+                if !extra.is_empty() {
+                    action = apply_closure(mut vm,v,move extra,dest,false)?
+                    extra = []
+                } else if frames.is_empty() { return v }
+                else { put(mut frames[frames.len()-1],dest,v)?; action = .Next }
+            },
+        }
+    }
+    fail .Panic
+}
