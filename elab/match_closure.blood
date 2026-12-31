@@ -1,0 +1,110 @@
+namespace loeb.elab
+
+priv struct MatchClosure {
+    seen: Set<u64> = Set.new(),
+    seen_levels: Set<u64> = Set.new(),
+    free: Set<u64> = Set.new(),
+    params: Vec<u64> = [],
+}
+
+priv fn match_collect_level(ts: Terms, u: u64, mut c: MatchClosure) fails { ElabError } {
+    if c.seen_levels.contains(u) { return }
+    c.seen_levels.insert(u)
+    match ts.level_at(u) {
+        .Param { name } => c.params.push(name),
+        .MVar { .. } => fail .Unsupported("unresolved matcher universe"),
+        .Succ { of } => match_collect_level(ts, of, mut c)?,
+        .Max { a, b } | .IMax { a, b } => {
+            match_collect_level(ts, a, mut c)?
+            match_collect_level(ts, b, mut c)?
+        },
+        .Zero => {},
+    }
+}
+
+priv fn match_collect(ts: Terms, t: u64, mut c: MatchClosure) fails { ElabError } {
+    let facts = ts.facts[t]
+    if facts.mvar || facts.level_mvar { fail .Unsupported("unresolved metavariable in matcher") }
+    if (!facts.fvar && !facts.level_param) || c.seen.contains(t) { return }
+    c.seen.insert(t)
+    match ts.at(t) {
+        .Sort { level } => match_collect_level(ts, level, mut c)?,
+        .Const { levels, .. } => { for u in ts.list_at(levels) { match_collect_level(ts, u, mut c)? } },
+        .FVar { id } => { let _ = c.free.insert(id) },
+        .App { fun, arg } => { match_collect(ts, fun, mut c)?; match_collect(ts, arg, mut c)? },
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } => { match_collect(ts, ty, mut c)?; match_collect(ts, body, mut c)? },
+        .Let { ty, value, body, .. } => { match_collect(ts, ty, mut c)?; match_collect(ts, value, mut c)?; match_collect(ts, body, mut c)? },
+        .Proj { value, .. } => match_collect(ts, value, mut c)?,
+        _ => {},
+    }
+}
+
+/// Lean's matcher cache compares expressions modulo binder names.
+priv fn match_key(mut ts: Terms, t: u64, mut seen: Map<u64, u64>) -> u64 {
+    if seen.get_cloned(t) is .Some(k) { return k }
+    let k = match ts.at(t) {
+        .Lam { ty, body, info, .. } => ts.mk(.Lam { name: 0, info, ty: match_key(mut ts, ty, mut seen), body: match_key(mut ts, body, mut seen) }),
+        .Pi { ty, body, info, .. } => ts.mk(.Pi { name: 0, info, ty: match_key(mut ts, ty, mut seen), body: match_key(mut ts, body, mut seen) }),
+        .Let { ty, value, body, .. } => ts.mk(.Let { name: 0, ty: match_key(mut ts, ty, mut seen), value: match_key(mut ts, value, mut seen), body: match_key(mut ts, body, mut seen) }),
+        .App { fun, arg } => ts.mk(.App { fun: match_key(mut ts, fun, mut seen), arg: match_key(mut ts, arg, mut seen) }),
+        .Proj { strukt, index, value } => ts.mk(.Proj { strukt, index, value: match_key(mut ts, value, mut seen) }),
+        _ => t,
+    }
+    seen.insert(t, k)
+    k
+}
+
+priv fn match_register(mut s: State, ctx: u64, ty: u64, value: u64, fresh: u64, actual: u64, discrs: u64, move split: Vec<u64>, move arities: Vec<u64>) -> u64 fails { ElabError } {
+    let c = MatchClosure {}
+    match_collect(s.terms, ty, mut c)?
+    match_collect(s.terms, value, mut c)?
+    let capture: Vec<u64> = []
+    let cx = ctx
+    while cx != 0 {
+        let id = s.contexts[cx].fvar
+        if c.free.contains(id) {
+            let d = s.fvars[id]
+            if d.value.is_some() { fail .Unsupported("let in matcher closure") }
+            capture.push(s.terms.mk(.FVar { id }))
+            match_collect(s.terms, d.ty, mut c)?
+        }
+        cx = s.contexts[cx].parent
+    }
+    if capture.len() != c.free.len() { fail .Unsupported("escaped matcher variable") }
+    capture.reverse()
+    let params: Vec<u64> = []
+    let us: Vec<u64> = []
+    let args: Vec<u64> = []
+    for p in c.params {
+        let n = s.name("u_${params.len() + 1}")
+        params.push(n)
+        us.push(s.terms.level(.Param { name: n }))
+        args.push(if p == fresh { actual } else { s.terms.level(.Param { name: p }) })
+    }
+    let type_closed = mk_pi(mut s, capture, ty)?
+    let val_closed = mk_lambda(mut s, capture, value)?
+    let decl_type = s.terms.instantiate_params(type_closed, c.params, us)
+    let decl_val = s.terms.instantiate_params(val_closed, c.params, us)
+    let keys: Map<u64, u64> = Map.new()
+    let key = match_key(mut s.terms, decl_val, mut keys)
+    let owner = s.matching.decl_name
+    if owner == 0 { fail .Unsupported("enclosing declaration name for matcher") }
+    let name = if s.matching.by_value.get_cloned(key) is .Some(old) {
+        old
+    } else {
+        let i = s.matching.next.get_cloned(owner) ?? 1
+        let n = s.names.str(owner, "match_$i")
+        while (find_const(mut s, n)?).is_some() {
+            i += 1
+            n = s.names.str(owner, "match_$i")
+        }
+        s.matching.next.insert(owner, i + 1)
+        let _ = s.add_const(ConstInfo { name: n, params: move params, ty: decl_type, kind: .Definition { value: decl_val, height: 0, abbreviation: true } })
+        s.env.reducibility.insert(n, .Instances)
+        let position = c.params.find_index { p => p == fresh }
+        s.matching.rec_info.insert(n, MatchRecInfo { captures: capture.len(), discrs, split: move split, alt_arity: move arities, uelim: position })
+        s.matching.by_value.insert(key, n)
+        n
+    }
+    s.terms.apps(match_const(mut s, name, s.terms.list(move args)), capture)
+}

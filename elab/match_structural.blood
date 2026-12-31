@@ -1,0 +1,216 @@
+namespace loeb.elab
+
+priv struct MatchRecInfo {
+    captures: u64,
+    discrs: u64,
+    split: Vec<u64>,
+    alt_arity: Vec<u64>,
+    uelim: Option<u64>,
+}
+
+priv fn match_open_lambda(mut s: State, t: u64) -> (u64, u64) fails { ElabError } {
+    let .Lam { name, ty, info, body } = s.terms.at(t) else { fail .Unsupported("structural recursion lambda telescope") }
+    let x = s.push_local(LocalDecl { name, ty, info })
+    (x, s.terms.instantiate(body, [x]))
+}
+
+/// Search the reduced below dictionary with an abstract motive, so an unrelated definition
+/// reducing to the result type cannot be mistaken for a recursive hypothesis.
+priv fn match_below_lookup(mut s: State, ty: u64, dict: u64, marker: u64, arg: u64) -> Option<u64> fails { ElabError } {
+    s.tick()?
+    let w = whnf(mut s, ty, .SemiReducible)?
+    let head = s.terms.head(w)
+    let args = s.terms.args(w)
+    if head == marker && args.len() == 1 && is_def_eq(mut s, args[0], arg, .SemiReducible)? { return .Some(dict) }
+    if s.terms.at(head) is .Const { name, .. } && args.len() == 2 && (name == s.name("PProd") || name == s.name("And")) {
+        for i in 0..2 {
+            let p = s.terms.mk(.Proj { strukt: name, index: i, value: dict })
+            let v = match_below_lookup(mut s, args[i], p, marker, arg)?
+            if v.is_some() { return v }
+        }
+    }
+    .None
+}
+
+priv struct MatchRecArgs { f: u64, xs: Vec<u64>, fixed: Vec<bool>, major: u64 }
+
+priv fn match_fixed(ts: Terms, t: u64, f: u64, xs: Vec<u64>, mut fixed: Vec<bool>, mut seen: Set<u64>) fails { ElabError } {
+    if !ts.facts[t].fvar || !seen.insert(t) { return }
+    if ts.head(t) == f {
+        let args = ts.args(t)
+        if args.len() != xs.len() { fail .Unsupported("partial application of recursive function") }
+        for i in 0..xs.len() {
+            if args[i] != xs[i] { fixed[i] = false }
+            match_fixed(ts, args[i], f, xs, mut fixed, mut seen)?
+        }
+        return
+    }
+    match ts.at(t) {
+        .App { fun, arg } => { match_fixed(ts, fun, f, xs, mut fixed, mut seen)?; match_fixed(ts, arg, f, xs, mut fixed, mut seen)? },
+        .Pi { ty, body, .. } | .Lam { ty, body, .. } => { match_fixed(ts, ty, f, xs, mut fixed, mut seen)?; match_fixed(ts, body, f, xs, mut fixed, mut seen)? },
+        .Let { ty, value, body, .. } => { match_fixed(ts, ty, f, xs, mut fixed, mut seen)?; match_fixed(ts, value, f, xs, mut fixed, mut seen)?; match_fixed(ts, body, f, xs, mut fixed, mut seen)? },
+        .Proj { value, .. } => match_fixed(ts, value, f, xs, mut fixed, mut seen)?,
+        _ => {},
+    }
+}
+
+priv fn match_rec_rewrite(mut s: State, t: u64, rec_args: MatchRecArgs, marker: u64, below_ty: u64, dict: u64, mut cache: Map<u64, u64>) -> u64 fails { ElabError } {
+    if !s.terms.facts[t].fvar { return t }
+    if cache.get_cloned(t) is .Some(v) { return v }
+    let h = s.terms.head(t)
+    let f = rec_args.f
+    let r = if h == f {
+        let args = s.terms.args(t)
+        if args.len() != rec_args.xs.len() { fail .Unsupported("under- or overapplied structural recursion") }
+        let .Some(hyp) = match_below_lookup(mut s, below_ty, dict, marker, args[rec_args.major])? else {
+            fail .Unsupported("recursive argument absent from below dictionary")
+        }
+        let others: Vec<u64> = []
+        for i in 0..args.len() {
+            if !rec_args.fixed[i] && i != rec_args.major {
+                others.push(match_rec_rewrite(mut s, args[i], rec_args, marker, below_ty, dict, mut cache)?)
+            }
+        }
+        s.terms.apps(hyp, others)
+    } else {
+        match s.terms.at(t) {
+            .App { fun, arg } => {
+                if s.terms.at(h) is .Const { name, .. } && s.matching.rec_info.contains(name) {
+                    fail .Unsupported("nested matcher in structural branch")
+                }
+                s.terms.mk(.App { fun: match_rec_rewrite(mut s, fun, rec_args, marker, below_ty, dict, mut cache)?,
+                    arg: match_rec_rewrite(mut s, arg, rec_args, marker, below_ty, dict, mut cache)? })
+            },
+            .Proj { strukt, index, value } => s.terms.mk(.Proj { strukt, index,
+                value: match_rec_rewrite(mut s, value, rec_args, marker, below_ty, dict, mut cache)? }),
+            .Lam { .. } | .Pi { .. } | .Let { .. } => {
+                if s.terms.abstract_over(t, [f]) != t {
+                    fail .Unsupported("recursive call under a branch binder")
+                }
+                t
+            },
+            _ => t,
+        }
+    }
+    cache.insert(t, r)
+    r
+}
+
+/// Structural recursion with a generated matcher at the root of the body.
+priv fn match_structural(mut s: State, name: u64, f: u64, ty: u64, value: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    if s.terms.facts[ty].level_param || s.terms.facts[value].level_param ||
+        s.terms.facts[ty].level_mvar || s.terms.facts[value].level_mvar {
+        fail .Unsupported("universe parameters of recursive block")
+    }
+    let xs: Vec<u64> = []
+    let src = value
+    let result = ty
+    while s.terms.at(src) is .Lam { .. } {
+        let (x, b) = match_open_lambda(mut s, src)?
+        let .Pi { body, .. } = s.terms.at(result) else { fail .Unsupported("structural recursion function type") }
+        result = s.terms.instantiate(body, [x])
+        src = b
+        xs.push(x)
+    }
+    let .Const { name: matcher, levels } = s.terms.at(s.terms.head(src)) else { fail .Unsupported("structural recursion without a root matcher") }
+    let .Some(mi) = s.matching.rec_info.get_cloned(matcher) else { fail .Unsupported("missing matcher metadata for recursion") }
+    let args = s.terms.args(src)
+    let nc = mi.captures
+    if args.len() != nc + 1 + mi.discrs + mi.alt_arity.len() { fail .Unsupported("partial recursive matcher application") }
+    let ds = args.slice(nc+1, nc+1+mi.discrs)
+    let fixed: Vec<bool> = [true for _ in xs]
+    let seen: Set<u64> = Set.new()
+    match_fixed(s.terms, src, f, xs, mut fixed, mut seen)?
+    // Select the first candidate, in source order, whose argument is split by this matcher.
+    let .Some(major_idx) = xs.find_index { x => ds.contains(x) && mi.split.contains(ds.find_index { d => d == x } ?? ds.len()) }
+        else { fail .Unsupported("structural argument is not split by the matcher") }
+    let major = xs[major_idx]
+    fixed[major_idx] = false
+    let fixed_vars: Vec<u64> = [xs[i] for i in 0..xs.len() if fixed[i]]
+    let others: Vec<u64> = [xs[i] for i in 0..xs.len() if !fixed[i] && i != major_idx]
+    let rec_args = MatchRecArgs { f, xs: xs.clone(), fixed: move fixed, major: major_idx }
+    let dom = infer_type(mut s, major)?
+    let fam = match_family(mut s, dom)?
+    let .Some(ind) = find_const(mut s, fam.induct)? else { fail .Unsupported("missing recursive family") }
+    let .Inductive { recursive, nested, all, .. } = s.env.consts[ind].kind else { fail .Unsupported("recursive family") }
+    if !recursive || nested || all.len() != 1 { fail .Unsupported("nested or mutual inductive recursion") }
+    let motive_body = mk_pi(mut s, others, result)?
+    let u = match_sort_level(mut s, motive_body)?
+    let us: Vec<u64> = [u]
+    us.append_copy(s.terms.list_at(fam.levels))
+    let below = s.names.str(fam.induct, "below")
+    let brec = s.names.str(fam.induct, "brecOn")
+    if (find_const(mut s, below)?).is_none() || (find_const(mut s, brec)?).is_none() { fail .Unsupported("missing below or brecOn") }
+    let ls = s.terms.list(move us)
+    let below_head = s.terms.apps(match_const(mut s, below, ls), fam.params)
+    let rec_head = s.terms.apps(match_const(mut s, brec, ls), fam.params)
+    let motive = mk_lambda(mut s, [major], motive_body)?
+    let family = s.terms.apps(below_head, [motive])
+    let below_ty = s.terms.apps(family, [major])
+    let dict = match_local(mut s, s.name("f"), below_ty)
+    let marker = match_local(mut s, s.name("C"), infer_type(mut s, motive)?)
+    let ys: Vec<u64> = []
+    let rhs_ty = args[nc]
+    for _ in ds {
+        let (y, rest) = match_open_lambda(mut s, rhs_ty)?
+        ys.push(y)
+        rhs_ty = rest
+    }
+    let ydict = s.terms.instantiate(s.terms.abstract_over(below_ty, ds), ys)
+    let arrow = s.terms.mk(.Pi { name: s.name("a"), info: .Default, ty: ydict, body: rhs_ty })
+    let new_motive = mk_lambda(mut s, ys, arrow)?
+    let new_us = s.terms.list_at(levels)
+    if mi.uelim is .Some(i) { new_us[i] = match_sort_level(mut s, arrow)? }
+    let new_head = match_const(mut s, matcher, s.terms.list(move new_us))
+    let prefix = args.slice(0, nc)
+    prefix.push(new_motive)
+    prefix.append_copy(ds)
+    let new_app = s.terms.apps(new_head, prefix)
+    let tel = infer_type(mut s, new_app)?
+    for i in 0..mi.alt_arity.len() {
+        let old = s.ctx
+        let .Pi { ty: alt_ty, body: rest, .. } = s.terms.at(tel) else { fail .Unsupported("structural matcher alternatives") }
+        let alt = args[nc + 1 + mi.discrs + i]
+        let alt_vars: Vec<u64> = []
+        let field_ty = alt_ty
+        for _ in 0..mi.alt_arity[i] {
+            let (v, next) = match_open_lambda(mut s, alt)?
+            alt = next
+            alt_vars.push(v)
+            let .Pi { body: next_ty, .. } = s.terms.at(field_ty) else { fail .Unsupported("structural minor telescope") }
+            field_ty = s.terms.instantiate(next_ty, [v])
+        }
+        // Beta-reduce only the new motive application; preserve the literal below type in the binder.
+        let refined = whnf(mut s, field_ty, .Reducible)?
+        let .Pi { ty: refined_ty, .. } = s.terms.at(refined) else { fail .Unsupported("below argument refinement") }
+        let parts = s.terms.args(refined_ty)
+        if s.terms.head(refined_ty) != s.terms.head(family) || parts.len() != fam.params.len() + 2 { fail .Unsupported("refined below dictionary") }
+        let p = parts[parts.len() - 1]
+        let branch_dict = match_local(mut s, s.name("x"), refined_ty)
+        let marker_ty = s.terms.apps(below_head, [marker, p])
+        let cache: Map<u64, u64> = Map.new()
+        let transformed = match_rec_rewrite(mut s, alt, rec_args, marker, marker_ty, branch_dict, mut cache)?
+        alt_vars.push(branch_dict)
+        let closed = mk_lambda(mut s, alt_vars, transformed)?
+        new_app = s.terms.apps(new_app, [closed])
+        tel = s.terms.instantiate(rest, [closed])
+        s.ctx = old
+    }
+    let bindings = fixed_vars.clone()
+    bindings.push(major)
+    bindings.push(dict)
+    bindings.append_copy(others)
+    let functional = mk_lambda(mut s, bindings, s.terms.apps(new_app, [dict]))?
+    if s.terms.facts[functional].fvar || s.terms.facts[functional].mvar { fail .Unsupported("open structural functional") }
+    let helper = s.names.str(name, "_f")
+    if (find_const(mut s, helper)?).is_some() { fail .Unsupported("structural helper name collision") }
+    let helper_ty = infer_type(mut s, functional)?
+    let helper_app = s.terms.apps(match_const(mut s, helper, 0), fixed_vars)
+    let call = s.terms.apps(rec_head, [motive, major, helper_app])
+    let final = mk_lambda(mut s, xs, s.terms.apps(call, others))?
+    let _ = s.add_const(ConstInfo { name: helper, params: [], ty: helper_ty, kind: .Definition { value: functional, abbreviation: true, height: 0 } })
+    s.env.reducibility.insert(helper, .Reducible)
+    final
+}
