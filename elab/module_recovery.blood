@@ -1,0 +1,267 @@
+namespace loeb.elab
+
+pub struct ModuleRecovery {
+    module: Option<u64> = .None,
+    image: ModuleImage = ModuleImage {},
+    constants: Map<u64,u64> = Map.new(),
+    sorted_lines: Vec<u64> = [],
+    lines: Map<u64,Vec<u64>> = Map.new(),
+    extension_entries: Map<u64,Vec<(u64,ModuleExt,u64)>> = Map.new(),
+    tokens: Map<(u64,str),u64> = Map.new(),
+    restored: Set<u64> = Set.new(),
+}
+
+priv fn module_recovery_group(mut groups: Map<u64,Vec<u64>>, key: u64, id: u64) {
+    let list = groups.remove(key) ?? []
+    list.push(id)
+    groups.insert(key,move list)
+}
+
+priv fn module_user_name(mut ns: Names, n: u64, prefix: u64) -> u64 {
+    let limbs: Vec<u64> = []
+    let p = n
+    while p != 0 && p != prefix { limbs.push(p); p = ns.parent(p) }
+    if p == 0 { return n }
+    limbs.reverse()
+    let result: u64 = 0
+    for l in limbs {
+        match ns.node(l) {
+            .Str { .. } => { let t = ns.last(l); result = ns.str(result,t) },
+            .Num { value, .. } => { result = ns.num(result,value) },
+            _ => {},
+        }
+    }
+    result
+}
+
+priv fn module_range_map(mut img: ModuleImage, mut ns: Names, a: ModuleObj) -> Map<u64,u64> fails { ElabError } {
+    let lines: Map<u64,u64> = Map.new()
+    let ranges = ns.of("Lean.declRangeExt")
+    for i in 0..module_count(img,a) {
+        let pair = module_obj(img,module_item(img,a,i)?)?
+        if module_named(mut img,mut ns,pair,0)? != ranges { continue }
+        let es = module_array(img,module_child(img,pair,1)?)?
+        for j in 0..module_count(img,es) {
+            let e = module_obj(img,module_item(img,es,j)?)?
+            let n = module_named(mut img,mut ns,e,0)?
+            let rr = module_obj(img,module_child(img,e,1)?)?
+            let r = module_obj(img,module_child(img,rr,0)?)?
+            let pos = module_obj(img,module_child(img,r,0)?)?
+            lines.insert(n,module_field_nat(img,pos,0)?)
+        }
+    }
+    lines
+}
+
+priv fn module_owner_line(ns: Names, ranges: Map<u64,u64>, name: u64) -> Option<u64> {
+    let cur = name
+    while cur != 0 {
+        if ranges.get_cloned(cur) is .Some(line) { return .Some(line) }
+        cur = ns.parent(cur)
+    }
+    .None
+}
+
+priv fn module_extension_owner(mut img: ModuleImage, mut ns: Names, k: ModuleExt, p: u64) -> Option<u64> fails { ElabError } {
+    if k is .Namespace | .Protected | .Tag { .. } { return .Some(module_name(mut img,mut ns,p)?) }
+    let scoped = k is .Instance | .Attr { .. } | .Parser | .Macro | .Simp
+    let (_,o) = if scoped { module_scoped(mut img,mut ns,p)? } else { (0u64,module_obj(img,p)?) }
+    match k {
+        .Instance => {
+            let .Some(np) = module_option(img,module_child(img,o,3)?)? else { fail module_bad(o.at) }
+            .Some(module_name(mut img,mut ns,np)?)
+        },
+        .Alias | .Macro | .DefaultInstance => .Some(module_named(mut img,mut ns,o,1)?),
+        .Parser => match o.tag {
+            0 => .None, 1 => .Some(module_named(mut img,mut ns,o,0)?),
+            2 | 3 => .Some(module_named(mut img,mut ns,o,1)?), _ => fail module_bad(o.at),
+        },
+        .Simp => {
+            if o.tag != 0 { return .Some(module_named(mut img,mut ns,o,0)?) }
+            let thm = module_obj(img,module_child(img,o,0)?)?
+            let origin = module_obj(img,module_child(img,thm,4)?)?
+            if origin.tag != 0 { return .None }
+            .Some(module_named(mut img,mut ns,origin,0)?)
+        },
+        _ => .Some(module_named(mut img,mut ns,o,0)?),
+    }
+}
+
+priv fn module_prepare_recovery(mut s: State, module: u64) needs { std.sys.Fs } fails { ElabError } {
+    if s.modules.recovery.module == .Some(module) { return }
+    if s.modules.loaded.contains(module) { fail .Unsupported("recovery module already imported") }
+    let file = module_file(s.names,s.modules.search,module)?
+    let img = ModuleImage {}
+    module_load_part(mut img,file)?
+    let root = module_root(img)?
+    if module_byte(img,root,0)? != 0 {
+        module_load_part(mut img,"$file.server")?
+        module_load_part(mut img,"$file.private")?
+    }
+    let r = module_root(img)?
+    let names = module_array(img,module_child(img,r,1)?)?
+    let infos = module_array(img,module_child(img,r,2)?)?
+    let extensions = module_array(img,module_child(img,r,4)?)?
+    if module_count(img,names) != module_count(img,infos) { fail module_bad(r.at) }
+    let ranges = module_range_map(mut img,mut s.names,extensions)?
+    let private_header = s.name("_private")
+    let mod_prefix = s.names.append(private_header,module)
+    let private_prefix = s.names.num(mod_prefix,0)
+    let recovery = ModuleRecovery {}
+    for i in 0..module_count(img,names) {
+        let np = module_item(img,names,i)?
+        let n = module_name(mut img,mut s.names,np)?
+        recovery.constants.insert(n,module_item(img,infos,i)?)
+        let line = module_owner_line(s.names,ranges,n)
+        if line.is_none() {
+            let user = module_user_name(mut s.names,n,private_prefix)
+            line = module_owner_line(s.names,ranges,user)
+        }
+        if line is .Some(l) { module_recovery_group(mut recovery.lines,l,n) }
+    }
+    let sequence: u64 = 0
+    for i in 0..module_count(img,extensions) {
+        let pair = module_obj(img,module_item(img,extensions,i)?)?
+        let kind = module_named(mut img,mut s.names,pair,0)?
+        let .Some(k) = module_extension_kind(mut s.names,kind) else { continue }
+        let es = module_array(img,module_child(img,pair,1)?)?
+        for j in 0..module_count(img,es) {
+            let p = module_item(img,es,j)?
+            if k is .Parser {
+                let (scope,o) = module_scoped(mut img,mut s.names,p)?
+                if o.tag == 0 { recovery.tokens.insert((scope,module_string(img,module_child(img,o,0)?)?),p); continue }
+            }
+            let .Some(owner) = module_extension_owner(mut img,mut s.names,k,p)? else { continue }
+            let entries = recovery.extension_entries.remove(owner) ?? []
+            entries.push((sequence,k,p))
+            sequence += 1
+            recovery.extension_entries.insert(owner,move entries)
+        }
+    }
+    recovery.sorted_lines = recovery.lines.keys()
+    recovery.sorted_lines.sort()
+    recovery.image = move img
+    recovery.module = .Some(module)
+    s.modules.recovery = move recovery
+}
+
+priv fn module_dependencies(ts: Terms, c: ConstInfo) -> Set<u64> {
+    let uses: Set<u64> = Set.new()
+    let todo: Vec<u64> = [c.ty]
+    match c.kind {
+        .Definition { value, .. } | .Theorem { value } | .Opaque { value } => todo.push(value),
+        .Constructor { induct, .. } => { let _ = uses.insert(induct) },
+        .Recursor { rules, all, .. } => {
+            for name in all { let _ = uses.insert(name) }
+            for rule in rules { let _ = uses.insert(rule.ctor); todo.push(rule.rhs) }
+        },
+        _ => {},
+    }
+    let seen: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let t = todo.pop() ?? c.ty
+        if !seen.insert(t) { continue }
+        match ts.at(t) {
+            .Const { name, .. } => { let _ = uses.insert(name) },
+            .App { fun,arg } => { todo.push(fun); todo.push(arg) },
+            .Lam { ty,body, .. } | .Pi { ty,body, .. } => { todo.push(ty); todo.push(body) },
+            .Let { ty,value,body, .. } => { todo.push(ty); todo.push(value); todo.push(body) },
+            .Proj { strukt,value, .. } => { let _ = uses.insert(strukt); todo.push(value) },
+            _ => {},
+        }
+    }
+    uses
+}
+
+priv fn module_recover_core(mut s: State, mut recovery: ModuleRecovery, first: u64, last: u64) -> Vec<u64> fails { ElabError } {
+    let names: Vec<u64> = []
+    let chosen: Set<u64> = Set.new()
+    let lo: u64 = 0
+    let hi = recovery.sorted_lines.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if recovery.sorted_lines[mid] < first { lo = mid+1 } else { hi = mid }
+    }
+    for ix in lo..recovery.sorted_lines.len() {
+        let line = recovery.sorted_lines[ix]
+        if line > last { break }
+        let .Some(group) = recovery.lines.get_view(line) else { continue }
+        for n in group {
+            if recovery.restored.contains(n) { continue }
+            names.push(n)
+            let _ = chosen.insert(n)
+        }
+    }
+    let infos: Map<u64,ConstInfo> = Map.new()
+    let counts: Map<u64,u64> = Map.new()
+    let dependents: Map<u64,Vec<u64>> = Map.new()
+    let ready: Vec<u64> = []
+    for n in names {
+        let .Some(p) = recovery.constants.get_cloned(n) else { fail module_bad(n) }
+        let c = module_constant(mut recovery.image,mut s.names,mut s.terms,p,n)?
+        let count: u64 = 0
+        for dep in module_dependencies(s.terms,c).items_view() {
+            if dep == n || s.env.by_name.contains(dep) { continue }
+            if chosen.contains(dep) { count += 1; module_recovery_group(mut dependents,dep,n) }
+        }
+        counts.insert(n,count)
+        if count == 0 { ready.push(n) }
+        infos.insert(n,move c)
+    }
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < ready.len() {
+        let n = ready[i]
+        i += 1
+        order.push(n)
+        if dependents.get_view(n) is .Some(ds) {
+            for d in ds {
+                let prev = counts.get_cloned(d) ?? 0
+                if prev == 0 { fail module_bad(d) }
+                counts.insert(d,prev-1)
+                if prev == 1 { ready.push(d) }
+            }
+        }
+    }
+    if order.len() != names.len() { fail .Unsupported("cyclic recovered declaration group") }
+    let ids: Vec<u64> = []
+    for n in order {
+        if s.env.by_name.get_cloned(n) is .Some(id) { ids.push(id) }
+        else {
+            let .Some(c) = infos.remove(n) else { fail module_bad(n) }
+            ids.push(s.add_const(move c))
+        }
+    }
+    // Retain Lean's extension and entry order even when the dependency order differs.
+    let exts: Vec<(u64,ModuleExt,u64)> = []
+    for n in order {
+        if recovery.extension_entries.get_view(n) is .Some(es) {
+            for e in es { exts.push(e) }
+        }
+    }
+    exts.sort_by { a,b => a.0.cmp(b.0) }
+    for e in exts {
+        if e.1 is .Parser {
+            let (scope,o) = module_scoped(mut recovery.image,mut s.names,e.2)?
+            if o.tag == 3 {
+                let decl = module_named(mut recovery.image,mut s.names,o,1)?
+                let .Some(id) = s.env.by_name.get_cloned(decl) else { fail module_bad(o.at) }
+                if s.env.consts[id].kind is .Definition { value, .. } {
+                    // Derive ownership of token entries from this descriptor's symbols.
+                    // Adjacent token entries need not belong to this notation.
+                    let result = try module_descr_term(mut s,value,0)
+                    if result is .Ok(root) {
+                        for token in module_descr_tokens(s.modules.extensions,root) {
+                            if recovery.tokens.remove((scope,token.clone())) is .Some(ptr) {
+                                module_extension(mut s,mut recovery.image,.Parser,ptr)?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        module_extension(mut s,mut recovery.image,e.1,e.2)?
+    }
+    for n in order { let _ = recovery.restored.insert(n) }
+    ids
+}
