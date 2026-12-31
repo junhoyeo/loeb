@@ -1,0 +1,120 @@
+namespace loeb.rt
+
+// Lean's `addDecl` in the VM asks a kernel for its answer. This is not the kernel that decides what
+// Loeb accepts: the driver checks every term itself, and nothing goes from here to there. So a
+// mistake here can change what a tactic does, but never let a wrong term pass.
+//
+// The session keeps the checked dependencies between two calls. A name can mean another constant in
+// another environment, after a rollback for example. So a constant counts only when the environment
+// of the call has the same `ConstantInfo` object for it. The session owns a reference to each one, so
+// no other object can get its id. When something differs, and after each rejection, it starts empty.
+//
+// The object test covers what a declaration names itself. The constants behind these are the ones that
+// were there when `addDecl` made the object, and environments only grow by `addDecl`.
+
+pub struct KernelSession {
+    s: loeb.elab.State = loeb.elab.State.new(),
+    kernel: loeb.elab.SessionKernel = loeb.elab.SessionKernel.new(),
+    held: Map<u64,Value> = Map.new(),
+}
+
+/// What the session was asked and what it said, for lean_kernel_session_check.blood, which asks a new
+/// kernel the same. Only that program attaches a log.
+pub struct SessionLog { calls: Vec<SessionCall> = [], retries: u64 = 0 }
+
+/// The log owns a reference to `kenv` and `val`. `refused` is the reason of a rejection.
+pub struct SessionCall { kenv: Value, tag: u64, val: Value, refused: Option<str> }
+
+/// Forget all constants.
+priv fn session_end(mut vm: Vm) fails { RtError } {
+    let .Some(old) = std.mem.replace(mut vm.kernel_session,.None) else { return }
+    for ci in old.held.values() { vm.dec(ci,1)? }
+}
+
+/// Check one safe declaration of the kind `tag` against `kenv`. It is part of the session after that,
+/// with `ci` as the object that the environment will have.
+priv fn session_add(mut vm: Vm,kenv: Value,tag: u64,val: Value,ci: Value) fails { RtError } {
+    let result = try session_ask(mut vm,kenv,tag,val,ci)
+    if std.mem.replace(mut vm.session_log,.None) is .Some(old) {
+        let log = old
+        // The host reads the private module that this check lacked and asks again: see
+        // `kernel_with_private`. Only the second answer counts.
+        if result is .Err(_) && vm.private_wanted != 0 { log.retries += 1 }
+        else {
+            vm.inc(kenv,1)?
+            vm.inc(val,1)?
+            let refused = if result is .Err(e) { Option.Some(session_reason(e)) } else { Option<str>.None }
+            log.calls.push(SessionCall { kenv,tag,val,refused: move refused })
+        }
+        vm.session_log = .Some(move log)
+    }
+    result?
+}
+
+priv fn session_reason(e: RtError) -> str {
+    match e { .Missing { name } => name.clone(), .Timeout => "timeout", .Lean { .. } => "exception", .Panic => "panic" }
+}
+
+priv fn session_ask(mut vm: Vm,kenv: Value,tag: u64,val: Value,ci: Value) fails { RtError } {
+    let ses = std.mem.replace(mut vm.kernel_session,.None) ?? KernelSession {}
+    let result = try session_check(mut vm,mut ses,kenv,tag,val)
+    if result is .Ok(.Some(name)) {
+        vm.inc(ci,1)?
+        ses.held.insert(name,ci)
+        vm.kernel_session = .Some(move ses)
+        return
+    }
+    let fresh = ses.held.is_empty()
+    vm.kernel_session = .Some(move ses)
+    session_end(mut vm)?
+    if result is .Err(e) { fail e.clone() }
+    if fresh { fail .Panic }
+    vm.session_restarts += 1
+    session_ask(mut vm,kenv,tag,val,ci)?
+}
+
+/// The name of the declaration, or none when the session has another constant for a name.
+priv fn session_check(mut vm: Vm,mut ses: KernelSession,kenv: Value,tag: u64,val: Value) -> Option<u64> fails { RtError } {
+    ses.s.fuel = vm.fuel
+    let info = kernel_info(vm,mut ses.s,tag,val)?
+    let own = info.name
+    if ses.s.env.by_name.contains(own) { return .None }
+    let id = ses.s.add_const(move info)
+    let direct = loeb.elab.rt_kernel_deps(mut ses.s,id)?
+    // First of all, because the walk below can meet such a name behind another one.
+    for dep in direct {
+        if dep != own && ses.s.env.by_name.contains(dep) && !session_same(mut vm,ses,kenv,dep)? { return .None }
+    }
+    let stack: Vec<(u64,bool)> = [(n,false) for n in direct]
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(own)
+    while !stack.is_empty() {
+        let (dep,behind) = stack.pop() ?? (fail .Panic)
+        if !visited.insert(dep) { continue }
+        // What is behind a constant of the session was loaded with it.
+        if ses.s.env.by_name.contains(dep) { continue }
+        if kernel_load_one(mut vm,kenv,mut ses.s,dep,behind)? is .Some(ci) { ses.held.insert(dep,ci) }
+        let cid = ses.s.env.by_name.get_cloned(dep) ?? (fail .Panic)
+        for n in loeb.elab.rt_kernel_deps(mut ses.s,cid)? { stack.push((n,true)) }
+    }
+    if (try ses.kernel.admit(mut ses.s,id)) is .Err(e) { fail add_failed(e) }
+    .Some(own)
+}
+
+priv fn session_same(mut vm: Vm,ses: KernelSession,kenv: Value,name: u64) -> bool fails { RtError } {
+    let .Some(now) = kernel_find(mut vm,kenv,ses.s,name)? else { return false }
+    vm.dec(now,1)?
+    ses.held.get_cloned(name) == .Some(now)
+}
+
+namespace loeb.elab
+
+/// A kernel of a type of its own: no function of the driver takes it for the driver's `Bridge`.
+pub struct SessionKernel { priv inner: Bridge }
+
+pub fn SessionKernel.new() -> SessionKernel { SessionKernel { inner: Bridge.new(KERNEL_BUDGET) } }
+
+pub fn SessionKernel.admit(mut k: SessionKernel,mut s: State,id: u64) fails { ElabError } {
+    let seen: Set<u64> = Set.new()
+    command_admit_tree(mut k.inner,mut s,id,mut seen)?
+}

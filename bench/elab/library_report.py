@@ -211,6 +211,17 @@ def type_sections(results):
            "A `depends on failed NAME` command status is a failure with no type credit; it is not a kernel mismatch.")
 
 
+def trend_section():
+    import json
+    from pathlib import Path
+    rows = json.loads(Path(__file__).with_name("library-trend.json").read_text())
+    notes = "; ".join(f"`{r['base']}`: {r['note']}" for r in rows if r.get("note"))
+    return ["## Trend", table([["Base","Matched","Share","Median per file","Without the largest file","Complete files","Alarms (a)"],
+            *[[f"`{r['base']}`", f"{r['matched']:,}", f"{100*r['matched']/r['total']:.1f}%", f"{r['median']}%",
+               f"{r['rest']:,} / {r['rest_total']:,}", r["complete"], r["alarms"]] for r in rows]]),
+            f"Measured differently: {notes}." if notes else ""]
+
+
 def file_distribution(results):
     def matched(r):
         return sum(r["counts"][k] for k in SAME_TERMS)
@@ -248,6 +259,8 @@ def render(results, manifest, sig):
                  f"**Without the largest file: {rest_matches:,} / {rest_total:,} ({rest_pct})** across "
                  f"the other {len(results)-1} files. Largest by Lean declaration count: `{largest}` ({size:,}). "
                  "Empty files have no per-file share; nonempty files with no verified matches count as zero.")
+    if manifest["modules"] == discovery_modules():
+        parts += trend_section()
     folders = {r["module"].split(".")[1] for r in groups["Mathlib"]}
     statuses = Counter(r["status"] for r in results)
     parts.append(f"Frozen discovery seed: {manifest['seed']}; 25 Init/Std, 10 Lean and 45 Mathlib modules from "
@@ -257,24 +270,6 @@ def render(results, manifest, sig):
                  "This public list is a regression set once used for engineering; the final check uses an independent private draw.")
     parts.append("Structural verdict totals (before kernel type audit): " + "; ".join(
         f"{k}: {sum(r['counts'][k] for r in results):,}" for k in CLASSES) + ".")
-    previous = {
-        "430cb8c": ("41fb32a", 473, 69, 5337),
-        "73a531f": ("430cb8c", 714, 92, 4684),
-        "64b6ec8": ("73a531f", 793, 114, 4487),
-        "90d6d05": ("64b6ec8", 2105, 60, 3446),
-        "926c454": ("90d6d05", 2313, 88, 3271),
-        "12cbd7b": ("926c454", 2487, 84, 3188),
-        "3df90fc": ("12cbd7b", 4509, 34, 1597),
-        "70e3a88": ("3df90fc", 4689, 28, 1512),
-    }.get(sig.get("base", "")[:7])
-    if previous and manifest["modules"] == discovery_modules():
-        rev, matched, wrong, unreached = previous
-        current_unreached = sum(r["counts"]["not reached"] for r in results)
-        parts.append(f"Previous frozen run ({rev}): {matched:,} matches, {wrong:,} structural type differences and "
-                     f"{unreached:,} not reached. Change on {sig['base'][:7]}: {totals[2]-matched:+,} matches, "
-                     f"{totals[5]-wrong:+,} structural type differences, {current_unreached-unreached:+,} not reached. "
-                     "The runs up to 90d6d05 elaborated the Mathlib references with Lean's default options and a limit "
-                     "of 120 s per file; later runs use the options of Mathlib's lakefile.")
     parts.extend(type_sections(results))
     parts.extend(root_sections(results))
     exceptions = [r for r in results if r["status"] not in ("ok", "timeout")]
