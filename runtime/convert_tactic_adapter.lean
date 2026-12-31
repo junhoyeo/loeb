@@ -70,6 +70,8 @@ structure DispatchScope where
   auxIdx : Nat
   exporting : Nat
   aux : Array AuxTheorem
+  /-- 1 inside the tactic `classical`. -/
+  classical : Nat
 
 /-- A goal that the tactic left. -/
 structure Residual where
@@ -123,6 +125,7 @@ private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM 
   let ctx : PPContext := {env, currNamespace := scope.currNamespace, openDecls := scope.opens, opts := ← optionsOf scope}
   ctx.runMetaM <| withCurrHeartbeats do
     for ns in scope.activeScopes do activateScoped ns
+    if scope.classical == 1 then addInstance ``Classical.propDecidable .local 10
     for d in scope.aux do
       addAccepted <| .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
       if d.cached == 1 then cacheLemma d.name d.levelParams d.type
