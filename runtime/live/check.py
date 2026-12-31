@@ -43,7 +43,7 @@ def main():
     if broken["declarations"] or "omega could not prove the goal" not in broken["status"]:
         sys.exit(f"Reject.lean: {broken['status']}")
     module = [(c["name"], c["status"]) for c in run(sys.argv[1], "Module.lean")]
-    if len(module) != 3 or any(status != "ok" for _, status in module):
+    if len(module) != 5 or any(status != "ok" for _, status in module):
         sys.exit(f"Module.lean: {module}")
     clash = [(c["name"], c["status"]) for c in run(sys.argv[1], "Clash.lean")]
     if len(clash) != 4 or any(status != "ok" for _, status in clash):
