@@ -1,19 +1,164 @@
 namespace loeb.elab
 
-/// Discrimination trees and tables of answers. Owner: instances.
-pub struct ClassState {}
-
-/// Lean's `synthInstance?`: a term of the class type `ty` in the context `s.ctx`, or `.None`.
-pub fn synth_instance(mut s: State, ty: u64) -> Option<u64> fails { ElabError } {
-    fail .Unsupported("synth_instance")
+/// Instances appended by an importer are grouped by class on demand. Only a class
+/// that search actually visits needs its declaration types and discrimination paths.
+pub struct ClassState {
+    priv tree: InstanceTree = InstanceTree {},
+    priv grouped: u64 = 0,
+    priv buckets: Map<u64, u64> = Map.new(),
+    priv pending: Vec<Vec<u64>> = [],
+    max_size: u64 = 128,
+    max_heartbeats: u64 = 20000,
 }
 
-/// Register the declaration `name` as an instance (Lean's `addInstance`).
-pub fn add_instance(mut s: State, name: u64, priority: u64) fails { ElabError } {
-    fail .Unsupported("add_instance")
+priv fn instance_whnf(mut s: State, ty: u64, mode: Reducibility) -> u64 fails { ElabError } {
+    let head = s.terms.at(s.terms.head(ty))
+    match head {
+        .Const { name, .. } => {
+            if s.env.classes.contains(name) { return ty }
+            if find_const(mut s, name)? is .Some(id) {
+                match s.env.consts[id].kind {
+                    .Definition { .. } | .Recursor { .. } | .Quot => {},
+                    _ => return ty,
+                }
+            }
+        },
+        .FVar { id } => { if s.fvars[id].value.is_none() { return ty } },
+        .BVar { .. } | .Pi { .. } | .Sort { .. } | .NatLit { .. } | .StrLit { .. } => return ty,
+        .MVar { id } => { if s.mvars[id].value.is_none() { return ty } },
+        .Lam { .. } => { if ! (s.terms.at(ty) is .App { .. }) { return ty } },
+        _ => {},
+    }
+    whnf(mut s, ty, mode)?
 }
 
-/// Lean's `isClass?`: the class name when `ty` is a class type, also under binders.
+priv fn instance_body(mut s: State, ty: u64, mode: Reducibility) -> u64 fails { ElabError } {
+    let t = ty
+    while true {
+        let w = instance_whnf(mut s, t, mode)?
+        let .Pi { name, info, ty: d, body } = s.terms.at(w) else { return w }
+        let x = s.push_local(LocalDecl { name, info, ty: d })
+        t = s.terms.instantiate(body, [x])
+    }
+    t
+}
+
+priv fn instance_restore_ctx(mut s: State, ctx: u64) { s.ctx = ctx }
+
+/// Lean's isClass? first inspects the head under syntactic foralls, then
+/// unfolds reducible definitions in a telescope if the quick test is inconclusive.
 pub fn class_of(mut s: State, ty: u64) -> Option<u64> fails { ElabError } {
-    fail .Unsupported("class_of")
+    let t = ty
+    while s.terms.at(t) is .Pi { body, .. } { t = body }
+    if s.terms.at(s.terms.head(t)) is .Const { name, .. } && s.env.classes.contains(name) {
+        return .Some(name)
+    }
+    let ctx = s.ctx
+    defer instance_restore_ctx(mut s, ctx)
+    let body = instance_body(mut s, ty, .Reducible)?
+    if s.terms.at(s.terms.head(body)) is .Const { name, .. } && s.env.classes.contains(name) {
+        return .Some(name)
+    }
+    .None
+}
+
+priv fn instance_decl(mut s: State, name: u64) -> u64 fails { ElabError } {
+    if find_const(mut s, name)? is .Some(id) { return id }
+    fail .Message { text: "unknown instance declaration: ${s.names.show(name)}", pos: 0 }
+}
+
+priv fn instance_entry(mut s: State, name: u64, priority: u64) -> InstanceEntry fails { ElabError } {
+    let id = instance_decl(mut s, name)?
+    let ty = s.env.consts[id].ty
+    let .Some(class) = class_of(mut s, ty)? else {
+        fail .Message { text: "instance does not return a class: ${s.names.show(name)}", pos: 0 }
+    }
+    InstanceEntry { name, class, priority }
+}
+
+pub fn add_instance(mut s: State, name: u64, priority: u64) fails { ElabError } {
+    let entry = instance_entry(mut s, name, priority)?
+    check_instance_order(mut s, name)?
+    s.env.instances.push(entry)
+}
+
+pub fn add_default_instance(mut s: State, name: u64, priority: u64) fails { ElabError } {
+    let entry = instance_entry(mut s, name, priority)?
+    s.env.default_instances.push(entry)
+}
+
+pub fn default_instances(s: State, class: u64) -> Vec<InstanceEntry> {
+    let entries = [e for e in s.env.default_instances if e.class == class]
+    entries.reverse()
+    entries
+}
+
+priv fn index_instance_class(mut s: State, class: u64) fails { ElabError } {
+    while s.classes.grouped < s.env.instances.len() {
+        let i = s.classes.grouped
+        let c = s.env.instances[i].class
+        let bucket = s.classes.buckets.get_cloned(c) ?? s.classes.pending.len()
+        if bucket == s.classes.pending.len() {
+            s.classes.pending.push([])
+            s.classes.buckets.insert(c, bucket)
+        }
+        s.classes.pending[bucket].push(i)
+        s.classes.grouped += 1
+    }
+    let .Some(bucket) = s.classes.buckets.get_cloned(class) else { return }
+    for j in 0..s.classes.pending[bucket].len() {
+        let i = s.classes.pending[bucket][j]
+        let id = instance_decl(mut s, s.env.instances[i].name)?
+        let ctx = s.ctx
+        defer instance_restore_ctx(mut s, ctx)
+        let first = s.fvars.len()
+        let body = instance_body(mut s, s.env.consts[id].ty, .Reducible)?
+        let path = instance_path(mut s, body, first, true)?
+        insert_instance_path(mut s.classes.tree, path, i)
+    }
+    s.classes.pending[bucket].clear()
+}
+
+@derive(Copy)
+priv enum InstanceCandidate { Global { entry: u64 }, Local { fvar: u64 } }
+
+priv fn instance_candidates(mut s: State, class: u64, body: u64, ctx: u64) -> Vec<InstanceCandidate> fails { ElabError } {
+    index_instance_class(mut s, class)?
+    let path = instance_path(mut s, body, s.fvars.len(), false)?
+    let hits = instance_hits(s.classes.tree, path)
+    // Stable on ties: getUnify visits wildcard branches before specific ones.
+    let ranked = [(s.env.instances[hits[i]].priority, i) for i in 0..hits.len()]
+    ranked.sort()
+    let result: Vec<InstanceCandidate> = []
+    for pair in ranked { result.push(.Global(hits[pair.1])) }
+    for id in s.locals(ctx) {
+        if !s.fvars[id].hidden && class_of(mut s, s.fvars[id].ty)? == .Some(class) {
+            result.push(.Local(id))
+        }
+    }
+    result.reverse()
+    result
+}
+
+pub fn synth_instance(mut s: State, ty: u64) -> Option<u64> fails { ElabError } {
+    let .Some(c) = class_of(mut s, ty)? else { fail .Message { text: "type class instance expected", pos: 0 } }
+    let ctx = s.ctx
+    defer instance_restore_ctx(mut s, ctx)
+    let body = instance_body(mut s, ty, .Instances)?
+    let candidates = instance_candidates(mut s, c, body, ctx)?
+    for candidate in candidates {
+        let (val, cand_ty) = match candidate {
+            .Local { fvar } => (s.terms.mk(.FVar { id: fvar }), s.fvars[fvar].ty),
+            .Global { entry } => {
+                let name = s.env.instances[entry].name
+                let id = instance_decl(mut s, name)?
+                if !s.env.consts[id].params.is_empty() { fail .Unsupported("polymorphic instance application") }
+                (s.terms.mk(.Const { name, levels: 0 }), s.env.consts[id].ty)
+            },
+        }
+        if cand_ty == ty { return .Some(val) }
+        if s.ctx != ctx || s.terms.at(cand_ty) is .Pi { .. } { fail .Unsupported("instance telescope resolution") }
+        if is_def_eq(mut s, ty, cand_ty, .Instances)? { return .Some(val) }
+    }
+    .None
 }
