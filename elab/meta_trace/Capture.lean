@@ -142,7 +142,8 @@ unsafe def encode (op : UInt8) (idx elapsed : Nat) (cx : Meta.Context) (pre post
     ("me",.arr ems),("ue",.arr lus),("de",.arr delayed),("d",toJson pre.depth),
     ("ld",toJson pre.levelAssignDepth),("mode",toJson (toString cfg.transparency)),
     ("config",toJson cx.keyedConfig.key.toNat),("custom",toJson cx.customCanUnfoldPredicate?.isSome),
-    ("pending",toJson postponed),("cap",toJson maxSize),("md",toJson (← get).mdata),("nodes",.arr (← get).nodes)]
+    ("zetaSet",toJson (cx.zetaDeltaSet.toList.map fun f => nameJ f.name)),
+    ("univApproxActive",toJson cx.univApprox),("pending",toJson postponed),("cap",toJson maxSize),("md",toJson (← get).mdata),("nodes",.arr (← get).nodes)]
 
 @[extern "loeb_emit_row"] opaque emitRow (line : @& String) : BaseIO Unit
 
@@ -160,11 +161,18 @@ unsafe def observe (op : UInt8) (args : Array Expr) (cap : Option Nat) (act : Me
     let elapsed := (← IO.monoNanosNow) - t
     let (ok,out) := match r with
       | .ok v => result v
-      | .error _ => (Json.str "exception",none)
+      | .error (.internal id _) => (Json.str (if id == isDefEqStuckExceptionId then "stuck" else "exception"),none)
+      | .error (.error ..) => (Json.str "exception",none)
     let row := (encode op i.toNat elapsed cx pre (← getMCtx) args out ok cap pos pending).run' {}
     let j := match row with
       | .ok v => v
       | .error e => Json.mkObj [("op",toJson op.toNat),("id",toJson i.toNat),("unsupported",toJson e)]
+    -- Keep the current module's instance boundary without duplicating the
+    -- imported instance index in every row.
+    let env ← getEnv
+    let globals := env.toKernelEnv.constants.map₂.toList.filterMap fun (n, _) =>
+      if isInstanceCore env n then some (nameJ n) else none
+    let j := j.setObjVal! "moduleInst" (.arr globals.toArray)
     emitRow j.compress
     match r with
     | .ok v => return v
