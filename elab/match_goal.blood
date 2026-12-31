@@ -1,0 +1,499 @@
+namespace loeb.elab
+
+/// A goal of Lean's MetaM tactics as data: its local declarations in order, the context that
+/// holds exactly these, and the target.
+priv struct MatchGoal { locals: Vec<u64>, ctx: u64, target: u64 }
+
+/// How the solution of a subgoal enters the solution of its parent, outermost step first.
+/// `App` is `fun solution post`, and `Cut` applies a solution that is a function to `proof`.
+priv enum MatchFrame { Lam { xs: Vec<u64> }, App { fun: u64, post: Vec<u64> }, Cut { proof: u64 } }
+
+/// Lean's FVarSubst.
+priv struct MatchSubst { from: Vec<u64> = [], to: Vec<u64> = [] }
+
+/// `ctor` is 0 for the catch-all case of a sparse eliminator. A minor that unification refuted
+/// has its solution in `closed`.
+priv struct MatchMinor {
+    ctor: u64, goal: MatchGoal, fields: Vec<u64>, subst: MatchSubst, frames: Vec<MatchFrame>, closed: Option<u64>,
+}
+
+priv struct MatchCases { fun: u64, minors: Vec<MatchMinor>, post: Vec<u64> }
+
+priv fn match_subst_insert(mut s: State, mut m: MatchSubst, x: u64, v: u64) {
+    if m.from.contains(x) { return }
+    for t in mut m.to { t = match_replace_vars(mut s, t, [x], [v]) }
+    m.from.push(x)
+    m.to.push(v)
+}
+
+priv fn match_goal_new(mut s: State, move locals: Vec<u64>, target: u64) -> MatchGoal {
+    let ctx = 0u64
+    for x in locals {
+        let .FVar { id } = s.terms.at(x) else { continue }
+        s.contexts.push(Context { parent: ctx, fvar: id })
+        ctx = s.contexts.len() - 1
+    }
+    MatchGoal { locals: move locals, ctx, target }
+}
+
+priv fn match_goal_clear(mut s: State, g: MatchGoal, xs: Vec<u64>) -> MatchGoal {
+    match_goal_new(mut s, [v for v in g.locals if !xs.contains(v)], g.target)
+}
+
+priv fn match_head_beta(mut ts: Terms, t: u64) -> u64 {
+    let h = ts.head(t)
+    if ts.at(h) is .Lam { .. } { meta_beta_apps(mut ts, h, ts.args(t)) } else { t }
+}
+
+/// introN with the names of the binders.
+priv fn match_goal_intros(mut s: State, mut g: MatchGoal, n: u64) -> Vec<u64> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = g.ctx
+    let xs: Vec<u64> = []
+    for _ in 0..n {
+        if !(s.terms.at(g.target) is .Pi { .. }) { g.target = whnf(mut s, g.target, .SemiReducible)? }
+        let .Pi { name, info, ty, body } = s.terms.at(g.target) else { fail .Unsupported("match goal without binders") }
+        let x = s.push_local(LocalDecl { name, info, ty: match_head_beta(mut s.terms, ty) })
+        g.locals.push(x)
+        g.ctx = s.ctx
+        g.target = s.terms.instantiate(body, [x])
+        xs.push(x)
+    }
+    g.target = match_head_beta(mut s.terms, g.target)
+    xs
+}
+
+priv fn match_wrap(mut s: State, frames: Vec<MatchFrame>, solution: u64) -> u64 fails { ElabError } {
+    let r = solution
+    let i = frames.len()
+    while i > 0 {
+        i -= 1
+        r = match frames[i] {
+            .Lam { xs } => mk_lambda(mut s, xs, r)?,
+            .App { fun, post } => { let f = s.terms.apps(fun, [r]); s.terms.apps(f, post) },
+            .Cut { proof } => meta_beta_apps(mut s.terms, r, [proof]),
+        }
+    }
+    r
+}
+
+priv fn match_depends(mut s: State, t: u64, xs: Vec<u64>) -> bool fails { ElabError } {
+    let e = instantiate_mvars(mut s, t)?
+    s.terms.abstract_over(e, xs) != e
+}
+
+priv fn match_decl_depends(mut s: State, x: u64, xs: Vec<u64>) -> bool fails { ElabError } {
+    let .FVar { id } = s.terms.at(x) else { return false }
+    let d = s.fvars[id]
+    if match_depends(mut s, d.ty, xs)? { return true }
+    if d.value is .Some(v) { match_depends(mut s, v, xs)? } else { false }
+}
+
+/// collectForwardDeps with preserveOrder: `xs`, then what depends on them in the order of the context.
+priv fn match_forward_deps(mut s: State, g: MatchGoal, xs: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let out = xs.clone()
+    let started = false
+    for v in g.locals {
+        if xs.contains(v) { started = true; continue }
+        if started && match_decl_depends(mut s, v, out)? { out.push(v) }
+    }
+    out
+}
+
+priv fn match_norm_level(mut s: State, level: u64) -> u64 {
+    let norm: Map<u64, u64> = Map.new()
+    meta_norm_level_core(.Some(s.names), mut s.terms, level, mut norm)
+}
+
+/// The arguments of `Eq` or `HEq`, also behind reducible or other definitions.
+priv fn match_relation(mut s: State, ty: u64, name: str, arity: u64, reduce: bool) -> Option<Vec<u64>> fails { ElabError } {
+    let t = instantiate_mvars(mut s, ty)?
+    for _ in 0..2 {
+        if s.terms.at(s.terms.head(t)) is .Const { name: n, .. } && n == s.name(name) {
+            let args = s.terms.args(t)
+            if args.len() == arity { return .Some(move args) }
+        }
+        if !reduce { break }
+        t = whnf(mut s, t, .SemiReducible)?
+    }
+    .None
+}
+
+priv fn match_false_elim(mut s: State, target: u64, proof: u64) -> u64 fails { ElabError } {
+    match_builtin_app(mut s, "False.elim", [meta_get_level(mut s, target)?], [target, proof])?
+}
+
+/// substCore with clearH and tryToSkip. None means that the equation `h` cannot eliminate a variable.
+priv fn match_subst_core(mut s: State, g: MatchGoal, h: u64, symm: bool, mut subst: MatchSubst, mut frames: Vec<MatchFrame>)
+    -> Option<MatchGoal> fails { ElabError } {
+    s.ctx = g.ctx
+    let .Some(eq) = match_relation(mut s, infer_type(mut s, h)?, "Eq", 3, true)? else { return .None }
+    let a = if symm { eq[2] } else { eq[1] }
+    let b = if symm { eq[1] } else { eq[2] }
+    if !(s.terms.at(a) is .FVar { .. }) || match_depends(mut s, b, [a])? || !g.locals.contains(a) { return .None }
+    let vars = match_forward_deps(mut s, g, [a, h])?
+    let rest = match_goal_clear(mut s, g, vars)
+    let on_h = match_depends(mut s, g.target, [h])?
+    if vars.len() == 2 && !on_h && !match_depends(mut s, g.target, [a])? { return .Some(rest) }
+    let deps = vars.slice(2, vars.len())
+    let ty = mk_pi(mut s, deps, g.target)?
+    if match_depends(mut s, ty, [h])? { fail .Unsupported("substitution in a target that depends on the equation") }
+    let u = meta_get_level(mut s, ty)?
+    let v = meta_get_level(mut s, eq[0])?
+    let major = if symm { h } else { match_builtin_app(mut s, "Eq.symm", [v], [eq[0], a, b, h])? }
+    let motive = mk_lambda(mut s, [a], ty)?
+    let post: Vec<u64> = [a, major]
+    post.append_copy(deps)
+    frames.push(.App { fun: match_builtin_app(mut s, "Eq.ndrec", [u, v], [eq[0], b, motive])?, post: move post })
+    rest.target = match_replace_vars(mut s, ty, [a], [b])
+    let fresh = match_goal_intros(mut s, mut rest, deps.len())?
+    for i in 0..deps.len() { match_subst_insert(mut s, mut subst, deps[i], fresh[i]) }
+    match_subst_insert(mut s, mut subst, a, b)
+    frames.push(.Lam { xs: move fresh })
+    .Some(rest)
+}
+
+/// constructorApp'?: the constructor and all its arguments, of a constructor application, an
+/// offset or a literal.
+priv fn match_ctor_app(mut s: State, e: u64) -> Option<(u64, Vec<u64>)> fails { ElabError } {
+    let t = e
+    for _ in 0..2 {
+        if match_nat_shift(mut s, t)? is .Some((base, k)) {
+            if k == 0 { return .None }
+            return .Some((s.name("Nat.succ"), [match_nat_add(mut s, base, k - 1)?]))
+        }
+        let digits = match_nat_digits(mut s, t)
+        if s.terms.at(t) is .NatLit { id } { digits = .Some(s.terms.nats.keys_view()[id].clone()) }
+        if digits is .Some(d) {
+            if d == "0" { return .Some((s.name("Nat.zero"), [])) }
+            let n = std.bigint.BigInt.parse(d) ?? fail ElabError.Unsupported("invalid Nat literal")
+            return .Some((s.name("Nat.succ"), [match_nat_lit(mut s, n.sub(std.bigint.BigInt.one()).to_str())]))
+        }
+        if match_ctor_spine(mut s, t)? is .Some(c) { return .Some(move c) }
+        t = whnf(mut s, t, .SemiReducible)?
+    }
+    .None
+}
+
+priv fn match_ctor_spine(mut s: State, t: u64) -> Option<(u64, Vec<u64>)> fails { ElabError } {
+    let .Const { name, .. } = s.terms.at(s.terms.head(t)) else { return .None }
+    let .Some(i) = find_const(mut s, name)? else { return .None }
+    let .Constructor { nparams, nfields, .. } = s.env.consts[i].kind else { return .None }
+    let args = s.terms.args(t)
+    if args.len() == nparams + nfields { .Some((name, move args)) } else { .None }
+}
+
+/// isConstructorApp: without whnf, but literals count.
+priv fn match_is_ctor_app(mut s: State, e: u64) -> bool fails { ElabError } {
+    if s.terms.at(e) is .NatLit { .. } || (match_nat_digits(mut s, e)).is_some() { return true }
+    (match_ctor_spine(mut s, e)?).is_some()
+}
+
+/// UnifyEq.toOffset?, where a numeral is an offset of 0.
+priv fn match_to_offset(mut s: State, e: u64) -> Option<(u64, u64)> fails { ElabError } {
+    let base = e
+    let k = 0u64
+    if match_nat_shift(mut s, e)? is .Some((b, n)) { base = b; k = n }
+    let digits = match_nat_digits(mut s, base)
+    if s.terms.at(base) is .NatLit { id } { digits = .Some(s.terms.nats.keys_view()[id].clone()) }
+    if base == match_const(mut s, s.name("Nat.zero"), 0) { digits = .Some("0") }
+    if digits is .Some(d) {
+        let n = std.num.parse_u64(d) ?? fail ElabError.Unsupported("large offset")
+        if n > std.u64.MAX - k { fail .Unsupported("large offset") }
+        return .Some((match_nat_lit(mut s, "0"), n + k))
+    }
+    if base == e { .None } else { .Some((base, k)) }
+}
+
+/// mkNoConfusion for a proof `h` of `a = b` in `carrier`, whose sides are applications of the
+/// constructors `ca` and `cb`. The result for equal constructors still needs its continuation.
+priv fn match_no_confusion(mut s: State, eq: Vec<u64>, h: u64, ca: (u64, Vec<u64>), cb: (u64, Vec<u64>), target: u64)
+    -> u64 fails { ElabError } {
+    let carrier = whnf(mut s, eq[0], .SemiReducible)?
+    let .Const { name: ind, levels } = s.terms.at(s.terms.head(carrier)) else { fail .Unsupported("noConfusion carrier") }
+    let u = meta_get_level(mut s, target)?
+    let params = s.terms.args(carrier)
+    if ca.0 != cb.0 {
+        let idx = s.names.str(ind, "ctorIdx")
+        if (find_const(mut s, idx)?).is_none() || (find_const(mut s, s.name("noConfusion_of_Nat"))?).is_none() {
+            fail .Unsupported("missing constructor index for noConfusion")
+        }
+        let test_idx = s.terms.apps(match_const(mut s, idx, levels), params)
+        let contra = match_builtin_app(mut s, "noConfusion_of_Nat", [meta_get_level(mut s, carrier)?],
+            [carrier, test_idx, eq[1], eq[2], h])?
+        return match_builtin_app(mut s, "False.elim", [u], [target, contra])?
+    }
+    let .Some(ci) = find_const(mut s, ca.0)? else { fail .Unsupported("missing constructor") }
+    let .Constructor { nparams, nfields, .. } = s.env.consts[ci].kind else { fail .Unsupported("missing constructor") }
+    if nfields == 0 { fail .Unsupported("noConfusion of a nullary constructor") }
+    let name = s.names.str(ca.0, "noConfusion")
+    let .Some(ni) = find_const(mut s, name)? else { fail .Unsupported("missing constructor noConfusion") }
+    let us: Vec<u64> = [u]
+    us.append_copy(s.terms.list_at(levels))
+    let args = params.slice(0, nparams)
+    args.push(target)
+    args.append_copy(ca.1.slice(nparams, ca.1.len()))
+    args.append_copy(cb.1.slice(nparams, cb.1.len()))
+    let arity = 0u64
+    let pi = s.env.consts[ni].ty
+    while s.terms.at(pi) is .Pi { body, .. } { arity += 1; pi = body }
+    if arity < args.len() + 2 { fail .Unsupported("constructor noConfusion signature") }
+    let e = s.terms.apps(match_const(mut s, name, s.terms.list(move us)), args)
+    for _ in 0..arity - args.len() - 2 {
+        let premise = match_next_domain(mut s, e)?
+        let refl = if match_relation(mut s, premise, "HEq", 4, true)? is .Some(r) {
+            match_builtin_app(mut s, "HEq.refl", [match_level_of(mut s, r[1])?], [infer_type(mut s, r[1])?, r[1]])?
+        } else if match_relation(mut s, premise, "Eq", 3, true)? is .Some(r) {
+            match_builtin_app(mut s, "Eq.refl", [match_level_of(mut s, r[1])?], [infer_type(mut s, r[1])?, r[1]])?
+        } else { fail .Unsupported("constructor index equality") }
+        e = s.terms.apps(e, [refl])
+    }
+    let premise = match_next_domain(mut s, e)?
+    let proof = if (match_relation(mut s, premise, "HEq", 4, false)?).is_some() {
+        let own = match_relation(mut s, infer_type(mut s, h)?, "Eq", 3, true)? ?? fail ElabError.Unsupported("noConfusion proof")
+        match_builtin_app(mut s, "heq_of_eq", [meta_get_level(mut s, own[0])?], [own[0], own[1], own[2], h])?
+    } else { h }
+    s.terms.apps(e, [proof])
+}
+
+priv fn match_level_of(mut s: State, e: u64) -> u64 fails { ElabError } {
+    let ty = infer_type(mut s, e)?
+    meta_get_level(mut s, ty)?
+}
+
+priv fn match_next_domain(mut s: State, f: u64) -> u64 fails { ElabError } {
+    let t = infer_type(mut s, f)?
+    if !(s.terms.at(t) is .Pi { .. }) { t = whnf(mut s, t, .SemiReducible)? }
+    let .Pi { ty, .. } = s.terms.at(t) else { fail .Unsupported("noConfusion telescope") }
+    ty
+}
+
+/// Cases.unifyEqs?: introduce `count` equations and solve them. The result is a solution when an
+/// equation refutes the goal.
+priv fn match_unify_eqs(mut s: State, mut g: MatchGoal, count: u64, mut subst: MatchSubst, mut frames: Vec<MatchFrame>)
+    -> Option<u64> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let left = count
+    while left > 0 {
+        s.tick()?
+        left -= 1
+        let h = match_goal_intros(mut s, mut g, 1)?[0]
+        frames.push(.Lam { xs: [h] })
+        s.ctx = g.ctx
+        let hty = infer_type(mut s, h)?
+        if match_relation(mut s, hty, "HEq", 4, false)? is .Some(r) {
+            if !is_def_eq(mut s, r[0], r[2], .SemiReducible)? {
+                fail .Message { text: "Dependent elimination failed: heterogeneous equation", pos: 0 }
+            }
+            let u = meta_get_level(mut s, r[0])?
+            frames.push(.Cut { proof: match_builtin_app(mut s, "eq_of_heq", [u], [r[0], r[1], r[3], h])? })
+            match_assert(mut s, mut g, h, match_builtin_app(mut s, "Eq", [u], [r[0], r[1], r[3]])?)
+            left += 1
+            continue
+        }
+        let .Some(eq) = match_relation(mut s, hty, "Eq", 3, false)? else { fail .Unsupported("cases equation") }
+        let a = eq[1]
+        let b = eq[2]
+        let fa = s.terms.at(a) is .FVar { .. }
+        let fb = s.terms.at(b) is .FVar { .. }
+        if fa || fb {
+            let symm = if fa && fb {
+                (g.locals.find_index { v => v == a } ?? 0) < (g.locals.find_index { v => v == b } ?? 0)
+            } else { fb }
+            let next = match_subst_core(mut s, g, h, symm, mut subst, mut frames)?
+            if next is .Some(r) { g = r; continue }
+            s.ctx = g.ctx
+            if is_def_eq(mut s, a, b, .SemiReducible)? { g = match_goal_clear(mut s, g, [h]); continue }
+            if (fa && match_depends(mut s, b, [a])?) || (fb && match_depends(mut s, a, [b])?) { fail .Unsupported("acyclic index equation") }
+            fail .Message { text: "Dependent elimination failed: Failed to solve equation", pos: 0 }
+        }
+        if is_def_eq(mut s, a, b, .SemiReducible)? { g = match_goal_clear(mut s, g, [h]); continue }
+        if match_injection_offset(mut s, mut g, h, a, b, mut frames)? { left += 1; continue }
+        if match_is_ctor_app(mut s, a)? && match_is_ctor_app(mut s, b)? {
+            let .Some(ca) = match_ctor_app(mut s, a)? else { fail .Unsupported("constructor equation") }
+            let .Some(cb) = match_ctor_app(mut s, b)? else { fail .Unsupported("constructor equation") }
+            let e = match_no_confusion(mut s, eq, h, ca, cb, g.target)?
+            if ca.0 != cb.0 { return .Some(e) }
+            g.target = match_head_beta(mut s.terms, match_next_domain(mut s, e)?)
+            frames.push(.App { fun: e, post: [] })
+            let .Some(ci) = find_const(mut s, ca.0)? else { fail .Unsupported("missing constructor") }
+            let .Constructor { nparams, .. } = s.env.consts[ci].kind else { fail .Unsupported("missing constructor") }
+            for i in nparams..ca.1.len() { if !meta_is_proof(mut s, ca.1[i])? { left += 1 } }
+            if !match_depends(mut s, g.target, [h])? { g = match_goal_clear(mut s, g, [h]) }
+            continue
+        }
+        let wa = whnf(mut s, a, .SemiReducible)?
+        let wb = whnf(mut s, b, .SemiReducible)?
+        if wa == a && wb == b { fail .Message { text: "Dependent elimination failed: Failed to solve equation", pos: 0 } }
+        let ty = infer_type(mut s, wa)?
+        frames.push(.Cut { proof: h })
+        match_assert(mut s, mut g, h, match_builtin_app(mut s, "Eq", [meta_get_level(mut s, ty)?], [ty, wa, wb])?)
+        left += 1
+    }
+    .None
+}
+
+/// assert followed by clear: the target becomes `ty -> target` and `h` disappears.
+priv fn match_assert(mut s: State, mut g: MatchGoal, h: u64, ty: u64) {
+    let .FVar { id } = s.terms.at(h) else { return }
+    g = match_goal_clear(mut s, g, [h])
+    g.target = s.terms.mk(.Pi { name: s.fvars[id].name, info: .Default, ty, body: g.target })
+}
+
+/// injectionOffset?: `x + k = y + k` becomes `x = y` in one step.
+priv fn match_injection_offset(mut s: State, mut g: MatchGoal, h: u64, a: u64, b: u64, mut frames: Vec<MatchFrame>) -> bool fails { ElabError } {
+    if (find_const(mut s, s.name("Nat.Internal.elimOffset"))?).is_none() { return false }
+    let .Some((xa, ka)) = match_to_offset(mut s, a)? else { return false }
+    let .Some((xb, kb)) = match_to_offset(mut s, b)? else { return false }
+    if ka == 0 || kb == 0 { return false }
+    let k = std.num.min(ka, kb)
+    let x = match_nat_add(mut s, xa, ka - k)?
+    let y = match_nat_add(mut s, xb, kb - k)?
+    let nat = match_const(mut s, s.name("Nat"), 0)
+    let fun = match_builtin_app(mut s, "Nat.Internal.elimOffset", [meta_get_level(mut s, g.target)?],
+        [g.target, x, y, match_nat_lit(mut s, "$k"), h])?
+    frames.push(.App { fun, post: [] })
+    let one = s.terms.level(.Succ { of: 0 })
+    let ty = match_builtin_app(mut s, "Eq", [one], [nat, x, y])?
+    if !match_depends(mut s, g.target, [h])? { g = match_goal_clear(mut s, g, [h]) }
+    g.target = s.terms.mk(.Pi { name: s.name("a"), info: .Default, ty, body: g.target })
+    true
+}
+
+/// Cases.hasIndepIndices. Lean's test asks that each other declaration depends on a variable that
+/// is not an index, so a declaration with a closed type is enough to generalize the indices.
+priv fn match_indep_indices(mut s: State, g: MatchGoal, x: u64, indices: Vec<u64>) -> bool fails { ElabError } {
+    for i in 0..indices.len() {
+        if !(s.terms.at(indices[i]) is .FVar { .. }) || indices.slice(0, i).contains(indices[i]) { return false }
+    }
+    if indices.is_empty() { return true }
+    let others = [v for v in g.locals if !indices.contains(v)]
+    for v in g.locals {
+        if v != x && !indices.contains(v) && !match_decl_depends(mut s, v, others)? { return false }
+    }
+    true
+}
+
+/// MVarId.cases. `interesting` are the constructors of a sparse case analysis.
+priv fn match_cases(mut s: State, g: MatchGoal, x: u64, interesting: Option<Vec<u64>>) -> MatchCases fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = g.ctx
+    let dom = infer_type(mut s, x)?
+    let fam = match_family(mut s, dom)?
+    let indep = match_indep_indices(mut s, g, x, fam.indices)?
+    let targets = fam.indices.clone()
+    targets.push(x)
+    let binders = targets.clone()
+    let body = g.target
+    let base = g.clone()
+    let extra: Vec<u64> = []
+    let post: Vec<u64> = []
+    let count = 0u64
+    if indep {
+        let reverted = match_forward_deps(mut s, g, targets)?
+        extra = reverted.slice(targets.len(), reverted.len())
+        body = mk_pi(mut s, extra, body)?
+        post = extra.clone()
+        let kept = [v for v in g.locals if !reverted.contains(v)]
+        kept.append_copy(fam.indices)
+        base = match_goal_new(mut s, move kept, g.target)
+    } else {
+        binders = []
+        let head = s.terms.apps(match_const(mut s, fam.induct, fam.levels), fam.params)
+        let tel = infer_type(mut s, head)?
+        for _ in fam.indices {
+            if !(s.terms.at(tel) is .Pi { .. }) { tel = whnf(mut s, tel, .SemiReducible)? }
+            let (i, rest) = match_open_pi(mut s, tel)?
+            binders.push(i)
+            tel = rest
+        }
+        let major = match_local(mut s, s.name("x"), s.terms.apps(head, binders))
+        binders.push(major)
+        let eqs: Vec<u64> = []
+        for i in 0..targets.len() {
+            let (ty, refl) = match_eq_and_proof(mut s, targets[i], binders[i])?
+            eqs.push(match_local(mut s, s.name("h"), ty))
+            post.push(refl)
+        }
+        count = eqs.len()
+        body = mk_pi(mut s, eqs, body)?
+    }
+    let u = match_norm_level(mut s, meta_get_level(mut s, body)?)
+    let ctors = fam.ctors.clone()
+    let sparse = false
+    let name = s.names.str(fam.induct, "casesOn")
+    if interesting is .Some(cs) && !cs.is_empty() && cs.len() < fam.ctors.len() &&
+        (find_const(mut s, s.name("Nat.hasNotBit"))?).is_some() && (find_const(mut s, s.names.str(fam.induct, "ctorIdx"))?).is_some() {
+        name = match_sparse_name(mut s, fam, cs)?
+        ctors = cs.clone()
+        ctors.push(0)
+        sparse = true
+    }
+    let .Some(ci) = find_const(mut s, name)? else { fail .Unsupported("missing casesOn") }
+    let us = s.terms.list_at(fam.levels)
+    if s.env.consts[ci].params.len() == us.len() + 1 {
+        let ls: Vec<u64> = [u]
+        ls.append_copy(us)
+        us = move ls
+    } else if u != 0 { fail .Message { text: "recursor can only eliminate into Prop", pos: 0 } }
+    let motive = mk_lambda(mut s, binders, body)?
+    let fun = s.terms.apps(match_const(mut s, name, s.terms.list(move us)), fam.params)
+    fun = s.terms.apps(fun, [motive])
+    let sig = infer_type(mut s, fun)?
+    fun = s.terms.apps(fun, targets)
+    for t in targets {
+        let .Pi { body: rest, .. } = s.terms.at(sig) else { fail .Unsupported("casesOn targets") }
+        sig = s.terms.instantiate(rest, [t])
+    }
+    let minors: Vec<MatchMinor> = []
+    for ctor in ctors {
+        let .Pi { ty: minor_ty, body: rest, .. } = s.terms.at(sig) else { fail .Unsupported("casesOn minor") }
+        sig = rest
+        let nfields = 1u64
+        if ctor != 0 {
+            let .Some(id) = find_const(mut s, ctor)? else { fail .Unsupported("missing constructor") }
+            let .Constructor { nfields: n, .. } = s.env.consts[id].kind else { fail .Unsupported("missing constructor") }
+            nfields = n
+        }
+        let goal = base.clone()
+        if sparse && ctor == 0 {
+            let kept = goal.locals.clone()
+            if !kept.contains(x) { kept.push(x) }
+            goal = match_goal_new(mut s, move kept, 0)
+        }
+        goal.target = match_head_beta(mut s.terms, minor_ty)
+        let fields = match_goal_intros(mut s, mut goal, nfields)?
+        let fresh = match_goal_intros(mut s, mut goal, extra.len())?
+        let subst = MatchSubst {}
+        for i in 0..extra.len() { match_subst_insert(mut s, mut subst, extra[i], fresh[i]) }
+        if ctor != 0 && indep {
+            let v = s.terms.apps(match_const(mut s, ctor, fam.levels), fam.params)
+            match_subst_insert(mut s, mut subst, x, s.terms.apps(v, fields))
+        }
+        let xs = fields.clone()
+        xs.append_copy(fresh)
+        let frames: Vec<MatchFrame> = [.Lam { xs: move xs }]
+        let closed = match_unify_eqs(mut s, mut goal, count, mut subst, mut frames)?
+        for f in mut fields { f = match_replace_vars(mut s, f, subst.from, subst.to) }
+        minors.push(MatchMinor { ctor, goal: move goal, fields: move fields, subst: move subst, frames: move frames, closed })
+    }
+    MatchCases { fun, minors: move minors, post: move post }
+}
+
+priv fn match_eq_and_proof(mut s: State, x: u64, y: u64) -> (u64, u64) fails { ElabError } {
+    let a = infer_type(mut s, x)?
+    let b = infer_type(mut s, y)?
+    let u = meta_get_level(mut s, a)?
+    if is_def_eq(mut s, a, b, .SemiReducible)? {
+        (match_builtin_app(mut s, "Eq", [u], [a, x, y])?, match_builtin_app(mut s, "Eq.refl", [u], [a, x])?)
+    } else { (match_heq(mut s, x, a, y, b, u)?, match_builtin_app(mut s, "HEq.refl", [u], [a, x])?) }
+}
+
+priv fn match_cases_close(mut s: State, cs: MatchCases, solutions: Vec<u64>) -> u64 fails { ElabError } {
+    let e = cs.fun
+    for i in 0..cs.minors.len() { e = s.terms.apps(e, [match_wrap(mut s, cs.minors[i].frames, solutions[i])?]) }
+    s.terms.apps(e, cs.post)
+}
