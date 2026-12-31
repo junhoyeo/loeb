@@ -10,9 +10,10 @@ that decides the design: **a file gives the same output, byte for byte, as in a 
 - The files of one Lake workspace are one job. The plan has every module that a target reaches in the
   packages that can change, imports first. A target is always checked. Another module is checked only
   when it is not built, and then Löb writes its module files into a temporary folder.
-- A module is built when Lake's trace has the hash of its source. With `--old`, as in Lake, when its
-  `.olean` is not older than its source: the traces of a Mathlib from the cache have no such hashes.
-  **The hashes of the dependencies are not compared yet.**
+- A module is built when Lake's trace has the hash of its source and the hashes that its imports have
+  now (`project_trace.blood`). So Löb checks again what Lake would build again. With `--old`, as in
+  Lake, a module is built when its `.olean` is not older than its source: the traces of a Mathlib from
+  the cache have no such hashes.
 - Up to N workers (default: the number of cores, at most 64) take the next step whose imports are
   finished and start `loeb check --one`, today's check of one file. The system shares the mapped
   `.olean` files between the processes.

@@ -1,0 +1,138 @@
+namespace loeb.elab
+
+// The part of Lake's trace that depends on the imports of a module (Lake.Build.Module, addImport and
+// computeExportInfo). A module is built from what its imports are now only when these hashes are the
+// recorded ones: the source alone does not say that an import was built again since.
+
+/// Lake's `Hash.nil`.
+priv const TRACE_NIL: u64 = 1723
+
+/// The hashes of the files of a module, by what an import reads of them, and the hashes of what it
+/// imports itself: `through` its public imports, for `meta`, for `import all`, and for a file
+/// without the `module` header.
+@derive(Copy)
+priv struct ModuleTrace {
+    arts: u64 = TRACE_NIL, meta_arts: u64 = TRACE_NIL, all_arts: u64 = TRACE_NIL,
+    through: u64 = TRACE_NIL, meta_through: u64 = TRACE_NIL, all_through: u64 = TRACE_NIL, plain_through: u64 = TRACE_NIL,
+}
+
+@derive(Copy)
+priv struct TraceImport { name: u64, all: bool, exported: bool, for_meta: bool }
+
+priv struct ProjectsTraces { names: Names = Names.new(), known: Map<str,Option<ModuleTrace>> = Map.new() }
+
+priv fn trace_mix(h: u64, xs: [u64]) -> u64 {
+    let r = h
+    for x in xs { r = loeb.rt.extern_hash_mix(r,x) }
+    r
+}
+
+/// Add an import to the trace of a module. The result is the two hashes that Lake records for it.
+priv fn trace_add(mut t: ModuleTrace, system: bool, i: TraceImport, e: ModuleTrace) -> [u64; 2] {
+    let seen: [u64; 2] = [e.through,e.arts]
+    let compiled: [u64; 2] = [e.meta_through,e.meta_arts]
+    let everything: [u64; 2] = [e.all_through,e.all_arts]
+    let plain: [u64; 2] = [e.plain_through,e.all_arts]
+    let normal = if i.for_meta { compiled } else { seen }
+    t.plain_through = trace_mix(t.plain_through,plain)
+    t.all_through = trace_mix(t.all_through,if i.all { everything } else { normal })
+    t.meta_through = trace_mix(t.meta_through,compiled)
+    if i.exported { t.through = trace_mix(t.through,normal) }
+    if !system { plain } else if i.all { everything } else { normal }
+}
+
+priv fn trace_files(mut t: ModuleTrace, hashes: Vec<u64>) {
+    t.arts = trace_mix(TRACE_NIL,[hashes[0]])
+    // The files are the .olean, its server and private parts, the .ir.sig and the .ir.
+    t.meta_arts = if hashes.len() == 5 { trace_mix(t.arts,[hashes[3],hashes[4]]) } else { t.arts }
+    t.all_arts = trace_mix(TRACE_NIL,hashes)
+}
+
+priv fn trace_parse(text: str) -> Option<u64> {
+    if text.len() != 16 { return .None }
+    let h = 0u64
+    for i in 0..16 {
+        let b = text.byte(i)
+        let d = if b >= 48 && b <= 57 { b-48 } else if b >= 97 && b <= 102 { b-87 } else { return .None }
+        h = (h << 4) | d.to_u64()
+    }
+    .Some(h)
+}
+
+/// Whether the module has the `module` header, and its imports, as its `.olean` has them.
+priv fn trace_imports(mut ns: Names, olean: str) -> Option<(bool,Vec<TraceImport>)> needs { std.sys.Fs } fails { ElabError } {
+    let .Some(m) = mapped_open(olean)? else { return .None }
+    let parts: Vec<IrMapped> = [move m]
+    let root = parts[0].data.word(88)
+    let list = mapped_word_at(parts,root,1)?
+    let out: Vec<TraceImport> = []
+    for i in 0..mapped_word_at(parts,list,1)? {
+        let entry = mapped_word_at(parts,list,3+i)?
+        let name = mapped_name(parts,mut ns,mapped_word_at(parts,entry,1)?,0)?
+        let flags = mapped_word_at(parts,entry,2)?
+        out.push(TraceImport { name,all: flags & 0xff != 0,exported: flags & 0xff00 != 0,for_meta: flags & 0xff0000 != 0 })
+    }
+    .Some((mapped_word_at(parts,root,6)? & 0xff != 0,move out))
+}
+
+/// The trace of a built module and the hashes of its imports in the order that Lake records them,
+/// or nothing when a file is missing.
+priv fn trace_module(w: LakeWorkspace, mut ts: ProjectsTraces, m: LakeModule, depth: u64) -> Option<(ModuleTrace,Vec<u64>)> needs { std.sys.Fs } fails { ElabError,std.sys.IoError,std.Malformed } {
+    if depth > 512 { fail .Unsupported("deep import chain") }
+    let .Some((system,imports)) = trace_imports(mut ts.names,m.olean)? else { return .None }
+    let stem = m.olean[0..m.olean.len()-6].clone()
+    let files: Vec<str> = if system { ["$stem.olean","$stem.olean.server","$stem.olean.private","$stem.ir.sig","$stem.ir"] } else { ["$stem.olean"] }
+    let hashes: Vec<u64> = []
+    for f in files {
+        if !std.sys.Fs.exists("$f.hash")? { return .None }
+        let .Some(h) = trace_parse(std.sys.Fs.read_text("$f.hash")?.trim()) else { return .None }
+        hashes.push(h)
+    }
+    let t = ModuleTrace {}
+    trace_files(mut t,hashes)
+    let rows: Vec<u64> = []
+    for i in imports {
+        // Lake ignores what is in no package: the library of Lean.
+        let .Some(dep) = w.module(ts.names.show(i.name))? else { continue }
+        let known = if ts.known.get_cloned_str(dep.name) is .Some(k) { k } else {
+            let found: Option<ModuleTrace> = if trace_module(w,mut ts,dep,depth+1)? is .Some((d,_)) { .Some(d) } else { .None }
+            ts.known.insert(dep.name.clone(),found)
+            found
+        }
+        let .Some(e) = known else { return .None }
+        for h in trace_add(mut t,system,i,e) { rows.push(h) }
+    }
+    .Some((t,move rows))
+}
+
+/// Whether the trace of `m`, a JSON document of Lake, has the hashes that its imports have now.
+priv fn trace_current(w: LakeWorkspace, mut ts: ProjectsTraces, m: LakeModule, doc: std.json.Value) -> bool needs { std.sys.Fs } fails { ElabError,std.sys.IoError,std.Malformed } {
+    let .Some((_,rows)) = trace_module(w,mut ts,m,0)? else { return false }
+    let .Some(inputs) = doc.get_view("inputs") else { return false }
+    let .Some(deps) = trace_entry(inputs,"deps") else { return false }
+    let .Some(recorded) = trace_entry(deps,"imports") else { return false }
+    // Without an import of a package it is the hash of nothing.
+    if recorded.as_str() is .Some(h) { return rows.is_empty() && trace_parse(h) == .Some(TRACE_NIL) }
+    if !recorded.is_array() || recorded.len() != rows.len() { return false }
+    for i in 0..rows.len() {
+        let .Some(row) = recorded.at_view(i) else { return false }
+        if !row.is_array() || row.len() != 2 { return false }
+        let .Some(value) = row.at_view(1) else { return false }
+        let text = value.as_str() ?? ""
+        if trace_parse(text) != .Some(rows[i]) { return false }
+    }
+    true
+}
+
+/// The value of the pair `[key, value]` in a list of pairs.
+priv fn trace_entry(list: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !list.is_array() { return .None }
+    for i in 0..list.len() {
+        let .Some(row) = list.at_view(i) else { continue }
+        if !row.is_array() || row.len() != 2 { continue }
+        let .Some(k) = row.at_view(0) else { continue }
+        let text = k.as_str() ?? ""
+        if text == key && row.at_view(1) is .Some(v) { return .Some(v.to_owned()) }
+    }
+    .None
+}
