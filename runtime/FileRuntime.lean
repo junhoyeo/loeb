@@ -58,6 +58,15 @@ def replay (s : Session) (pos : Nat) (stx : Syntax) : IO Session := runAt s pos 
   Command.withInitQuotContext (text.map (hash ·.toString.trimAscii.copy)) do
     Command.elabCommand stx
 
+/-- `elabVariable` without the elaboration of the binders, which only checks them. Each binder has a
+    type, so none changes the annotation of an earlier one. -/
+def addVariables (s : Session) (pos : Nat) (binders : Syntax) : IO Session := runAt s pos do
+  for binder in binders.getArgs do
+    let ids ← Command.getBracketedBinderIds binder
+    let uids ← ids.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
+    Command.modifyScope fun scope =>
+      { scope with varDecls := scope.varDecls.push ⟨binder⟩, varUIds := scope.varUIds ++ uids }
+
 /-- The declarations that the statement of the last one needs, and the rest. -/
 private def splitStatement (ds : Array Declaration) : Array Declaration × Array Declaration := Id.run do
   let some (.thmDecl main) := ds.back? | return (ds, #[])
@@ -71,6 +80,12 @@ private def splitStatement (ds : Array Declaration) : Array Declaration × Array
     else proof := proof.push d
   return (statement.reverse, proof.reverse)
 
+/-- The only way in without a kernel check, for what the kernel of the driver has accepted:
+    `file_runtime_accept` takes nothing else. No answer from here is trusted, because that kernel
+    checks each one against its own environment. -/
+private def addAccepted (d : Declaration) : CoreM Unit :=
+  Loeb.Runtime.addNative d fun d => withOptions (debug.skipKernelTC.set · true) <| addDecl d
+
 /-- As Lean does in `elabAsync`: a proof is elaborated on a branch of its own. A constant that Lean
     makes on demand for it is not on the main branch, so the next proof makes it again, and that
     takes a number of the name generator. The proof of an instance and the
@@ -79,7 +94,7 @@ private def addAll (ds : Array Declaration) (main : Name) (cached : Array Name) 
     (isHidden : Bool) : CoreM Unit := do
   let addOne (d : Declaration) :=
     withExporting (isExporting := !d.getNames.all isPrivateName && !(isHidden && d.getNames.contains main)) do
-      Loeb.Runtime.addAccepted d
+      addAccepted d
   let (statement, proof) := if onMain then (ds, #[]) else splitStatement ds
   for d in statement do
     addOne d
