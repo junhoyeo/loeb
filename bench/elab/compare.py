@@ -7,6 +7,7 @@ import json
 import hashlib
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -201,6 +202,24 @@ def compare(reference, commands, verify):
     return rows, extra
 
 
+def declaration_causes(rows):
+    """Count one observed blocker per named oracle declaration, in frequency order."""
+    causes = Counter()
+    for row in rows:
+        result = row["result"]
+        if result in (*SAME_TERMS, CHECKED, "not reached"):
+            continue
+        reason = row["reason"]
+        if result == "error":
+            # Command messages include byte offsets; kernel failures include the
+            # affected constant name. Neither identifies a distinct failure mode.
+            reason = re.sub(r"^error: (?:[0-9]+: )?", "", reason)
+            reason = re.sub(r"^kernel rejected .*: (Error\.[^:]+)$", r"kernel rejected: \1", reason)
+        causes[(result, reason)] += 1
+    return [dict(result=status, reason=reason, declarations=n)
+            for (status, reason), n in sorted(causes.items(), key=lambda item: (-item[1], item[0]))]
+
+
 def module_name(file, mathlib):
     for ancestor in file.parents:
         if (ancestor == mathlib or (ancestor.name == "lean" and ancestor.parent.name == "src")
@@ -267,6 +286,7 @@ def report(file, exe, mathlib=None, evidence=None, trust_olean=False):
     return {"command_evidence_id": evidence_id(cmds), "verified": [r for r in rows if r["result"] in (*SAME_TERMS, CHECKED)][:20],
             "module": mod, "file": str(file), "import_ms": header["import_ms"] if header else None, "total": len(rows),
             "counts": {k: counts[k] for k in CLASSES},
+            "declaration_causes": declaration_causes(rows),
             "unsupported_commands": blockers.most_common(20),
             "unsupported": Counter(r["reason"] for r in rows if r["result"] == "unsupported").most_common(20),
             "first_differences": [r for r in rows if r["result"] not in SAME_TERMS][:10],
