@@ -1,6 +1,7 @@
 """Exercise survey recovery and timeout behavior without running the corpus."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -54,6 +55,14 @@ class Survey(unittest.TestCase):
 
     def test_files_with_compiled_tactics_reserve_the_runtime(self):
         self.assertEqual([library.reservation(n) for n in (60, 740, 6415)], [2048, 6144, 6415])
+
+    def test_a_growing_driver_is_stopped(self):
+        grow = "import time\nx=[]\nfor _ in range(200): x.append(bytearray(10*2**20)); time.sleep(.02)"
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = Path(tmp)/"o", Path(tmp)/"e"
+            with self.assertRaises(library.MemoryLimit):
+                library.run_measured([sys.executable, "-c", grow], out, err, 300)
+            self.assertEqual(library.run_measured([sys.executable, "-c", "raise SystemExit(3)"], out, err, 300)[0], 3)
 
     def test_budget_bounds_the_running_files(self):
         budget, lock, now, peak = library.Budget(6), threading.Lock(), [0], [0]
