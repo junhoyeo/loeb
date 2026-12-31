@@ -1,0 +1,245 @@
+namespace loeb
+
+priv const COMPARE_WORK_LIMIT: u64 = 1000000
+
+// Check pairs, not just submitted IDs: a shared subterm can have two different
+// counterparts. Reset the memo at each declaration (its universe context).
+@derive(Copy, Eq, Hash)
+priv enum ComparedNode {
+    Term { x: u64, y: u64 },
+    Level { x: u64, y: u64 },
+}
+
+priv struct CompareStep {
+    node: ComparedNode,
+    parent: u64,
+    field: str,
+}
+
+priv struct CompareCursor {
+    remaining: u64,
+    seen: Set<ComparedNode> = Set.new<ComparedNode>(),
+    queue: Vec<CompareStep> = [],
+    current: u64 = std.u64.MAX,
+}
+
+// A pair of DAGs can require quadratic work even if each wire file is
+// small. Charge incoming edges (including repeats) and repeated long strings.
+priv fn CompareCursor.spend(mut c: CompareCursor, n: u64) fails { AuditInputError } {
+    if n > c.remaining { fail .Limit }
+    c.remaining -= n
+}
+
+priv fn CompareCursor.enqueue(mut c: CompareCursor, node: ComparedNode, move field: str) fails { AuditInputError } {
+    c.spend(1)?
+    if c.seen.insert(node) {
+        c.queue.push(CompareStep { node, parent: c.current, field: move field })
+    }
+}
+
+priv fn CompareCursor.same_text(mut c: CompareCursor, a: str, b: str) -> bool fails { AuditInputError } {
+    c.spend(1 + std.num.min(a.len(), b.len()) / 64)?
+    a == b
+}
+
+// Paths are built once, only on mismatch. The parent links give a shortest
+// path even when the same node is shared across many nested applications.
+priv fn CompareCursor.path(c: CompareCursor) -> str {
+    let trail: Vec<str> = []
+    let i = c.current
+    while true {
+        let step = c.queue[i]
+        trail.push(step.field.clone())
+        if step.parent == std.u64.MAX { break }
+        if trail.len() == 32 {
+            trail.push("...")
+            break
+        }
+        i = step.parent
+    }
+    let result = ""
+    while !trail.is_empty() {
+        if !result.is_empty() { result.push(".") }
+        result.push(trail.pop() ?? "")
+    }
+    result
+}
+
+priv fn compare_label(name: str) -> str {
+    if name.len() <= 128 { return std.json.encode(name) }
+    let short = name[0..name.floor_char_boundary(128)]
+    std.json.encode("$short...")
+}
+
+// The reader interns names uniquely and bounds parameter lists at 64.
+priv fn parameter_index(decl: ExportDecl, name: u64) -> u64 fails { AuditInputError } {
+    for i in 0..decl.params.len() {
+        if decl.params[i] == name { return i }
+    }
+    fail .InvalidReference
+}
+
+priv fn compare_level(a: ExportDecl, x: ExportLevel, b: ExportDecl, y: ExportLevel, mut c: CompareCursor) -> Option<str> fails { AuditInputError } {
+    match (x, y) {
+        (.Zero, .Zero) => (),
+        (.Param(i), .Param(j)) => {
+            let u = parameter_index(a, i)?
+            let v = parameter_index(b, j)?
+            if u != v { return .Some("expected universe parameter $v, got $u") }
+        },
+        (.Succ(i), .Succ(j)) => c.enqueue(.Level { x: i, y: j }, "succ")?,
+        (.Max { a: i, b: j }, .Max { a: k, b: l }) | (.IMax { a: i, b: j }, .IMax { a: k, b: l }) => {
+            c.enqueue(.Level { x: i, y: k }, "left")?
+            c.enqueue(.Level { x: j, y: l }, "right")?
+        },
+        _ => return .Some("universe level differs"),
+    }
+    .None
+}
+
+priv fn compare_expr(doc: LeanExport, x: ExportExpr, reference: LeanExport, y: ExportExpr, mut c: CompareCursor) -> Option<str> fails { AuditInputError } {
+    match (x, y) {
+        (.Var(i), .Var(j)) => {
+            if i != j { return .Some("expected bound variable $j, got $i") }
+        },
+        (.Sort(i), .Sort(j)) => c.enqueue(.Level { x: i, y: j }, "sort")?,
+        (.Const { name, us }, .Const { name: n, us: v }) => {
+            if !c.same_text(doc.names[name], reference.names[n])? {
+                return .Some("expected ${compare_label(reference.names[n])}, got ${compare_label(doc.names[name])}")
+            }
+            let actual = doc.us[us]
+            let expected = reference.us[v]
+            if actual.len() != expected.len() { return .Some("universe argument count differs") }
+            for i in 0..actual.len() {
+                c.enqueue(.Level { x: actual[i], y: expected[i] }, "universe[$i]")?
+            }
+        },
+        (.App { fun, arg }, .App { fun: g, arg: z }) => {
+            c.enqueue(.Term { x: fun, y: g }, "fun")?
+            c.enqueue(.Term { x: arg, y: z }, "arg")?
+        },
+        (.Pi { domain, body }, .Pi { domain: d, body: t }) | (.Lam { domain, body }, .Lam { domain: d, body: t }) => {
+            c.enqueue(.Term { x: domain, y: d }, "domain")?
+            c.enqueue(.Term { x: body, y: t }, "body")?
+        },
+        (.Let { ty, value, body }, .Let { ty: u, value: v, body: t }) => {
+            c.enqueue(.Term { x: ty, y: u }, "type")?
+            c.enqueue(.Term { x: value, y: v }, "value")?
+            c.enqueue(.Term { x: body, y: t }, "body")?
+        },
+        (.Proj { name, index, base }, .Proj { name: n, index: i, base: z }) => {
+            if !c.same_text(doc.names[name], reference.names[n])? { return .Some("projection type differs") }
+            if index != i { return .Some("expected projection $i, got $index") }
+            c.enqueue(.Term { x: base, y: z }, "base")?
+        },
+        (.Nat(i), .Nat(j)) | (.Str(i), .Str(j)) => {
+            if !c.same_text(doc.literals[i], reference.literals[j])? {
+                if x is .Str(_) { return .Some("string literal differs") }
+                return .Some("expected literal ${compare_label(reference.literals[j])}, got ${compare_label(doc.literals[i])}")
+            }
+        },
+        _ => return .Some("expression form differs"),
+    }
+    .None
+}
+
+// Name references compare by fully qualified name, never by wire ID. The
+// selected theorem itself can have a different name in the specification.
+priv fn compare_names(doc: LeanExport, xs: Vec<u64>, reference: LeanExport, ys: Vec<u64>, mut c: CompareCursor) -> bool fails { AuditInputError } {
+    if xs.len() != ys.len() { return false }
+    for i in 0..xs.len() {
+        if !c.same_text(doc.names[xs[i]], reference.names[ys[i]])? { return false }
+    }
+    true
+}
+
+priv fn compare_declaration(doc: LeanExport, a: ExportDecl, reference: LeanExport, b: ExportDecl, statement: bool, mut work: u64) -> Option<str> fails { AuditInputError } {
+    if a.kind != b.kind { return .Some("expected ${b.kind}, got ${a.kind}") }
+    if a.params.len() != b.params.len() { return .Some("universe parameter count differs") }
+    let c = CompareCursor { remaining: work }
+    if a.num_params != b.num_params || a.num_fields != b.num_fields || a.shape != b.shape ||
+        !c.same_text(doc.names[a.parent], reference.names[b.parent])? ||
+        !compare_names(doc, a.members, reference, b.members, mut c)? ||
+        !compare_names(doc, a.related, reference, b.related, mut c)? {
+        return .Some("declaration metadata or inductive block differs")
+    }
+    c.enqueue(.Term { x: a.ty, y: b.ty }, "type")?
+    if !statement || a.kind != .Theorem {
+        match (a.value, b.value) {
+            (.Some(x), .Some(y)) => c.enqueue(.Term { x, y }, "value")?,
+            (.None, .None) => {
+                if a.kind is .Definition | .Opaque | .Theorem { fail .UnsupportedFormat }
+            },
+            _ => return .Some("declaration value missing on one side"),
+        }
+    }
+    if a.rules.len() != b.rules.len() { return .Some("recursor rule count differs") }
+    for i in 0..a.rules.len() {
+        c.enqueue(.Term { x: a.rules[i], y: b.rules[i] }, "rule[$i]")?
+    }
+    c.current = 0
+    while c.current < c.queue.len() {
+        let node = c.queue[c.current].node
+        let difference = match node {
+            .Level { x, y } => compare_level(a, doc.levels[x], b, reference.levels[y], mut c)?,
+            .Term { x, y } => compare_expr(doc, doc.terms[x], reference, reference.terms[y], mut c)?,
+        }
+        if difference is .Some(reason) { return .Some("${c.path()}: $reason") }
+        c.current += 1
+    }
+    work = c.remaining
+    .None
+}
+
+// Each pass compares the root first. Otherwise a changed instance in the
+// statement might be reported as a change in the number of dependencies.
+priv fn compare_closures(doc: LeanExport, slot: u64, reference: LeanExport, reference_slot: u64, statement: bool) -> Option<str> fails { AuditInputError } {
+    let work = COMPARE_WORK_LIMIT
+    let root = compare_declaration(doc, doc.decls[slot], reference, reference.decls[reference_slot], statement, mut work)?
+    if root is .Some(reason) { return .Some("theorem.$reason") }
+    let actual = audit_closure(doc, slot, statement)?
+    let expected = audit_closure(reference, reference_slot, statement)?
+    let reachable = Vec.filled<bool>(reference.decls.len(), false)
+    for j in expected { reachable[j] = true }
+    // Users follow dependencies on the wire. Walk backward to show a change
+    // in a definition's RHS before reporting a missing leaf it references.
+    let left = actual.len()
+    while left != 0 {
+        left -= 1
+        let i = actual[left]
+        if i == slot { continue }
+        let decl = doc.decls[i]
+        let name = doc.names[decl.name]
+        let .Some(j) = reference.lookup.lookup(name) else {
+            return .Some("dependency ${compare_label(name)} missing from reference")
+        }
+        if !reachable[j] || j == reference_slot {
+            return .Some("unexpected dependency ${compare_label(name)}")
+        }
+        let diff = compare_declaration(doc, decl, reference, reference.decls[j], statement, mut work)?
+        if diff is .Some(reason) { return .Some("dependency ${compare_label(name)}.$reason") }
+    }
+    if actual.len() != expected.len() { return .Some("dependency count differs") }
+    .None
+}
+
+// The authoritative comparison ignores every theorem proof but includes
+// definitions, opaque bodies and reduction rules. A second, separately bounded
+// pass reports proof-only changes; it cannot turn a statement into a mismatch.
+priv fn compare_exports(doc: LeanExport, slot: u64, reference: LeanExport, reference_slot: u64) -> AuditResult {
+    if slot >= doc.decls.len() || reference_slot >= reference.decls.len() ||
+        doc.decls[slot].kind != .Theorem || reference.decls[reference_slot].kind != .Theorem {
+        return AuditResult { status: .Unsupported, detail: "select a theorem in each export" }
+    }
+    match try compare_closures(doc, slot, reference, reference_slot, true) {
+        .Err(e) => return AuditResult { status: .Unsupported, detail: "statement comparison unavailable: $e" },
+        .Ok(.Some(diff)) => return AuditResult { status: .Different, detail: diff.clone() },
+        .Ok(.None) => (),
+    }
+    let proof = match try compare_closures(doc, slot, reference, reference_slot, false) {
+        .Err(e) => "proof comparison unavailable: $e",
+        .Ok(.Some(diff)) => "proof closure differs: $diff",
+        .Ok(.None) => "proof closure matches",
+    }
+    AuditResult { status: .Match, detail: "statement and dependencies match; $proof" }
+}
