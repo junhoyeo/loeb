@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from compare import EXACT, HERE, LEAN, absolute, frontend, lines, report, split_stream
+from compare import EXACT, HERE, LEAN, absolute, frontend, lean, lines, module_name, report, split_stream
 
 ROOT = HERE / "features"
 
@@ -37,32 +37,35 @@ def exercise(file, exe, mathlib, out):
     if state != row["expected"]:
         row["diagnostic"] = (result.stdout + result.stderr)[-1200:]
     if exe:
-        if accepted:
-            r = report(file, exe, mathlib)
-            row["loeb"] = (("exact" if r["counts"][EXACT] == r["total"] else "same up to names and flags")
-                           if r["all_same"] else "incomplete")
-            row["counts"] = r["counts"]
-        else:
-            p = subprocess.run(frontend(exe, file, mathlib),
-                               text=True, capture_output=True)
-            _, rows = split_stream(list(lines(p.stdout)), file)
-            # A crash, unsupported feature or missing stream is not agreement.
-            # Match the location of an actual Lean error. An import failure on
-            # a file with an unrelated type error is not agreement.
-            source_lines = file.read_text().splitlines(keepends=True)
-            offsets = []
-            for err in errors:
-                pos = err.get("pos", {})
-                ln, col = pos.get("line", 0), pos.get("column", 0)
-                if 1 <= ln <= len(source_lines):
-                    offsets.append(len(("".join(source_lines[:ln-1]) + source_lines[ln-1][:col]).encode()))
-            def at_error(r):
-                start, end = r.get("start"), r.get("end")
-                return (type(start) is int and type(end) is int and
-                        any(start <= i <= end for i in offsets))
-            statuses = {r["status"].partition(":")[0] for r in rows if at_error(r)}
-            row["loeb"] = ("reject" if p.returncode in (0, 1) and "error" in statuses and
-                           statuses <= {"ok", "accepted", "success", "error"} else "incomplete")
+        ref = lean([file, module_name(file, mathlib)]) if accepted else None
+        for recovery in (False, True):
+            key = "recovery" if recovery else "loeb"
+            if accepted:
+                r = report(file, exe, mathlib, trust_olean=recovery, reference=ref)
+                row[key] = (("exact" if r["counts"][EXACT] == r["total"] else "same up to names and flags")
+                               if r["all_same"] else "incomplete")
+                row["recovery_counts" if recovery else "counts"] = r["counts"]
+            else:
+                p = subprocess.run(frontend(exe, file, mathlib) + (["--trust-olean"] if recovery else []),
+                                   text=True, capture_output=True)
+                _, rows = split_stream(list(lines(p.stdout)), file)
+                # A crash, unsupported feature or missing stream is not agreement.
+                # Match the location of an actual Lean error. An import failure on
+                # a file with an unrelated type error is not agreement.
+                source_lines = file.read_text().splitlines(keepends=True)
+                offsets = []
+                for err in errors:
+                    pos = err.get("pos", {})
+                    ln, col = pos.get("line", 0), pos.get("column", 0)
+                    if 1 <= ln <= len(source_lines):
+                        offsets.append(len(("".join(source_lines[:ln-1]) + source_lines[ln-1][:col]).encode()))
+                def at_error(r):
+                    start, end = r.get("start"), r.get("end")
+                    return (type(start) is int and type(end) is int and
+                            any(start <= i <= end for i in offsets))
+                statuses = {r["status"].partition(":")[0] for r in rows if at_error(r)}
+                row[key] = ("reject" if p.returncode in (0, 1) and "error" in statuses and
+                               statuses <= {"ok", "accepted", "success", "error"} else "incomplete")
     return row
 
 

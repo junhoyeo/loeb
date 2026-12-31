@@ -94,3 +94,26 @@ run_meta do
     unless ← withReducible (isDefEq x (mkApp (mkConst `MetaHintOracle.inert) x)) do
       throwError "variable-headed unification hint"
 end MetaHintOracle
+
+run_meta do
+  let nat := mkConst `Nat
+  let type0 := mkSort (mkLevelSucc Level.zero)
+  let alpha ← mkFreshExprMVar type0
+  let left ← mkFreshExprMVar alpha
+  let right ← mkFreshExprMVar alpha
+  alpha.mvarId!.assign nat
+  let relation := mkApp3 (mkConst `Eq [mkLevelSucc Level.zero]) nat left right
+  let goal ← mkFreshExprMVar (mkSort Level.zero)
+  unless ← isDefEq goal relation do throwError "shared assigned type rejected"
+  unless (← instantiateMVars goal) == relation do throwError "unexpected assignment"
+
+run_meta do
+  let nat := mkConst `Nat
+  let one := mkRawNatLit 1
+  withLetDecl (nondep := true) `x nat one fun x => do
+    unless (← whnf x) == x do throwError "local have unfolded"
+  let fin := mkConst `Fin
+  let family := mkApp fin (mkBVar 0)
+  withLocalDeclD `f (mkForall `n .default nat family) fun f => do
+    let e := mkLet `n nat one (mkApp f (mkBVar 0)) true
+    unless (← inferType e) == mkLet `n nat one family true do throwError "lost nondep flag"
