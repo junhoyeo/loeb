@@ -188,12 +188,49 @@ def recheck (env : Environment) (j : Json) : Except String Unit := do
   | .ok _ => pure ()
   | .error _ => throw "Lean kernel rejected candidate value"
 
+/-- Compute command origins and term evidence from the same source elaboration. -/
+unsafe def survey (path mod : String) : IO Unit := do
+  let ictx := Parser.mkInputContext (← IO.FS.readFile path) path
+  let opts := ({} : Options).setBool `Elab.async true
+  let (header, ps, msgs) ← Parser.parseHeader ictx
+  let (base, msgs) ← Elab.processHeader header opts msgs ictx (mainModule := mod.toName)
+  let s ← IO.withStdout (← IO.getStderr) <|
+    Elab.IO.processCommandsIncrementally ictx ps (Elab.Command.mkState base msgs opts) none
+  if s.commandState.messages.hasErrors then
+    for msg in s.commandState.messages.toList do
+      if msg.severity == .error then IO.eprintln (← msg.toString)
+    throw <| IO.userError "Lean rejected the source"
+  let mut snap := s.initialSnap
+  let mut snapshots := #[]
+  repeat
+    let env := snap.elabSnap.resultSnap.get.cmdState.env.toKernelEnv
+    let start := (snap.stx.getPos? true).getD snap.parserState.pos
+    let stop := (snap.stx.getTailPos? true).getD snap.parserState.pos
+    snapshots := snapshots.push (env, start.byteIdx, stop.byteIdx)
+    let some next := snap.nextCmdSnap? | break
+    snap := next.get
+  let mut groups := Array.replicate snapshots.size (#[] : Array String)
+  for (n, _) in s.commandState.env.toKernelEnv.constants.map₂.toList do
+    let mut lo := 0
+    let mut hi := snapshots.size
+    while lo < hi do
+      let mid := (lo + hi) / 2
+      if (snapshots[mid]?.any fun s => s.1.constants.map₂.contains n) then hi := mid else lo := mid + 1
+    if lo == snapshots.size then throw <| IO.userError s!"no command introduced {n}"
+    groups := groups.modify lo (·.push n.toString)
+  for h : i in [:snapshots.size] do
+    let (_, start, stop) := snapshots[i]
+    IO.println <| (Json.mkObj [("origin", toJson true), ("start", toJson start), ("end", toJson stop),
+      ("names", toJson groups[i]!.qsort)]).compress
+  dump <| s.commandState.env.toKernelEnv.constants.foldStage2 (fun cs _ c => cs.push c) #[]
+
 end Harness
 
 unsafe def main (args : List String) : IO Unit := do
   enableInitializersExecution
   initSearchPath (← findSysroot)
   match args with
+  | ["--survey", path, mod] => Harness.survey path mod
   | "--counts" :: mods =>
     for mod in mods do
       IO.println <| (Json.mkObj [("module", toJson mod),
