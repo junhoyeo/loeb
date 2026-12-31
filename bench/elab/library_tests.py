@@ -33,14 +33,14 @@ class Survey(unittest.TestCase):
             code.write_text("import time\ntime.sleep(20)\n")
             task=dict(module="Example",built_count=11)
             with patch.object(library,"__file__",str(code)), patch.object(library,"LIMIT",.05):
-                result=library.run_one(task,directory)
+                result=library.run_one(task,directory,library.Budget(1),1)
             self.assertEqual(result["status"],"timeout")
             self.assertEqual(result["total"],11)
             self.assertEqual(result["unverified"],11)
             self.assertFalse(result["complete"])
             self.assertFalse(list(directory.glob(".work-*")))
             with patch("library.subprocess.Popen",side_effect=AssertionError("reran completed module")):
-                self.assertEqual(library.run_one(task,directory),result)
+                self.assertEqual(library.run_one(task,directory,library.Budget(1),1),result)
 
     def test_a_killed_file_is_repeated_and_never_recorded(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -49,8 +49,11 @@ class Survey(unittest.TestCase):
             out = Path(tmp)/"out"
             out.mkdir()
             with patch.object(library, "__file__", str(code)):
-                result = library.run_one(dict(module="Example", built_count=3), out)
+                result = library.run_one(dict(module="Example", built_count=3), out, library.Budget(1), 1)
             self.assertEqual((result["status"], log.read_text(), list(out.iterdir())), ("killed", "xx", []))
+
+    def test_files_with_compiled_tactics_reserve_the_runtime(self):
+        self.assertEqual([library.reservation(n) for n in (60, 740, 6415)], [2048, 6144, 6415])
 
     def test_budget_bounds_the_running_files(self):
         budget, lock, now, peak = library.Budget(6), threading.Lock(), [0], [0]

@@ -44,6 +44,13 @@ TOOK = re.compile(r"^(.*?) took ([0-9.]+)(ns|us|µs|μs|ms|s)$", re.M)
 ERROR_AT = re.compile(r":(\d+):(\d+): ")
 
 
+def environment(mathlib):
+    """LEAN_PATH as given, or the packages that `lake` or a checkout beside Mathlib has built."""
+    packages = [mathlib, *sorted((mathlib / ".lake/packages").glob("*")), *sorted(mathlib.parent.glob("*"))]
+    built = dict.fromkeys(p / ".lake/build/lib/lean" for p in packages if (p / ".lake/build/lib/lean").is_dir())
+    return {**os.environ, "LEAN_PATH": os.environ.get("LEAN_PATH") or ":".join(map(str, built))}
+
+
 def measure(command, env):
     """`footprint` is the memory of the process itself, compressed and swapped pages included.
     `resident` also counts the pages of mapped files that are in memory, but no swapped page, so it
@@ -137,7 +144,9 @@ def whole_file(entry, args, env, lean):
         if args.verify and not entry.endswith(".lean") else None
     m = row["median"]
     # loeb-elab reports a rejected command in its rows, without a position in Lean's format.
-    if verdicts["lean"] == ["accepted"] and verdicts["loeb_elab"] == ["accepted"]:
+    # `loeb check` stops there as Lean does not: a rejected file compares less work.
+    same = verdicts["lean"] == verdicts.get("loeb") and verdicts["loeb_elab"] == ["rejected"]
+    if verdicts["lean"] == verdicts["loeb_elab"] == ["accepted"] or same and verdicts["lean"][0] == "rejected":
         row["ratio"] = {other: {k: round(m["loeb_elab"][k] / m[other][k], 3) for k in MEASURES}
                         for other in ("lean", "lean_reduced")}
         if verdicts["loeb_header"] == verdicts["lean_header"] == ["accepted"]:
@@ -242,8 +251,7 @@ def main():
     args = ap.parse_args()
     prefix = Path(subprocess.check_output([*TOOLCHAIN, "--print-prefix"], text=True).strip())
     lean, args.lib = str(prefix / "bin/lean"), str(prefix / "lib/lean")
-    packages = sorted((args.mathlib.parent).glob("*/.lake/build/lib/lean"))
-    env = {**os.environ, "LEAN_PATH": ":".join(map(str, packages))}
+    env = environment(args.mathlib)
 
     def locate(entry):
         if entry.endswith(".lean"):
