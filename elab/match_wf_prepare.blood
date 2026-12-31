@@ -1,109 +1,157 @@
 namespace loeb.elab
 
-/// WF.preprocess, which runs simp with the set `wf_preprocess`. Its lemma on `if` is applied here.
-/// The others attach membership to a list or array that comes from a parameter, and are refused.
+/// WF.preprocess: simp with the set `wf_preprocess` changes `xs.map f` to `xs.attach.map …`, so that
+/// a recursive call knows where its argument comes from. `wfParam` marks what comes from a parameter.
 priv fn match_wf_prepare(mut s: State, value: u64) -> u64 fails { ElabError } {
+    if s.scope.options.get_cloned(s.name("wf.preprocess")) == .Some("false") { return value }
     let ctx = s.ctx
     defer s.ctx = ctx
+    let start = let_to_have(mut s, value)?
+    let t = start
     let xs: Vec<u64> = []
-    let t = let_to_have(mut s, value)?
-    let params: Set<u64> = Set.new()
+    let marked: Vec<u64> = []
     while s.terms.at(t) is .Lam { .. } {
         let (x, b) = match_open_lambda(mut s, t)?
         xs.push(x)
-        let _ = params.insert(x)
+        marked.push(match_wf_mark(mut s, x)?)
         t = b
     }
-    mk_lambda(mut s, xs, match_wf_visit(mut s, t, params)?)?
-}
-
-/// Whether simp has a term as `wfParam`: a parameter, a part of one that a match binds, or a projection.
-priv fn match_wf_param(s: State, t: u64, params: Set<u64>) -> bool {
-    if params.contains(t) { return true }
-    match s.terms.at(t) {
-        .Proj { value, .. } => match_wf_param(s, value, params),
-        .App { arg, .. } => s.terms.at(s.terms.head(t)) is .Const { name, .. } && s.env.projections.contains(name) && match_wf_param(s, arg, params),
-        _ => false,
+    tactic_simp_index(mut s)?
+    let set = TacticSimpSet {
+        wf: true,
+        config: TacticSimpConfig { zeta: false, beta: false, iota: false, proj: false, zeta_unused: false, let_to_have: false },
     }
+    let _ = tactic_simp_add_set(mut s, s.name("wf_preprocess"), mut set)?
+    let r = tactic_simp_run(mut s, meta_beta_apps(mut s.terms, start, marked), mut set)?
+    let memo: Map<u64, u64> = Map.new()
+    let clean = match_wf_unmark(mut s, r.expr, mut memo)?
+    mk_lambda(mut s, xs, match_wf_lets(mut s, clean)?)?
 }
 
-priv fn match_wf_visit(mut s: State, t: u64, params: Set<u64>) -> u64 fails { ElabError } {
+priv fn match_wf_mark(mut s: State, x: u64) -> u64 fails { ElabError } {
+    let ty = infer_type(mut s, x)?
+    match_builtin_app(mut s, "wfParam", [match_level(mut s, ty)?], [ty, x])?
+}
+
+priv fn match_wf_marked(mut s: State, t: u64) -> Option<u64> {
+    if tactic_app_of(mut s, t, "wfParam", 2) is .Some(a) { .Some(a[1]) } else { .None }
+}
+
+/// paramMatcher: a match on a marked term marks the variables of its alternatives instead.
+priv fn match_wf_pre(mut s: State, e: u64) -> Option<TacticSimpStep> fails { ElabError } {
+    let .Const { name, levels } = s.terms.at(s.terms.head(e)) else { return .None }
+    let args = s.terms.args(e)
+    let .Some((np, nd, arity, _)) = match_matcher_app(mut s, name, levels, args.len())? else { return .None }
+    let some = false
+    for i in np + 1..np + 1 + nd { if match_wf_marked(mut s, args[i]) is .Some(d) { args[i] = d; some = true } }
+    if !some { return .None }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    for i in np + 1 + nd..np + 1 + nd + arity.len() {
+        s.ctx = ctx
+        let xs: Vec<u64> = []
+        let marks: Vec<u64> = []
+        let body = args[i]
+        while s.terms.at(body) is .Lam { .. } {
+            let (x, b) = match_open_lambda(mut s, body)?
+            xs.push(x)
+            marks.push(match_wf_mark(mut s, x)?)
+            body = b
+        }
+        args[i] = mk_lambda(mut s, xs, match_replace_vars(mut s, body, xs, marks))?
+    }
+    .Some(TacticSimpStep { expr: s.terms.apps(s.terms.head(e), args) })
+}
+
+/// paramProj and paramLet.
+priv fn match_wf_post(mut s: State, e: u64) -> Option<TacticSimpStep> fails { ElabError } {
+    if s.terms.at(e) is .App { fun, arg } {
+        let .Some(x) = match_wf_marked(mut s, arg) else { return .None }
+        let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return .None }
+        if !s.env.projections.contains(name) { return .None }
+        return .Some(TacticSimpStep { expr: match_wf_mark(mut s, s.terms.mk(.App { fun, arg: x }))?, done: true })
+    }
+    let t = e
+    while s.terms.at(t) is .Let { value, body, .. } {
+        if match_wf_marked(mut s, value).is_some() { return .Some(TacticSimpStep { expr: match_wf_let(mut s, e)? }) }
+        t = body
+    }
+    .None
+}
+
+/// processParamLet
+priv fn match_wf_let(mut s: State, e: u64) -> u64 fails { ElabError } {
+    let .Let { name, ty, value, body, nondep } = s.terms.at(e) else { return e }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let v = match_wf_marked(mut s, value)
+    let x = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(v ?? value), nondep })
+    let b = s.terms.instantiate(body, [if v.is_some() && !induct_is_prop(mut s, ty)? { match_wf_mark(mut s, x)? } else { x }])
+    let r = match_wf_let(mut s, b)?
+    s.terms.mk(.Let { name, ty, value: v ?? value, body: s.terms.abstract_over(r, [x]), nondep })
+}
+
+priv fn match_wf_unmark(mut s: State, t: u64, mut memo: Map<u64, u64>) -> u64 fails { ElabError } {
+    if memo.get_cloned(t) is .Some(v) { return v }
+    s.tick()?
+    let v = match s.terms.at(t) {
+        .App { .. } => {
+            let h = s.terms.head(t)
+            let args = s.terms.args(t)
+            if s.terms.at(h) is .Const { name, .. } && name == s.name("wfParam") && args.len() >= 2 {
+                match_wf_unmark(mut s, s.terms.apps(args[1], args.slice(2, args.len())), mut memo)?
+            } else {
+                let f = match_wf_unmark(mut s, h, mut memo)?
+                s.terms.apps(f, [match_wf_unmark(mut s, a, mut memo)? for a in args])
+            }
+        },
+        .Lam { name, info, ty, body } => {
+            let d = match_wf_unmark(mut s, ty, mut memo)?
+            s.terms.mk(.Lam { name, info, ty: d, body: match_wf_unmark(mut s, body, mut memo)? })
+        },
+        .Pi { name, info, ty, body } => {
+            let d = match_wf_unmark(mut s, ty, mut memo)?
+            s.terms.mk(.Pi { name, info, ty: d, body: match_wf_unmark(mut s, body, mut memo)? })
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let d = match_wf_unmark(mut s, ty, mut memo)?
+            let w = match_wf_unmark(mut s, value, mut memo)?
+            s.terms.mk(.Let { name, ty: d, value: w, body: match_wf_unmark(mut s, body, mut memo)?, nondep })
+        },
+        .Proj { strukt, index, value } => s.terms.mk(.Proj { strukt, index, value: match_wf_unmark(mut s, value, mut memo)? }),
+        _ => t,
+    }
+    memo.insert(t, v)
+    v
+}
+
+/// nonPropHaveToLet: the values can be used in the decreasing proofs.
+priv fn match_wf_lets(mut s: State, t: u64) -> u64 fails { ElabError } {
     if command_proof_atomic(s.terms, t) { return t }
     s.tick()?
     if meta_is_proof(mut s, t)? { return t }
+    let ctx = s.ctx
+    defer s.ctx = ctx
     match s.terms.at(t) {
-        .App { .. } => match_wf_visit_app(mut s, t, params)?,
-        .Proj { strukt, index, value } => s.terms.mk(.Proj { strukt, index, value: match_wf_visit(mut s, value, params)? }),
-        .Lam { name, info, ty, body } => {
-            let ctx = s.ctx
-            defer s.ctx = ctx
-            let x = s.push_local(LocalDecl { name, info, ty })
-            let b = match_wf_visit(mut s, s.terms.instantiate(body, [x]), params)?
-            s.terms.mk(.Lam { name, info, ty, body: s.terms.abstract_over(b, [x]) })
+        .App { .. } => {
+            let f = match_wf_lets(mut s, s.terms.head(t))?
+            s.terms.apps(f, [match_wf_lets(mut s, a)? for a in s.terms.args(t)])
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            let d = match_wf_lets(mut s, ty)?
+            let x = s.push_local(LocalDecl { name, info, ty: d })
+            let b = s.terms.abstract_over(match_wf_lets(mut s, s.terms.instantiate(body, [x]))?, [x])
+            if s.terms.at(t) is .Lam { s.terms.mk(.Lam { name, info, ty: d, body: b }) } else { s.terms.mk(.Pi { name, info, ty: d, body: b }) }
         },
         .Let { name, ty, value, body, nondep } => {
-            let ctx = s.ctx
-            defer s.ctx = ctx
-            let prop = induct_is_prop(mut s, ty)?
-            let v = if prop { value } else { match_wf_visit(mut s, value, params)? }
-            let x = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(v), nondep: nondep && prop })
-            let known = params.clone()
-            if !prop && match_wf_param(s, v, params) { let _ = known.insert(x) }
-            let b = match_wf_visit(mut s, s.terms.instantiate(body, [x]), known)?
-            s.terms.mk(.Let { name, ty, value: v, body: s.terms.abstract_over(b, [x]), nondep: nondep && prop })
+            let keep = nondep && induct_is_prop(mut s, ty)?
+            let d = match_wf_lets(mut s, ty)?
+            let v = match_wf_lets(mut s, value)?
+            let x = s.push_local(LocalDecl { name, info: .Default, ty: d, value: .Some(v), nondep: keep })
+            let b = s.terms.abstract_over(match_wf_lets(mut s, s.terms.instantiate(body, [x]))?, [x])
+            s.terms.mk(.Let { name, ty: d, value: v, body: b, nondep: keep })
         },
+        .Proj { strukt, index, value } => s.terms.mk(.Proj { strukt, index, value: match_wf_lets(mut s, value)? }),
         _ => t,
     }
-}
-
-priv fn match_wf_visit_app(mut s: State, t: u64, params: Set<u64>) -> u64 fails { ElabError } {
-    let h = s.terms.head(t)
-    let args = s.terms.args(t)
-    let .Const { name, levels } = s.terms.at(h) else {
-        let f = match_wf_visit(mut s, h, params)?
-        return s.terms.apps(f, [match_wf_visit(mut s, a, params)? for a in args])
-    }
-    let label = s.names.show(name)
-    if label == "ite" && args.len() >= 5 {
-        let no = s.terms.apps(match_const(mut s, s.name("Not"), 0), [args[1]])
-        let arms: Vec<u64> = []
-        for (j, ty) in [(3u64, args[1]), (4u64, no)] {
-            let b = match_wf_visit(mut s, args[j], params)?
-            arms.push(s.terms.mk(.Lam { name: s.name("h"), info: .Default, ty, body: b }))
-        }
-        let e = s.terms.apps(match_const(mut s, s.name("dite"), levels), [args[0], args[1], args[2], arms[0], arms[1]])
-        return s.terms.apps(e, [match_wf_visit(mut s, a, params)? for a in args.slice(5, args.len())])
-    }
-    if label == "ForIn.forIn" { fail .Unsupported("well-founded recursion with a for loop") }
-    let owner = s.names.show(s.names.parent(name))
-    if owner == "List" || owner == "Array" {
-        let attached = match s.names.last(name) {
-            "map" | "foldl" | "foldr" | "filter" | "reverse" | "filterMap" | "flatMap" | "foldlM" | "foldrM" | "mapM" | "filterMapM" | "flatMapM" => true,
-            _ => false,
-        }
-        if attached && args.any({ a => match_wf_param(s, a, params) }) { fail .Unsupported("well-founded recursion through the elements of a parameter") }
-    }
-    if match_matcher_app(mut s, name, levels, args.len())? is .Some((np, nd, arity, _)) {
-        let bound = for i in np + 1..np + 1 + nd { if match_wf_param(s, args[i], params) { break true } } else { false }
-        let ctx = s.ctx
-        defer s.ctx = ctx
-        for i in 0..args.len() {
-            let k = i - std.num.min(i, np + 1 + nd)
-            if i <= np { continue }
-            if i < np + 1 + nd || k >= arity.len() { args[i] = match_wf_visit(mut s, args[i], params)?; continue }
-            s.ctx = ctx
-            let known = params.clone()
-            let xs: Vec<u64> = []
-            let alt = args[i]
-            while bound && s.terms.at(alt) is .Lam { .. } {
-                let (x, b) = match_open_lambda(mut s, alt)?
-                xs.push(x)
-                let _ = known.insert(x)
-                alt = b
-            }
-            args[i] = mk_lambda(mut s, xs, match_wf_visit(mut s, alt, known)?)?
-        }
-        return s.terms.apps(h, args)
-    }
-    s.terms.apps(h, [match_wf_visit(mut s, a, params)? for a in args])
 }
