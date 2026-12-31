@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import compare
+from blockers import rank_blockers
 
 
 class WrongResults(unittest.TestCase):
@@ -136,6 +137,25 @@ class WrongResults(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compare.split_stream([dict(attr, missing_generated=[dict(entry, status="ok")])], file)
 
+    def test_later_dependency_impact(self):
+        # Two unavailable siblings A/B, a retained sibling P, a diamond
+        # (A -> X,Y -> Z), a successful user and an unrelated later failure.
+        uses = {"A": [], "B": [], "P": [], "X": ["A"], "Y": ["A", "B"], "Z": ["X", "Y"],
+                "Ok": ["A"], "Other": ["P", "Ok"]}
+        reference = [dict(name=n, id=[n], meta=["theorem"],
+                          nodes=[["const", [dep], []] for dep in ds]) for n, ds in uses.items()]
+        origins = [dict(start=i*10, end=i*10+8, names=ns) for i, ns in enumerate(
+            [["A", "B", "P"], ["X"], ["Y"], ["Z"], ["Ok"], ["Other"]])]
+        rows = [dict(name=n, result=("same term" if n == "Ok" else "not reached" if n == "Z"
+                                     else "unsupported")) for n in uses]
+        cmd = dict(start=0, end=8, name="A", status="unsupported: test", declarations=[{"name":"P","nodes":[]}])
+        succeeded = dict(start=40, end=48, name="Ok", status="ok", declarations=[{"name":"Ok","nodes":[]}])
+        ranked = rank_blockers(reference, origins, [cmd, succeeded], rows, b" " * 60)["ranked"]
+        self.assertEqual(len(ranked), 1)
+        top = ranked[0]
+        self.assertEqual(top["seeds"], ["A", "B"])
+        self.assertEqual((top["direct"], top["later"], top["reached"], top["not_reached"]), (2, 3, 2, 1))
+
     def test_differential(self):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "Probe.lean"
@@ -160,13 +180,15 @@ class WrongResults(unittest.TestCase):
                     del cmd["declarations"]
                     cmd["kernel_accepted"] = True
                 elif n == "unimplemented":
-                    cmd.update(status="unsupported: test feature", names=[n, "sibling"])
+                    cmd.update(status="unsupported: test feature", names=[n, "sibling"],
+                               declarations=[r, {"name": "sibling"}])
                 elif n in ("sibling", "unseen"):
                     continue
                 rows.append(cmd)
             evidence = Path(tmp) / "stream"
             evidence.write_text("\n".join(map(json.dumps, rows)))
-            r = compare.report(file, "unused", evidence=evidence)
+            r = compare.report(file, "unused", evidence=evidence, trust_olean=True)
+            self.assertEqual(r["restored_names"], ["sibling"])
             self.assertFalse(r["all_same"])
             self.assertEqual(r["import_ms"], .25)
             actual = {x["name"]: x["result"] for x in r["declarations"]}
