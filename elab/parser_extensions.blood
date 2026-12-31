@@ -1,0 +1,190 @@
+namespace loeb.elab
+
+priv enum ParserPart {
+    Token { sym: str, alias: str = "", reserved: bool = true },
+    Slot { cat: u64, prec: u64, binder: u64 },
+}
+priv struct ParserSyntaxRule {
+    cat: u64, kind: u64, prec: u64, trailing: bool,
+    parts: Vec<ParserPart>, rhs: u64, mixfix: bool, quotation: bool,
+}
+priv struct ParserRegistry {
+    imported: u64 = 0, blocked_macros: Set<u64> = Set.new(), imported_macros: u64 = 0,
+    clauses: Map<u64,Vec<ParserMacroClause>> = Map.new(),
+    rules: Vec<ParserSyntaxRule> = [],
+    by_token: Map<(u64, bool, u64), u64> = Map.new(),
+    kinds: Map<u64, u64> = Map.new(), cats: Set<u64> = Set.new(),
+    scope: u64 = 0,
+}
+
+priv fn parser_syntax_rules(mut s: State) {
+    parser_rule(mut s, "P.precedence", "[ ': precValue ]")
+    parser_rule(mut s, "precValue", "num")
+    parser_rule(mut s, "C.namedName", "[ '( 'name ':= id ') ]")
+    parser_rule(mut s, "C.identPrec", "[ id ? P.precedence ]")
+    parser_rule(mut s, "notationItem", "< str S.unicodeAtom C.identPrec >")
+    parser_rule(mut s, "S.unicodeAtom", "[ 'unicode( str ', str ? [ ', 'preserveForPP ] ') ]")
+    parser_rule(mut s, "syntaxMods", "[ ? C.docComment ? T.attributes T.attrKind ]")
+    parser_rule(mut s, "syntaxOpts", "[ ? P.precedence ? C.namedName ? C.namedPrio ]")
+    for fix in "prefix postfix infix infixl infixr".split(" ") { parser_rule(mut s, "C.$fix", "'$fix") }
+    parser_rule(mut s, "C.mixfix", "[ syntaxMods < C.prefix C.infix C.infixl C.infixr C.postfix > P.precedence ? C.namedName ? C.namedPrio notationItem '=> tm ]")
+    parser_rule(mut s, "C.notation", "[ syntaxMods 'notation syntaxOpts * notationItem '=> tm ]")
+    parser_rule(mut s, "C.catBehaviorBoth", "'both")
+    parser_rule(mut s, "C.catBehaviorSymbol", "'symbol")
+    parser_rule(mut s, "C.syntaxCat", "[ ? C.docComment 'declare_syntax_cat id ? [ '( 'behavior ':= < C.catBehaviorBoth C.catBehaviorSymbol > ') ] ]")
+    parser_rule(mut s, "S.atom", "str")
+    parser_rule(mut s, "S.nonReserved", "[ '& str ]")
+    parser_rule(mut s, "S.cat", "[ id ? P.precedence ]")
+    parser_rule(mut s, "S.paren", "[ '( ~ + stxItem ') ]")
+    parser_rule(mut s, "S.unary", "[ id tight '( ~ + stxItem ') ]")
+    parser_rule(mut s, "S.binary", "[ id tight '( ~ [ + stxItem ', + stxItem ] ') ]")
+    parser_rule(mut s, "stxItem", "< S.atom S.nonReserved S.unicodeAtom S.paren S.binary S.unary S.cat >")
+    parser_rule(mut s, "C.syntax", "[ syntaxMods 'syntax syntaxOpts + stxItem ': id ]")
+    parser_rule(mut s, "C.macroArg", "[ ? [ id tight ': ] stxItem ]")
+    parser_rule(mut s, "C.macroRhs", "tm")
+    parser_rule(mut s, "C.macroTail", "[ ': id '=> C.macroRhs ]")
+    parser_rule(mut s, "C.macro", "[ syntaxMods 'macro syntaxOpts + C.macroArg C.macroTail ]")
+    parser_rule(mut s, "C.macro_rules", "[ syntaxMods 'macro_rules ? [ '( 'kind ':= id ') ] T.matchAlts ]")
+    parser_rule(mut s, "syntaxCommand", "< C.mixfix C.notation C.syntaxCat C.syntax C.macro C.macro_rules >")
+    parser_rule(mut s, "T.quot", "[ '`( ~ quotedTm ') ]")
+    for cat in "term command tactic level prec prio stx".split(" ") {
+        let _ = s.parser.registry.cats.insert(s.name(cat))
+    }
+}
+
+priv fn parser_args(s: State, id: u64) -> Vec<u64> {
+    if s.stx[id].node is .Node { args, .. } { args.clone() } else { [] }
+}
+
+priv fn parser_text(s: State, id: u64) -> str {
+    match s.stx[id].node {
+        .Atom(v) => v.clone(), .Ident { raw, .. } => raw.clone(),
+        .Node { args, .. } => if args.len() == 1 { parser_text(s, args[0]) } else { "" }, _ => "",
+    }
+}
+
+priv fn parser_symbol(s: State, id: u64) -> str fails { ElabError } {
+    let text = parser_text(s, id)
+    let v = term_unquote(text, false)?
+    let sym = v.trim()
+    if sym.is_empty() || sym.contains(" ") || sym.contains("\n") { fail .Unsupported("compound syntax symbol") }
+    sym
+}
+
+priv fn parser_precedence(s: State, id: u64, fallback: u64) -> u64 fails { ElabError } {
+    let args = parser_args(s, id)
+    if args.is_empty() { return fallback }
+    if args.len() == 1 { return parser_precedence(s, args[0], fallback)? }
+    let raw = parser_text(s, args[1])
+    let prec = std.num.parse_u64(raw.replace("_", "")) ?? std.u64.MAX
+    if prec == std.u64.MAX { fail .Unsupported("precedence $raw") }
+    prec
+}
+
+priv fn parser_ident_id(s: State, id: u64) -> u64 fails { ElabError } {
+    if s.stx[id].node is .Ident { name, .. } { name } else { fail .Unsupported("expected syntax identifier") }
+}
+
+priv fn parser_part(mut s: State, item: u64, binder: u64) -> ParserPart fails { ElabError } {
+    let k = s.names.show(s.stx_kind(item))
+    match k {
+        "str" | "Lean.Parser.Syntax.atom" => .Token { sym: parser_symbol(s, item)? },
+        "Lean.Parser.Syntax.nonReserved" => .Token { sym: parser_symbol(s, s.stx_arg(item, 1))?, reserved: false },
+        "Lean.Parser.Syntax.unicodeAtom" => .Token { sym: parser_symbol(s, s.stx_arg(item, 1))?, alias: parser_symbol(s, s.stx_arg(item, 3))? },
+        "Lean.Parser.Command.identPrec" | "Lean.Parser.Syntax.cat" => {
+            let name = parser_ident_id(s, s.stx_arg(item, 0))?
+            let notation = k == "Lean.Parser.Command.identPrec"
+            let cat = if notation { s.name("term") } else { name }
+            let atoms: Vec<str> = ["ident", "num", "str", "char"]
+            if !s.parser.registry.cats.contains(cat) && !atoms.contains(s.names.show(cat)) {
+                fail .Unsupported("syntax category ${s.names.show(cat)}")
+            }
+            .Slot { cat, prec: parser_precedence(s, s.stx_arg(item, 1), 0)?, binder: if notation { name } else { binder } }
+        },
+        _ => fail .Unsupported(k),
+    }
+}
+
+priv fn parser_capitalize(sym: str) -> str {
+    let b = sym.byte(0)
+    if b < 97 || b > 122 { return sym.clone() }
+    let out = ""
+    out.push_byte(b - 32)
+    out.push(sym[1..sym.len()])
+    out
+}
+
+priv fn parser_install(mut s: State, stx: u64) fails { ElabError } {
+    parser_init(mut s)
+    parser_builtins(mut s)
+    let k = s.names.show(s.stx_kind(stx))
+    let args = parser_args(s, stx)
+    if k == "Lean.Parser.Command.macro_rules" { parser_macro_rules(mut s, stx)?
+        return
+    }
+    if k == "Lean.Parser.Command.syntaxCat" {
+        if args.len() != 4 || !parser_args(s, args[3]).is_empty() { fail .Unsupported("syntax category behavior") }
+        let cat = parser_ident_id(s, args[2])?
+        if !s.parser.registry.cats.insert(cat) { fail .Message { text: "syntax category already exists", pos: s.stx[stx].start } }
+        return
+    }
+    let mixfix = k == "Lean.Parser.Command.mixfix"
+    let notation = k == "Lean.Parser.Command.notation"
+    let mac = k == "Lean.Parser.Command.macro"
+    if !mixfix && !notation && !mac && k != "Lean.Parser.Command.syntax" { fail .Unsupported(k) }
+    if args.len() != (if mac { 9 } else { 10 }) { fail .Unsupported("malformed syntax command") }
+    if !parser_args(s, s.stx_arg(args[2], 0)).is_empty() { fail .Unsupported("scoped or local syntax") }
+    if !parser_args(s, args[6]).is_empty() { fail .Unsupported("syntax priority") }
+    let cat = if notation || mixfix { s.name("term") } else {
+        parser_ident_id(s, if mac { s.stx_arg(args[8], 1) } else { args[9] })?
+    }
+    if !s.parser.registry.cats.contains(cat) { fail .Unsupported("unknown syntax category") }
+    let rhs = if notation || mixfix { args[9] } else if mac { s.stx_arg(s.stx_arg(args[8], 3), 0) } else { 0 }
+    if mac && s.stx_kind(rhs) != s.name("Lean.Parser.Term.quot") { fail .Unsupported("macro implemented in Lean") }
+    let parts: Vec<ParserPart> = []
+    if mixfix {
+        let f = parser_text(s, args[3])
+        let prec = parser_precedence(s, args[4], 0)?
+        if f != "prefix" { parts.push(.Slot { cat, prec: if f == "infix" || f == "infixr" { prec + 1 } else { prec }, binder: 0 }) }
+        let op = parser_part(mut s, args[7], 0)?
+        if !(op is .Token { .. }) { fail .Unsupported("mixfix symbol") }
+        parts.push(move op)
+        if f != "postfix" { parts.push(.Slot { cat, prec: if f == "infixl" || f == "infix" { prec + 1 } else { prec }, binder: 0 }) }
+    } else {
+        for item in parser_args(s, args[7]) {
+            let bind = s.stx_arg(s.stx_arg(item, 0), 0)
+            let binder = if mac && bind != 0 { parser_ident_id(s, bind)? } else { 0 }
+            parts.push(parser_part(mut s, if mac { s.stx_arg(item, 1) } else { item }, binder)?)
+        }
+    }
+    if parts.is_empty() { fail .Unsupported("empty syntax production") }
+    let trailing = parts[0] is .Slot { cat: head, .. } && head == cat
+    let first = if trailing { 1u64 } else { 0u64 }
+    if first >= parts.len() || !(parts[first] is .Token { .. }) { fail .Unsupported("unindexed syntax rule") }
+    let atom_like = parts[0] is .Token { .. } && parts[parts.len() - 1] is .Token { .. }
+    let prec = parser_precedence(s, args[4], if atom_like { 1024 } else { 1022 })?
+    let name = s.names.last(cat)
+    for part in parts {
+        match part { .Token { sym, .. } => name.push(parser_capitalize(sym)), .Slot { .. } => name.push("_") }
+    }
+    let named = s.stx_arg(args[5], 0)
+    let kind = if named != 0 { parser_ident_id(s, s.stx_arg(named, 3))? } else { s.names.str(0, name) }
+    kind = s.names.append(s.scope.curr_namespace, kind)
+    if s.parser.registry.kinds.contains(kind) || s.env.by_name.contains(kind) { fail .Unsupported("syntax kind collision") }
+    let .Token { sym, alias, .. } = parts[first] else { fail .Unsupported("syntax token") }
+    let keys: Vec<u64> = [s.names.str(0, sym)]
+    if !alias.is_empty() { keys.push(s.names.str(0, alias)) }
+    for token in keys {
+        if s.parser.registry.by_token.contains((cat, trailing, token)) { fail .Unsupported("overlapping syntax productions") }
+    }
+    for part in parts {
+        if part is .Token { sym, alias, reserved } && reserved {
+            parser_add_token(mut s, sym)
+            if !alias.is_empty() { parser_add_token(mut s, alias) }
+        }
+    }
+    let id = s.parser.registry.rules.len()
+    for token in keys { s.parser.registry.by_token.insert((cat, trailing, token), id) }
+    s.parser.registry.kinds.insert(kind, id)
+    s.parser.registry.rules.push(ParserSyntaxRule { cat, kind, prec, trailing, parts: move parts, rhs, mixfix, quotation: mac })
+}

@@ -1,0 +1,98 @@
+namespace loeb.elab
+
+/// A declarative quotation match. Guards inspect a child path from the input syntax.
+/// A successful leaf retains the quoted RHS and its de Bruijn bindings; consumers can
+/// handle their supported quotations without executing an arbitrary Lean transformer.
+pub enum ModuleMacroGuard {
+    Kind { path: Vec<u64>, name: u64 }, Null { path: Vec<u64>, arity: u64 },
+    Ident { path: Vec<u64>, name: u64 }, Literal { path: Vec<u64>, kind: u64, text: str },
+}
+
+pub enum ModuleMacroRule {
+    Mismatch,
+    Branch { guard: ModuleMacroGuard, yes: u64, no: u64 },
+    /// Each binding is the input syntax or a child of it; index 0 is the oldest binding.
+    Quote { rhs: u64, bindings: Vec<Vec<u64>> },
+}
+
+priv fn module_macro_path(mut s: State, t: u64, env: Vec<Vec<u64>>, depth: u64) -> Vec<u64> fails { ElabError } {
+    if depth > 128 { fail .Unsupported("deep quoted syntax path") }
+    if s.terms.at(t) is .BVar { index } {
+        if index >= env.len() { fail .Unsupported("unknown macro binder") }
+        return env[env.len()-index-1].clone()
+    }
+    let h = module_descr_head(s,t)?
+    let a = s.terms.args(t)
+    if h == s.name("Lean.Syntax.getArg") && a.len() == 2 {
+        let path = module_macro_path(mut s,a[0],env,depth+1)?
+        path.push(module_descr_nat(mut s,a[1])?)
+        return path
+    }
+    if (h == s.name("Lean.TSyntax.mk") || h == s.name("Lean.TSyntax.raw")) && a.len() == 2 {
+        return module_macro_path(mut s,a[1],env,depth+1)?
+    }
+    fail .Unsupported("computed macro pattern binding")
+}
+
+priv fn module_macro_guard(mut s: State, cond: u64, dec: u64, env: Vec<Vec<u64>>) -> ModuleMacroGuard fails { ElabError } {
+    let eq = module_descr_head(s,cond)?
+    let a = s.terms.args(cond)
+    let d = s.terms.args(dec)
+    if eq != s.name("Eq") || a.len() != 3 || !module_descr_bool(mut s,a[2])? || module_descr_head(s,dec)? != s.name("instDecidableEqBool") || d != [a[1],a[2]] {
+        fail .Unsupported("computed macro condition")
+    }
+    let h = module_descr_head(s,a[1])?
+    let test_args = s.terms.args(a[1])
+    if test_args.len() < 2 { fail .Unsupported("computed macro pattern") }
+    let path = module_macro_path(mut s,test_args[0],env,0)?
+    if h == s.name("Lean.Syntax.isOfKind") && test_args.len() == 2 { return .Kind { path: move path,name: module_descr_name(mut s,test_args[1],0)? } }
+    if h == s.name("Lean.Syntax.matchesNull") && test_args.len() == 2 { return .Null { path: move path,arity: module_descr_nat(mut s,test_args[1])? } }
+    if h == s.name("Lean.Syntax.matchesIdent") && test_args.len() == 2 { return .Ident { path: move path,name: module_descr_name(mut s,test_args[1],0)? } }
+    if h == s.name("Lean.Syntax.matchesLit") && test_args.len() == 3 {
+        return .Literal { path: move path,kind: module_descr_name(mut s,test_args[1],0)?,text: module_descr_string(s.terms,test_args[2])? }
+    }
+    fail .Unsupported("computed macro pattern")
+}
+
+priv fn module_macro_tree(mut s: State, t: u64, mut env: Vec<Vec<u64>>, depth: u64, mut budget: u64) -> u64 fails { ElabError } {
+    if depth > 256 || budget == 0 { fail .Unsupported("large macro pattern tree") }
+    budget -= 1
+    if s.terms.at(t) is .Let { value,body, .. } {
+        let path = module_macro_path(mut s,value,env,0)?
+        env.push(move path)
+        let result = module_macro_tree(mut s,body,mut env,depth+1,mut budget)?
+        env.truncate(env.len()-1)
+        return result
+    }
+    let h = module_descr_head(s,t)?
+    let a = s.terms.args(t)
+    let rule: ModuleMacroRule = if h == s.name("ite") && a.len() == 5 {
+        let guard = module_macro_guard(mut s,a[1],a[2],env)?
+        let yes = module_macro_tree(mut s,a[3],mut env,depth+1,mut budget)?
+        let no = module_macro_tree(mut s,a[4],mut env,depth+1,mut budget)?
+        .Branch { guard: move guard,yes,no }
+    } else if h == s.name("MonadExcept.throw") && a.len() == 5 && module_descr_head(s,a[4])? == s.name("Lean.Macro.Exception.unsupportedSyntax") {
+        .Mismatch
+    } else if h == s.name("Pure.pure") || h == s.name("Bind.bind") {
+        .Quote { rhs: t, bindings: env.clone() }
+    } else { fail .Unsupported("macro transformer written in Lean") }
+    let id = s.modules.extensions.macro_rules.len()
+    s.modules.extensions.macro_rules.push(move rule)
+    id
+}
+
+/// Decode the match decision tree of a macro_rules transformer. This is data for
+/// the parser; the RHS may still need to report Unsupported for a non-quotation.
+pub fn module_macro_rules(mut s: State, decl: u64) -> u64 needs { std.sys.Fs } fails { ElabError } {
+    if s.modules.extensions.macro_by_name.get_cloned(decl) is .Some(rule) { return rule }
+    let .Some(id) = find_const(mut s,decl)? else { fail .Unsupported("unknown macro implementation") }
+    let t = module_impl_term(mut s,decl,id)?
+    let .Lam { body, .. } = s.terms.at(t) else { fail .Unsupported("macro transformer written in Lean") }
+    let env: Vec<Vec<u64>> = [[]]
+    let budget: u64 = 16384
+    let start = s.modules.extensions.macro_rules.len()
+    errdefer { s.modules.extensions.macro_rules.truncate(start) }
+    let root = module_macro_tree(mut s,body,mut env,0,mut budget)?
+    s.modules.extensions.macro_by_name.insert(decl,root)
+    root
+}
