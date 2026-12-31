@@ -20,7 +20,7 @@ The target is to run Lean 4.35.0's frontend on `theorem Tiny.answer : 1 = 1 := r
 | Frontend execution | lean_instantiate_level_mvars | Direct Tiny replay with Bool widening: 136,136,478 dispatches. All 5,006 initializers and 2,375 modules completed. Handed to the VM/meta owner; no declaration returned. |
 | Frontend execution | lean_io_set_heartbeats | Direct replay at rt/vm cefe92d with the Lean object comparison enabled: 136,785,517 dispatches after all initializers. Host runtime stop; the theorem has not yet returned. |
 
-The VM owner maintains the effectful execution entry, including initialization, and the native local/metavariable context adapter. The pure runtime lane maintains conversions between native term/name/level arenas and owned Lean objects. Neither frontend declaration equivalence nor a native-goal proof from compiled omega/grind has been established here.
+The VM owner maintains the effectful execution entry, including initialization, and the native local/metavariable context adapter. The pure runtime lane maintains conversions between native term/name/level arenas and owned Lean objects. At rt/vm 424e033 the VM owner verified that the synchronous Tiny frontend returned the same type and proof object graph as Lean (137,201,895 dispatches); an ill-typed proof was rejected. The compiled tactic checks below are separate.
 
 ## Expression transport for compiled tactics
 
@@ -31,3 +31,19 @@ To reproduce the 1,000-term comparison with Lean 4.35.0, copy runtime/convert_ex
     blood run loeb.convert_check.main -- "FIXTURE_DIRECTORY:LEAN_PREFIX/lib/lean"
 
 Each case compares a converted native expression to an independently generated Lean expression with structural equality including binder information. Both VM expressions are decoded and checked against the original interned native term id. The native side retains ownership of the arena; the VM results are returned owned and their callers release them. This checks transport, not tactic soundness or execution.
+
+## Compiled tactics on native goals
+
+The native parser reads the example and the native term elaborator handles its header. The native tactic hook exports the resulting goal, its actual local context, and its tactic syntax to the initialized IR VM. The adapter runs Lean 4.35.0's registered elaborator via Elab.runTactic. It refuses remaining goals, metavariables, and sorry. Auxiliary definitions and theorems created during that tactic are unfolded against the initial environment before returning the proof. Strict expression conversion still rejects metadata; conversion for kernel checking can erase metadata wrappers because they are definitionally transparent.
+
+| Native source | Result on the same integrated VM | Dispatches, including imports and initialization |
+|---|---|---:|
+| example (n : Nat) : n ≤ n.succ := by omega | Original goal assigned; closed proof checked by Löb's kernel | 136,078,289 |
+| example (P : Prop) (h : P) : P := by grind | Original goal assigned; closed proof checked by Löb's kernel | 135,286,534 |
+
+To reproduce, compile runtime/convert_tactic_adapter.lean as TacticAdapter.olean in a temporary directory with Lean 4.35.0, then run the following for each tactic:
+
+    blood run --release loeb.convert_tactic_check.main -- "ADAPTER_DIRECTORY:LEAN_PREFIX/lib/lean" omega
+    blood run --release loeb.convert_tactic_check.main -- "ADAPTER_DIRECTORY:LEAN_PREFIX/lib/lean" grind
+
+run_lean_tactic_io requires a VM environment for the current command. The probe's two sources import only Init and have no prior declarations. The ordinary file driver does not yet publish a synchronized environment at each source position, so these results do not imply that all library occurrences of grind are solved. Nonempty open declarations and custom options are not transported yet.
