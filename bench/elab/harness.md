@@ -79,6 +79,40 @@ potential impact rather than a predicted increase in coverage. The JSON
 contains every positively ranked command, its seed names, direct and transitive
 totals, reached and unreached counts, and example dependents.
 
+Lean elaborates each reference file with the `leanOptions` of its package.
+For Mathlib these are `autoImplicit false` and `maxSynthPendingDepth 3`, from
+its lakefile. Without them Lean rejects `Mathlib.LinearAlgebra.Orientation`
+and gives other proof terms than the built modules in several files. Reports
+up to `90d6d05` used the default options.
+
+## Losses per declaration
+
+Totals can hide a loss behind a gain. `declarations.py` records the verdict of
+every declaration and compares two runs by name:
+
+    python3 bench/elab/declarations.py capture --loeb-elab /absolute/driver --mathlib /absolute/mathlib --base REV --out new.json
+    python3 bench/elab/declarations.py diff old.json new.json --gains
+
+`capture` runs the six files once, strict. `diff` also accepts two checkpoint
+directories of `library.py`. It prints each lost name with its new verdict and
+each name that now has a different type. The exit status is 1 for any loss and
+for any module that one of the runs did not finish. A declaration that moves
+from an equal term to an alternative body is a loss. Runs with other sources
+or another oracle are refused.
+
+`library.py --limit SECONDS` raises the deadline per file on a loaded machine.
+The report states the limit. A file with a timeout at one limit and a result at
+another is not a change of the elaborator.
+
+## End-to-end time
+
+`end_to_end.py` times `loeb check` against `lean` on modules that match
+completely. It alternates which program runs first, discards the first pair,
+and writes each sample with the load of the machine. It makes no claim when the
+two ranges overlap. Lean is started without the elan wrapper.
+
+    python3 bench/elab/end_to_end.py --loeb /absolute/loeb --loeb-elab /absolute/driver --mathlib /absolute/mathlib --out times.json Init.Data.String.Hashable
+
 ## Library discovery and integration checks
 
 The [strict library survey](library.md) uses a fixed discovery manifest, separate
@@ -87,7 +121,7 @@ from the six tuning targets. Run `library.py --mathlib /absolute/mathlib
 --report bench/elab/library.md` with the Mathlib dependency LEAN_PATH.
 An interrupted run resumes using the same source, binary, oracle and manifest.
 The cap is two concurrent files; count other active benchmarks against it.
-The 120-second file deadline covers real Lean, strict Löb and verification.
+The file deadline (120 seconds by default) covers real Lean, strict Löb and verification.
 Do not use a second discovery seed. At final validation only, a private
 seed file, disjoint manifest, checkpoint directory and report all stay outside
 the checkout. Do not publish the seed, manifest or final module names.
