@@ -37,18 +37,9 @@ priv struct ExportLoader {
 /// Admit declarations in order and stop at the first error. A failed declaration, including
 /// a failed audit of its generated metadata, does not leave any part of that declaration in k.
 pub fn load_export(mut k: Kernel, file: NdjsonExport) -> ExportOutcome {
-    load_export_impl(mut k, file, .Pinned)
-}
-
-/// Anchor generation shares all kernel checks, but cannot rely on the table it is building.
-@derive(Copy, Eq)
-priv enum ExportTrust { Pinned, GenerateAnchors }
-
-priv fn load_export_impl(mut k: Kernel, file: NdjsonExport, trust: ExportTrust) -> ExportOutcome {
     abort_pending(mut k)
-    let pins = Map.new<PinJob, PinDigest>()
-    // Literal inference also sees names supplied by a caller before this import.
-    if trust == .Pinned && export_pin_failure(k, mut pins, 0) is .Some(failed) {
+    // The caller can have declarations in the kernel already.
+    if impostor_failure(k, 0) is .Some(failed) {
         return ExportOutcome { axioms: [], failed: .Some(move failed) }
     }
     let root_names = Map.new<str, u64>()
@@ -60,9 +51,9 @@ priv fn load_export_impl(mut k: Kernel, file: NdjsonExport, trust: ExportTrust) 
     while i < file.decls.len() {
         state.current = 0
         let start = mark(k)
-        match try load_export_decl(mut k, file, mut state, i, trust) {
+        match try load_export_decl(mut k, file, mut state, i) {
             .Ok(next) => {
-                if trust == .Pinned && export_pin_failure(k, mut pins, start.env) is .Some(failed) {
+                if impostor_failure(k, start.env) is .Some(failed) {
                     rollback(mut k, start)
                     return ExportOutcome { axioms: move state.axioms, failed: .Some(move failed) }
                 }
@@ -79,12 +70,23 @@ priv fn load_export_impl(mut k: Kernel, file: NdjsonExport, trust: ExportTrust) 
     ExportOutcome { axioms: move state.axioms, failed: .None }
 }
 
-/// `name_to_string` of a name that the file declares.
+/// `name_to_string` of a name that the file declares, which is not the anonymous one.
 priv fn declared_name(file: NdjsonExport, mut state: ExportLoader, name: u64) -> str fails { Error } {
+    if name == 0 { fail .BadDeclaration }
     let text = name_to_string(file, name)
     state.declared_bytes += text.len()
     if state.declared_bytes > MAX_DECLARED_BYTES { fail .OutOfFuel }
     text
+}
+
+/// The failure of the first declaration from `first` on that has the name of a constant the
+/// kernel knows and is not Lean's. The kernel admits it as an ordinary declaration, but a file
+/// that states something else under such a name is no export of Lean.
+priv fn impostor_failure(k: Kernel, first: u64) -> Option<ExportFailure> {
+    for id in first..k.env.len() {
+        if is_impostor(k, id) { return .Some(ExportFailure { name: k.env[id].name.clone(), error: .PrimitiveMismatch }) }
+    }
+    .None
 }
 
 /// Bindings use the file's declaration IDs, not the kernel's possibly preexisting names.
@@ -220,31 +222,23 @@ priv fn load_export_node(mut k: Kernel, file: NdjsonExport, declared: Map<u64, L
     }
 }
 
-priv fn load_export_decl(mut k: Kernel, file: NdjsonExport, mut state: ExportLoader, index: u64, trust: ExportTrust) -> u64 fails { Error } {
+priv fn load_export_decl(mut k: Kernel, file: NdjsonExport, mut state: ExportLoader, index: u64) -> u64 fails { Error } {
     let (name, params, ty) = match file.decls[index] {
         .Axiom { name, params, ty, .. } | .Def { name, params, ty, .. }
         | .Thm { name, params, ty, .. } | .Opaque { name, params, ty, .. } => (name, params, ty),
         .Quot { name, .. } => {
             state.current = name
             if name == 0 { fail .BadDeclaration }
-            load_quot_group(mut k, file, mut state, index, trust)?
+            load_quot_group(mut k, file, mut state, index)?
             return index + 4
         },
         .Inductive(block) => {
-            load_inductive_group(mut k, file, mut state, file.blocks[block], trust)?
+            load_inductive_group(mut k, file, mut state, file.blocks[block])?
             return index + 1
         },
     }
     state.current = name
     let text = declared_name(file, mut state, name)?
-    let kind: PinKind = match file.decls[index] {
-        .Axiom { .. } => .Axiom,
-        .Def { .. } => .Definition,
-        .Thm { .. } => .Theorem,
-        .Opaque { .. } => .Opaque,
-        .Quot { .. } | .Inductive(_) => fail .BadFormat,
-    }
-    check_export_pin_kind(trust, name, text, kind)?
     match file.decls[index] {
         .Axiom { unsafe: true, .. } | .Opaque { unsafe: true, .. } => fail .Unsupported,
         .Def { safety, .. } if safety != .Safe => fail .Unsupported,
@@ -283,14 +277,14 @@ priv fn load_export_decl(mut k: Kernel, file: NdjsonExport, mut state: ExportLoa
 }
 
 /// Quotient rows are the fixed four-member package in `Export.lean`.
-priv fn load_quot_group(mut k: Kernel, file: NdjsonExport, mut state: ExportLoader, index: u64, trust: ExportTrust) fails { Error } {
+priv fn load_quot_group(mut k: Kernel, file: NdjsonExport, mut state: ExportLoader, index: u64) fails { Error } {
     if file.decls.len() - index < 4 { fail .BadQuot }
     let shape = [NdjsonQuotKind.Type, .Mk, .Lift, .Ind]
     let names = ["Quot", "Quot.mk", "Quot.lift", "Quot.ind"]
     for i in 0..4 {
         let .Quot { name, .. } = file.decls[index + i] else { fail .BadQuot }
         state.current = name
-        check_export_pin_kind(trust, name, declared_name(file, mut state, name)?, .Quot)?
+        let _ = declared_name(file, mut state, name)?
     }
     state.current = (match file.decls[index] { .Quot { name, .. } => name, _ => 0 })
     let ids = k.add_quot()?
@@ -365,7 +359,7 @@ priv fn export_before_root_name(file: NdjsonExport, name: u64, text: str) -> boo
     false
 }
 
-priv fn load_inductive_group(mut k: Kernel, file: NdjsonExport, mut state: ExportLoader, b: NdjsonBlock, trust: ExportTrust) fails { Error } {
+priv fn load_inductive_group(mut k: Kernel, file: NdjsonExport, mut state: ExportLoader, b: NdjsonBlock) fails { Error } {
     if b.types.is_empty() { fail .BadInductive }
     let first = b.types[0].name
     state.current = first
@@ -373,17 +367,17 @@ priv fn load_inductive_group(mut k: Kernel, file: NdjsonExport, mut state: Expor
     let nparams = b.types[0].nparams
     for t in b.types {
         state.current = t.name
-        check_export_pin_kind(trust, t.name, declared_name(file, mut state, t.name)?, .Inductive)?
+        let _ = declared_name(file, mut state, t.name)?
         if t.is_unsafe { fail .Unsupported }
     }
     for c in b.ctors {
         state.current = c.name
-        check_export_pin_kind(trust, c.name, declared_name(file, mut state, c.name)?, .Constructor)?
+        let _ = declared_name(file, mut state, c.name)?
         if c.is_unsafe { fail .Unsupported }
     }
     for r in b.recs {
         state.current = r.name
-        check_export_pin_kind(trust, r.name, declared_name(file, mut state, r.name)?, .Recursor)?
+        let _ = declared_name(file, mut state, r.name)?
         if r.is_unsafe { fail .Unsupported }
     }
     let (elim_name, elim_rank) = export_elim_name(file, state, params)

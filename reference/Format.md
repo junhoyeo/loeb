@@ -46,7 +46,10 @@ named block comes first and the last one is on top. For a primitive, the order
 is that of the universe parameters in Lean's declaration. The importer consumes them and pushes a term. Term arguments are separate
 `app` instructions. The name must be an earlier declaration or a recognized
 [kernel primitive](../kernel/builtin.blood) and the arity must match exactly.
-There is no opcode to add axioms or arbitrary computation rules.
+There is no opcode to add axioms or arbitrary computation rules. The kernel has
+rules of its own for some constants, such as `Nat.add`, and these hold only for
+Lean's own declarations: a definition of a bundle with such a name is an
+ordinary definition.
 
 The kernel checks each declaration once, at symbolic levels. A reference
 instantiates the type and the value and does not check them again, as in Lean.
