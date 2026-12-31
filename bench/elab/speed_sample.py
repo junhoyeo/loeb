@@ -9,13 +9,14 @@ finishes every command and compare.py finds only Lean's own terms. `vm` tells wh
 the machine for Lean's compiled tactics: such a file does not finish without the runtime bundle.
 
 With --long N, the candidates are instead all files of Init, Std, Lean and Mathlib with over 500 lines,
-in one random order that the seed fixes, until N of them qualify. The driver is stopped at the first
+in a random order that the seed fixes, one library after the other in turns, until N of them qualify. The driver is stopped at the first
 command that it cannot finish, so most files cost a few seconds.
 
 --out keeps one result per file, so an interrupted run continues. Use a new directory per binary.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -78,15 +79,18 @@ def gives_up(exe, file, mathlib):
 
 
 def long_files(roots):
-    result = []
+    groups = []
     for group, (source, objects) in roots.items():
+        groups.append([])
         for p in (source / group).rglob("*.lean"):
             rel = p.relative_to(source)
             if (objects / rel.with_suffix(".olean")).is_file() and p.read_bytes().count(b"\n") > LONG:
-                result.append(".".join(rel.with_suffix("").parts))
-    result.sort()
-    random.Random(SEED).shuffle(result)
-    return result
+                groups[-1].append(".".join(rel.with_suffix("").parts))
+    rng = random.Random(SEED)
+    for group in groups:
+        group.sort()
+        rng.shuffle(group)
+    return [name for names in zip_longest(*groups) for name in names if name]
 
 
 def find_long(args, roots):
