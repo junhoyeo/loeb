@@ -35,6 +35,12 @@ FILES = {
     "UseFake": ("prelude\nimport FakePropext\naxiom F : Prop\ntheorem t : F := propext F\n", 0, ["propext (not known to be Lean's) is used by: t"], []),
     "OwnAxiom": ("axiom own : False\ntheorem t : False := own\ntheorem u : True := trivial\n", 0, ["own is used by: t\n"], []),
     "Standard": ("theorem t (p q : Prop) (h : p ↔ q) : p = q := propext h\n", 0, [], ["axioms:", "not checked again"]),
+    # A command that fails ends the check, wherever it is and whatever comes after it.
+    "FailFirst": ("theorem bad : False := trivial\ntheorem good : True := trivial\n", 1, [], ["checked:"]),
+    "FailLast": ("theorem good : True := trivial\ntheorem bad : False := trivial\n", 1, [], ["checked:"]),
+    "FailAgain": ("theorem a : False := trivial\ntheorem a : True := trivial\n", 1, [], ["checked:"]),
+    "FailTactic": ("theorem bad (n : Nat) : n < 5 := by omega\ntheorem good : True := trivial\n", (1, 3), [], ["checked:"]),
+    "FailParse": ("theorem good : True := trivial\ntheorem bad : :=\n", (1, 3), [], ["checked:"]),
     # The kernel checks what `Nat.land` is made of, which uses this name.
     "SameName": ("module\nprelude\npublic import Init.Prelude\nimport Init.Data.Nat.Bitwise.Basic\n"
                  "theorem a0 : True := True.intro\npublic theorem Nat.zero_lt_of_ne_zero : True := True.intro\n"
