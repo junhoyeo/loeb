@@ -130,7 +130,7 @@ proof.
 | Evaluation | Unsigned 64-bit naturals, 2,048 steps per evaluation, depth below 64, up to 16 reduction steps shown plus policy and outcome |
 | Type scan | 16,384 visits, path and application limits of 128, 64 findings plus an incomplete marker |
 | Comparison | 1,000,000 work units per pass, including incoming edges and text comparisons |
-| Replay | 1,000,000 steps per declaration, then `Inconclusive` |
+| Replay | 6,000,000 steps per declaration, then `Inconclusive` |
 
 These are not a sandbox. Use small files from a controlled build. The kernel
 has [known resource and compatibility limits](../README.md#limits).
