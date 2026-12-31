@@ -1,0 +1,192 @@
+namespace loeb.elab
+
+// A name does not say which constant it is. Modules that do not see each other can declare the same
+// one, and so can a file and a module that it does not see. `ConstInfo.home` says where a constant
+// comes from, and a name inside an import means what that module sees.
+
+/// The modules below the source with their private parts, while a closure of imports is read.
+priv struct ModuleIndex {
+    /// The modules that the source sees, by their place in `ModuleState.images`, and the others.
+    images: Map<u64,u64> = Map.new(), hidden: Map<u64,ModuleImage> = Map.new(),
+    /// The imports of each module that was asked, and those without the `module` keyword.
+    imports: Map<u64,Vec<(u64,bool,bool)>> = Map.new(), old: Set<u64> = Set.new(),
+    /// The modules and the address of the declaration for each name in the modules of `listed`.
+    places: Map<u64,Vec<(u64,u64)>> = Map.new(), listed: Set<u64> = Set.new(),
+    /// Every module is in `listed`.
+    complete: bool = false,
+    views: Map<u64,Set<u64>> = Map.new(), viewed: u64 = 0,
+}
+
+priv fn index_new(s: State) -> ModuleIndex {
+    let x = ModuleIndex {}
+    for (image,module) in s.modules.owners.entries() { x.images.insert(module,image) }
+    x
+}
+
+priv fn index_all(mut s: State) -> ModuleIndex needs { std.sys.Fs } fails { ElabError } {
+    let x = index_new(s)
+    let todo = x.images.keys()
+    let seen: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let module = todo.pop() ?? break
+        if !seen.insert(module) { continue }
+        index_list(mut s,mut x,module)?
+        for dep in index_imports(mut s,mut x,module)? { todo.push(dep.0) }
+    }
+    x.complete = true
+    x
+}
+
+/// All imports of a module. Reads it when the source does not see it.
+priv fn index_imports(mut s: State,mut x: ModuleIndex,module: u64) -> Vec<(u64,bool,bool)> needs { std.sys.Fs } fails { ElabError } {
+    if x.imports.get_view(module) is .Some(known) { return known.to_owned() }
+    let img = if x.images.get_cloned(module) is .Some(i) { std.mem.replace(mut s.modules.images[i],ModuleImage {}) }
+        else {
+            let file = module_file(s.names,s.modules.search,module)?
+            module_read(mut s.names,mut s.terms,mut s.parser.runtime.files,s.modules.search,module,module_has_private(file)?,s.modules.check_on_read)?.0
+        }
+    let read = try { (module_imports(mut s,mut img)?,module_byte(img,module_root(img)?,0)? == 0) }
+    if x.images.get_cloned(module) is .Some(i) { s.modules.images[i] = move img } else { x.hidden.insert(module,move img) }
+    let (deps,old) = read?
+    if old { let _ = x.old.insert(module) }
+    x.imports.insert(module,deps.clone())
+    deps
+}
+
+/// Add the declarations of a module to `places`, with what its private part has.
+priv fn index_list(mut s: State,mut x: ModuleIndex,module: u64) needs { std.sys.Fs } fails { ElabError } {
+    if x.listed.contains(module) { return }
+    let _ = index_imports(mut s,mut x,module)?
+    let found: Map<u64,(u64,u64)> = Map.new()
+    if x.images.get_cloned(module) is .Some(i) {
+        let file = s.modules.files[i]
+        if !x.old.contains(module) && module_has_private(file)? {
+            module_load_private(mut s.modules.images[i],mut s.names,mut s.terms,mut s.parser.runtime.files,file)?
+        }
+        module_const_locs(mut s.names,mut s.modules.images[i],0,mut found)?
+    } else {
+        let img = x.hidden.remove(module) ?? (fail module_error("a module without a file"))
+        let done = try module_const_locs(mut s.names,mut img,0,mut found)
+        x.hidden.insert(module,move img)
+        done?
+    }
+    for (n,at) in found.entries() {
+        let all = x.places.remove(n) ?? []
+        all.push((module,at.1))
+        x.places.insert(n,move all)
+    }
+    let _ = x.listed.insert(module)
+}
+
+/// Whether the module `home` sees `module`. As in Lean's `importModulesCore` it sees its imports and
+/// what these export, and all imports of an `import all`. A file without `module` sees everything.
+priv fn index_sees(mut s: State,mut x: ModuleIndex,home: u64,module: u64) -> bool needs { std.sys.Fs } fails { ElabError } {
+    index_view(mut s,mut x,home)?
+    x.views.get_view(home) is .Some(view) && view.contains(module)
+}
+
+priv fn index_view(mut s: State,mut x: ModuleIndex,home: u64) needs { std.sys.Fs } fails { ElabError } {
+    if x.views.contains(home) { return }
+    // The value says whether the imports that are not exported count too.
+    let seen: Map<u64,bool> = Map.new()
+    let todo: Vec<(u64,bool)> = [(home,true)]
+    while !todo.is_empty() {
+        let (module,all) = todo.pop() ?? break
+        if seen.get_cloned(module) is .Some(before) && (before || !all) { continue }
+        seen.insert(module,all)
+        for dep in index_imports(mut s,mut x,module)? {
+            if x.old.contains(home) { todo.push((dep.0,true)) } else if all || dep.2 { todo.push((dep.0,all && dep.1)) }
+        }
+    }
+    let view: Set<u64> = Set.new()
+    for module in seen.keys_view() { let _ = view.insert(module) }
+    // With all of Mathlib below a file these sets would need gigabytes.
+    if x.viewed > 2000000 { x.views.clear(); x.viewed = 0 }
+    x.viewed += view.len()
+    x.views.insert(home,move view)
+}
+
+/// Where the name `n` in a declaration of `home`, or of the source for 0, is declared. There can be
+/// several places when modules prove the same theorem, and then all of them count.
+priv fn index_find(mut s: State,mut x: ModuleIndex,home: u64,n: u64) -> Vec<(u64,u64)> needs { std.sys.Fs } fails { ElabError } {
+    if !x.complete {
+        if s.modules.constants.get_cloned(n) is .Some((image,at)) && s.modules.owners.get_cloned(image) is .Some(module) &&
+            (home == 0 || index_sees(mut s,mut x,home,module)?) { return [(module,at)] }
+        if home != 0 { index_search(mut s,mut x,home,n)? }
+    }
+    let all = x.places.get_cloned(n) ?? []
+    if all.len() < 2 { return all }
+    let near: Vec<(u64,u64)> = []
+    for p in all { if if home == 0 { x.images.contains(p.0) } else { index_sees(mut s,mut x,home,p.0)? } { near.push(p) } }
+    if near.is_empty() { all } else { near }
+}
+
+/// Read modules until one that `home` sees has `n`. A declaration can also name a private constant
+/// of a module that `home` does not see, because an exported type can have one.
+priv fn index_search(mut s: State,mut x: ModuleIndex,home: u64,n: u64) needs { std.sys.Fs } fails { ElabError } {
+    index_list(mut s,mut x,home)?
+    index_view(mut s,mut x,home)?
+    let near = if x.views.get_view(home) is .Some(view) { view.items_view().to_vec() } else { [] }
+    for p in x.places.get_cloned(n) ?? [] { if near.contains(p.0) { return } }
+    let todo = near.clone()
+    let seen: Set<u64> = Set.new()
+    let i = 0u64
+    while i < todo.len() {
+        let module = todo[i]
+        i += 1
+        if !seen.insert(module) { continue }
+        index_list(mut s,mut x,module)?
+        for p in x.places.get_cloned(n) ?? [] { if p.0 == module { return } }
+        for dep in index_imports(mut s,mut x,module)? { todo.push(dep.0) }
+    }
+}
+
+priv fn index_read(mut s: State,mut x: ModuleIndex,module: u64,at: u64,n: u64) -> ConstInfo fails { ElabError } {
+    let c = if x.images.get_cloned(module) is .Some(image) { module_image_constant(mut s,(image,at),n)? }
+        else {
+            let img = x.hidden.remove(module) ?? (fail module_error("a module without a file"))
+            let read = try module_constant(mut img,mut s.names,mut s.terms,at,n)
+            let file = img.file.clone()
+            x.hidden.insert(module,move img)
+            match move read { .Ok(c) => move c, .Err(e) => fail module_blame(file,e) }
+        }
+    c.home = module
+    c
+}
+
+/// The constant `n` of `module` in the environment, when it was read.
+priv fn index_id(s: State,module: u64,n: u64) -> Option<u64> {
+    if s.env.by_name.get_cloned(n) is .Some(id) && s.env.consts[id].home == module { return .Some(id) }
+    s.modules.kernel_private.copies.get_cloned((module,n))
+}
+
+priv fn index_const(mut s: State,mut x: ModuleIndex,module: u64,at: u64,n: u64) -> u64 fails { ElabError } {
+    if index_id(s,module,n) is .Some(id) { return id }
+    if s.modules.constants.get_cloned(n) is .Some((image,_)) && x.images.get_cloned(module) == .Some(image) {
+        if find_const(mut s,n)? is .Some(id) && s.env.consts[id].home == module { return id }
+    }
+    let c = index_read(mut s,mut x,module,at,n)?
+    let id = s.env.consts.len()
+    s.env.consts.push(move c)
+    s.modules.kernel_private.copies.insert((module,n),id)
+    if !s.modules.kernel_private.ids.contains(n) { s.modules.kernel_private.ids.insert(n,id) }
+    id
+}
+
+/// The constants that `n` can mean in a declaration of `home`. `bridge_const_id` gives the first one.
+priv fn index_refs(mut s: State,mut x: ModuleIndex,home: u64,n: u64) -> Vec<u64> needs { std.sys.Fs } fails { ElabError } {
+    let visible = find_const(mut s,n)?
+    if home == 0 {
+        let .Some(id) = visible else { return [] }
+        if s.env.consts[id].home == 0 || !x.complete { return [id] }
+    }
+    let out: Vec<u64> = []
+    for (module,at) in index_find(mut s,mut x,home,n)? {
+        let id = index_const(mut s,mut x,module,at,n)?
+        out.push(id)
+        if visible == .Some(id) || (module == home && !(visible is .Some(v) && out[0] == v)) { out.swap(0,out.len()-1) }
+    }
+    for i in 1..out.len() { let _ = s.modules.kernel_private.twins.insert(out[i]) }
+    if home != 0 && !out.is_empty() && visible != .Some(out[0]) { s.modules.kernel_private.refs.insert((home,n),out[0]) }
+    out
+}

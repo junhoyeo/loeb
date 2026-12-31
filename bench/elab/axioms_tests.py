@@ -7,6 +7,7 @@ Lean 4.35.0 compiles the imports to a temporary folder. No other test has compil
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -76,7 +77,54 @@ MIXED = {
     # Everything is the same but the order of the universe parameters of `P.two`.
     "universes": "inductive False : Prop\naxiom P.f : False\ntheorem P.t : False := P.f\n"
                  "theorem P.two.{v, u} (A : Sort u) (B : Sort v) (h : False) : False := h\n",
+    # and here only `P.free` became safe.
+    "safety": "inductive False : Prop\naxiom P.f : False\ntheorem P.t : False := P.f\n"
+              "theorem P.two.{u, v} (A : Sort u) (B : Sort v) (h : False) : False := h\ndef P.free (h : False) : False := h\n",
     "nothing": "inductive E : Prop | a\n",
+}
+WRONG = {"universes": "P.two", "safety": "P.free"}
+# Names that a file shares with modules, seen and not seen. Lean's kernel did not check `Hid.h` and
+# one of the two proofs of `Twin.h`.
+SKIPPED = """module
+public meta import Lean
+public import Init
+open Lean Elab Command
+set_option debug.skipKernelTC true
+run_cmd liftCoreM do
+  addDecl (.thmDecl {{ name := `{0}, levelParams := [], type := mkConst ``{1}, value := mkConst ``{2}, all := [`{0}] }})
+"""
+SHARED = {
+    "Hid": SKIPPED.format("Hid.h", "False", "True.intro"),
+    "HidMid": "module\nimport Hid\npublic theorem HidMid.t : False := Hid.h\n",
+    "Good": "module\npublic theorem Good.h : 1 = 1 := rfl\n",
+    "GoodMid": "module\nimport Good\npublic theorem GoodMid.t : 1 = 1 := Good.h\n",
+    "Other": "module\npublic theorem Good.h : True := trivial\npublic theorem f.g : True := trivial\n"
+             "public theorem C.x : True := trivial\npublic theorem D.toC : True := trivial\n",
+    "OtherMid": "module\nimport Other\npublic theorem OtherMid.t : True := Good.h\n",
+    "Twin1": "module\npublic theorem Twin.h : True := trivial\n",
+    "Twin2": SKIPPED.format("Twin.h", "True", "Nat.zero"),
+}
+DUPLICATE = "a non-private declaration `{}` has already been declared"
+# name: source, then the exit status and a text of the output, without and with --deep
+SHARING = {
+    "SourceAxiom": ("module\nimport HidMid\naxiom ax : False\npublic theorem Hid.h : False := ax\ntheorem x : False := HidMid.t\n",
+                    (0, "ax is used by: Hid.h\nimported and not checked again: 2 theorems ("), (1, "rejected by the kernel: Hid.h:")),
+    "SourceIsAxiom": ("module\nimport HidMid\npublic axiom Hid.h : False\ntheorem x : False := HidMid.t\n",
+                      (0, "not checked again: 2 theorems ("), (1, "rejected by the kernel: Hid.h:")),
+    "SourceOther": ("module\nimport GoodMid\npublic theorem Good.h : True := trivial\ntheorem x : 1 = 1 := GoodMid.t\n",
+                    (0, "not checked again: 2 theorems ("), (0, "checked: ")),
+    "SeenOther": ("module\nimport GoodMid\nimport Other\ntheorem x : 1 = 1 := GoodMid.t\ntheorem y : True := Good.h\n",
+                  (0, "not checked again: 3 theorems ("), (0, "checked: ")),
+    "BothHidden": ("module\nimport GoodMid\nimport OtherMid\ntheorem x : 1 = 1 := GoodMid.t\ntheorem y : True := OtherMid.t\n",
+                   (0, "not checked again: 4 theorems ("), (0, "checked: ")),
+    # Nothing says which of the two proofs the file rests on.
+    "Twins": ("module\nimport Twin1\nimport Twin2\ntheorem x : True := Twin.h\n",
+              (0, "not checked again: 2 theorems ("), (1, "rejected by the kernel: Twin.h:")),
+    "DuplicateWhere": ("module\nimport Other\ndef f : Nat := g 1 where g (n : Nat) : Nat := n\n", *[(1, DUPLICATE.format("f.g"))] * 2),
+    "DuplicateField": ("module\nimport Other\nclass C (n : Nat) where\n  x : Nat\n", *[(1, DUPLICATE.format("C.x"))] * 2),
+    "DuplicateParent": ("module\nimport Other\nstructure C where\n  y : Nat\nstructure D extends C where\n  x : Nat\n",
+                        *[(1, DUPLICATE.format("D.toC"))] * 2),
+    "DuplicatePublic": ("module\nimport Other\npublic theorem f.g : 1 = 1 := rfl\n", *[(1, ": `f.g` has already been declared")] * 2),
 }
 PARTS = [".olean", ".olean.server", ".olean.private"]
 
@@ -109,7 +157,8 @@ def mixed(folder, loeb, replay, lib):
         d.mkdir()
         lean(d, "B", base)
         lean(d, "P", "module\nprelude\npublic import B\npublic axiom P.f : False\npublic theorem P.t : False := P.f\n"
-                     "public theorem P.two.{u, v} (A : Sort u) (B : Sort v) (h : False) : False := h\n")
+                     "public theorem P.two.{u, v} (A : Sort u) (B : Sort v) (h : False) : False := h\n"
+                     + ("public unsafe def P.free (h : False) : False := h\n" if kind == "safety" else ""))
         lean(d, "U", "module\n" + use)
         Path(d, "Old.lean").write_text(use)
         good = run([loeb, "check", "U.lean", "--search", "."], d)
@@ -122,11 +171,44 @@ def mixed(folder, loeb, replay, lib):
         shutil.copy(d / f"Q{i}.olean", d / "P.olean.private")
         runs = [run([loeb, "check", file, "--search", ".", *deep], d) for file in ("U.lean", "Old.lean") for deep in ([], ["--deep"])]
         runs += [run([replay, "U", "--search", ".", "--search", lib, *view], d) for view in ([], ["--public"])]
-        what = f"do not belong together: {'P.two' if kind == 'universes' else 'P.t'}"
-        bad = [(status, out) for status, out in runs if status not in (1, 2) or what not in out]
+        # The name ends there: `P.t` is also the start of `P.two`.
+        what = re.compile(re.escape(f"do not belong together: {WRONG.get(kind, 'P.t')}") + r"(?![\w.])")
+        bad = [(status, out) for status, out in runs if status not in (1, 2) or not what.search(out)]
         if good[0] != 0 or "P.f is used by: x" not in good[1] or bad:
             failed.append(f"mixed {kind}")
             print(f"mixed {kind}: {good} {bad}")
+    return failed
+
+
+def shared(folder, loeb, lib):
+    """A name means what the module sees that uses it, and a file cannot take a name that it sees."""
+    failed = []
+    for name, text in SHARED.items():
+        lean(folder, name, text)
+    for name, (text, *expected) in SHARING.items():
+        Path(folder, f"{name}.lean").write_text(text)
+        for deep, (status, what) in zip([[], ["--deep"]], expected):
+            code, out = run([loeb, "check", f"{name}.lean", "--search", ".", "--search", lib, *deep], folder)
+            if code != status or what not in out or (code == 0) != ("checked: " in out):
+                failed.append(name)
+                print(f"{name} {deep}: exit {code}\n{out}")
+    return failed
+
+
+def missing(folder, loeb):
+    """A module without one of its parts is refused. Its theorem would look like an axiom."""
+    failed = []
+    for part in PARTS[1:]:
+        d = Path(folder, f"missing{part}")
+        d.mkdir()
+        lean(d, "P", "module\nprelude\npublic inductive True : Prop | intro\npublic theorem P.t : True := True.intro\n")
+        (d / f"P{part}").unlink()
+        (d / "U.lean").write_text("module\nprelude\nimport P\ntheorem x : True := P.t\n")
+        for deep in [[], ["--deep"]]:
+            code, out = run([loeb, "check", "U.lean", "--search", ".", *deep], d)
+            if code != 1 or "checked: " in out or "P.olean" not in out:
+                failed.append(f"missing {part}")
+                print(f"missing {part} {deep}: exit {code}\n{out}")
     return failed
 
 
@@ -222,10 +304,10 @@ def main():
                 if code not in expected or any(x not in out for x in want) or any(x in out for x in gone):
                     failed.append(name)
                     print(f"{name} {deep}: exit {code}\n{out}")
-        failed += several(folder, loeb, lib) + public_view(folder, replay, lib) + mixed(folder, loeb, replay, lib) + damaged(folder, loeb)
+        failed += shared(folder, loeb, lib) + missing(folder, loeb) + several(folder, loeb, lib) + public_view(folder, replay, lib) + mixed(folder, loeb, replay, lib) + damaged(folder, loeb)
     if failed:
         sys.exit(f"failed: {failed}")
-    print(f"ok: {len(FILES)} files, each with and without --deep, {len(MIXED)} mixed modules, damaged ones, several files and the public view")
+    print(f"ok: {len(FILES)} files, each with and without --deep, {len(SHARING)} with shared names, {len(MIXED)} mixed modules, damaged ones, several files and the public view")
 
 
 if __name__ == "__main__":
