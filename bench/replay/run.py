@@ -101,6 +101,8 @@ def verdict(name, reference, rc, out, err):
     if isinstance(rc, str):
         return dict(status=rc)
     error = dict(status='error', cause=f'exit {rc}', detail=(err or out)[:400])
+    if rc < 0:
+        return error
     if reference:
         if rc == 0 and out == f'replaying {name}':
             return dict(status='complete')
@@ -111,9 +113,13 @@ def verdict(name, reference, rc, out, err):
             return error
         counts = {k: report[k] for k in COUNTS}
         if counts['rejected'] or counts['unsupported']:
+            if report['complete'] is not False:
+                return error
             status = 'rejected' if counts['rejected'] else 'unsupported'
             if not isinstance(report['cause'], str) or not report['cause']:
                 return error
+            if report['cause'].endswith(': Error.OutOfFuel'):
+                return dict(status='fuel exhausted', accepted=counts['accepted'], target=report['target'][:200])
             return dict(status=status, cause=report['cause'][:200],
                         phase=report['phase'], target=report['target'][:200], **counts)
         if rc == 0 and report['complete'] is True:
@@ -123,12 +129,20 @@ def verdict(name, reference, rc, out, err):
     return error
 
 
+def first_cause(row):
+    cause = row.get('cause', row['status'])
+    if cause.startswith('error: kernel rejected ') and ': Error.' in cause:
+        # Group by error, retaining the declaration in the checkpoint.
+        return cause.rsplit(': ', 1)[1]
+    return cause
+
+
 def summarize(results, reference, compare):
     counts = Counter(r['status'] for r in results)
     print(f'Modules: {len(results)}', dict(sorted(counts.items())))
     if not reference:
         print('Declarations:', {k: sum(r.get(k, 0) for r in results) for k in COUNTS})
-    causes = Counter(r.get('cause', r['status']) for r in results if r['status'] != 'complete')
+    causes = Counter(first_cause(r) for r in results if r['status'] != 'complete')
     for cause, n in causes.most_common(15):
         print(f'{n:5}  {cause}')
     if compare:

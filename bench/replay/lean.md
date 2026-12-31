@@ -24,8 +24,9 @@ bridge directly on `73a531f`. These are not results from `loeb-replay-olean`.
 | Sample: Lean | 27 / 27 | 1,740 | 0 | 0 | 0 |
 | Sample total | 59 / 60 | 3,657 | 1 | 0 | 0 |
 | Paired subset | 39 / 40 | 2,947 | 1 | 0 | 0 |
-| First 600 in import order | 599 / 600 | 57,027 | 1 | 0 | 0 |
-| Distinct modules in both runs combined | 639 / 640 | 59,606 | 1 | 0 | 0 |
+| First 1,200 in import order | 1,198 / 1,200 | 129,198 | 2 | 0 | 0 |
+| All Init | 651 / 653 | 65,348 | 2 | 0 | 0 |
+| Distinct modules in both runs combined | 1,227 / 1,229 | 131,107 | 2 | 0 | 0 |
 
 Rows overlap. For each module the probe imports private parts, takes names
 whose index points to the final module image, skips unsafe and partial
@@ -38,7 +39,7 @@ an independent check that every Lean constant appears there. Seven sample
 modules completed without safe targets. This does not establish compatibility
 with the full library.
 
-### First cause for verify-cli: implicit dependencies of string literals
+### Report for verify-cli: implicit dependencies of string literals
 
 `Init.Data.String.PosRaw` was the only difference in the paired sample. Lean
 accepted `String.rawEndPos_empty` (`Init/Data/String/PosRaw.lean:97`); the
@@ -68,6 +69,27 @@ requires `String.ofList`, `Char` and `List.nil` even for the empty string;
 dependency selection, **not** an isolated defect in the kernel. No kernel
 change or retry with extra admissions was used.
 
+A second failure has the same cause. The probe failed on `String.join_cons`
+in `Init.Data.String.Lemmas.Intercalate` while checking its dependency
+`String.toByteArray_empty`. Lean's `leanchecker -v` also completed that module
+(an extra check outside the 40). The defining module `Init.Data.String.Defs`
+completed all 285 indexed safe targets together, yet the isolated declaration
+fails there, too. In both isolated runs, the same two dependencies were
+absent. Module-wide success can depend on earlier admissions.
+
+```sh
+nice .build/lean-probe Init.Data.String.Defs "$lib" String.toByteArray_empty String String.ofList Char List.nil Char.ofNat List.cons
+nice elan run leanprover/lean4:v4.35.0 leanchecker -v Init.Data.String.Lemmas.Intercalate
+```
+
+Lean accepts the isolated equation (`Init/Data/String/Defs.lean:81`):
+
+```lean
+prelude
+import Init.Data.String.Defs
+example : "".toByteArray = ByteArray.empty := rfl
+```
+
 ## Reproduce
 
 Run from the repository root with Python 3.10+, `psutil` and the Lean 4.35.0
@@ -81,7 +103,7 @@ nice python3 bench/replay/run.py --leanchecker --out .build/leanchecker --seed 2
 nice python3 bench/replay/run_tests.py
 nice blood build loeb.lean_probe.main -o .build/lean-probe
 nice python3 bench/replay/run.py --binary .build/lean-probe --out .build/probe --compare .build/leanchecker --seed 27 --limit 60
-nice python3 bench/replay/run.py --binary .build/lean-probe --out .build/probe --compare .build/leanchecker --limit 600
+nice python3 bench/replay/run.py --binary .build/lean-probe --out .build/probe --compare .build/leanchecker --limit 1200
 ```
 
 Without `--seed`, `lean --deps-json` reads the installed source headers.

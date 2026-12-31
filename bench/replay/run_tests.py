@@ -22,6 +22,12 @@ class RunnerTests(unittest.TestCase):
             out = json.dumps({**report, **changes})
             self.assertEqual(verdict('Init', False, 0, out, '')['status'], 'error')
 
+    def test_fuel_limit_is_not_a_type_error(self):
+        report = dict(module='Init', complete=False, accepted=1, rejected=1, unsupported=0,
+                      cause='error: kernel rejected f: Error.OutOfFuel', phase='admit', target='f')
+        row = verdict('Init', False, 0, json.dumps(report), '')
+        self.assertEqual(row, dict(status='fuel exhausted', accepted=1, target='f'))
+
     def test_resource_stops_are_not_rejections(self):
         for source, timeout, mib, expected in [
             ('import time; time.sleep(10)', 1, 128, 'timeout'),
