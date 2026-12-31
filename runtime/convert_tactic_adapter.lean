@@ -95,7 +95,7 @@ private def optionsOf (scope : DispatchScope) : IO Options := do
 
 private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM α) : IO α := do
   let ctx : PPContext := {env, currNamespace := scope.currNamespace, openDecls := scope.opens, opts := ← optionsOf scope}
-  ctx.runMetaM do
+  ctx.runMetaM <| withCurrHeartbeats do
     for ns in scope.activeScopes do activateScoped ns
     for d in scope.aux do
       addDecl <| .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}

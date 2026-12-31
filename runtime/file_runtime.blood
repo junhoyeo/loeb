@@ -1,9 +1,8 @@
 namespace loeb.elab
 
-/// `exact` is false when the native elaborator did not make every declaration of the command.
-/// Then the mirror can have more declarations; a result that uses one of them is refused.
+/// The constants of an accepted command are `ids[first..last]` of the runtime.
 @derive(Copy)
-priv struct FileCommand { cmd:u64, exact:bool, first:u64, last:u64 }
+priv struct FileCommand { cmd:u64, first:u64, last:u64 }
 
 pub struct FileRuntime {
     vm:loeb.rt.Vm = loeb.rt.Vm {}, env:loeb.rt.Value = .Tagged(0),
@@ -17,27 +16,12 @@ pub fn file_runtime_new(s:State,source:str,file:str,search:Vec<str>,imports:Vec<
     FileRuntime {source:source.clone(),file:file.clone(),search:search.clone(),imports:imports.clone(),main_module:s.scope.main_module}
 }
 
-pub fn file_runtime_accept(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>) { fr_journal(mut rt,s,cmd,ids,fr_makes_all(s,cmd)) }
-
-/// The native elaborator makes every constant of a declaration, but not the parsers and expanders
-/// that Lean compiles for a `notation`, `syntax`, `macro` or `elab` command.
-priv fn fr_makes_all(s:State,stx:u64) -> bool {
-    let cmd = stx
-    while s.names.show(s.stx_kind(cmd)) == "Lean.Parser.Command.in" {cmd = s.stx_arg(cmd,2)}
-    let kind = s.names.show(s.stx_kind(cmd))
-    kind == "Lean.Parser.Command.declaration" || kind == "Lean.Parser.Command.mutual"
-}
-
-/// Record a command that failed, or that lacks generated declarations. `ids` are the constants
-/// that stay in the native environment.
-pub fn file_runtime_incomplete(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>) { fr_journal(mut rt,s,cmd,ids,false) }
-
-priv fn fr_journal(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>,exact:bool) {
+pub fn file_runtime_accept(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>) {
     if rt.blocked.is_some() { return }
     if cmd >= s.stx.len() || s.scope.main_module != rt.main_module { file_runtime_unavailable(mut rt,"foreign command journal"); return }
     let first = rt.ids.len()
     rt.ids.append_copy(ids)
-    rt.journal.push(FileCommand {cmd,exact,first,last:rt.ids.len()})
+    rt.journal.push(FileCommand {cmd,first,last:rt.ids.len()})
 }
 
 pub fn file_runtime_unavailable(mut rt:FileRuntime,reason:str) {
@@ -140,18 +124,18 @@ priv fn fr_direct_decl(mut vm:loeb.rt.Vm,s:State,id:u64) -> loeb.rt.Value fails 
     decl
 }
 
-priv fn fr_commit(mut rt:FileRuntime,s:State,row:FileCommand,direct:bool)
+priv fn fr_commit(mut rt:FileRuntime,s:State,row:FileCommand,direct:u64)
     needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
     let .Some(old) = rt.session else {fail .Panic}
     let saved = fr_owned(mut rt.vm,old)?
     let pos:loeb.rt.Value = .Tagged(s.stx[row.cmd].start)
     let ids = rt.ids.slice(row.first,row.last)
-    let candidate = if direct {
+    let candidate = if direct != 0 {
         let ds:Vec<loeb.rt.Value> = []
-        for id in ids { ds.push(fr_direct_decl(mut rt.vm,s,id)?) }
+        for i in 0..direct { ds.push(fr_direct_decl(mut rt.vm,s,ids[i])?) }
         let arr = rt.vm.alloc(.Array {items:move ds})
         let mods = s.stx_arg(row.cmd,0)
-        let main = rt.vm.lean_name(s.names,s.env.consts[ids[ids.len()-1]].name)?
+        let main = rt.vm.lean_name(s.names,s.env.consts[ids[direct-1]].name)?
         let attrs = fr_syntax(mut rt,s,s.stx_arg(s.stx_arg(mods,1),0))?
         let prot:loeb.rt.Value = .Tagged(if command_present(s,s.stx_arg(mods,3)) {1u64} else {0u64})
         fr_io(mut rt.vm,"Loeb.FileRuntime.add",[saved,pos,arr,main,prot,attrs])?
@@ -165,10 +149,8 @@ priv fn fr_commit(mut rt:FileRuntime,s:State,row:FileCommand,direct:bool)
         ns.push(rt.vm.lean_name(s.names,s.env.consts[id].name)?)
     }
     let arr = rt.vm.alloc(.Array {items:move ns})
-    if row.exact {
-        let valid = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.hasExactly"),[fr_owned(mut rt.vm,old)?,fr_owned(mut rt.vm,candidate)?,arr])?
-        if valid != .Tagged(1) {fail .Missing("compiled command added a different declaration set")}
-    } else { rt.vm.dec(arr,1)? }
+    let valid = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.hasExactly"),[fr_owned(mut rt.vm,old)?,fr_owned(mut rt.vm,candidate)?,arr])?
+    if valid != .Tagged(1) {fail .Missing("compiled command added a different declaration set")}
     let env = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.environment"),[fr_owned(mut rt.vm,candidate)?])?
     rt.vm.dec(rt.env,1)?
     rt.vm.dec(old,1)?
@@ -183,20 +165,31 @@ priv fn fr_syntax(mut rt:FileRuntime,s:State,stx:u64) -> loeb.rt.Value fails {lo
     input
 }
 
-// Lean.addDecl and the attributes are the whole effect of an axiom or a theorem. Definitions
-// need compiled IR, so Lean elaborates them again. The last constant is the declaration.
-priv fn fr_can_add(s:State,cmd:u64,ids:Vec<u64>) -> bool {
-    if ids.is_empty() || s.names.show(s.stx_kind(cmd)) != "Lean.Parser.Command.declaration" {return false}
-    let kind = s.names.show(s.stx_kind(s.stx_arg(cmd,1)))
-    for i in ids {
-        let info = s.env.consts[i]
-        if info.safety != .Safe {return false}
-        if !(info.kind is .Axiom && kind == "Lean.Parser.Command.axiom" && ids.len() == 1) &&
-           !(info.kind is .Theorem {..} && kind == "Lean.Parser.Command.theorem") {return false}
+/// How many constants of a row go in directly: a theorem with the auxiliary theorems before it, or
+/// one axiom. Lean's `addDecl` and the attributes are the whole effect of such a command, and the
+/// proof is the one that the native kernel accepted. The rest comes from the attributes. Zero
+/// means that Lean elaborates the command again, as a definition needs for its compiled code.
+priv fn fr_direct(s:State,row:FileCommand,ids:Vec<u64>) -> u64 {
+    let kind = s.names.show(s.stx_kind(row.cmd))
+    let d = s.stx_arg(row.cmd,1)
+    if kind != "lemma" {
+        if kind != "Lean.Parser.Command.declaration" {return 0}
+        kind = s.names.show(s.stx_kind(d))
+        if kind != "Lean.Parser.Command.axiom" && kind != "Lean.Parser.Command.theorem" {return 0}
     }
-    let mods = s.stx_arg(cmd,0)
-    for i in 4..7 {if command_present(s,s.stx_arg(mods,i)) {return false}}
-    true
+    let mods = s.stx_arg(row.cmd,0)
+    for i in 4..7 {if command_present(s,s.stx_arg(mods,i)) {return 0}}
+    let id = s.stx_arg(s.stx_arg(d,1),0)
+    let .Ident {name,..} = s.stx[id].node else {return 0}
+    for i in 0..ids.len() {
+        let info = s.env.consts[ids[i]]
+        if info.safety != .Safe {return 0}
+        let main = s.names.last(info.name) == s.names.last(name)
+        if info.kind is .Axiom {return if main && kind == "Lean.Parser.Command.axiom" {i+1} else {0}}
+        if !(info.kind is .Theorem {..}) {return 0}
+        if main {return i+1}
+    }
+    0
 }
 
 priv fn fr_update(mut rt:FileRuntime,s:State)
@@ -209,7 +202,8 @@ priv fn fr_update(mut rt:FileRuntime,s:State)
     while rt.applied < rt.journal.len() {
         let row = rt.journal[rt.applied]
         let start = std.time.Timer.start()
-        fr_commit(mut rt,s,row,row.exact && fr_can_add(s,row.cmd,rt.ids.slice(row.first,row.last)))?
+        let count = fr_direct(s,row,rt.ids.slice(row.first,row.last))
+        fr_commit(mut rt,s,row,count)?
         rt.synchronized_ns += start.elapsed_ns()
         rt.applied += 1
     }
