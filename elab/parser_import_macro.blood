@@ -1,0 +1,131 @@
+namespace loeb.elab
+
+priv fn parser_macro_path(s: State, stx: u64, path: Vec<u64>) -> u64 {
+    let x = stx
+    for j in path { x = s.stx_arg(x,j) }
+    x
+}
+
+priv fn parser_quote_kind(mut s: State, stx: u64) -> u64 {
+    match s.stx[stx].node {
+        .Node { kind, .. } => kind, .Ident { .. } => s.name("ident"), .Atom(text) => s.names.str(0,text.clone()),
+        .Missing => s.name("missing"),
+    }
+}
+
+priv fn parser_import_guard(mut s: State, guard: ModuleMacroGuard, stx: u64) -> bool {
+    match guard {
+        .Kind { path,name } => parser_quote_kind(mut s,parser_macro_path(s,stx,path)) == name,
+        .Ident { path,name } => s.stx[parser_macro_path(s,stx,path)].node is .Ident { name: n, .. } && n == name,
+        .Null { path,arity } => {
+            let x = parser_macro_path(s,stx,path)
+            s.stx[x].node is .Node { kind,args } && kind == s.name("null") && args.len() == arity
+        },
+        .Literal { path,kind,text } => {
+            let x = parser_macro_path(s,stx,path)
+            s.stx_kind(x) == kind && s.stx[s.stx_arg(x,0)].node is .Atom(v) && v == text
+        },
+    }
+}
+
+priv fn parser_quote_head(s: State, t: u64) -> str {
+    if s.terms.at(s.terms.head(t)) is .Const { name, .. } { s.names.show(name) } else { "" }
+}
+
+// This is a reader for the constructors emitted by Lean.Elab.Term.quoteSyntax.
+// No user function, arbitrary bind action or arbitrary typeclass instance is run.
+priv fn parser_quoted_value(mut s: State, t: u64, inputs: Vec<u64>, ref: u64, depth: u64) -> u64 fails { ElabError } {
+    if depth > 160 { fail .Unsupported("deep imported quotation") }
+    if s.terms.at(t) is .BVar { index } {
+        if index < 3 || index-3 >= inputs.len() { fail .Unsupported("free quotation variable") }
+        return inputs[inputs.len()-1-(index-3)]
+    }
+    let h = parser_quote_head(s,t)
+    let a = s.terms.args(t)
+    if (h == "Lean.TSyntax.raw" || h == "Lean.TSyntax.mk") && a.len() == 2 {
+        return parser_quoted_value(mut s,a[1],inputs,ref,depth+1)?
+    }
+    if a.len() < 2 || !(s.terms.at(a[0]) is .BVar { index: 2 }) { fail .Unsupported("quotation expression $h") }
+    let start = s.stx[ref].start
+    let end = s.stx[ref].end
+    if h == "Lean.Syntax.atom" && a.len() == 2 {
+        let text = module_descr_string(s.terms,a[1])?
+        s.stx.push(SyntaxNode { node: .Atom(move text),start,end })
+        return s.stx.len()-1
+    }
+    if h == "Lean.Syntax.ident" && a.len() == 4 {
+        let raw = s.terms.args(a[1])
+        let name = s.terms.args(a[2])
+        if parser_quote_head(s,a[1]) != "String.toRawSubstring'" || raw.len() != 1 ||
+            parser_quote_head(s,a[2]) != "Lean.addMacroScope" || name.len() != 3 ||
+            !(s.terms.at(name[0]) is .BVar { index: 0 }) || !(s.terms.at(name[2]) is .BVar { index: 1 }) {
+            fail .Unsupported("computed quoted identifier")
+        }
+        let text = module_descr_string(s.terms,raw[0])?
+        let n = module_descr_name(mut s,name[1],0)?
+        let resolutions: Vec<u64> = []
+        let cur = a[3]
+        while parser_quote_head(s,cur) == "List.cons" {
+            let cell = s.terms.args(cur)
+            if cell.len() != 3 { fail .Unsupported("quotation resolution list") }
+            let entry = s.terms.args(cell[1])
+            let tag = parser_quote_head(s,cell[1])
+            if tag == "Lean.Syntax.Preresolved.decl" && entry.len() == 2 && parser_quote_head(s,entry[1]) == "List.nil" {
+                resolutions.push(module_descr_name(mut s,entry[0],0)?)
+            } else if tag != "Lean.Syntax.Preresolved.namespace" { fail .Unsupported("quotation field resolution") }
+            cur = cell[2]
+        }
+        if parser_quote_head(s,cur) != "List.nil" || resolutions.len() > 1 { fail .Unsupported("ambiguous quotation identifier") }
+        let target = if resolutions.len() == 1 { resolutions[0] } else { n }
+        s.stx.push(SyntaxNode {node: .Ident { name: target, raw: move text, scopes: [s.parser.registry.scope] },start,end})
+        return s.stx.len()-1
+    }
+    let count = a.len()-2
+    if h == "Lean.Syntax.node$count" && count >= 1 && count <= 8 {
+        let kind = module_descr_name(mut s,a[1],0)?
+        let children: Vec<u64> = []
+        for j in 2..a.len() { children.push(parser_quoted_value(mut s,a[j],inputs,ref,depth+1)?) }
+        return s.stx_node(kind,move children,start,end)
+    }
+    if h == "Lean.Syntax.node" && a.len() == 3 && parser_quote_head(s,a[2]) == "Array.empty" {
+        let kind = module_descr_name(mut s,a[1],0)?
+        return s.stx_node(kind,[],start,end)
+    }
+    fail .Unsupported("quotation expression $h")
+}
+
+priv fn parser_import_quote(mut s: State, rhs: u64, paths: Vec<Vec<u64>>, stx: u64) -> u64 fails { ElabError } {
+    let t = rhs
+    let inputs: Vec<u64> = []
+    for path in paths { inputs.push(parser_macro_path(s,stx,path)) }
+    let actions: Vec<str> = ["Lean.MonadRef.mkInfoFromRefPos","Lean.MonadQuotation.getCurrMacroScope","Lean.MonadQuotation.getContext"]
+    for action in actions {
+        let args = s.terms.args(t)
+        if parser_quote_head(s,t) != "Bind.bind" || args.len() != 6 || parser_quote_head(s,args[4]) != action {
+            fail .Unsupported("non-quotation macro action")
+        }
+        let .Lam { body, .. } = s.terms.at(args[5]) else { fail .Unsupported("computed quotation continuation") }
+        t = body
+    }
+    let args = s.terms.args(t)
+    if parser_quote_head(s,t) != "Pure.pure" || args.len() != 4 { fail .Unsupported("computed quotation result") }
+    parser_quoted_value(mut s,args[3],inputs,stx,0)?
+}
+
+priv fn parser_import_expand(mut s: State, stx: u64, decl: u64) -> Option<u64> fails { ElabError } {
+    let .Some(root) = s.modules.extensions.macro_by_name.get_cloned(decl) else {
+        fail .Unsupported("imported macro ${s.names.show(decl)}")
+    }
+    let i = root
+    loop {
+        match s.modules.extensions.macro_rules[i] {
+            .Mismatch => return .None,
+            .Branch { guard, yes, no } => { i = if parser_import_guard(mut s,guard.clone(),stx) { yes } else { no } },
+            .Quote { rhs, bindings } => {
+                let paths = bindings.clone()
+                s.parser.registry.scope += 1
+                return .Some(parser_import_quote(mut s,rhs,paths,stx)?)
+            },
+        }
+    }
+}
