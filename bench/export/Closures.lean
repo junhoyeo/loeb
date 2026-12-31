@@ -47,9 +47,20 @@ def isExportable (env : Environment) (declName : Name) : Bool :=
     | some info => !(info.isUnsafe || info.isPartial)
     | none => false
 
-/-- Letters, digits, `.` and `_` stay; every other character of a name becomes `_`. -/
+/-- The file name of a declaration: its dotted name, with `/` and control characters replaced by
+`_`. `fileFor` tells two declarations with the same file name apart by a number. -/
 def fileName (n : Name) : String :=
-  (n.toString.map fun c => if c.isAlphanum || c == '.' || c == '_' then c else '_')
+  n.toString.map fun c => if c == '/' || c.toNat < 32 || c == '\\' then '_' else c
+
+def fileFor (used : IO.Ref (Std.HashSet String)) (n : Name) : IO String := do
+  let base := fileName n
+  let mut file := base
+  let mut k := 2
+  while (← used.get).contains file do
+    file := base ++ "_" ++ toString k
+    k := k + 1
+  used.modify (·.insert file)
+  return file
 
 /-- The exporter of lean4export declares `Context`, `State`, `M`, `initState`, `dumpMetadata` and
 `dumpConstant` in the root namespace. `M.run` always starts from the empty state; this one starts
@@ -189,6 +200,7 @@ where
     let importMs := ((← IO.monoNanosNow) - start) / 1000000
     let (_, st) ← StateT.run (ReaderT.run (r := { env }) (_root_.initState env)) ({} : _root_.State)
     let stdout ← IO.getStdout
+    let used ← IO.mkRef ({} : Std.HashSet String)
     let mut written := 0
     let mut missing := 0
     let mut skipped := 0
@@ -200,7 +212,7 @@ where
         else if let some path := String.dropPrefix? selection "names:" then selectNames env path.toString
         else throw (IO.userError s!"unknown selection `{selection}`")
       for (name, module, category) in selected do
-        let file := (out : FilePath) / (fileName name ++ ".ndjson")
+        let file := (out : FilePath) / ((← fileFor used name) ++ ".ndjson")
         let entry : Entry ←
           match env.find? name with
           | none => pure { name := name.toString, module, category, status := "missing" }

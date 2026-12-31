@@ -92,8 +92,12 @@ def lean_export_path(build_dir: Path) -> str:
 
 
 def export(exe: Path, out: Path, modules: list[str], selection: str, lean_path: list[str]) -> list[dict]:
-    """Run the closures program; return its entry lines (the summary line last)."""
+    """Run the closures program; return its entry lines (the summary line last). The directory is
+    rebuilt: files of an earlier run do not stay."""
     out.mkdir(parents=True, exist_ok=True)
+    for stale in out.glob("*.ndjson"):
+        stale.unlink()
+    (out / "manifest.json").unlink(missing_ok=True)
     env = {**os.environ, "LEAN_PATH": os.pathsep.join(lean_path)}
     proc = run(["elan", "run", TOOLCHAIN, exe, str(out), *modules, "--", selection],
                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
