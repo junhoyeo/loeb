@@ -124,9 +124,10 @@ def cacheLemma (n : Name) (levelParams : List Name) (type : Expr) : CoreM Unit :
 
 /-- Whether Lean has made the constant that the native side has. -/
 def AuxTheorem.checkMade (d : AuxTheorem) : CoreM Unit := do
-  let made := (← getEnv).find? d.name
-  unless made.any fun c => c.levelParams == d.levelParams && c.type == d.type && c.value? == some d.value do
-    throwError "another constant"
+  let some c := (← getEnv).find? d.name | throwError "Lean gives it another name"
+  unless c.levelParams == d.levelParams do throwError "Lean gives it other universes"
+  unless c.type == d.type do throwError "Lean gives it another type"
+  unless c.value? == some d.value do throwError "Lean gives it another value"
 
 /-- Let Lean make the eliminator of a sparse `match` again, under the same name. -/
 def addSparseCasesOn (d : AuxTheorem) : MetaM Unit := do
