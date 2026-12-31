@@ -36,7 +36,15 @@ def library(lean, mathlib):
 
 
 def header_imports(text):
-    text = re.sub(r'--.*', '', re.sub(r'/-.*?-/', '', text, flags=re.S))
+    code, depth = [], 0
+    for part in re.split(r'(/-|-/|--.*)', text):
+        if part == '/-':
+            depth += 1
+        elif part == '-/':
+            depth = max(depth-1, 0)
+        elif depth == 0 and not part.startswith('--'):
+            code.append(part)
+    text = ''.join(code)
     for line in filter(None, map(str.strip, text.splitlines())):
         if line in ('module', 'prelude'):
             continue
