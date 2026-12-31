@@ -1,0 +1,155 @@
+namespace loeb.rt
+
+/// Structural equality of two values in two VMs, scalars and cached hashes included.
+priv fn same_graph(a: Vm, x: Value, b: Vm, y: Value) -> bool fails { RtError } {
+    let todo: Vec<(Value,Value)> = [(x,y)]
+    let seen: Set<(u64,u64)> = Set.new()
+    while !todo.is_empty() {
+        let (v,w) = todo.pop() ?? (fail .Panic)
+        if !(v is .Ref { .. }) || !(w is .Ref { .. }) { if v != w { return false }; continue }
+        if !seen.insert((a.object_id(v)?,b.object_id(w)?)) { continue }
+        let tag = a.tag(v)?
+        if tag != b.tag(w)? { return false }
+        if tag == 246 {
+            let xs = a.items(v)?
+            let ys = b.items(w)?
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() { todo.push((xs[i],ys[i])) }
+        } else if tag == 249 { if extern_text(a,v)? != extern_text(b,w)? { return false } }
+        else if tag == 250 { if extern_nat(a,v)? != extern_nat(b,w)? { return false } }
+        else if tag <= 243 {
+            let n = a.arity(v)?
+            if n != b.arity(w)? { return false }
+            for i in 0..n { todo.push((a.field(v,i)?,b.field(w,i)?)) }
+        } else { fail .Missing { name:"comparison of object kind $tag" } }
+    }
+    true
+}
+
+priv fn empty_map(mut vm: Vm, buckets: u64) -> Value fails { RtError } {
+    let arr = vm.alloc(.Array { items:Vec.filled(buckets,Value.Tagged(0)) })
+    vm.ctor(0,[.Tagged(0),arr],0)?
+}
+
+/// Run the constant loop on Init.Core. `repeat` adds the first constant of that kind once more.
+priv fn fill_core(mut vm: Vm, root: str, buckets: u64, repeat: Option<u64>) -> Value needs { std.sys.Fs } fails { RtError,loeb.elab.ElabError } {
+    let (data,_,_,_,_) = loeb.elab.rt_read_region(mut vm,"$root/Init/Core.olean",[])?
+    let names = vm.items(vm.field(data,1)?)?
+    let infos = vm.items(vm.field(data,2)?)?
+    if repeat is .Some(kind) {
+        for i in 0..infos.len() { if vm.tag(infos[i])? == kind { names.push(names[i]); infos.push(infos[i]); break } }
+    }
+    let n = names.len()
+    let ns = vm.alloc(.Array { items:move names })
+    let cs = vm.alloc(.Array { items:move infos })
+    let sub = vm.ctor(0,[cs,.Tagged(0),.Tagged(n)],0)?
+    let consts = empty_map(mut vm,buckets)?
+    let rest = vm.ctor(0,[consts,sub],0)?
+    let modules = empty_map(mut vm,buckets)?
+    let state = vm.ctor(0,[modules,rest],0)?
+    let table = loeb.elab.Names.new()
+    let core = vm.lean_name(table,table.of("Init.Core"))?
+    let mods = vm.alloc(.Array { items:[core] })
+    let imports = vm.ctor(0,[.Tagged(0),mods],0)?
+    let f = vm.ir.names.of("_private.Init.Data.Array.Basic")
+    f = vm.ir.names.num(f,0)
+    f = vm.ir.names.append(f,vm.ir.names.of("Array.forIn'Unsafe.loop._at_.Lean.finalizeImport.spec_6"))
+    vm.call(f,[.Tagged(0),imports,ns,.Bits(n),.Bits(0),state,.Tagged(0)])?
+}
+
+test "native constant maps equal the ones that Lean's code builds" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let root = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        let a = Vm { fuel:1000000000 }
+        let b = Vm { fuel:1000000000 }
+        b.ir.plain = true
+        a.import_ir([root.clone()],"Lean.Environment")?
+        b.import_ir([root.clone()],"Lean.Environment")?
+        // Enough buckets; maps that grow; a theorem twice; a definition twice, which Lean rejects.
+        let cases: Vec<(u64,Option<u64>,u64)> = [(8192,.None,0),(8,.None,0),(8192,.Some(2),0),(8192,.Some(1),1)]
+        for (buckets,repeat,tag) in cases {
+            let before = (a.steps,b.steps)
+            let x = fill_core(mut a,root,buckets,repeat)?
+            let y = fill_core(mut b,root,buckets,repeat)?
+            assert a.tag(x)? == tag
+            assert same_graph(a,x,b,y)?
+            assert a.steps-before.0 < b.steps-before.1
+        }
+        let small = fill_core(mut a,root,8192,.None)?
+        let other = fill_core(mut b,root,16384,.None)?
+        assert !same_graph(a,small,b,other)?
+    }
+}
+
+priv fn shift_sample(mut vm: Vm, to: u64, j: u64, shared: bool) -> Value fails { RtError } {
+    let f = vm.ir.names.num(vm.ir.names.of("_private.Init.Data.Array.Basic"),0)
+    f = vm.ir.names.append(f,vm.ir.names.of("Array.insertIdx.loop._redArg"))
+    let items: Vec<Value> = []
+    for n in 10..16 { items.push(.Tagged(n)) }
+    let xs = vm.alloc(.Array { items:move items })
+    if shared { vm.inc(xs,1)? }
+    let out = vm.call(f,[.Tagged(to),xs,.Tagged(j)])?
+    // Another owner of the array still sees the old items.
+    if shared { assert vm.item(xs,j)? == Value.Tagged(10+j) }
+    out
+}
+
+priv fn cmp_sample(mut vm: Vm, table: loeb.elab.Names, p: u64, q: u64) -> Value fails { RtError } {
+    let f = vm.ir.names.num(vm.ir.names.of("_private.Lean.Data.Name"),0)
+    f = vm.ir.names.append(f,vm.ir.names.of("Lean.Name.quickCmpImpl"))
+    let x = vm.lean_name(table,p)?
+    let y = vm.lean_name(table,q)?
+    vm.call(f,[x,y])?
+}
+
+test "native array shift and name order agree with Lean's code" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let root = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        let a = Vm { fuel:1000000000 }
+        let b = Vm { fuel:1000000000 }
+        b.ir.plain = true
+        a.import_ir([root.clone()],"Lean.Data.Name")?
+        b.import_ir([root.clone()],"Lean.Data.Name")?
+        for shared in [false,true] { for to in 0..6 { for j in 0..6 {
+            let x = shift_sample(mut a,to,j,shared)?
+            let y = shift_sample(mut b,to,j,shared)?
+            assert same_graph(a,x,b,y)? && a.heartbeats == b.heartbeats
+        } } }
+        let table = loeb.elab.Names.new()
+        let ids: Vec<u64> = [0,table.of("a"),table.of("b"),table.of("a.b"),table.of("a.b.c"),table.of("é"),table.num(table.of("a"),3),table.num(0,7),table.str(0,"")]
+        let less = 0u64
+        for p in ids { for q in ids {
+            let r = cmp_sample(mut a,table,p,q)?
+            assert r == cmp_sample(mut b,table,p,q)? && (r == Value.Bits(1)) == (p == q)
+            if r == Value.Bits(0) { less += 1 }
+        } }
+        assert less == ids.len()*(ids.len()-1)/2
+        // Lean's heartbeats count allocations.
+        assert a.heartbeats == b.heartbeats && a.steps < b.steps
+    }
+}
+
+priv fn compare_sample(mut vm: Vm, first: u64, text: str, bit: u64) -> Value fails { RtError } {
+    let leaf = vm.alloc(.String { text:text.clone() })
+    let inner = vm.ctor(1,[leaf],1)?
+    vm.put_scalar(inner,1,0,1,bit)?
+    let cell = vm.alloc(.Reference { value:inner })
+    vm.alloc(.Array { items:[.Tagged(first),cell] })
+}
+
+test "the comparison of two sessions finds a change in an item, a text, a flag and a registry" {
+    let a = Vm {}
+    let b = Vm {}
+    let _ = b.alloc(.String { text:"shifts the slots" })
+    let x = compare_sample(mut a,1,"t",1)?
+    let same = compare_sample(mut b,1,"t",1)?
+    assert projects_same(a,x,b,same)?.1.is_empty()
+    let others = [compare_sample(mut b,2,"t",1)?,compare_sample(mut b,1,"u",1)?,compare_sample(mut b,1,"t",0)?]
+    for y in others { assert projects_same(a,x,b,y)?.1.len() == 1 }
+    a.constants.insert(a.ir.names.of("registry"),x)
+    b.constants.insert(b.ir.names.of("registry"),others[0])
+    let paths = projects_same(a,x,b,same)?.1
+    assert paths.len() == 1 && projects_root(a,paths[0]) == "registry"
+}
