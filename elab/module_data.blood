@@ -1,0 +1,146 @@
+namespace loeb.elab
+
+/// The bytes of one part of a module. Lean maps these files, and so does Loeb: a mapped page costs
+/// no memory of the process. Copies of `Mapped` share the mapping, which stays for the life of the
+/// process. Nobody may write a file that is mapped, the same condition as for Lean.
+pub enum ModuleData { Owned { bytes: Vec<u8> }, Mapped { map: std.MmapTableBacking, len: u64 } }
+
+/// Smaller files are copied. A process can hold 65,536 views, and a mapping has a page at least.
+priv const MAPPED_SIZE: u64 = 16384
+
+pub fn ModuleData.len(d: ModuleData) -> u64 {
+    match d { .Owned { bytes } => bytes.len(), .Mapped { len, .. } => len }
+}
+
+// A view answers 0 outside of the file. Trap like a vector does.
+@inline
+priv fn mapped_word(map: std.MmapTableBacking, len: u64, at: u64, width: u64) -> u64 {
+    assert at <= len && width <= len-at
+    match map {
+        .Mapped { rv } => rv.read_le(at,width),
+        .Mem { bytes } => { let v = 0u64; for i in 0..width { v |= bytes.view_of()[at+i].to_u64() << (8*i) }; v },
+    }
+}
+
+@inline
+pub fn ModuleData.byte(d: ModuleData, at: u64) -> u8 {
+    match d { .Owned { bytes } => bytes[at], .Mapped { map,len } => mapped_word(map,len,at,1).to_u8() }
+}
+
+@inline
+pub fn ModuleData.word(d: ModuleData, at: u64) -> u64 {
+    match d { .Owned { bytes } => std.bytes.load_u64_le(bytes,at), .Mapped { map,len } => mapped_word(map,len,at,8) }
+}
+
+@inline
+pub fn ModuleData.half(d: ModuleData, at: u64) -> u32 {
+    match d { .Owned { bytes } => std.bytes.load_u32_le(bytes,at), .Mapped { map,len } => mapped_word(map,len,at,4).to_u32() }
+}
+
+/// The header of the object at `at` and, from a mapped file, its next two words: each read of a view
+/// takes a lock on it, and most objects have no more fields.
+@derive(Copy)
+priv struct ObjectWords { head: u64, held: u8, w: [u64; 2] }
+
+priv fn module_words(d: ModuleData, at: u64) -> ObjectWords {
+    if d is .Mapped { map,len } && map is .Mapped { rv } && at <= len && len-at >= 24 {
+        let b: [u8; 24] = [0; 24]
+        assert rv.read_into(at,mut b)
+        return ObjectWords { head: std.bytes.load_u64_le(b,0),held: 2,w: [std.bytes.load_u64_le(b,8),std.bytes.load_u64_le(b,16)] }
+    }
+    ObjectWords { head: d.word(at),held: 0,w: [0; 2] }
+}
+
+pub fn ModuleData.copy_range(d: ModuleData, from: u64, to: u64) -> Vec<u8> {
+    match d {
+        .Owned { bytes } => bytes.slice(from,to),
+        .Mapped { map,len } => {
+            assert from <= to && to <= len
+            match map {
+                .Mem { bytes } => bytes.view_of()[from..to].to_vec(),
+                .Mapped { rv } => {
+                    let out = Vec.zeroed_u8(to-from)
+                    assert rv.read_into(from,mut out)
+                    out
+                },
+            }
+        },
+    }
+}
+
+pub fn ModuleData.text(d: ModuleData, from: u64, to: u64) -> str fails { std.Malformed } {
+    match d {
+        .Owned { bytes } => bytes.to_str_range(from,to)?,
+        .Mapped { .. } => std.text.from_utf8(d.copy_range(from,to))?,
+    }
+}
+
+/// Keep a file for the life of the process, mapped or as a copy.
+priv fn module_take_map(move map: std.ReadMap) -> ModuleData fails { ElabError } {
+    let len = map.len()
+    if len < MAPPED_SIZE {
+        let bytes = map.view_of().to_vec()
+        try { map.close()? } catch { _ => fail module_error("cannot close a module file") }
+        return .Owned { bytes: move bytes }
+    }
+    .Mapped { map: std.MmapTableBacking.from_map(move map),len }
+}
+
+/// A file as a copy when it is small, else as a mapping.
+priv fn module_open_data(path: str) -> ModuleData needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path),std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    if size < MAPPED_SIZE { return .Owned { bytes: std.sys.Fs.read_exact_at(fd,0,size)? } }
+    let map = std.sys.Fs.mmap_ro_fd(fd)?
+    let len = map.len()
+    .Mapped { map: std.MmapTableBacking.from_map(move map),len }
+}
+
+/// Add a file to a module that is being imported. The import reads the tables of a module nearly
+/// completely, so it reads the file once, checks that copy and works on it. `module_cool` puts the
+/// mapping of the same open file in its place, for the declarations that are needed later.
+priv fn module_read_part(mut img: ModuleImage, path: str) needs { std.sys.Fs } fails { ElabError } {
+    let read = try {
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path),std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // Ask for the whole size at once: a buffer that grows is copied again and again.
+        let bytes = std.sys.Fs.read_exact_at(fd,0,std.sys.Fs.stat_fd(fd)?.len)?
+        let mapped: Option<ModuleData> = .None
+        if bytes.len() >= MAPPED_SIZE {
+            let map = std.sys.Fs.mmap_ro_fd(fd)?
+            let len = map.len()
+            mapped = .Some(.Mapped { map: std.MmapTableBacking.from_map(move map),len })
+        }
+        (move bytes,move mapped)
+    }
+    let .Ok((bytes,mapped)) = move read else { fail module_error("cannot read $path") }
+    if mapped is .Some(d) && d.len() != bytes.len() { fail module_error("$path changed while it was read") }
+    img.add_part(move bytes)?
+    if move mapped is .Some(d) { img.cold.push((img.parts.len()-1,move d)) }
+}
+
+/// Drop the copies of an imported module.
+priv fn module_cool(mut img: ModuleImage) {
+    let cold = std.mem.replace(mut img.cold,[])
+    for (i,data) in move cold { img.parts[i].data = move data }
+}
+
+/// Map a file and check it as a whole, in place, before anything reads from it.
+priv fn module_map_part(mut img: ModuleImage, path: str) needs { std.sys.Fs } fails { ElabError } {
+    let opened = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))
+    match move opened {
+        .Err(_) => fail module_error("cannot read $path"),
+        .Ok(map) => {
+            let checked = try module_check_part(img,map.view_of())
+            let data = module_take_map(move map)?
+            module_push_part(mut img,move data,checked?)?
+        },
+    }
+}
+
+/// Add a file that is mapped already. The check runs on a copy, which does not stay.
+pub fn ModuleImage.add_data(mut img: ModuleImage, data: ModuleData) fails { ElabError } {
+    let head = module_check_part(img,data.copy_range(0,data.len()))?
+    module_push_part(mut img,data.clone(),move head)?
+}
