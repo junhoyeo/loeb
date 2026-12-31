@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import shutil
 import subprocess
 import tempfile
@@ -18,7 +19,13 @@ from parser_macro_compare import dump
 def proc(cmd, directory, env):
     with (directory / 'stdout').open('wb') as out, (directory / 'stderr').open('wb') as err:
         try:
-            r = subprocess.run(['nice', *map(str, cmd)], stdout=out, stderr=err, env=env, timeout=240)
+            argv = ['nice', *map(str, cmd)]
+            # Use a fresh single-threaded launcher; preexec_fn is unsafe in a thread pool.
+            if env.get('LOEB_COMPARE_FILE_LIMIT'):
+                argv = [sys.executable, '-c',
+                        'import os,resource,sys; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); os.execvp(sys.argv[2],sys.argv[2:])',
+                        env['LOEB_COMPARE_FILE_LIMIT'], *argv]
+            r = subprocess.run(argv, stdout=out, stderr=err, env=env, timeout=240)
             return r.returncode
         except subprocess.TimeoutExpired:
             return 124
@@ -82,6 +89,16 @@ def inspect(cfg, mod, macro, env, tmp):
     meta, path, cases = cached_oracle(cfg,mod,source,macro,env,tmp)
     row = dict(module=mod, **meta)
     if 'oracle_error' in row:
+        if getattr(cfg, 'probe_without_oracle', False):
+            timer = tmp/'time'
+            run_env = dict(env, LOEB_PARSER_TIME=str(timer), LOEB_PARSER_MODULE=mod)
+            rc = proc([cfg.parser,source],tmp,run_env)
+            if not rc and timer.exists():
+                row['unverified_parsed'], row['unverified_ns'] = map(int,timer.read_text().split())
+                with (tmp/'stdout').open('rb') as stream:
+                    row['unverified_eof'] = not any(line.startswith(b'error ') for line in stream)
+            else:
+                row['setup_error'] = (tmp/'stderr').read_text(errors='replace')[-300:] or f'exit {rc}; missing timer'
         return row
     if macro and cfg.macros:
         row.update(compare_macro(cfg,mod,cases,env,tmp))
