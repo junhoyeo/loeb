@@ -1,0 +1,449 @@
+namespace loeb.elab
+
+/// Lean.Meta.Match.Pattern. The universe levels of a constructor are a list id.
+priv enum MatchPat {
+    Inaccessible { e: u64 },
+    Var { x: u64 },
+    Ctor { name: u64, levels: u64, params: Vec<u64>, fields: Vec<MatchPat> },
+    Val { e: u64 },
+    As { x: u64, p: Vec<MatchPat>, h: u64 },
+}
+
+/// Lean.Meta.Match.Alt. `decls` are the pattern variables, `cnstrs` the pending equations.
+priv struct MatchRow { index: u64, pos: u64, rhs: u64, decls: Vec<u64>, pats: Vec<MatchPat>, cnstrs: Vec<(u64, u64)> = [] }
+
+priv struct MatchProblem { goal: MatchGoal, vars: Vec<u64>, alts: Vec<MatchRow> }
+
+priv struct MatchRun { pos: u64, used: Set<u64> = Set.new() }
+
+/// Pattern.toExpr without annotations.
+priv fn match_pat_term(mut s: State, p: MatchPat) -> u64 fails { ElabError } {
+    match p {
+        .Inaccessible { e } | .Val { e } => e,
+        .Var { x } => x,
+        .Ctor { name, levels, params, fields } => {
+            let args = params.clone()
+            for f in fields { args.push(match_pat_term(mut s, f)?) }
+            s.terms.apps(match_const(mut s, name, levels), args)
+        },
+        .As { p: sub, .. } => match_pat_term(mut s, sub[0])?,
+    }
+}
+
+priv fn match_pat_refutable(p: MatchPat) -> bool {
+    match p { .Var { .. } | .Inaccessible { .. } => false, .As { p: sub, .. } => match_pat_refutable(sub[0]), _ => true }
+}
+
+/// Pattern.applyFVarSubst, where a variable in `renamed` stays a pattern variable.
+priv fn match_pat_subst(mut s: State, p: MatchPat, from: Vec<u64>, to: Vec<u64>, renamed: Map<u64, u64>) -> MatchPat {
+    let e_of = p.clone()
+    match e_of {
+        .Inaccessible { e } => .Inaccessible { e: match_replace_vars(mut s, e, from, to) },
+        .Val { e } => .Val { e: match_replace_vars(mut s, e, from, to) },
+        .Var { x } => {
+            if renamed.get_cloned(x) is .Some(y) { return .Var { x: y } }
+            if from.find_index({ v => v == x }) is .Some(i) { .Inaccessible { e: to[i] } } else { .Var { x } }
+        },
+        .Ctor { name, levels, params, fields } => {
+            let ps = [match_replace_vars(mut s, q, from, to) for q in params]
+            let fs: Vec<MatchPat> = []
+            for f in fields { fs.push(match_pat_subst(mut s, f, from, to, renamed)) }
+            .Ctor { name, levels, params: move ps, fields: move fs }
+        },
+        .As { x, p: sub, h } => {
+            let q = match_pat_subst(mut s, sub[0], from, to, renamed)
+            let y = renamed.get_cloned(x) ?? x
+            if y == x && from.contains(x) { return q }
+            .As { x: y, p: [q], h: renamed.get_cloned(h) ?? h }
+        },
+    }
+}
+
+/// Alt.applyFVarSubst, and Alt.replaceFVarId when `drop` holds the replaced declarations.
+/// A pattern variable whose type changes becomes a new local.
+priv fn match_row_subst(mut s: State, row: MatchRow, from: Vec<u64>, to: Vec<u64>, drop: Vec<u64>) -> MatchRow {
+    let kept = [d for d in row.decls if !drop.contains(d)]
+    let changed: Vec<u64> = []
+    let grew = true
+    while grew {
+        grew = false
+        for d in kept {
+            let .FVar { id } = s.terms.at(d) else { continue }
+            if changed.contains(d) { continue }
+            let ty = match_replace_vars(mut s, s.fvars[id].ty, from, to)
+            if ty != s.fvars[id].ty || s.terms.abstract_over(ty, changed) != ty { changed.push(d); grew = true }
+        }
+    }
+    let fresh: Vec<u64> = []
+    let renamed: Map<u64, u64> = Map.new()
+    for d in changed {
+        let .FVar { id } = s.terms.at(d) else { continue }
+        s.fvars.push(s.fvars[id])
+        let y = s.terms.mk(.FVar { id: s.fvars.len() - 1 })
+        fresh.push(y)
+        renamed.insert(d, y)
+    }
+    for d in changed {
+        let .FVar { id } = s.terms.at(d) else { continue }
+        let .FVar { id: j } = s.terms.at(renamed.get_cloned(d) ?? d) else { continue }
+        s.fvars[j].ty = match_replace_vars(mut s, match_replace_vars(mut s, s.fvars[id].ty, from, to), changed, fresh)
+    }
+    let all_from = from.clone()
+    all_from.append_copy(changed)
+    let all_to = [match_replace_vars(mut s, t, changed, fresh) for t in to]
+    all_to.append_copy(fresh)
+    let pats: Vec<MatchPat> = []
+    for p in row.pats { pats.push(match_pat_subst(mut s, p, all_from, all_to, renamed)) }
+    let cnstrs = [(match_replace_vars(mut s, c.0, all_from, all_to), match_replace_vars(mut s, c.1, all_from, all_to)) for c in row.cnstrs]
+    MatchRow {
+        index: row.index, pos: row.pos, rhs: match_replace_vars(mut s, row.rhs, all_from, all_to),
+        decls: [renamed.get_cloned(d) ?? d for d in kept], pats: move pats, cnstrs: move cnstrs,
+    }
+}
+
+/// withExistingLocalDecls: the context of the goal with the pattern variables of a row.
+priv fn match_row_ctx(mut s: State, g: MatchGoal, row: MatchRow) {
+    s.ctx = g.ctx
+    for d in row.decls {
+        let .FVar { id } = s.terms.at(d) else { continue }
+        s.contexts.push(Context { parent: s.ctx, fvar: id })
+        s.ctx = s.contexts.len() - 1
+    }
+}
+
+priv fn match_take<T>(mut xs: Vec<T>, i: u64) -> T fails { ElabError } {
+    xs.remove(i) ?? fail ElabError.Unsupported("matcher column")
+}
+
+priv fn match_to_front<T>(mut xs: Vec<T>, i: u64) fails { ElabError } {
+    let x = match_take(mut xs, i)?
+    xs.insert(0, move x) ?? fail ElabError.Unsupported("matcher column")
+}
+
+priv fn match_prepend(c: (u64, u64), cs: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = [c]
+    out.append_copy(cs)
+    out
+}
+
+priv fn match_is_done(p: MatchPat, x: u64) -> bool { p is .Inaccessible { e } && e == x }
+
+/// Match.process: compile a problem and return the solution of its goal.
+priv fn match_process(mut s: State, move p: MatchProblem, mut run: MatchRun) -> u64 fails { ElabError } {
+    s.tick()?
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = p.goal.ctx
+    if p.vars.is_empty() { return match_leaf(mut s, p, mut run)? }
+    let false_ty = match_const(mut s, s.name("False"), 0)
+    if p.alts.is_empty() && p.goal.target != false_ty {
+        let target = p.goal.target
+        p.goal.target = false_ty
+        let proof = match_process(mut s, move p, mut run)?
+        return match_false_elim(mut s, target, proof)?
+    }
+    if match_step_independent(mut s, mut p)? { return match_process(mut s, move p, mut run)? }
+    let x = p.vars[0]
+    if !p.alts.is_empty() && p.alts.all({ r => match_is_done(r.pats[0], x) }) {
+        let _ = match_take(mut p.vars, 0)?
+        for r in mut p.alts { let _ = match_take(mut r.pats, 0)? }
+        return match_process(mut s, move p, mut run)?
+    }
+    if !p.alts.is_empty() {
+        if p.alts[0].pats.find_index({ q => match_pat_refutable(q) }) is .Some(i) {
+            if i > 0 {
+                match_to_front(mut p.vars, i)?
+                for r in mut p.alts { match_to_front(mut r.pats, i)? }
+                return match_process(mut s, move p, mut run)?
+            }
+        } else if p.alts.len() > 1 {
+            p.alts.truncate(1)
+            return match_process(mut s, move p, mut run)?
+        }
+    }
+    let variable = s.terms.at(x) is .FVar { .. }
+    let has_ctor = p.alts.any { r => r.pats[0] is .Ctor { .. } }
+    let has_done = p.alts.any { r => r.pats[0] is .Inaccessible { .. } }
+    let has_val = p.alts.any { r => r.pats[0] is .Val { .. } }
+    if has_val && (has_ctor || !variable || !has_done) && match_expand_values(mut s, mut p)? {
+        return match_process(mut s, move p, mut run)?
+    }
+    if !variable {
+        match_step_term(mut s, mut p)?
+        return match_process(mut s, move p, mut run)?
+    }
+    let inductive = match_inductive_info(mut s, x)?
+    if inductive.is_some() && (p.alts.is_empty() || (has_ctor && !has_val)) {
+        let ctors: Vec<u64> = []
+        for r in p.alts { if r.pats[0] is .Ctor { name, .. } && !ctors.contains(name) { ctors.push(name) } }
+        let sparse = has_done && (s.scope.options.get_cloned(s.name("backward.match.sparseCases")) ?? "true") == "true"
+        let chosen: Option<Vec<u64>> = if sparse { .Some(move ctors) } else { .None }
+        let point = save(mut s)?
+        match (try match_cases(mut s, p.goal, x, chosen)) {
+            .Ok(cases) => {
+                let open = cases.minors.any { m => m.closed.is_none() }
+                if !p.alts.is_empty() || !open || !(inductive ?? false) { return match_split(mut s, p, x, cases, mut run)? }
+            },
+            .Err(e) => { if !p.alts.is_empty() || !(e is .Message { .. }) { fail e } },
+        }
+        // Without alternatives a recursive type is not split, and a stuck split is skipped.
+        restore(mut s, point)?
+    }
+    if p.alts.is_empty() {
+        let _ = match_take(mut p.vars, 0)?
+        return match_process(mut s, move p, mut run)?
+    }
+    if has_val && has_done && !has_ctor { return match_step_values(mut s, p, mut run)? }
+    fail .Message { text: "Failed to compile pattern matching", pos: run.pos }
+}
+
+/// Whether the type of `x` is a recursive inductive type, or None when it is not inductive.
+priv fn match_inductive_info(mut s: State, x: u64) -> Option<bool> fails { ElabError } {
+    let ty = whnf(mut s, infer_type(mut s, x)?, .SemiReducible)?
+    if s.terms.at(s.terms.head(ty)) is .Const { name, .. } && find_const(mut s, name)? is .Some(i) &&
+        s.env.consts[i].kind is .Inductive { recursive, .. } { return .Some(recursive) }
+    .None
+}
+
+/// processIndependentPatterns: one variable, inaccessible or as-pattern of each alternative that
+/// comes before its first refutable pattern.
+priv fn match_step_independent(mut s: State, mut p: MatchProblem) -> bool fails { ElabError } {
+    let some = false
+    for k in 0..p.alts.len() {
+        let row = p.alts[k].clone()
+        let i = 0u64
+        while i < p.vars.len() && match_is_done(row.pats[i], p.vars[i]) { i += 1 }
+        if i == p.vars.len() { continue }
+        let v = p.vars[i]
+        let pat = row.pats[i].clone()
+        match pat {
+            .Inaccessible { e } => {
+                row.pats[i] = .Inaccessible { e: v }
+                row.cnstrs = match_prepend((v, e), row.cnstrs)
+            },
+            .Var { x } => {
+                row.pats[i] = .Inaccessible { e: v }
+                match_row_ctx(mut s, p.goal, row)
+                if match_def_eq_guarded(mut s, infer_type(mut s, x)?, infer_type(mut s, v)?)? {
+                    row = match_row_subst(mut s, row, [x], [v], [x])
+                } else { row.cnstrs = match_prepend((x, v), row.cnstrs) }
+            },
+            .As { x, p: sub, h } => {
+                row.pats[i] = sub[0].clone()
+                s.ctx = p.goal.ctx
+                let ty = infer_type(mut s, v)?
+                let refl = match_builtin_app(mut s, "Eq.refl", [meta_get_level(mut s, ty)?], [ty, v])?
+                row = match_row_subst(mut s, row, [x, h], [v, refl], [x, h])
+            },
+            _ => continue,
+        }
+        p.alts[k] = move row
+        some = true
+    }
+    s.ctx = p.goal.ctx
+    some
+}
+
+/// solveCnstrs, or the refutation of a goal that no alternative covers.
+priv fn match_leaf(mut s: State, p: MatchProblem, mut run: MatchRun) -> u64 fails { ElabError } {
+    if p.alts.is_empty() {
+        let g = p.goal.clone()
+        g.target = match_const(mut s, s.name("False"), 0)
+        let .Some(proof) = match_refute_leaf(mut s, g)? else { fail .Message { text: "Missing cases", pos: run.pos } }
+        // processLeaf applies exfalso to every goal, also to `False`.
+        return match_false_elim(mut s, p.goal.target, proof)?
+    }
+    let row = p.alts[0].clone()
+    for c in mut row.cnstrs {
+        let right = s.terms.at(c.1) is .FVar { .. }
+        if right && (row.decls.contains(c.1) || !(s.terms.at(c.0) is .FVar { .. })) { c = (c.1, c.0) }
+    }
+    while true {
+        match_row_ctx(mut s, p.goal, row)
+        let found: Option<u64> = .None
+        for i in 0..row.cnstrs.len() {
+            let (x, e) = row.cnstrs[i]
+            if row.decls.contains(x) && !match_depends(mut s, e, [x])? &&
+                match_def_eq_guarded(mut s, infer_type(mut s, x)?, infer_type(mut s, e)?)? { found = .Some(i); break }
+        }
+        let .Some(i) = found else { break }
+        let (x, e) = match_take(mut row.cnstrs, i)?
+        row = match_row_subst(mut s, row, [x], [e], [x])
+    }
+    for c in row.cnstrs {
+        if !match_def_eq_guarded(mut s, c.0, c.1)? && !(s.terms.at(c.0) is .FVar { .. }) {
+            fail .Message { text: "Dependent match elimination failed: Could not solve constraints", pos: row.pos }
+        }
+    }
+    s.ctx = p.goal.ctx
+    if !match_def_eq_guarded(mut s, p.goal.target, infer_type(mut s, row.rhs)?)? {
+        fail .Message { text: "Dependent elimination failed: Type mismatch when solving this alternative", pos: row.pos }
+    }
+    run.used.insert(row.index)
+    row.rhs
+}
+
+/// processNonVariable: a constructor application selects its alternatives, any other term
+/// becomes a constraint.
+priv fn match_step_term(mut s: State, mut p: MatchProblem) fails { ElabError } {
+    let x = match_take(mut p.vars, 0)?
+    if p.alts.any({ r => r.pats[0] is .Ctor { .. } }) && match_ctor_app(mut s, x)? is .Some((name, args)) {
+        let nparams = match_ctor_params(mut s, name)?
+        let xs = args.slice(nparams, args.len())
+        let alts: Vec<MatchRow> = []
+        for r in p.alts {
+            let row = r.clone()
+            let head = match_take(mut row.pats, 0)?
+            let pats: Vec<MatchPat> = match head {
+                .Ctor { name: c, fields, .. } => { if c != name { continue }; fields.clone() },
+                _ => [.Inaccessible { e: f } for f in xs],
+            }
+            pats.append_move(move row.pats)
+            row.pats = move pats
+            alts.push(move row)
+        }
+        xs.append_copy(p.vars)
+        p.vars = move xs
+        p.alts = move alts
+        return
+    }
+    for r in mut p.alts {
+        let head = match_take(mut r.pats, 0)?
+        if head is .Inaccessible { .. } { continue }
+        r.cnstrs = match_prepend((x, match_pat_term(mut s, head)?), r.cnstrs)
+    }
+}
+
+priv fn match_ctor_params(mut s: State, name: u64) -> u64 fails { ElabError } {
+    if find_const(mut s, name)? is .Some(i) && s.env.consts[i].kind is .Constructor { nparams, .. } { return nparams }
+    fail .Unsupported("missing constructor")
+}
+
+/// processConstructor, after the case analysis on the first variable.
+priv fn match_split(mut s: State, p: MatchProblem, x: u64, cases: MatchCases, mut run: MatchRun) -> u64 fails { ElabError } {
+    let solutions: Vec<u64> = []
+    let none: Vec<u64> = []
+    for m in cases.minors {
+        if m.closed is .Some(v) { solutions.push(v); continue }
+        let vars: Vec<u64> = if m.ctor == 0 { [x] } else { m.fields.clone() }
+        let fields = vars.clone()
+        for v in p.vars.slice(1, p.vars.len()) { vars.push(match_replace_vars(mut s, v, m.subst.from, m.subst.to)) }
+        let alts: Vec<MatchRow> = []
+        for r in p.alts {
+            if r.pats[0] is .Ctor { name, .. } && name != m.ctor { continue }
+            let row = match_row_subst(mut s, r, m.subst.from, m.subst.to, none)
+            if m.ctor != 0 {
+                let head = match_take(mut row.pats, 0)?
+                let pats: Vec<MatchPat> = match head { .Ctor { fields: fs, .. } => fs.clone(), _ => [.Inaccessible { e: f } for f in fields] }
+                pats.append_move(move row.pats)
+                row.pats = move pats
+            }
+            alts.push(move row)
+        }
+        solutions.push(match_process(mut s, MatchProblem { goal: m.goal.clone(), vars: move vars, alts: move alts }, mut run)?)
+    }
+    match_cases_close(mut s, cases, solutions)?
+}
+
+/// processValue with caseValues: a chain of `dite` on the distinct values.
+priv fn match_step_values(mut s: State, p: MatchProblem, mut run: MatchRun) -> u64 fails { ElabError } {
+    let x = p.vars[0]
+    let values: Vec<u64> = []
+    for r in p.alts { if r.pats[0] is .Val { e } && !values.contains(e) { values.push(e) } }
+    let last = p.alts[p.alts.len() - 1]
+    let hyps = last.pats.any { q => match_pat_refutable(q) }
+    match_value_chain(mut s, p, x, values, 0, hyps, p.goal, mut run)?
+}
+
+priv fn match_value_chain(mut s: State, p: MatchProblem, x: u64, values: Vec<u64>, i: u64, hyps: bool, g: MatchGoal, mut run: MatchRun) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    if i == values.len() {
+        let rows = [r.clone() for r in p.alts if r.pats[0] is .Inaccessible { .. }]
+        return match_process(mut s, MatchProblem { goal: g.clone(), vars: p.vars.clone(), alts: move rows }, mut run)?
+    }
+    s.ctx = g.ctx
+    let value = values[i]
+    let ty = infer_type(mut s, x)?
+    let v = meta_get_level(mut s, ty)?
+    let u = meta_get_level(mut s, g.target)?
+    let eq = match_builtin_app(mut s, "Eq", [v], [ty, x, value])?
+    let not_eq = s.terms.apps(match_const(mut s, s.name("Not"), 0), [eq])
+    let .Some(inst) = synth_instance(mut s, s.terms.apps(match_const(mut s, s.name("Decidable"), 0), [eq]))? else {
+        fail .Unsupported("decidable literal equality")
+    }
+    // The hypotheses `x ≠ value` of earlier values do not reach the branch of a value.
+    let branch = match_goal_new(mut s, [w for w in g.locals if p.goal.locals.contains(w)], g.target)
+    let subst = MatchSubst {}
+    let deps = match_forward_deps(mut s, branch, [x])?
+    let frames: Vec<MatchFrame> = []
+    if deps.len() == 1 {
+        let motive = mk_lambda(mut s, [x], g.target)?
+        frames.push(.App { fun: match_builtin_app(mut s, "Eq.ndrec_symm", [u, v], [ty, value, motive])?, post: [x] })
+        branch = match_goal_clear(mut s, branch, [x])
+        branch.target = match_replace_vars(mut s, g.target, [x], [value])
+        match_subst_insert(mut s, mut subst, x, value)
+    } else {
+        branch.target = s.terms.mk(.Pi { name: s.name("h_${i + 1}"), info: .Default, ty: eq, body: g.target })
+        let h = match_goal_intros(mut s, mut branch, 1)?[0]
+        frames.push(.Lam { xs: [h] })
+        let .Some(next) = match_subst_core(mut s, branch, h, false, mut subst, mut frames)? else { fail .Unsupported("value pattern substitution") }
+        branch = next
+    }
+    let vars = [match_replace_vars(mut s, w, subst.from, subst.to) for w in p.vars.slice(1, p.vars.len())]
+    let rows: Vec<MatchRow> = []
+    let none: Vec<u64> = []
+    for r in p.alts {
+        if r.pats[0] is .Val { e } && e != value { continue }
+        let row = match_row_subst(mut s, r, subst.from, subst.to, none)
+        let _ = match_take(mut row.pats, 0)?
+        rows.push(move row)
+    }
+    let yes = match_wrap(mut s, frames, match_process(mut s, MatchProblem { goal: move branch, vars: move vars, alts: move rows }, mut run)?)?
+    let rest = g.clone()
+    rest.target = s.terms.mk(.Pi { name: s.name("h_${i + 1}"), info: .Default, ty: not_eq, body: g.target })
+    let h = match_goal_intros(mut s, mut rest, 1)?
+    let next = if hyps { rest.clone() } else { match_goal_clear(mut s, rest, h) }
+    let no = mk_lambda(mut s, h, match_value_chain(mut s, p, x, values, i + 1, hyps, next, mut run)?)?
+    match_builtin_app(mut s, "dite", [u], [g.target, eq, inst, yes, no])?
+}
+
+/// expandNatValuePattern and its siblings: values as constructor applications.
+priv fn match_expand_values(mut s: State, mut p: MatchProblem) -> bool fails { ElabError } {
+    let some = false
+    for r in mut p.alts {
+        let .Val { e } = r.pats[0] else { continue }
+        let .Some(d) = match_nat_digits(mut s, e) else {
+            if s.terms.at(e) is .StrLit { .. } || s.terms.head(e) == match_const(mut s, s.name("Char.ofNat"), 0) { continue }
+            fail .Unsupported("constructor form of a value pattern")
+        }
+        some = true
+        r.pats[0] = if d == "0" { .Ctor { name: s.name("Nat.zero"), levels: 0, params: [], fields: [] } } else {
+            let n = std.bigint.BigInt.parse(d) ?? fail ElabError.Unsupported("invalid Nat pattern")
+            .Ctor { name: s.name("Nat.succ"), levels: 0, params: [], fields: [.Val { e: match_nat_lit(mut s, n.sub(std.bigint.BigInt.one()).to_str()) }] }
+        }
+    }
+    some
+}
+
+/// The first occurrence of a pattern variable binds it. A later occurrence, a term that a
+/// wildcard stands for and any other term are inaccessible.
+priv fn match_pat_of_term(mut s: State, t: u64, vars: Vec<u64>, forced: bool, mut seen: Set<u64>) -> MatchPat fails { ElabError } {
+    if vars.contains(t) && seen.insert(t) { return .Var { x: t } }
+    if forced || s.terms.at(t) is .FVar { .. } { return .Inaccessible { e: match_unannotate(mut s, t) } }
+    if match_as(mut s, t) is .Some(a) {
+        seen.insert(a[1])
+        let p = match_pat_of_term(mut s, a[2], vars, false, mut seen)?
+        seen.insert(a[3])
+        return .As { x: a[1], p: [move p], h: a[3] }
+    }
+    if s.terms.at(t) is .NatLit { .. } || s.terms.at(t) is .StrLit { .. } || (match_nat_digits(mut s, t)).is_some() { return .Val { e: t } }
+    let h = s.terms.head(t)
+    if h == match_const(mut s, s.name("Char.ofNat"), 0) || match_const(mut s, s.name("OfNat.ofNat"), 0) == h { return .Val { e: t } }
+    let .Some((name, args)) = match_ctor_spine(mut s, t)? else { return .Inaccessible { e: match_unannotate(mut s, t) } }
+    let .Const { levels, .. } = s.terms.at(h) else { fail .Unsupported("pattern constructor head") }
+    let nparams = match_ctor_params(mut s, name)?
+    let fields: Vec<MatchPat> = []
+    for a in args.slice(nparams, args.len()) { fields.push(match_pat_of_term(mut s, a, vars, false, mut seen)?) }
+    .Ctor { name, levels, params: args.slice(0, nparams), fields: move fields }
+}

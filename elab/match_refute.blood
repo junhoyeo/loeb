@@ -1,0 +1,185 @@
+namespace loeb.elab
+
+/// MVarId.contradictionCore on a goal: a proof of its target from contradictory hypotheses.
+priv fn match_refute(mut s: State, g: MatchGoal, empty_types: bool = true) -> Option<u64> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = g.ctx
+    let false_ty = match_const(mut s, s.name("False"), 0)
+    for h in g.locals {
+        let .FVar { id } = s.terms.at(h) else { continue }
+        // Recursive functions and families in declaration are not hypotheses.
+        if (s.terms_elab.rec_name is .Some(rec) && rec.1 == h) || s.terms_elab.family_names.contains(id) { continue }
+        let ty = instantiate_mvars(mut s, s.fvars[id].ty)?
+        let negated = match_not(mut s, ty)?
+        if negated is .Some(p) {
+            let j = g.locals.len()
+            while j > 0 {
+                j -= 1
+                let v = g.locals[j]
+                if match_def_eq_guarded(mut s, p, infer_type(mut s, v)?)? {
+                    return .Some(match_false_elim(mut s, g.target, s.terms.apps(h, [v]))?)
+                }
+            }
+        }
+        if match_refute_bit(mut s, ty)? is .Some(prf) { return .Some(match_absurd(mut s, g.target, prf, h)?) }
+        if negated is .Some(p) && match_relation(mut s, p, "Eq", 3, true)? is .Some(eq) {
+            if match_def_eq_guarded(mut s, eq[1], eq[2])? {
+                let refl = match_builtin_app(mut s, "Eq.refl", [match_level_of(mut s, eq[1])?], [infer_type(mut s, eq[1])?, eq[1]])?
+                return .Some(match_absurd(mut s, g.target, refl, h)?)
+            }
+        }
+        let equation = match_relation(mut s, ty, "Eq", 3, true)?
+        let proof = h
+        let same_type = true
+        if equation.is_none() && match_relation(mut s, ty, "HEq", 4, true)? is .Some(r) {
+            equation = .Some([r[0], r[1], r[3]])
+            same_type = match_def_eq_guarded(mut s, r[0], r[2])?
+            if same_type { proof = match_builtin_app(mut s, "eq_of_heq", [meta_get_level(mut s, r[0])?], [r[0], r[1], r[3], h])? }
+        }
+        if equation is .Some(eq) && same_type {
+            if match_ctor_app(mut s, eq[1])? is .Some(a) && match_ctor_app(mut s, eq[2])? is .Some(b) && a.0 != b.0 {
+                return .Some(match_no_confusion(mut s, eq, proof, a, b, g.target)?)
+            }
+        }
+        if !s.terms.facts[ty].fvar && !s.terms.facts[ty].mvar && match_refute_decide(mut s, ty)? is .Some(prf) {
+            return .Some(match_absurd(mut s, g.target, h, prf)?)
+        }
+        if empty_types && equation.is_none() && match_empty_candidate(mut s, h)? {
+            let sub = MatchGoal { target: false_ty, ..g.clone() }
+            let point = save(mut s)?
+            let fuel = 16u64
+            if match_refute_empty(mut s, sub, h, mut fuel)? is .Some(prf) {
+                return .Some(match_false_elim(mut s, g.target, prf)?)
+            }
+            restore(mut s, point)?
+        }
+    }
+    .None
+}
+
+/// Match.contradiction: also split a `ctorIdx` that a sparse case analysis restricted.
+priv fn match_refute_leaf(mut s: State, g: MatchGoal) -> Option<u64> fails { ElabError } {
+    s.tick()?
+    if match_refute(mut s, g)? is .Some(prf) { return .Some(prf) }
+    for h in g.locals {
+        let .FVar { id } = s.terms.at(h) else { continue }
+        let ty = s.fvars[id].ty
+        if s.terms.head(ty) != match_const(mut s, s.name("Nat.hasNotBit"), 0) { continue }
+        let args = s.terms.args(ty)
+        if args.len() != 2 || !(s.terms.at(s.terms.head(args[1])) is .Const { name, .. } && s.names.last(name) == "ctorIdx") { continue }
+        let idx = s.terms.args(args[1])
+        if idx.is_empty() || !(s.terms.at(idx[idx.len() - 1]) is .FVar { .. }) { continue }
+        let cases = match_cases(mut s, g, idx[idx.len() - 1], .None)?
+        let solutions: Vec<u64> = []
+        for m in cases.minors {
+            if m.closed is .Some(v) { solutions.push(v); continue }
+            let .Some(v) = match_refute_leaf(mut s, m.goal)? else { return .None }
+            solutions.push(v)
+        }
+        return .Some(match_cases_close(mut s, cases, solutions)?)
+    }
+    .None
+}
+
+/// isDefEqGuarded: an elaboration error counts as a difference.
+priv fn match_def_eq_guarded(mut s: State, a: u64, b: u64) -> bool fails { ElabError } {
+    try { is_def_eq(mut s, a, b, .SemiReducible)? } catch { ElabError.Message { .. } => false, _ => ? }
+}
+
+priv fn match_not(mut s: State, ty: u64) -> Option<u64> fails { ElabError } {
+    let false_ty = match_const(mut s, s.name("False"), 0)
+    let t = ty
+    for _ in 0..2 {
+        let args = s.terms.args(t)
+        if args.len() == 1 && s.terms.head(t) == match_const(mut s, s.name("Not"), 0) { return .Some(args[0]) }
+        if s.terms.at(t) is .Pi { ty: p, body, .. } && s.terms.facts[body].loose == 0 {
+            return if whnf(mut s, body, .SemiReducible)? == false_ty { .Some(p) } else { .None }
+        }
+        t = whnf(mut s, t, .SemiReducible)?
+    }
+    .None
+}
+
+priv fn match_absurd(mut s: State, target: u64, proof: u64, refutation: u64) -> u64 fails { ElabError } {
+    match_builtin_app(mut s, "absurd", [meta_get_level(mut s, target)?], [infer_type(mut s, proof)?, target, proof, refutation])?
+}
+
+/// refutableHasNotBit?: a proof of the negation of `Nat.hasNotBit mask i` when the bit is set.
+priv fn match_refute_bit(mut s: State, ty: u64) -> Option<u64> fails { ElabError } {
+    let pred = match_const(mut s, s.name("Nat.hasNotBit"), 0)
+    let args = s.terms.args(ty)
+    if s.terms.head(ty) != pred || args.len() != 2 { return .None }
+    let bit = whnf(mut s, args[1], .SemiReducible)?
+    if s.terms.facts[bit].fvar { return .None }
+    let .Some(p) = match_not(mut s, s.terms.apps(pred, [args[0], bit]))? else { return .None }
+    let .Some(eq) = match_relation(mut s, p, "Eq", 3, true)? else { return .None }
+    if !is_def_eq(mut s, eq[1], eq[2], .SemiReducible)? { return .None }
+    .Some(match_builtin_app(mut s, "Nat.eq_of_beq_eq_true", [], [eq[1], eq[2], match_bool_refl(mut s, true)?])?)
+}
+
+priv fn match_bool_refl(mut s: State, value: bool) -> u64 fails { ElabError } {
+    let one = s.terms.level(.Succ { of: 0 })
+    let b = match_const(mut s, s.name(if value { "Bool.true" } else { "Bool.false" }), 0)
+    match_builtin_app(mut s, "Eq.refl", [one], [match_const(mut s, s.name("Bool"), 0), b])?
+}
+
+priv fn match_level_opt(mut s: State, ty: u64) -> Option<u64> fails { ElabError } {
+    let sort = whnf(mut s, infer_type(mut s, ty)?, .SemiReducible)?
+    if s.terms.at(sort) is .Sort { level } { .Some(level) } else { .None }
+}
+
+/// A closed proposition that `decide` evaluates to false.
+priv fn match_refute_decide(mut s: State, ty: u64) -> Option<u64> fails { ElabError } {
+    if (find_const(mut s, s.name("of_decide_eq_false"))?).is_none() { return .None }
+    if match_level_opt(mut s, ty)? != .Some(0) { return .None }
+    let point = save(mut s)?
+    let result: Option<u64> = try {
+        let cls = s.terms.apps(match_const(mut s, s.name("Decidable"), 0), [ty])
+        if synth_instance(mut s, cls)? is .Some(inst) {
+            let d = match_builtin_app(mut s, "Decidable.decide", [], [ty, inst])?
+            if whnf(mut s, d, .SemiReducible)? == match_const(mut s, s.name("Bool.false"), 0) {
+                let one = s.terms.level(.Succ { of: 0 })
+                let refl = match_builtin_app(mut s, "Eq.refl", [one], [match_const(mut s, s.name("Bool"), 0), d])?
+                Option.Some(match_builtin_app(mut s, "of_decide_eq_false", [], [ty, inst, refl])?)
+            } else { Option.None<u64> }
+        } else { Option.None<u64> }
+    } catch { ElabError.Message { .. } => Option.None<u64>, _ => ? }
+    if result.is_none() { restore(mut s, point)? }
+    result
+}
+
+/// isElimEmptyInductiveCandidate: no constructors, or an indexed family.
+priv fn match_empty_candidate(mut s: State, x: u64) -> bool fails { ElabError } {
+    let ty = whnf(mut s, infer_type(mut s, x)?, .SemiReducible)?
+    if s.terms.at(s.terms.head(ty)) is .Const { name, .. } && find_const(mut s, name)? is .Some(i) &&
+        s.env.consts[i].kind is .Inductive { ctors, nindices, .. } { return ctors.is_empty() || nindices > 0 }
+    false
+}
+
+/// ElimEmptyInductive.elim: `fuel` bounds the number of visited goals.
+priv fn match_refute_empty(mut s: State, g: MatchGoal, x: u64, mut fuel: u64) -> Option<u64> fails { ElabError } {
+    s.tick()?
+    if fuel == 0 { return .None }
+    fuel -= 1
+    let cases = match (try match_cases(mut s, g, x, .None)) {
+        .Ok(c) => c,
+        .Err(e) => { if !(e is .Message { .. }) { fail e }; return .None },
+    }
+    let solutions: Vec<u64> = []
+    let old = s.ctx
+    defer s.ctx = old
+    for m in cases.minors {
+        if m.closed is .Some(v) { solutions.push(v); continue }
+        s.ctx = m.goal.ctx
+        let found: Option<u64> = .None
+        for f in m.fields {
+            if !(s.terms.at(f) is .FVar { .. }) || !m.goal.locals.contains(f) || !match_empty_candidate(mut s, f)? { continue }
+            found = match_refute_empty(mut s, m.goal, f, mut fuel)?
+            if found.is_some() { break }
+        }
+        let .Some(v) = found else { return .None }
+        solutions.push(v)
+    }
+    .Some(match_cases_close(mut s, cases, solutions)?)
+}
