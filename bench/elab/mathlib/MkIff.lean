@@ -56,3 +56,16 @@ inductive Vec (α : Type u) : Nat → Type u
 @[mk_iff] inductive Twice : Nat → Nat → Nat → Prop
   | mk (n : Nat) : Twice n n n
   | add (n m : Nat) : n < m → Twice n m (n + m)
+
+inductive Plain (r : α → α → Prop) : α → α → Prop
+  | refl (a : α) : Plain r a a
+  | step (a b : α) : r a b → Plain r a b
+mk_iff_of_inductive_prop Plain plain_cases
+namespace Cmd
+inductive Two : Nat → Prop
+  | zero : Two 0
+  | next (n : Nat) : Two n → Two (n + 2)
+mk_iff_of_inductive_prop Cmd.Two Cmd.two_cases
+theorem use (n : Nat) (h : Two n) : n = 0 ∨ ∃ m, Two m ∧ n = m + 2 := (two_cases n).1 h
+end Cmd
+mk_iff_of_inductive_prop List.Sublist sublist_cases
