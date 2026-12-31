@@ -179,11 +179,11 @@ the kernel accepts every declaration. Rejection exits with 1.
 
 | Command | What it verifies | Needs |
 | --- | --- | --- |
-| `make test` | Blood type checker and linter, the test suite on the VM and native engines, the demo, the source examples and the committed proof fixtures | Blood |
+| `make test` | Blood type checker and linter, every test on the VM and native engines (a test that reads files or starts a process counts on the native engine only, and only in `elab/`, `runtime/`, `replay/` and `bench/replay/`), the demo, the source examples through `loeb check` and the committed proof fixtures | Blood, Python 3, Lean 4.35.0 through `elan` |
 | `make verify-audit` | Export real Lean examples, check the fixtures, exercise the audit CLI and test a corrupted proof. | Lean 4.35.0 through `elan`, Python 3 |
 | `make verify-export` | Lean writes the [export fixtures](reference/export) and the [pinned digests](kernel/pins_table.blood) again byte for byte. Lean's kernel and Löb give the same verdict on hand-written exports, on 133 inductive declarations (with equal recursors), on 1,500 comparisons of universe levels, and on 33 theorems about literals and quotients with three wrong variants. | Lean 4.35.0 and 4.37.1 through `elan`, Python 3, network for the first build of `lean4export` |
 | `make verify-elab` | What `loeb check` says about axioms, `sorry`, unchecked imports and modules with parts of two builds, a project that is not built, and Lean's compiled tactics inside files. | Lean 4.35.0 through `elan`, Python 3 |
-| `make verify` | `make test`, `make verify-audit`, `make verify-export` and `make verify-elab`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. The verdicts on 160 recorded proofs and 3,200 questions about universe levels equal those of Lean's kernel. | The same |
+| `make verify` | `make test`, `make verify-audit`, `make verify-export` and `make verify-elab`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. The verdicts on 160 recorded proofs and 3,200 questions about universe levels equal those of Lean's kernel. | Lean 4.35.0 and 4.37.1 through `elan`, Python 3, network for the first build of `lean4export` |
 | `make verify-mathlib MATHLIB=DIR` | Lean regenerates the three [Mathlib fixtures](reference/Mathlib.md) from a built checkout. | A built Mathlib v4.35.0 checkout |
 | `make hostile` | 350 deep, huge and malformed `lean4export` files end with an answer: no crash, no more than 60 s and no more than 2 GB. A kernel that ran out of its budget at any step answers afterwards like a new one ([budgets.blood](bench/hostile/budgets.blood)). | Python 3 |
 | `make benchmark-export MATHLIB=DIR` | The [Mathlib benchmark](#mathlib-benchmark) on `lean4export` files, and the same for 189 declarations of Lean core | A built Mathlib v4.35.0 checkout |
@@ -215,8 +215,12 @@ entry, and `make build` writes a standalone binary to `.build/loeb`.
 The layout follows [Blood's style guide](https://github.com/anomalyco/blood/blob/v0.0.28/docs/style.md)
 and its first-party apps: the manifest and `main.blood` are in the package
 root, folders group one concern and share `namespace loeb`, and tests are in
-`*_tests.blood` files next to the code. The kernel decides proof acceptance. The
-manifest limits the program to its arguments, files and the terminal.
+`*_tests.blood` files next to the code. The kernel decides proof acceptance.
+`import` and `audit` use only their arguments, the files named there and the
+terminal. `check` also uses the clock, random numbers, threads and processes,
+and it runs the compiled tactic code of the modules that a file imports. That
+code can read and write files, as it can in Lean: do not check a project that
+you do not trust.
 
 ## Kernel
 
@@ -268,8 +272,8 @@ proof can report an accepted replay. Semantic findings have a separate path.
 
 ## Lean source
 
-`loeb check FILE.lean` elaborates a Lean 4 file and gives every declaration
-to the kernel. It reads the imports of the file as the `.olean` files that
+`loeb check FILE.lean` elaborates a Lean 4 file and gives its declarations to
+the kernel. It reads the imports of the file as the `.olean` files that
 Lean 4.35.0 compiled, so it needs that toolchain through `elan`, and for a
 project its built packages. `loeb check DIR` checks the files of a folder or
 of a Lake project with a `lakefile.toml`. `--search DIR` adds a folder of
@@ -281,10 +285,11 @@ loeb check examples/project
 ```
 
 It prints `checked: FILE` and exits with 0 only when every command of the
-file elaborated and the kernel accepted every declaration. The output names
-each axiom beyond Lean's three and counts the imported proofs that were not
-checked again; `--deep` checks them. A file that needs a feature Löb does not
-have yet ends with `not supported yet` and exit status 3.
+file elaborated and the kernel accepted every declaration that it was given.
+The output names each axiom beyond Lean's three that a declaration of the
+file rests on, and counts the imported proofs that were not checked again;
+`--deep` checks them. A file that needs a feature Löb does not have yet ends
+with `not supported yet` and exit status 3.
 
 This part is in development ([#27](https://github.com/junhoyeo/loeb/issues/27)),
 and it is in the source only: release 0.1.1 has an earlier `check` that reads
@@ -300,13 +305,18 @@ What is not there yet:
 
 - Where Löb does not follow Lean yet, it refuses a file that Lean accepts. In
   a few places, such as the visibility rules of modules, it accepts a file
-  that Lean refuses. The kernel checks every declaration in both cases.
+  that Lean refuses. The kernel checks what it is given in both cases.
 - Tactics that are written in Lean run from their compiled code in an
   interpreter. A file that uses them takes much longer than in Lean.
-- Unsafe and partial declarations are elaborated, but the kernel does not
-  check them.
+- The kernel does not check unsafe and partial declarations. A file that
+  declares one ends with `not supported yet`.
+- A file that uses a tactic written in Lean must be checked from the root of
+  this repository: the compiled bridge in `runtime/compiled` is found there.
+- An axiom that a tactic adds and that nothing uses is not named in the
+  output.
 
-Lean checks every `.lean` file in [examples](examples) as part of `make verify`.
+Lean checks the `.lean` files directly in [examples](examples) as part of
+`make verify`. The files of `examples/project` are checked by Löb only.
 
 ### The small source language
 
