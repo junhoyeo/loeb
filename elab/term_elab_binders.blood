@@ -1,6 +1,6 @@
 namespace loeb.elab
 
-priv struct TermBinderGroup { ids: Vec<u64>, ty: u64, info: BinderInfo, default_value: u64 = 0 }
+priv struct TermBinderGroup { ids: Vec<u64>, ty: u64, info: BinderInfo, default_value: u64 = 0, tactic: u64 = 0 }
 
 priv fn term_binder_group(s: State, stx: u64, common_ty: u64) -> TermBinderGroup fails { ElabError } {
     let k = term_kind(s, stx)
@@ -26,8 +26,12 @@ priv fn term_binder_group(s: State, stx: u64, common_ty: u64) -> TermBinderGroup
         else if k == "Lean.Parser.Term.explicitBinder" { BinderInfo.Default }
         else { fail .Unsupported(k) }
     let modifier = if info == .Default { s.stx_arg(s.stx_arg(stx, 3), 0) } else { 0 }
+    if modifier != 0 && term_kind(s, modifier) == "Lean.Parser.Term.binderTactic" {
+        return TermBinderGroup { ids: term_children(s, s.stx_arg(stx,1)), info,
+            ty: s.stx_arg(s.stx_arg(stx,2),1), tactic: s.stx_arg(modifier,2) }
+    }
     if modifier != 0 && term_kind(s, modifier) != "Lean.Parser.Term.binderDefault" {
-        fail .Unsupported("auto parameter declaration")
+        fail .Unsupported("binder modifier")
     }
     TermBinderGroup { ids: term_children(s, s.stx_arg(stx, 1)), info,
         ty: s.stx_arg(s.stx_arg(stx, 2), 1), default_value: s.stx_arg(modifier, 1) }
@@ -45,7 +49,7 @@ priv fn term_bind(mut s: State, binders: Vec<u64>, common: u64, expected: Option
                 let base = if id == 0 { "inst" } else { "x" }
                 term_fresh_binder_name(mut s, base)
             } else { term_id(s, id)? }
-            if !hidden && s.names.parent(name) != 0 {
+            if !hidden && s.names.parent(name) != 0 && !s.terms_elab.pattern_binders.contains(id) {
                 fail .Message { text: "atomic binder name expected", pos: s.stx[id].start }
             }
             let pi: Option<Term> = if next is .Some(e) { Option.Some(s.terms.at(whnf(mut s, e, .SemiReducible)?)) } else { .None }
@@ -56,8 +60,13 @@ priv fn term_bind(mut s: State, binders: Vec<u64>, common: u64, expected: Option
                 if class_of(mut s, ty)?.is_none() {
                     fail .Message { text: "instance binder type is not a class", pos: s.stx[id].start }
                 }
-                let head = whnf(mut s, ty, .SemiReducible)?
-                if s.terms.at(head) is .Pi { .. } { fail .Unsupported("parametric instance binder validation") }
+                term_check_instance_binders(mut s,ty,id)?
+            }
+            if g.tactic != 0 {
+                if lambda { fail .Unsupported("auto parameter in lambda") }
+                let l = term_type_level(mut s,ty)?
+                let op = term_builtin(mut s,"autoParam",[l])?
+                ty = s.terms.apps(op,[ty,term_declare_auto(mut s,g.tactic)?])
             }
             if g.default_value != 0 {
                 if lambda { fail .Unsupported("optional lambda binder") }
@@ -105,8 +114,9 @@ priv fn term_abstraction(mut s: State, stx: u64, kind: str, expected: Option<u64
     let base = if lambda { 0u64 } else { 1u64 }
     let args = term_children(s, s.stx_arg(spec, base))
     let common = s.stx_arg(s.stx_arg(s.stx_arg(spec, base + 1), 0), 1)
-    let (xs, next) = term_bind(mut s, args, common, if lambda { expected } else { .None }, lambda)?
-    let body_stx = s.stx_arg(spec, base + 3)
+    let raw_body = s.stx_arg(spec, base + 3)
+    let (normalized,body_stx) = if lambda { term_fun_patterns(mut s,args,raw_body)? } else { (args.clone(),raw_body) }
+    let (xs, next) = term_bind(mut s, normalized, common, if lambda { expected } else { .None }, lambda)?
     if lambda {
         let body = term_checked(mut s, body_stx, next)?
         return mk_lambda(mut s, xs, body)?
@@ -136,7 +146,7 @@ priv fn term_let(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { E
     let x = s.push_local(LocalDecl { name, info: .Default, ty, value: local_value })
     let body = term_checked(mut s, s.stx_arg(stx, 4), expected)?
     let closed = s.terms.abstract_over(body, [x])
-    s.terms.mk(.Let { name, ty, value: val, body: closed })
+    s.terms.mk(.Let { name, ty, value: val, body: closed, nondep: local_value.is_none() })
 }
 
 
@@ -187,4 +197,70 @@ priv fn term_fresh_binder_name(mut s: State, base: str) -> u64 {
     let scope = s.terms_elab.next_macro_scope
     s.terms_elab.next_macro_scope += 1
     s.names.num(prefix, scope)
+}
+
+/// A pattern in a basic lambda introduces a fresh major and one nested match,
+/// as in expandFunBinders; later pattern binders become inner matches.
+priv fn term_fun_patterns(mut s: State, args: Vec<u64>, rhs: u64) -> (Vec<u64>,u64) fails { ElabError } {
+    let binders: Vec<u64> = []
+    let patterns: Vec<(u64,u64)> = []
+    let null_kind = s.name("null")
+    for arg in args {
+        let k = term_kind(s,arg)
+        if k == "Lean.Parser.Term.paren" {
+            let inner = s.stx_arg(arg,1)
+            let ids: Vec<u64> = [inner]
+            if term_kind(s,inner) == "Lean.Parser.Term.app" {
+                ids = [s.stx_arg(inner,0)]
+                for id in term_children(s,s.stx_arg(inner,1)) { ids.push(id) }
+            }
+            let ordinary = for id in ids {
+                if term_kind(s,id) == "Lean.Parser.Term.hole" { continue }
+                if !(s.stx[id].node is .Ident { .. }) || !resolve_global(mut s,term_id(s,id)?)?.is_empty() { break false }
+            } else { true }
+            if ordinary { for id in ids { binders.push(id) }; continue }
+        } else if s.stx[arg].node is .Ident { .. } || k == "Lean.Parser.Term.hole" ||
+            k == "Lean.Parser.Term.typeAscription" || k == "Lean.Parser.Term.explicitBinder" ||
+            k == "Lean.Parser.Term.implicitBinder" || k == "Lean.Parser.Term.instBinder" ||
+            k == "Lean.Parser.Term.strictImplicitBinder" {
+            binders.push(arg)
+            continue
+        }
+        let name = term_fresh_binder_name(mut s,"x")
+        s.stx.push(SyntaxNode { node:.Ident { name,raw:"x",scopes:[] },start:s.stx[arg].start,end:s.stx[arg].end })
+        let major = s.stx.len()-1
+        s.terms_elab.pattern_binders.insert(major)
+        binders.push(major)
+        patterns.push((major,arg))
+    }
+    let body = rhs
+    patterns.reverse()
+    for pair in patterns {
+        let pos = s.stx[pair.1].start
+        let end = s.stx[rhs].end
+        let pats = s.stx_node(null_kind,[pair.1],pos,end)
+        let lhs = s.stx_node(null_kind,[pats],pos,end)
+        let alt = s.stx_node(s.name("Lean.Parser.Term.matchAlt"),[0,lhs,0,body],pos,end)
+        let rows = s.stx_node(null_kind,[alt],pos,end)
+        let alts = s.stx_node(s.name("Lean.Parser.Term.matchAlts"),[rows],pos,end)
+        let discr = s.stx_node(s.name("Lean.Parser.Term.matchDiscr"),[0,pair.0],pos,end)
+        let ds = s.stx_node(null_kind,[discr],pos,end)
+        body = s.stx_node(s.name("Lean.Parser.Term.match"),[0,0,0,ds,0,alts],pos,end)
+    }
+    (move binders,body)
+}
+
+priv fn term_check_instance_binders(mut s: State, ty: u64, ref: u64) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let next = ty
+    loop {
+        let w = whnf(mut s,next,.SemiReducible)?
+        let .Pi { name,info,ty: dom,body } = s.terms.at(w) else { break }
+        let x = s.push_local(LocalDecl { name, info, ty: dom })
+        next = s.terms.instantiate(body,[x])
+        if info != .InstImplicit && s.terms.abstract_over(next,[x]) == next {
+            fail .Message { text:"instance binder has a parameter that cannot be inferred",pos:s.stx[ref].start }
+        }
+    }
 }

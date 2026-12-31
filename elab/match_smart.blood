@@ -1,0 +1,139 @@
+namespace loeb.elab
+
+/// Markers live only in this side table, never in a declaration. Numeric root names
+/// are not surface identifiers, and neither sentinel is published in the environment.
+priv fn match_mark(mut s: State, end: bool, t: u64) -> u64 {
+    let n = s.names.num(0, if end { 2 } else { 1 })
+    s.terms.apps(match_const(mut s,n,0),[t])
+}
+
+priv fn match_mark_smart(mut s: State, t: u64, f: u64, major: u64, mut memo: Map<u64,(u64,bool)>) -> (u64,bool) fails { ElabError } {
+    if memo.get_cloned(t) is .Some(r) { return r }
+    if !s.terms.facts[t].fvar { return (t,false) }
+    let head = s.terms.head(t)
+    let args = s.terms.args(t)
+    if s.terms.at(head) is .Const { name,.. } && s.matching.rec_info.get_view(name) is .Some(mi) {
+        let off = mi.captures + 1 + mi.discrs
+        let counts = mi.alt_arity.clone()
+        let seen: Set<u64> = Set.new()
+        if args.len() == off+counts.len() && match_rec_loose(s.terms,t,f,major,mut seen) {
+            for i in 0..counts.len() {
+                let rhs = args[off+i]
+                let lams: Vec<Term> = []
+                for _ in 0..counts[i] {
+                    let lam = s.terms.at(rhs)
+                    let .Lam { body,.. } = lam else { fail .Unsupported("smart unfolding alternative telescope") }
+                    lams.push(lam)
+                    rhs = body
+                }
+                let (b,inner) = match_mark_smart(mut s,rhs,f,major,mut memo)?
+                rhs = if inner { b } else { match_mark(mut s,true,b) }
+                lams.reverse()
+                for lam in lams {
+                    if lam is .Lam { name: n,info,ty,.. } { rhs = s.terms.mk(.Lam { name: n,info,ty,body: rhs }) }
+                }
+                args[off+i] = rhs
+            }
+            let r = (match_mark(mut s,false,s.terms.apps(head,args)),true)
+            memo.insert(t,r)
+            return r
+        }
+    }
+    let r = match s.terms.at(t) {
+        .App { fun,arg } => {
+            let a = match_mark_smart(mut s,fun,f,major,mut memo)?
+            let b = match_mark_smart(mut s,arg,f,major,mut memo)?
+            (s.terms.mk(.App { fun: a.0,arg: b.0 }), a.1 || b.1)
+        },
+        .Lam { name,info,ty,body } | .Pi { name,info,ty,body } => {
+            let (b,marked) = match_mark_smart(mut s,body,f,major,mut memo)?
+            (if s.terms.at(t) is .Lam { s.terms.mk(.Lam { name,info,ty,body: b }) } else { s.terms.mk(.Pi { name,info,ty,body: b }) }, marked)
+        },
+        .Proj { strukt,index,value } => {
+            let (v,marked) = match_mark_smart(mut s,value,f,major,mut memo)?
+            (s.terms.mk(.Proj { strukt,index,value: v }),marked)
+        },
+        .Let { name,ty,value,body, nondep } => {
+            let (v,mv) = match_mark_smart(mut s,value,f,major,mut memo)?
+            let (b,mb) = match_mark_smart(mut s,body,f,major,mut memo)?
+            (s.terms.mk(.Let { name,ty,value: v,body: b, nondep }),mv || mb)
+        },
+        _ => (t,false),
+    }
+    memo.insert(t,r)
+    r
+}
+
+@derive(Copy)
+priv struct MatchSmart { helper_id: u64, marked: u64 }
+
+priv fn match_save_smart(mut s: State, name: u64, params: Vec<u64>, levels: u64, f: u64, major: u64, ty: u64, src: u64, compiled: u64) fails { ElabError } {
+    if match_sort_level(mut s,ty)? == 0 { return }
+    let n = s.names.str(name,"_sunfold")
+    if (find_const(mut s,n)?).is_some() { fail .Unsupported("smart unfolding name conflict") }
+    let c = match_const(mut s,name,levels)
+    let value = s.terms.instantiate(s.terms.abstract_over(src,[f]),[c])
+    let memo: Map<u64,(u64,bool)> = Map.new()
+    let (marked,_) = match_mark_smart(mut s,src,f,major,mut memo)?
+    let closed = s.terms.instantiate(s.terms.abstract_over(marked,[f]),[c])
+    let h = std.num.max(command_height(mut s,value)?, command_height(mut s,compiled)? + 1)
+    let id = s.add_const(ConstInfo { name: n, params: params.clone(), ty,
+        kind: .Definition { value,height: h,abbreviation: false } })
+    s.matching.smart.insert(name,MatchSmart { helper_id: id,marked: closed })
+}
+
+priv fn match_smart_go(mut s: State,t: u64, mode: Reducibility) -> Option<u64> fails { ElabError } {
+    s.tick()?
+    let step = match_const(mut s,s.names.num(0,1),0)
+    let end = match_const(mut s,s.names.num(0,2),0)
+    match s.terms.at(t) {
+        .App { fun,arg } => {
+            if fun == end { return .Some(arg) }
+            if fun == step {
+                let .Const { name,levels } = s.terms.at(s.terms.head(arg)) else { fail .Unsupported("marked non-matcher application") }
+                let .Some(ci) = find_const(mut s,name)? else { fail .Unsupported("missing marked matcher") }
+                let .Definition { value,.. } = s.env.consts[ci].kind else { fail .Unsupported("opaque marked matcher") }
+                let .Some(rhs) = meta_matcher(mut s,ci,value,levels,s.terms.args(arg),mode)? else { return .None }
+                return match_smart_go(mut s,rhs,mode)?
+            }
+            let .Some(g) = match_smart_go(mut s,fun,mode)? else { return .None }
+            let .Some(a) = match_smart_go(mut s,arg,mode)? else { return .None }
+            .Some(s.terms.mk(.App { fun: g,arg: a }))
+        },
+        .Lam { name,ty,info,body } => {
+            let old = s.ctx
+            defer s.ctx = old
+            let x = s.push_local(LocalDecl { name,info,ty })
+            let .Some(b) = match_smart_go(mut s,s.terms.instantiate(body,[x]),mode)? else { return .None }
+            .Some(mk_lambda(mut s,[x],b)?)
+        },
+        .Proj { strukt,index,value } => {
+            let .Some(v) = match_smart_go(mut s,value,mode)? else { return .None }
+            .Some(s.terms.mk(.Proj { strukt,index,value: v }))
+        },
+        .Let { name,ty,value,body, nondep } => {
+            let .Some(v) = match_smart_go(mut s,value,mode)? else { return .None }
+            let old = s.ctx
+            defer s.ctx = old
+            let x = s.push_local(LocalDecl { name,info: .Default,ty,value: .Some(v) })
+            let .Some(b) = match_smart_go(mut s,s.terms.instantiate(body,[x]),mode)? else { return .None }
+            .Some(s.terms.mk(.Let { name,ty,value: v,body: s.terms.abstract_over(b,[x]), nondep }))
+        },
+        _ => .Some(t),
+    }
+}
+
+/// Like smartUnfoldingReduce?: None means a marked matcher is stuck. Only use for a
+/// checked helper; imported annotations are decoded on first use.
+pub fn match_smart_unfold(mut s: State, name: u64, levels: u64, args: Vec<u64>, mode: Reducibility) -> Option<u64> fails { ElabError } {
+    let n = s.names.str(name,"_sunfold")
+    let .Some(id) = find_const(mut s,n)? else { fail .Unsupported("missing smart unfolding helper") }
+    let info = if s.matching.smart.get_cloned(name) is .Some(current) && current.helper_id == id { current } else {
+        let marked = match_read_smart(mut s,n)?
+        let v = MatchSmart { helper_id: id,marked }
+        s.matching.smart.insert(name,v)
+        v
+    }
+    let val = s.terms.instantiate_params(info.marked,s.env.consts[info.helper_id].params,s.terms.list_at(levels))
+    match_smart_go(mut s,meta_beta_apps(mut s.terms,val,args),mode)?
+}
