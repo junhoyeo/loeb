@@ -144,7 +144,43 @@ private def dispatch? (env : Environment) (t : TacticInfo) : Option String := Id
     if k == Name.str `Lean.Parser.Tactic n then return some n
   return none
 
-private unsafe def record (out : IO.FS.Stream) (dir : System.FilePath) (ref : IO.Ref Cache) (ci : ContextInfo) (i : Info) : IO Unit := do
+inductive Selection where
+  | legacy
+  | census
+  | events (ids : Std.HashSet Nat)
+
+private def handler? (ci : ContextInfo) (t : TacticInfo) : Option (String × Name) := Id.run do
+  let k := t.stx.getKind
+  -- Sequence containers describe an entire tactic block, not a tactic within it.
+  if [`null,`Lean.Parser.Tactic.tacticSeq,`Lean.Parser.Tactic.tacticSeq1Indented,
+      `Lean.Parser.Tactic.tacticSeqBracketed,`Lean.Parser.Tactic.seq1].contains k then return none
+  let mode := if (Tactic.tacticElabAttribute.getEntries ci.env k).any (·.declName == t.elaborator) then "tactic"
+    else if (macroAttribute.getEntries ci.env k).any (·.declName == t.elaborator) then "macro" else ""
+  if mode.isEmpty then return none
+  let owner := (ci.env.getModuleIdxFor? t.elaborator).map (ci.env.header.modules[·]!.module)
+  return some (mode,owner.getD ci.env.mainModule)
+
+-- TacticInfo is also emitted by tryFinally on a failed tactic (e.g. inside first).
+-- For unchanged goals, rerun the exact syntax in the entry context without recovery
+-- to distinguish a genuine no-op from a failed branch. Only recognized domain
+-- rejections are classified; missing replay context is not evidence of rejection.
+private def checkedRejection (ci : ContextInfo) (t : TacticInfo) : IO (Option String) := do
+  unless t.goalsBefore == t.goalsAfter do return none
+  let g :: _ := t.goalsBefore | return none
+  ci.runMetaM {} do
+    try
+      let act := Tactic.withoutRecover do
+        Tactic.setGoals t.goalsBefore
+        Tactic.evalTactic t.stx
+      let _ ← (Tactic.run g act).run {} {}
+      return none
+    catch err =>
+      let msg ← err.toMessageData.toString
+      if msg.contains "Did not find an occurrence of the pattern" then return some "rewrite-no-match"
+      if msg.contains "simp` made no progress" then return some "simp-unchanged"
+      return none
+
+private unsafe def record (selection : Selection) (out : IO.FS.Stream) (dir : System.FilePath) (ref : IO.Ref Cache) (ci : ContextInfo) (i : Info) : IO Unit := do
   let .ofTacticInfo t := i | return
   let k := t.stx.getKind
   if let some mid := ci.env.getModuleIdxFor? t.elaborator then
@@ -155,14 +191,30 @@ private unsafe def record (out : IO.FS.Stream) (dir : System.FilePath) (ref : IO
       unless mode.isEmpty do
         let key := (owner,t.elaborator,mode)
         ref.modify fun x => {x with runtime := x.runtime.insert key (x.runtime[key]?.getD 0 + 1)}
-  let some tac := dispatch? ci.env t | return
   let mut cache ← ref.get
+  let id := cache.count
+  let mut tac := ""
+  match selection with
+  | .legacy =>
+    let some n := dispatch? ci.env t | return
+    tac := n
+  | _ =>
+    let some (kind, owner) := handler? ci t | return
+    ref.modify fun x => {x with count := x.count+1}
+    if let .census := selection then
+      out.putStrLn <| (Json.mkObj [("id",toJson id),("tactic",toJson k),("handler",toJson t.elaborator),
+        ("kind",toJson kind),("owner",toJson owner),("start",toJson (t.stx.getPos? true |>.map (·.byteIdx))),
+        ("end",toJson (t.stx.getTailPos? true |>.map (·.byteIdx)))]).compress
+      return
+    if let .events ids := selection then unless ids.contains id do return
+    tac := k.toString
   let envId := cache.envs.findIdx? (ptrEq · ci.env) |>.getD cache.envs.size
   if envId == cache.envs.size then
     let data ← mkModuleData ci.env
     saveModuleData (dir / s!"env{envId}.bin") ci.env.mainModule data
     cache := {cache with envs := cache.envs.push ci.env}
   let before := {ci with mctx := t.mctxBefore : ContextInfo}
+  let rejected ← checkedRejection before t
   let gs ← before.runMetaM {} (t.goalsBefore.mapM goal)
   let after ← ({ci with mctx := t.mctxAfter : ContextInfo}).runMetaM {} (t.goalsAfter.mapM goal)
   let (ss,ps,cs) ← before.runMetaM {} do return (← getSimpTheorems, ← Simp.getSimprocs, ← getSimpCongrTheorems)
@@ -187,26 +239,39 @@ private unsafe def record (out : IO.FS.Stream) (dir : System.FilePath) (ref : IO
   out.putStrLn <| (Json.mkObj [("id", toJson cache.count), ("tactic", toJson tac), ("env", toJson envId),
     ("db",toJson dbId), ("start",toJson (t.stx.getPos? true |>.map (·.byteIdx))),
     ("end",toJson (t.stx.getTailPos? true |>.map (·.byteIdx))), ("before",toJson (gs.map goalJson)),
-    ("after",toJson (after.map goalJson))]).compress
+    ("after",toJson (after.map goalJson)), ("rejected",toJson rejected)]).compress
   ref.set {cache with count := cache.count+1}
 
 end TacticCapture
 
 unsafe def main (args : List String) : IO Unit := do
-  let [file, mod, dest] := args | throw <| IO.userError "usage: FILE MODULE DIRECTORY"
+  let file :: mod :: dest :: rest := args | throw <| IO.userError "usage: FILE MODULE DIRECTORY [census|ID_FILE]"
+  let selection ← match rest with
+    | [] => pure TacticCapture.Selection.legacy
+    | ["census"] => pure .census
+    | [ids] => do
+      let ns ← ((← IO.FS.readFile ids).splitOn "\n").filter (!·.isEmpty) |>.mapM fun line =>
+        match line.toNat? with | some n => pure n | none => throw <| IO.userError "invalid event index"
+      pure (.events (Std.HashSet.ofList ns))
+    | _ => throw <| IO.userError "invalid selection"
   enableInitializersExecution
   initSearchPath (← findSysroot)
   let dir : System.FilePath := dest
   IO.FS.createDirAll dir
   let input := Parser.mkInputContext (← IO.FS.readFile file) file
-  let opts := ({} : Options).setBool `Elab.async true
+  let mut opts := ({} : Options).setBool `Elab.async true
+  if (← IO.getEnv "LOEB_CAPTURE_MATHLIB_OPTIONS") == some "1" then
+    opts := (opts.setBool `autoImplicit false).set `maxSynthPendingDepth (3 : Nat)
   let (header, ps, msgs) ← Parser.parseHeader input
   let (env, msgs) ← processHeader header opts msgs input (mainModule := mod.toName)
   let state ← IO.withStdout (← IO.getStderr) <| IO.processCommands input ps (Command.mkState env msgs opts)
-  if state.commandState.messages.hasErrors then throw <| IO.userError "Lean rejected source"
+  if state.commandState.messages.hasErrors then
+    for msg in state.commandState.messages.toList do
+      if msg.severity == .error then IO.eprintln (← msg.toString)
+    throw <| IO.userError "Lean rejected source"
   let out ← IO.getStdout
   let cache ← IO.mkRef ({} : TacticCapture.Cache)
   for tree in state.commandState.infoState.trees do
-    tree.visitM' (preNode := fun ci i _ => do TacticCapture.record out dir cache ci i; return true)
+    tree.visitM' (preNode := fun ci i _ => do TacticCapture.record selection out dir cache ci i; return true)
   let totals := (← cache.get).runtime.toList.map fun ((m,n,k),v) => toJson (toString m,toString n,k,v)
   IO.FS.writeFile (dir / "runtime.json") (toJson totals).compress
