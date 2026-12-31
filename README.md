@@ -456,6 +456,15 @@ Other limits:
   of each object when it reads it, but not the objects that it never reads,
   nor that a pointer leads to the start of an object, while `--deep` checks
   every object of every file first.
+- A compiled tactic such as `omega` runs Lean's own code. The state of that
+  code after Lean's initializers is kept in `$XDG_CACHE_HOME/loeb`, or
+  `~/.cache/loeb`, and only in a folder that no other user can open. Löb uses
+  the file when the program, each module file of Lean that the state comes
+  from and its search order are the same: it compares size, times, inode and
+  device, and the contents where those differ. So it does not see a change
+  that keeps all of them. Whoever can write to that folder can make a tactic
+  fail or give another term, but the kernel checks every term that a tactic
+  gives, with or without the file. Delete the folder at any time.
 - Lean's kernel keeps a universe level as it is when an instantiation puts the
   same object back into it. Löb has no such object identity and always
   simplifies. A proof whose verdict depends on this can differ.
