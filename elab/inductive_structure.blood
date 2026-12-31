@@ -89,6 +89,34 @@ priv fn induct_projections(mut s: State, ind: ConstInfo, ctor: ConstInfo, fields
     }
 }
 
+/// Expand Lean's field binder and type sugar before the term elaborator sees the RHS.
+priv fn induct_field_rhs(mut s: State, field: u64, ident: u64) -> u64 fails { ElabError } {
+    let defn = s.stx_arg(field, 1)
+    let rhs = s.stx_arg(defn, 2)
+    if rhs == 0 { return ident }
+    if term_kind(s, rhs) != "Lean.Parser.Term.structInstFieldDef" || command_present(s, s.stx_arg(rhs, 1)) {
+        fail .Unsupported("structure field equations, where or private declaration")
+    }
+    let start = s.stx[field].start
+    let end = s.stx[field].end
+    let val = s.stx_arg(rhs, 2)
+    let ann = s.stx_arg(s.stx_arg(s.stx_arg(defn, 1), 0), 1)
+    if ann != 0 {
+        let null_kind = s.name("null")
+        let types = s.stx_node(null_kind, [ann], start, end)
+        let kind = s.name("Lean.Parser.Term.typeAscription")
+        val = s.stx_node(kind, [0, val, 0, types, 0], start, end)
+    }
+    let binders = s.stx_arg(defn, 0)
+    if command_present(s, binders) {
+        let basic = s.name("Lean.Parser.Term.basicFun")
+        let spec = s.stx_node(basic, [binders, 0, 0, val], start, end)
+        let kind = s.name("Lean.Parser.Term.fun")
+        val = s.stx_node(kind, [0, spec], start, end)
+    }
+    val
+}
+
 priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
     let ann = s.stx_arg(s.stx_arg(stx, 4), 1)
     let target: Option<u64> = if ann == 0 { expected } else { .Some(elab_type(mut s, ann)?) }
@@ -101,7 +129,8 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
     let .Const { name, levels } = s.terms.at(s.terms.head(w)) else { fail .Postpone }
     let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("unknown structure") }
     let .Some(si) = s.env.structures.get_cloned(name) else { fail .Unsupported("structure metadata") }
-    if !si.parents.is_empty() { fail .Unsupported("inherited structure instance fields") }
+    let inherited = !si.parents.is_empty()
+    if inherited && src.is_some() { fail .Unsupported("inherited structure update source") }
     if src is .Some(x) {
         let base_ty = infer_type(mut s, x)?
         if base_ty != w && !is_def_eq(mut s, base_ty, w, .SemiReducible)? { fail .Unsupported("distinct structure source type") }
@@ -109,9 +138,22 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
     let .Inductive { ctors, nparams, .. } = s.env.consts[id].kind else { fail .Unsupported("structure is not inductive") }
     let ps = s.terms.args(w)
     if ps.len() != nparams || ctors.len() != 1 { fail .Unsupported("structure instance parameters") }
-    let ctor = s.terms.mk(.Const { name: ctors[0], levels })
+    let ctor_name = ctors[0]
+    let ctor = s.terms.mk(.Const { name: ctor_name, levels })
     let applied = s.terms.apps(ctor, ps)
     let ctor_ty = infer_type(mut s, applied)?
+    let flat = applied
+    if inherited {
+        let flat_name = s.names.str(ctor_name, "_flat_ctor")
+        let .Some(fid) = find_const(mut s, flat_name)? else { fail .Unsupported("missing flat structure constructor") }
+        let f = s.env.consts[fid]
+        let .Definition { value, .. } = f.kind else { fail .Unsupported("opaque flat structure constructor") }
+        flat = s.terms.instantiate_params(value, f.params, s.terms.list_at(levels))
+        for p in ps {
+            let .Lam { body, .. } = s.terms.at(flat) else { fail .Unsupported("flat constructor parameters") }
+            flat = s.terms.instantiate(body, [p])
+        }
+    }
     let vals: Map<u64, u64> = Map.new()
     let fs = term_children(s, s.stx_arg(s.stx_arg(stx, 2), 0))
     let i: u64 = 0
@@ -123,19 +165,22 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
         let ident = s.stx_arg(lhs, 0)
         let key = term_id(s, ident)?
         if s.names.parent(key) != 0 { fail .Unsupported("qualified structure field") }
-        if !si.fields.contains(key) || vals.contains(key) { fail .Message { text: "unknown or repeated structure field", pos: s.stx[field].start } }
-        let defn = s.stx_arg(field, 1)
-        let rhs = s.stx_arg(defn, 2)
-        let v = if rhs == 0 { ident } else {
-            if s.stx_arg(s.stx_arg(defn, 0), 0) != 0 || s.stx_arg(s.stx_arg(defn, 1), 0) != 0 ||
-                term_kind(s, rhs) != "Lean.Parser.Term.structInstFieldDef" { fail .Unsupported("structure field definition") }
-            s.stx_arg(rhs, 2)
-        }
+        if (!inherited && !si.fields.contains(key)) || vals.contains(key) { fail .Message { text: "unknown or repeated structure field", pos: s.stx[field].start } }
+        let v = induct_field_rhs(mut s, field, ident)?
         vals.insert(key, v)
     }
     let t = applied
     let values: Map<u64, u64> = Map.new()
     let ellipsis = s.stx_arg(s.stx_arg(s.stx_arg(stx, 3), 0), 0) != 0
+    if inherited {
+        while s.terms.at(flat) is .Lam { name: f, ty: d, body, .. } {
+            let .Some(rhs) = vals.remove(f) else { fail .Unsupported("inherited default or missing ancestor field") }
+            let v = term_checked(mut s, rhs, .Some(d))?
+            flat = s.terms.instantiate(body, [v])
+        }
+        if !vals.is_empty() { fail .Unsupported("parent subobject or unrecognized inherited field") }
+        return flat
+    }
     for f in si.fields {
         let .Pi { ty: d, body, .. } = s.terms.at(ctor_ty) else { fail .Unsupported("structure constructor field") }
         let v = if vals.get_cloned(f) is .Some(rhs) { term_checked(mut s, rhs, .Some(d))? }
