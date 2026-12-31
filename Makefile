@@ -16,7 +16,7 @@ MATHLIB_PROOFS := reference/mathlib/Mathlib.Tactic.GCongr.imp_mono.proof \
                   reference/mathlib/BAll.imp_left.proof reference/mathlib/BAll.imp_right.proof
 
 .PHONY: build test verify verify-audit verify-export verify-mathlib check-fixtures benchmark differential differential-lean \
-        corpus benchmark-export differential-export hostile
+        corpus benchmark-export differential-export hostile parallel
 
 build:
 	mkdir -p .build
@@ -123,6 +123,13 @@ hostile: build
 	gzip -dc bench/hostile/budgets.ndjson.gz > .build/budgets.ndjson
 	.build/budgets .build/budgets.ndjson Budgets.
 	python3 bench/hostile/hostile.py --loeb .build/loeb
+
+# The checks on many threads give what the sequential path gives, byte for byte: on Lean core and
+# mutants of it, on the hostile files, and on 100 runs of one file.
+parallel: corpus
+	python3 bench/parallel/compare.py --loeb .build/loeb --corpus .build/corpus/core --mutants 20
+	python3 bench/parallel/compare.py --loeb .build/loeb --hostile --workers 8
+	python3 bench/parallel/compare.py --loeb .build/loeb --repeat 100 --workers 8 .build/corpus/core/String.length_append.ndjson
 
 # The dependency closure of each selected Mathlib theorem and of 189 declarations of Lean
 # core, one lean4export file for each.

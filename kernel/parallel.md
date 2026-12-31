@@ -23,17 +23,26 @@ the same name.
 
 A failure while loading ends the loading. It counts only when every job before it passed.
 
+Only one file has its declarations on several threads. `loeb import FILE...` with many files gives
+each thread one file after the other, each with a kernel of its own and the sequential path.
+
+A `.proof` bundle leaves nothing behind when it fails, so a bundle with any failure is checked
+again on the sequential path, which finds the first error.
+
 ## Limits
 
 One declaration may use a budget of 6,000,000, about 1 GB. N workers with that budget could use N
-times the memory. So the work has three rounds, and in each the budgets of all workers together
-are at most one full budget:
+times the memory. So the budgets of all workers together are at most one full budget:
 
 | Round | Workers | Budget of a declaration |
 | --- | --- | --- |
-| 1 | at most 32 | 1/32 |
-| 2 | at most 8 | 1/8, for the declarations that ran out in round 1 |
-| 3 | the scan, 1 | the full budget, for those that ran out in round 2 |
+| 1 | N, at most 64 | 1/N |
+| 2 | N/4 | 4/N, for the declarations that ran out in round 1 |
+| ... | until one worker is left | |
+| last | the scan, 1 | the full budget, for those that ran out in all rounds |
+
+Many files take the same way in two rounds: N files with 1/N of the budget, and then those that
+ran out, one after the other.
 
 A check that ends with fuel left gives the same answer with any larger budget: the budget is only
 read when it is used up (`within_fuel`, and `make hostile` sweeps all budgets). A worker's kernel
@@ -44,6 +53,9 @@ goes away at the end of its round, with its memory.
 - Workers share the base and nothing else that a check reads. The base is a read borrow, so the
   compiler refuses a write to it while a worker runs. Rows of the base cannot be written through
   a worker's kernel either: `Rows.slot` traps.
+- What a worker reads of the base after the mark of its job does not count: a row above the split is
+  its own, an id that an index or a map of the base gives counts only below the split, and a row
+  of the base does not change after the mark of any later job.
 - A job has one input (the base below its mark) and no output but pass or an error. It does not
   read whether another job passed.
 - Two atomics choose who does which job, and which jobs are not worth doing because an earlier
@@ -60,10 +72,17 @@ run, and what later checks say after that does not count.
 
 Until the scan, checks can run on ill-typed declarations. They can give any answer, but they must
 end. Reduction pays with fuel and the depth is limited, for all terms. The code expects terms that
-are closed and levels that are in scope, and that is tested before a check is put off.
+are closed, and that is tested before a check is put off. The digest of a known name does not
+depend on checks, and the walk for it is limited.
+
+Code that changes a row of an older declaration (such as taking the value of a definition away)
+must call `check_jobs` first.
 
 ## The trusted code
 
-As before: `kernel/` and the loader. New in it: `kernel/rows.blood` (the views), the branch in
-`admit` that puts a check off, `kernel/parallel.blood` (jobs, rounds and the scan), and the
-threads, atomics and borrow checker of Blood. The reader of files is not changed.
+As before: `kernel/` and the loader. New in it: `kernel/rows.blood` and the first lines of
+`index_find` (the views), the branch in `admit` that puts a check off, `kernel/parallel.blood`
+(jobs, rounds and the scan), `load_export_on`, `import_proof_on` and `import_files`, and the threads,
+atomics and borrow checker of Blood. The reader of files is not changed.
+
+`make parallel` compares `-j N` with `-j 1` byte for byte on mutated and on hostile files.

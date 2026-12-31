@@ -14,7 +14,7 @@ kernel. The name honors Martin Löb. The executable is `loeb`.
 | `loeb audit FILE --decl NAME` | `leanexport` NDJSON | What does this theorem say? Can Löb replay its proof? |
 | `loeb audit FILE --decl NAME --against SPEC` | Two independent exports | Did the statement or a definition it uses change? |
 | `loeb check FILE` | A single `.lean` theorem | Does this supported source file elaborate and check? |
-| `loeb import FILE` | A `lean4export` NDJSON file or a Löb `.proof` file | Does the kernel accept every declaration in the file? |
+| `loeb import FILE...` | `lean4export` NDJSON files or Löb `.proof` files | Does the kernel accept every declaration in each file? |
 
 ## Try it
 
@@ -146,6 +146,11 @@ that failed, and exits with 1.
 The reader accepts format 3.1.0 as Lean 4.35.0 and 4.37.1 write it. The kernel
 follows Lean 4.35.0.
 
+The checks run on all cores. `-j N` sets the number of threads and `-j 1` checks one declaration
+after the other; the verdict, the first error and all output are the same. With many files, each
+thread takes one file after the other. [parallel.md](kernel/parallel.md) says how this works, why
+a race cannot change a verdict, and how the memory stays bounded. `loeb audit` has `-j N` too.
+
 ## Status
 
 | Component | Supported | Limits |
@@ -183,6 +188,7 @@ the kernel accepts every declaration. Rejection exits with 1.
 | `make verify` | `make test`, `make verify-audit` and `make verify-export`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. The verdicts on 160 recorded proofs and 3,200 questions about universe levels equal those of Lean's kernel. | The same |
 | `make verify-mathlib MATHLIB=DIR` | Lean regenerates the three [Mathlib fixtures](reference/Mathlib.md) from a built checkout. | A built Mathlib v4.35.0 checkout |
 | `make hostile` | 350 deep, huge and malformed `lean4export` files end with an answer: no crash, no more than 60 s and no more than 2 GB. A kernel that ran out of its budget at any step answers afterwards like a new one ([budgets.blood](bench/hostile/budgets.blood)). | Python 3 |
+| `make parallel MATHLIB=DIR` | `-j N` gives the bytes that `-j 1` gives, on 3,780 mutants of Lean core, on the hostile files and on 100 runs of one file. | A built Mathlib v4.35.0 checkout |
 | `make benchmark-export MATHLIB=DIR` | The [Mathlib benchmark](#mathlib-benchmark) on `lean4export` files, and the same for 189 declarations of Lean core | A built Mathlib v4.35.0 checkout |
 | `make differential-export MATHLIB=DIR` | The [differential test](#differential-test) on mutated `lean4export` files | A built Mathlib v4.35.0 checkout |
 | `make benchmark MATHLIB=DIR` | The older benchmark of the `.proof` format: 181 theorems | A built Mathlib v4.35.0 checkout |
