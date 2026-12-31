@@ -1,5 +1,19 @@
 # Six-module integration benchmark
 
+The primary measure is the [80-file strict library survey](library.md). The secondary
+six-file paired checks on the two announced bases are:
+
+| Base | Strict / 5,020 | With recovery / 5,020 |
+| --- | ---: | ---: |
+| `430cb8c` | 3,002 | 3,579 |
+| `73a531f` | 3,146 | 3,658 |
+
+The following timing and repair-priority profile is the earlier, separately pinned
+five-run benchmark. See [six-history.json](six-history.json) for the per-file counts
+on the newer builds.
+
+## Earlier full timing profile
+
 **Strict: 2,913 / 5,020 (58.0%). With recovery: 3,494 / 5,020 (69.6%).**
 The 1,182 restored names earn no credit. These six files are tuning targets;
 see the separate [80-file library survey](library.md) for broader strict coverage.
