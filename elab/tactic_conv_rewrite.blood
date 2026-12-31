@@ -1,0 +1,809 @@
+namespace loeb.elab
+
+// ------------------------------------------------------------ change, delta, unfold
+
+/// Lean's `evalChange`: `change e` replaces the left side by `e`.
+priv fn conv_change(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let g = conv_main(mut s, f, stx)?
+    let (lhs, _) = conv_sides(mut s, g, stx)?
+    let lhs = instantiate_mvars(mut s, lhs)?
+    let expected = infer_type(mut s, lhs)?
+    let start = s.terms_elab.pending.len()
+    let named = s.terms_elab.named_holes.len()
+    defer s.terms_elab.pending.truncate(start)
+    defer s.terms_elab.named_holes.truncate(named)
+    let p = term_checked(mut s, s.stx_arg(stx, 1), .Some(expected))?
+    term_synthesize(mut s, start)?
+    let t = instantiate_mvars(mut s, p)?
+    if s.terms.facts[t].mvar { fail tactic_err(s, s.stx_arg(stx, 1), "cannot change type, metavariables remain in new type") }
+    conv_change_lhs(mut s, mut f, g, t, stx)?
+}
+
+/// Lean's `deltaExpand`: every occurrence of one of the `globals` that is a definition.
+priv fn conv_delta(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let g = conv_main(mut s, f, stx)?
+    let (lhs, _) = conv_sides(mut s, g, stx)?
+    let names = s.stx_arg(stx, 1)
+    let globals: Map<u64, u64> = Map.new()
+    for i in 0..tactic_arity(s, names) {
+        let name = term_id(s, s.stx_arg(names, i))?
+        let found = resolve_global(mut s, name)?
+        if found.len() != 1 || found[0].1 != 0 { fail .Unsupported("conv delta name resolution") }
+        let .Some(id) = find_const(mut s, found[0].0)? else { fail tactic_err(s, s.stx_arg(names, i), "unknown declaration") }
+        globals.insert(found[0].0, id)
+    }
+    let target = instantiate_mvars(mut s, lhs)?
+    let new = tactic_delta_visit(mut s, target, globals, Map.new<u64, u64>(), mut Map<u64, u64>.new())?
+    conv_change_lhs(mut s, mut f, g, new, stx)?
+}
+
+/// Lean's `evalUnfold`: definitions without an unfolding lemma are delta expanded; the others
+/// are rewritten through their equations, which this elaborator does not support yet.
+priv fn conv_unfold(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let names = s.stx_arg(stx, 1)
+    for i in 0..tactic_arity(s, names) {
+        let g = conv_main(mut s, f, stx)?
+        let arg = s.stx_arg(names, i)
+        let name = term_id(s, arg)?
+        if term_local(mut s, name) is .Some(x) { fail .Unsupported("unfold local definition") }
+        let found = resolve_global(mut s, name)?
+        if found.len() != 1 || found[0].1 != 0 { fail .Unsupported("conv unfold name resolution") }
+        let n = found[0].0
+        let .Some(id) = find_const(mut s, n)? else { fail tactic_err(s, arg, "unknown declaration") }
+        let eq = s.names.str(n, "eq_def")
+        tactic_simp_index(mut s)?
+        if s.tactics.simp.recursive.contains(n) || s.matching.smart.contains(n) ||
+            find_const(mut s, eq)?.is_some() || find_const(mut s, command_private_name(mut s, eq))?.is_some() {
+            fail .Unsupported("unfold equation theorem")
+        }
+        let (lhs, _) = conv_sides(mut s, g, stx)?
+        let globals: Map<u64, u64> = Map.new()
+        globals.insert(n, id)
+        let new = tactic_delta_visit(mut s, instantiate_mvars(mut s, lhs)?, globals, Map.new<u64, u64>(), mut Map<u64, u64>.new())?
+        conv_change_lhs(mut s, mut f, g, new, stx)?
+    }
+}
+
+/// Lean's `zetaReduce`: the `let` expressions of the left side are expanded.
+priv fn conv_zeta(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let g = conv_main(mut s, f, stx)?
+    let (lhs, _) = conv_sides(mut s, g, stx)?
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let new = conv_zeta_visit(mut s, instantiate_mvars(mut s, lhs)?)?
+    conv_change_lhs(mut s, mut f, g, new, stx)?
+}
+
+priv fn conv_zeta_visit(mut s: State, t: u64) -> u64 fails { ElabError } {
+    s.tick()?
+    match s.terms.at(t) {
+        .Let { value, body, .. } => conv_zeta_visit(mut s, s.terms.instantiate(body, [instantiate_mvars(mut s, conv_zeta_visit(mut s, value)?)?]))?,
+        .App { fun, arg } => {
+            let a = conv_zeta_visit(mut s, fun)?
+            let b = conv_zeta_visit(mut s, arg)?
+            if a == fun && b == arg { t } else { s.terms.mk(.App { fun: a, arg: b }) }
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            let d = conv_zeta_visit(mut s, ty)?
+            let b = conv_zeta_visit(mut s, body)?
+            if d == ty && b == body { t }
+            else if s.terms.at(t) is .Lam { s.terms.mk(.Lam { name, info, ty: d, body: b }) }
+            else { s.terms.mk(.Pi { name, info, ty: d, body: b }) }
+        },
+        .Proj { strukt, index, value } => {
+            let v = conv_zeta_visit(mut s, value)?
+            if v == value { t } else { s.terms.mk(.Proj { strukt, index, value: v }) }
+        },
+        _ => t,
+    }
+}
+
+// ------------------------------------------------------------ rewrite
+
+/// Lean's `MVarId.rewrite` of the expression `e`: `(eNew, proof, new goals)`.
+priv fn conv_rewrite_using(mut s: State, g: u64, rule: u64, config: TacticOccs, e: u64, term: u64) -> (u64, u64, Vec<u64>) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let h = term
+    let ty = infer_type(mut s, h)?
+    let params: Vec<u64> = []
+    let instances: Vec<u64> = []
+    while true {
+        let w = whnf(mut s, ty, .Reducible)?
+        let .Pi { name, info, ty: dom, body } = s.terms.at(w) else { ty = w; break }
+        let m = mk_mvar(mut s, dom, .Natural, name)?
+        params.push(m)
+        if info is .InstImplicit { instances.push(m) }
+        ty = s.terms.instantiate(body, [m])
+    }
+    h = s.terms.apps(h, params)
+    let args = s.terms.args(ty)
+    let .Const { name, .. } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("rewrite relation") }
+    let (alpha, lhs, rhs) = if name == s.name("Eq") && args.len() == 3 { (args[0], args[1], args[2]) }
+        else if name == s.name("Iff") && args.len() == 2 {
+            h = tactic_constant_app(mut s, "propext", [], [args[0], args[1], h])?
+            (s.terms.mk(.Sort { level: 0 }), args[0], args[1])
+        } else { fail .Unsupported("rewrite relation") }
+    let u = term_type_level(mut s, alpha)?
+    if tactic_arity(s, s.stx_arg(rule, 0)) != 0 {
+        if !(s.terms.at(s.terms.head(h)) is .Const { name: rc, .. } && rc == s.name("Eq.refl")) {
+            h = tactic_constant_app(mut s, "Eq.symm", [u], [alpha, lhs, rhs, h])?
+        }
+        let tmp = lhs
+        lhs = rhs
+        rhs = tmp
+    }
+    if s.terms.at(s.terms.head(lhs)) is .MVar { .. } { fail tactic_err(s, rule, "rewrite pattern is a metavariable") }
+    let target = instantiate_mvars(mut s, e)?
+    let occs = config.clone()
+    let abst = if !config.include && config.indices.is_empty() {
+        kabstract(mut s, target, lhs, .Reducible)?
+    } else { tactic_kabstract(mut s, target, lhs, 0, mut occs)? }
+    if s.terms.facts[abst].loose == 0 { fail tactic_err(s, rule, "rewrite pattern not found") }
+    let beta = infer_type(mut s, target)?
+    let motive_name = s.name("_a")
+    {
+        let old = s.ctx
+        defer s.ctx = old
+        let fv = s.push_local(LocalDecl { name: motive_name, info: .Default, ty: alpha })
+        let open = s.terms.instantiate(abst, [fv])
+        let seen: Set<u64> = Set.new()
+        tactic_check_motive(mut s, open, fv, mut seen, rule)?
+        if !is_def_eq(mut s, infer_type(mut s, open)?, beta, .SemiReducible)? { fail tactic_err(s, rule, "dependent rewrite motive") }
+    }
+    let v = term_type_level(mut s, beta)?
+    let motive = s.terms.mk(.Lam { name: motive_name, info: .Default, ty: alpha, body: abst })
+    let pr = tactic_constant_app(mut s, "congrArg", [u, v], [alpha, beta, lhs, rhs, motive, h])?
+    let new = instantiate_mvars(mut s, s.terms.instantiate(abst, [rhs]))?
+    let skip = s.scope.options.get_cloned(s.name("tactic.skipAssignedInstances")) != .Some("false")
+    tactic_synth_arguments(mut s, move instances, skip, rule)?
+    let goals: Vec<u64> = []
+    for m in params { if s.mvars[tactic_id(s, m)?].value.is_none() { goals.push(m) } }
+    (new, pr, move goals)
+}
+
+/// Lean's `foldRWRulesSeq` for one rule: a local hypothesis, an equation lemma or a term.
+priv fn conv_rewrite_rule(mut s: State, g: u64, rule: u64, config: TacticOccs, e: u64) -> (u64, u64, Vec<u64>) fails { ElabError } {
+    let stx = s.stx_arg(rule, 1)
+    let first = s.mvars.len()
+    let pending = s.terms_elab.pending.len()
+    let named = s.terms_elab.named_holes.len()
+    defer s.terms_elab.pending.truncate(pending)
+    defer s.terms_elab.named_holes.truncate(named)
+    let h = if s.stx[stx].node is .Ident { term_head(mut s, stx)? } else {
+        let term = elab_term(mut s, stx, .None)?
+        term_synthesis_loop(mut s, pending, false, false)?
+        instantiate_mvars(mut s, term)?
+    }
+    if s.stx[stx].node is .Ident && s.terms.at(h) is .Const { name, .. } && find_const(mut s, name)? is .Some(id) &&
+        s.env.consts[id].kind is .Definition && term_type_level(mut s, s.env.consts[id].ty)? != 0 {
+        let eqs = tactic_equations(mut s, name)?
+        for n in eqs {
+            let point = save(mut s)?
+            let step = try conv_rewrite_using(mut s, g, rule, config, e, term_const(mut s, n, [], stx)?)
+            match move step {
+                .Ok(x) => return x,
+                .Err(err) => {
+                    if !(err is .Message { .. }) { fail move err }
+                    restore(mut s, point)?
+                },
+            }
+        }
+        fail tactic_err(s, stx, "no matching definition equation")
+    }
+    let (new, pr, goals) = conv_rewrite_using(mut s, g, rule, config, e, h)?
+    term_synthesize(mut s, pending)?
+    if !meta_process_postponed(mut s, true)? { fail .Unsupported("unsolved rewrite universe constraints") }
+    let solved = instantiate_mvars(mut s, h)?
+    if !tactic_holes(s, solved, first).is_empty() { fail .Unsupported("rewrite with remaining rule holes") }
+    (new, pr, goals)
+}
+
+/// Lean's `evalRewrite`: `rewrite [rules]` on the left side.
+priv fn conv_rewrite_tactic(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let g = conv_main(mut s, f, stx)?
+    let cfg = tactic_occs(s, s.stx_arg(stx, 1))?
+    let rules = s.stx_arg(s.stx_arg(stx, 2), 1)
+    let i = 0u64
+    while i < tactic_arity(s, rules) {
+        let rule = s.stx_arg(rules, i)
+        s.ctx = s.mvars[tactic_id(s, g)?].ctx
+        let (lhs, _) = conv_sides(mut s, g, stx)?
+        let (new, proof, goals) = conv_rewrite_rule(mut s, g, rule, cfg.clone(), instantiate_mvars(mut s, lhs)?)?
+        let rest = f.goals.slice(1, f.goals.len())
+        conv_update_lhs(mut s, mut f, g, new, proof, stx)?
+        let all: Vec<u64> = [f.goals[0]]
+        all.append_move(move goals)
+        all.append_move(move rest)
+        f.goals = move all
+        i += 2
+    }
+}
+
+// ------------------------------------------------------------ simp and dsimp
+
+/// Lean's `applySimpResult`.
+priv fn conv_apply_simp(mut s: State, mut f: TacticFrame, g: u64, r: TacticSimpStep, stx: u64) fails { ElabError } {
+    if r.proof is .Some(h) { return conv_update_lhs(mut s, mut f, g, r.expr, h, stx)? }
+    conv_change_lhs(mut s, mut f, g, r.expr, stx)?
+}
+
+/// Lean's `evalSimp` and `evalDSimp`.
+priv fn conv_simp_tactic(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let g = conv_main(mut s, f, stx)?
+    tactic_simp_index(mut s)?
+    let set = tactic_simp_rules(mut s, s.stx_arg(stx, 4))?
+    tactic_simp_config(s, s.stx_arg(stx, 1), mut set)?
+    set.discharger = s.stx_arg(s.stx_arg(s.stx_arg(stx, 2), 0), 3)
+    set.env = tactic_arity(s, s.stx_arg(stx, 3)) == 0
+    set.defeq = term_kind(s, stx) == "Lean.Parser.Tactic.Conv.dsimp"
+    if set.defeq && (!set.explicit.is_empty() || !set.rules.is_empty()) { fail .Unsupported("dsimp explicit non-definition lemma") }
+    let (lhs, _) = conv_sides(mut s, g, stx)?
+    let r = tactic_simp_expr(mut s, instantiate_mvars(mut s, lhs)?, mut set)?
+    conv_apply_simp(mut s, mut f, g, r, stx)?
+}
+
+// ------------------------------------------------------------ pattern
+
+@derive(Copy, Eq)
+priv enum ConvHeadIndex { Const { name: u64 }, FVar { id: u64 }, MVar { id: u64 }, Proj { strukt: u64, index: u64 }, Sort, Lam, Pi, Nat { id: u64 }, Str { id: u64 } }
+
+priv fn conv_head_atom(s: State, t: u64) -> Option<ConvHeadIndex> {
+    match s.terms.at(t) {
+        .MVar { id } => .Some(.MVar { id }),
+        .FVar { id } => .Some(.FVar { id }),
+        .Const { name, .. } => .Some(.Const { name }),
+        .Proj { strukt, index, .. } => .Some(.Proj { strukt, index }),
+        .Sort { .. } => .Some(.Sort),
+        .Lam { .. } => .Some(.Lam),
+        .Pi { .. } => .Some(.Pi),
+        .NatLit { id } => .Some(.Nat { id }),
+        .StrLit { id } => .Some(.Str { id }),
+        _ => .None,
+    }
+}
+
+/// Lean's `Expr.toHeadIndex`: `quick` is `toHeadIndexQuick?`, which gives up at a bound variable.
+priv fn conv_head_index(mut s: State, e: u64, quick: bool) -> Option<ConvHeadIndex> fails { ElabError } {
+    let t = e
+    while true {
+        if conv_head_atom(s, t) is .Some(i) { return .Some(i) }
+        match s.terms.at(t) {
+            .App { fun, .. } => t = fun,
+            .Let { value, body, .. } => {
+                if quick { t = body } else { t = s.terms.instantiate(body, [value]) }
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct ConvSimpResult { expr: u64, proof: Option<u64> = .None }
+
+/// A fresh copy of a pattern with its own metavariables, at the current depth.
+priv fn conv_fresh_copy(mut s: State, t: u64, mut memo: Map<u64, u64>, mut levels: Map<u64, u64>) -> u64 fails { ElabError } {
+    if s.terms.facts[t].mvar || s.terms.facts[t].level_mvar {} else { return t }
+    if memo.get_cloned(t) is .Some(r) { return r }
+    let r = match s.terms.at(t) {
+        .MVar { id } => {
+            if s.mvars[id].value is .Some(v) { conv_fresh_copy(mut s, v, mut memo, mut levels)? }
+            else {
+                let d = s.mvars[id]
+                let ctx = s.ctx
+                defer s.ctx = ctx
+                s.ctx = d.ctx
+                let ty = conv_fresh_copy(mut s, d.ty, mut memo, mut levels)?
+                let fresh = mk_mvar(mut s, ty, d.kind, d.user)?
+                fresh
+            }
+        },
+        .Sort { level } => s.terms.mk(.Sort { level: conv_fresh_level(mut s, level, mut levels)? }),
+        .Const { name, levels: ls } => {
+            let us: Vec<u64> = []
+            for l in s.terms.list_at(ls) { us.push(conv_fresh_level(mut s, l, mut levels)?) }
+            s.terms.mk(.Const { name, levels: s.terms.list(move us) })
+        },
+        .App { fun, arg } => s.terms.mk(.App { fun: conv_fresh_copy(mut s, fun, mut memo, mut levels)?, arg: conv_fresh_copy(mut s, arg, mut memo, mut levels)? }),
+        .Lam { name, info, ty, body } => s.terms.mk(.Lam { name, info, ty: conv_fresh_copy(mut s, ty, mut memo, mut levels)?, body: conv_fresh_copy(mut s, body, mut memo, mut levels)? }),
+        .Pi { name, info, ty, body } => s.terms.mk(.Pi { name, info, ty: conv_fresh_copy(mut s, ty, mut memo, mut levels)?, body: conv_fresh_copy(mut s, body, mut memo, mut levels)? }),
+        .Let { name, ty, value, body, nondep } => s.terms.mk(.Let { name, ty: conv_fresh_copy(mut s, ty, mut memo, mut levels)?, value: conv_fresh_copy(mut s, value, mut memo, mut levels)?, body: conv_fresh_copy(mut s, body, mut memo, mut levels)?, nondep }),
+        .Proj { strukt, index, value } => s.terms.mk(.Proj { strukt, index, value: conv_fresh_copy(mut s, value, mut memo, mut levels)? }),
+        _ => t,
+    }
+    memo.insert(t, r)
+    r
+}
+
+priv fn conv_fresh_level(mut s: State, l: u64, mut levels: Map<u64, u64>) -> u64 fails { ElabError } {
+    if !s.terms.level_flags[l].0 { return l }
+    if levels.get_cloned(l) is .Some(r) { return r }
+    let r = match s.terms.level_at(l) {
+        .MVar { id } => if s.level_mvars[id] is .Some(v) { conv_fresh_level(mut s, v, mut levels)? } else { mk_level_mvar(mut s)? },
+        .Succ { of } => s.terms.level(.Succ { of: conv_fresh_level(mut s, of, mut levels)? }),
+        .Max { a, b } => s.terms.level(.Max { a: conv_fresh_level(mut s, a, mut levels)?, b: conv_fresh_level(mut s, b, mut levels)? }),
+        .IMax { a, b } => s.terms.level(.IMax { a: conv_fresh_level(mut s, a, mut levels)?, b: conv_fresh_level(mut s, b, mut levels)? }),
+        .Zero | .Param { .. } => l,
+    }
+    levels.insert(l, r)
+    r
+}
+
+/// Lean's `matchPattern?`: the subterm and the arguments after the match.
+priv fn conv_match_pattern(mut s: State, pattern: u64, e: u64) -> Option<(u64, Vec<u64>)> fails { ElabError } {
+    let depth = s.depth
+    defer s.depth = depth
+    s.depth += 1
+    let pattern = conv_fresh_copy(mut s, pattern, mut Map<u64, u64>.new(), mut Map<u64, u64>.new())?
+    let key = conv_head_index(mut s, pattern, true)?
+    let extra: Vec<u64> = []
+    let t = e
+    while true {
+        if conv_head_index(mut s, t, true)? != key { return .None }
+        if is_def_eq(mut s, pattern, t, .Reducible)? { return .Some((t, move extra)) }
+        if s.terms.at(t) is .App { fun, arg } { extra.push(arg); t = fun } else { return .None }
+    }
+    .None
+}
+
+/// The occurrence state of `pattern`.
+priv enum ConvOccs {
+    All { subgoals: Vec<u64> },
+    Indexed { subgoals: Vec<(u64, u64)>, idx: u64, remaining: Vec<(u64, u64)> },
+}
+
+priv fn conv_occs_done(o: ConvOccs) -> bool {
+    match o { .All { .. } => false, .Indexed { remaining, .. } => remaining.is_empty() }
+}
+
+priv fn conv_occs_ready(o: ConvOccs) -> bool {
+    match o {
+        .All { .. } => true,
+        .Indexed { idx, remaining, .. } => !remaining.is_empty() && remaining[0].0 == idx,
+    }
+}
+
+priv fn conv_occs_skip(move o: ConvOccs) -> ConvOccs {
+    match move o { .Indexed { subgoals, idx, remaining } => .Indexed { subgoals, idx: idx + 1, remaining }, other => move other }
+}
+
+priv fn conv_occs_accept(move o: ConvOccs, g: u64) -> ConvOccs {
+    match move o {
+        .Indexed { subgoals, idx, remaining } => {
+            let first = remaining[0]
+            let out: Vec<(u64, u64)> = []
+            for x in subgoals { out.push(x) }
+            out.push((first.1, g))
+            let rest: Vec<(u64, u64)> = []
+            for i in 1..remaining.len() { rest.push(remaining[i]) }
+            .Indexed { subgoals: move out, idx: idx + 1, remaining: move rest }
+        },
+        .All { subgoals } => {
+            let out: Vec<u64> = []
+            for x in subgoals { out.push(x) }
+            out.push(g)
+            .All { subgoals: move out }
+        },
+    }
+}
+
+/// Lean's `pre` of `evalPattern`: the matched subterm becomes a conv goal.
+priv fn conv_pattern_pre(mut s: State, pattern: u64, mut occs: ConvOccs, e: u64) -> Option<ConvSimpResult> fails { ElabError } {
+    if conv_occs_done(occs) { return .Some(ConvSimpResult { expr: e }) }
+    if conv_match_pattern(mut s, pattern, e)? is .Some((hit, extra)) {
+        if conv_occs_ready(occs) {
+            let (rhs, goal) = conv_goal_for(mut s, hit, 0)?
+            occs = conv_occs_accept(move occs, goal)
+            let proof = goal
+            for a in extra { proof = conv_congr_fun(mut s, proof, a)? }
+            let expr = s.terms.apps(rhs, extra)
+            return .Some(ConvSimpResult { expr, proof: .Some(proof) })
+        }
+        occs = conv_occs_skip(move occs)
+    }
+    .None
+}
+
+/// Lean's `Simp.mkCongrFun'`.
+priv fn conv_mk_congr_fun_prime(mut s: State, e: u64, r: ConvSimpResult, a: u64) -> ConvSimpResult fails { ElabError } {
+    let f = s.terms.head(e)
+    let e2 = s.terms.mk(.App { fun: r.expr, arg: a })
+    let .Some(hf) = r.proof else { return ConvSimpResult { expr: e2 } }
+    let alpha = infer_type(mut s, a)?
+    let u = term_type_level(mut s, alpha)?
+    let v = term_type_level(mut s, infer_type(mut s, e)?)?
+    let fty = whnf(mut s, infer_type(mut s, f)?, .SemiReducible)?
+    let .Pi { name, ty: alpha2, body, .. } = s.terms.at(fty) else { fail .Unsupported("conv pattern congruence without function") }
+    if alpha2 != alpha { fail .Unsupported("conv pattern congruence with dependent function") }
+    let beta = s.terms.mk(.Lam { name: s.name("x"), info: .Default, ty: alpha2, body })
+    let proof = tactic_constant_app(mut s, "congrFun", [u, v], [alpha2, beta, f, r.expr, hf, a])?
+    ConvSimpResult { expr: e2, proof: .Some(proof) }
+}
+
+/// Lean's `Simp.mkCongrPrefix` and `mkCongrArg'`.
+priv fn conv_mk_congr_arg_prime(mut s: State, e: u64, f: u64, r: ConvSimpResult) -> ConvSimpResult fails { ElabError } {
+    let arg = s.terms.args(e)[s.terms.args(e).len()-1]
+    let e2 = s.terms.mk(.App { fun: f, arg: r.expr })
+    let .Some(ha) = r.proof else { return ConvSimpResult { expr: e2 } }
+    let alpha = infer_type(mut s, arg)?
+    let u = term_type_level(mut s, alpha)?
+    let v = term_type_level(mut s, infer_type(mut s, e)?)?
+    let proof = tactic_constant_app(mut s, "congrArg", [u, v], [alpha, infer_type(mut s, e)?, arg, r.expr, f, ha])?
+    ConvSimpResult { expr: e2, proof: .Some(proof) }
+}
+
+/// Lean's `Simp.mkCongr'`.
+priv fn conv_mk_congr_prime(mut s: State, e: u64, r1: ConvSimpResult, r2: ConvSimpResult) -> ConvSimpResult fails { ElabError } {
+    let args = s.terms.args(e)
+    let arg = args[args.len()-1]
+    let f = s.terms.head(e)
+    let e2 = s.terms.mk(.App { fun: r1.expr, arg: r2.expr })
+    let beta = infer_type(mut s, e)?
+    let v = term_type_level(mut s, beta)?
+    let (hf, ha) = (r1.proof, r2.proof)
+    if hf is .None && ha is .None { return ConvSimpResult { expr: e2 } }
+    if hf is .Some(h1) && ha is .None {
+        let alpha = infer_type(mut s, arg)?
+        let u = term_type_level(mut s, alpha)?
+        let proof = tactic_constant_app(mut s, "congrFun'", [u, v], [alpha, beta, f, r1.expr, h1, r2.expr])?
+        return ConvSimpResult { expr: e2, proof: .Some(proof) }
+    }
+    if hf is .None && ha is .Some(h2) {
+        let alpha = infer_type(mut s, arg)?
+        let u = term_type_level(mut s, alpha)?
+        let proof = tactic_constant_app(mut s, "congrArg", [u, v], [alpha, beta, arg, r2.expr, r1.expr, h2])?
+        return ConvSimpResult { expr: e2, proof: .Some(proof) }
+    }
+    let .Some(h1) = hf else { fail .Unsupported("conv pattern congruence") }
+    let .Some(h2) = ha else { fail .Unsupported("conv pattern congruence") }
+    let alpha = infer_type(mut s, arg)?
+    let u = term_type_level(mut s, alpha)?
+    let proof = tactic_constant_app(mut s, "congr", [u, v], [alpha, beta, f, r1.expr, arg, r2.expr, h1, h2])?
+    ConvSimpResult { expr: e2, proof: .Some(proof) }
+}
+
+/// Lean's `Result.mkEqTrans`.
+priv fn conv_result_trans(mut s: State, r: ConvSimpResult, next: ConvSimpResult) -> ConvSimpResult fails { ElabError } {
+    let proof = if r.proof is .None { next.proof } else if next.proof is .None { r.proof }
+        else { Option.Some(conv_trans(mut s, r.proof ?? 0, next.proof ?? 0)?) }
+    ConvSimpResult { expr: next.expr, proof }
+}
+
+/// Whether later arguments of `f` depend on argument `i`.
+priv fn conv_arg_fwd_deps(info: ConvFunInfo, i: u64) -> bool {
+    let fwd = false
+    for j in (i+1)..info.params.len() { if info.params[j].back_deps.contains(i) { fwd = true } }
+    fwd
+}
+
+priv fn conv_is_arrow(mut s: State, ty: u64) -> bool fails { ElabError } {
+    let w = whnf(mut s, ty, .SemiReducible)?
+    if s.terms.at(w) is .Pi { body, .. } { s.terms.facts[body].loose == 0 } else { false }
+}
+
+/// `Meta.mkFunExt`: `funext` with the implicit arguments of the proof `h : ∀ x, f x = g x`.
+priv fn conv_funext(mut s: State, h: u64) -> u64 fails { ElabError } {
+    let hty = whnf(mut s, infer_type(mut s, h)?, .SemiReducible)?
+    let .Pi { name, info, ty: alpha, body } = s.terms.at(hty) else { fail .Unsupported("conv pattern funext without function") }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let x = s.push_local(LocalDecl { name, info, ty: alpha })
+    let eq = s.terms.instantiate(body, [x])
+    let .Some(args) = tactic_eq_args(mut s, eq)? else { fail .Unsupported("conv pattern funext without equality") }
+    let f = args[1]
+    let g = args[2]
+    let beta = s.terms.mk(.Lam { name, info: .Default, ty: alpha, body })
+    let u = term_type_level(mut s, alpha)?
+    let v = term_type_level(mut s, s.terms.instantiate(body, [x]))?
+    tactic_constant_app(mut s, "funext", [u, v], [alpha, beta, f, g, h])?
+}
+
+/// Lean's `Result.addLambdas`.
+priv fn conv_add_lambdas(mut s: State, r: ConvSimpResult, move xs: Vec<u64>) -> ConvSimpResult fails { ElabError } {
+    if xs.is_empty() { return r }
+    let e_new = mk_lambda(mut s, xs.clone(), r.expr)?
+    let .Some(h) = r.proof else { return ConvSimpResult { expr: e_new } }
+    let p = h
+    let i = xs.len()
+    while i > 0 {
+        i -= 1
+        let lam = mk_lambda(mut s, [xs[i]], p)?
+        p = conv_funext(mut s, lam)?
+    }
+    ConvSimpResult { expr: e_new, proof: .Some(p) }
+}
+
+/// Lean's `Simp.mkImpCongr`.
+priv fn conv_mk_imp_congr(mut s: State, e: u64, r1: ConvSimpResult, r2: ConvSimpResult) -> ConvSimpResult fails { ElabError } {
+    let .Pi { name, info, body, .. } = s.terms.at(e) else { fail .Unsupported("conv pattern implication") }
+    let e2 = s.terms.mk(.Pi { name, info, ty: r1.expr, body: r2.expr })
+    if r1.proof is .None && r2.proof is .None { return ConvSimpResult { expr: e2 } }
+    let h1 = conv_eq_proof_or_refl(mut s, r1)?
+    let h2 = conv_eq_proof_or_refl(mut s, r2)?
+    let t1 = whnf(mut s, infer_type(mut s, h1)?, .SemiReducible)?
+    let t2 = whnf(mut s, infer_type(mut s, h2)?, .SemiReducible)?
+    let .Some(a) = tactic_eq_args(mut s, t1)? else { fail .Unsupported("conv pattern implication") }
+    let .Some(b) = tactic_eq_args(mut s, t2)? else { fail .Unsupported("conv pattern implication") }
+    let u = term_type_level(mut s, infer_type(mut s, a[1])?)?
+    let v = term_type_level(mut s, infer_type(mut s, b[1])?)?
+    let proof = tactic_constant_app(mut s, "implies_congr", [u, v], [a[1], a[2], b[1], b[2], h1, h2])?
+    ConvSimpResult { expr: e2, proof: .Some(proof) }
+}
+
+/// Lean's `Result.getProof`.
+priv fn conv_eq_proof_or_refl(mut s: State, r: ConvSimpResult) -> u64 fails { ElabError } {
+    if r.proof is .Some(h) { return h }
+    conv_refl(mut s, r.expr)?
+}
+
+/// Lean's `simpForall`: arrows and propositions; a `Sort` beyond `Prop` is not visited.
+priv fn conv_simp_forall(mut s: State, pattern: u64, mut occs: ConvOccs, e: u64) -> ConvSimpResult fails { ElabError } {
+    let .Pi { name, info, ty: domain, body } = s.terms.at(e) else { fail .Unsupported("conv pattern forall") }
+    if s.terms.facts[body].loose == 0 {
+        let rp = conv_simp_visit(mut s, pattern, mut occs, domain)?
+        let rq = conv_simp_visit(mut s, pattern, mut occs, body)?
+        return conv_mk_imp_congr(mut s, e, rp, rq)?
+    }
+    if term_type_level(mut s, e)? != 0 { return ConvSimpResult { expr: e } }
+    if term_type_level(mut s, domain)? == 0 {
+        let rd = conv_simp_visit(mut s, pattern, mut occs, domain)?
+        if rd.proof is .Some(h1) {
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let p1 = domain
+            let p2 = rd.expr
+            let q1 = s.terms.mk(.Lam { name, info, ty: p1, body })
+            let a = s.push_local(LocalDecl { name, info, ty: p2 })
+            let prop = s.terms.mk(.Sort { level: 0 })
+            let ident = s.terms.mk(.Lam { name: s.name("x"), info: .Default, ty: prop, body: s.terms.mk(.BVar { index: 0 }) })
+            let substr = tactic_constant_app(mut s, "Eq.substr", [1], [prop, ident, p2, p1, h1, a])?
+            let rb = conv_simp_visit(mut s, pattern, mut occs, s.terms.instantiate(body, [substr]))?
+            let h2 = mk_lambda(mut s, [a], conv_eq_proof_or_refl(mut s, rb)?)?
+            let q2 = mk_lambda(mut s, [a], rb.expr)?
+            let result = mk_pi(mut s, [a], rb.expr)?
+            let proof = tactic_constant_app(mut s, "forall_prop_domain_congr", [], [p1, p2, q1, q2, h1, h2])?
+            return ConvSimpResult { expr: result, proof: .Some(proof) }
+        }
+    }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let x = s.push_local(LocalDecl { name, info, ty: domain })
+    let b = s.terms.instantiate(body, [x])
+    let rb = conv_simp_visit(mut s, pattern, mut occs, b)?
+    let e_new = mk_pi(mut s, [x], rb.expr)?
+    let .Some(h) = rb.proof else { return ConvSimpResult { expr: e_new } }
+    let lam = mk_lambda(mut s, [x], h)?
+    let hty = whnf(mut s, infer_type(mut s, lam)?, .SemiReducible)?
+    let .Pi { ty: alpha, body: eqb, .. } = s.terms.at(hty) else { fail .Unsupported("conv pattern forall congruence") }
+    let ctx2 = s.ctx
+    defer s.ctx = ctx2
+    let y = s.push_local(LocalDecl { name, info: .Default, ty: alpha })
+    let .Some(args) = tactic_eq_args(mut s, s.terms.instantiate(eqb, [y]))? else { fail .Unsupported("conv pattern forall congruence") }
+    let p_fn = s.terms.mk(.Lam { name, info: .Default, ty: alpha, body: s.terms.abstract_over(args[1], [y]) })
+    let q_fn = s.terms.mk(.Lam { name, info: .Default, ty: alpha, body: s.terms.abstract_over(args[2], [y]) })
+    let u = term_type_level(mut s, alpha)?
+    let proof = tactic_constant_app(mut s, "forall_congr", [u], [alpha, p_fn, q_fn, lam])?
+    ConvSimpResult { expr: e_new, proof: .Some(proof) }
+}
+
+/// Lean's `simpAppUsingCongr`: the head, then the arguments.
+priv fn conv_simp_app(mut s: State, pattern: u64, mut occs: ConvOccs, e: u64) -> ConvSimpResult fails { ElabError } {
+    let f = s.terms.head(e)
+    let args = s.terms.args(e)
+    if s.terms.at(f) is .Const { name, .. } && s.tactics.simp.generated.contains(s.names.str(name, "congr_simp")) {
+        fail .Unsupported("conv pattern with generated congruence lemma")
+    }
+    let .Some(info) = conv_fun_info(mut s, f, args.len())? else { fail .Unsupported("conv pattern application") }
+    let r = conv_simp_visit(mut s, pattern, mut occs, f)?
+    let partial = f
+    let i = 0u64
+    while i < args.len() {
+        let visit = if i < info.params.len() {
+            let p = info.params[i]
+            if p.is_instance { false } else if !conv_arg_fwd_deps(info, i) { true }
+            else { conv_is_arrow(mut s, infer_type(mut s, partial)?)? }
+        } else { conv_is_arrow(mut s, infer_type(mut s, partial)?)? }
+        if visit {
+            let ra = conv_simp_visit(mut s, pattern, mut occs, args[i])?
+            r = conv_mk_congr_prime(mut s, e, r, ra)?
+        } else {
+            r = conv_mk_congr_fun_prime(mut s, e, r, args[i])?
+        }
+        partial = s.terms.apps(f, args.slice(0, i + 1))
+        i += 1
+    }
+    r
+}
+
+/// Lean's `simpStep` under the neutral configuration: no reduction, only structure.
+priv fn conv_simp_step(mut s: State, pattern: u64, mut occs: ConvOccs, e: u64) -> ConvSimpResult fails { ElabError } {
+    match s.terms.at(e) {
+        .MVar { id } => if s.mvars[id].value is .Some(v) { ConvSimpResult { expr: v } } else { ConvSimpResult { expr: e } },
+        .App { .. } => conv_simp_app(mut s, pattern, mut occs, e)?,
+        .Lam { .. } => {
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let xs: Vec<u64> = []
+            let t = e
+            while s.terms.at(t) is .Lam { name, info, ty: d, body } {
+                let x = s.push_local(LocalDecl { name, info, ty: d })
+                xs.push(x)
+                t = s.terms.instantiate(body, [x])
+            }
+            let r = conv_simp_visit(mut s, pattern, mut occs, t)?
+            conv_add_lambdas(mut s, r, move xs)?
+        },
+        .Pi { .. } => conv_simp_forall(mut s, pattern, mut occs, e)?,
+        .Let { nondep: true, .. } => fail .Unsupported("conv pattern through have"),
+        .Let { .. } => ConvSimpResult { expr: e },
+        .Proj { strukt, index, value } => {
+            if meta_project(mut s, strukt, index, value, .SemiReducible)? is .Some(v) { return ConvSimpResult { expr: v } }
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let s_type = infer_type(mut s, value)?
+            let sv = s.push_local(LocalDecl { name: s.name("s"), info: .Default, ty: s_type })
+            let p = s.terms.mk(.Proj { strukt, index, value: sv })
+            if s.terms.abstract_over(infer_type(mut s, p)?, [sv]) == infer_type(mut s, p)? {
+                let motive = mk_lambda(mut s, [sv], conv_eq(mut s, e, p)?)?
+                let r = conv_simp_visit(mut s, pattern, mut occs, value)?
+                let e_new = s.terms.mk(.Proj { strukt, index, value: r.expr })
+                let .Some(h) = r.proof else { return ConvSimpResult { expr: e_new } }
+                let refl = conv_refl(mut s, e)?
+                let u1 = term_type_level(mut s, infer_type(mut s, motive)?)?
+                let u2 = term_type_level(mut s, s_type)?
+                let proof = tactic_constant_app(mut s, "Eq.ndrec", [u1 - 1, u2], [s_type, value, motive, refl, r.expr, h])?
+                return ConvSimpResult { expr: e_new, proof: .Some(proof) }
+            }
+            ConvSimpResult { expr: e }
+        },
+        _ => ConvSimpResult { expr: e },
+    }
+}
+
+/// Lean's `Simp.main` with the `pattern` pre step (`simpImpl` and `simpLoop`).
+priv fn conv_simp_visit(mut s: State, pattern: u64, mut occs: ConvOccs, e: u64) -> ConvSimpResult fails { ElabError } {
+    s.tick()?
+    if meta_is_proof(mut s, e)? { return ConvSimpResult { expr: e } }
+    if conv_pattern_pre(mut s, pattern, mut occs, e)? is .Some(r) { return r }
+    let r = conv_simp_step(mut s, pattern, mut occs, e)?
+    if r.expr != e {
+        let again = conv_simp_visit(mut s, pattern, mut occs, r.expr)?
+        return conv_result_trans(mut s, r, again)?
+    }
+    r
+}
+
+/// Lean's `evalPattern`.
+priv fn conv_pattern_tactic(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let g = conv_main(mut s, f, stx)?
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let p = s.stx_arg(stx, 2)
+    let start = s.terms_elab.pending.len()
+    let named = s.terms_elab.named_holes.len()
+    defer s.terms_elab.pending.truncate(start)
+    defer s.terms_elab.named_holes.truncate(named)
+    let pattern = elab_term(mut s, p, .None)?
+    let occs_syntax = s.stx_arg(stx, 1)
+    let occs = if occs_syntax == 0 || tactic_arity(s, occs_syntax) == 0 { conv_occs_default() }
+        else {
+            let kind = s.stx_arg(occs_syntax, 1)
+            let inner = s.stx_arg(s.stx_arg(occs_syntax, 0), 0)
+            let _ = kind
+            let list = inner
+            if term_kind(s, list) == "Lean.Parser.Tactic.Conv.occsWildcard" { ConvOccs.All { subgoals: [] } }
+            else if term_kind(s, list) == "Lean.Parser.Tactic.Conv.occsIndexed" {
+                let nums = s.stx_arg(list, 0)
+                let remaining: Vec<(u64, u64)> = []
+                let i = 0u64
+                while i < tactic_arity(s, nums) {
+                    let n = s.stx_arg(nums, i)
+                    let .Atom { text } = s.stx[s.stx_arg(n, 0)].node else { fail .Unsupported("conv pattern occurrence numeral") }
+                    let value = std.num.parse_u64(text) ?? (fail .Unsupported("conv pattern occurrence numeral"))
+                    if value == 0 { fail tactic_err(s, n, "positive integer expected") }
+                    remaining.push((value - 1, i / 2))
+                    i += 2
+                }
+                remaining.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+                for i in 1..remaining.len() { if remaining[i].0 == remaining[i-1].0 { fail tactic_err(s, stx, "occurrence list is not distinct") } }
+                ConvOccs.Indexed { subgoals: [], idx: 0, remaining: move remaining }
+            } else { fail .Unsupported("conv pattern occurrence syntax") }
+        }
+    let (lhs, rhs) = conv_sides(mut s, g, stx)?
+    let lhs = instantiate_mvars(mut s, lhs)?
+    let occs = occs
+    let result = conv_simp_visit(mut s, pattern, mut occs, lhs)?
+    let subgoals: Vec<u64> = match move occs {
+        .All { subgoals } => if subgoals.is_empty() { fail tactic_err(s, stx, "'pattern' conv tactic failed, pattern was not found") } else { subgoals },
+        .Indexed { subgoals, idx, remaining } => {
+            if !remaining.is_empty() { fail tactic_err(s, stx, "'pattern' conv tactic failed, pattern was found only $idx times but ${remaining[remaining.len()-1].0 + 1} expected") }
+            let sorted: Vec<u64> = []
+            let keys: Vec<u64> = []
+            for (k, g2) in subgoals { keys.push(k); sorted.push(g2) }
+            // insertion sort by key
+            let n = sorted.len()
+            for i in 1..n {
+                let k = keys[i]
+                let v = sorted[i]
+                let j = i
+                while j > 0 && keys[j-1] > k { keys[j] = keys[j-1]; sorted[j] = sorted[j-1]; j -= 1 }
+                keys[j] = k
+                sorted[j] = v
+            }
+            if sorted.is_empty() { fail tactic_err(s, stx, "'pattern' conv tactic failed, pattern was not found") }
+            sorted
+        },
+    }
+    if !(s.terms.at(s.terms.head(rhs)) is .MVar { .. }) { fail .Unsupported("conv pattern without metavariable right side") }
+    tactic_assign(mut s, rhs, result.expr, stx)?
+    let proof = conv_eq_proof_or_refl(mut s, result)?
+    tactic_assign(mut s, g, proof, stx)?
+    tactic_replace(mut f, move subgoals)
+}
+
+priv fn conv_occs_default() -> ConvOccs { ConvOccs.Indexed { subgoals: [], idx: 0, remaining: [(0, 0)] } }
+
+/// Lean's `convClear`: a hypothesis leaves the context of the conv goal.
+priv fn conv_clear(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let names = s.stx_arg(stx, 1)
+    let g = conv_main(mut s, f, stx)?
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let ids: Vec<u64> = []
+    for i in 0..tactic_arity(s, names) {
+        let e = if s.stx[s.stx_arg(names, i)].node is .Ident { .. } { term_head(mut s, s.stx_arg(names, i))? } else { elab_term_and_synthesize(mut s, s.stx_arg(names, i), .None)? }
+        let .FVar { id } = s.terms.at(e) else { fail tactic_err(s, s.stx_arg(names, i), "unknown hypothesis") }
+        ids.push(id)
+    }
+    // sortFVarIds: by position in the context
+    let order = s.locals(s.mvars[tactic_id(s, g)?].ctx)
+    let sorted: Vec<u64> = []
+    for id in order { if ids.contains(id) { sorted.push(id) } }
+    let current = g
+    let i = sorted.len()
+    while i > 0 {
+        i -= 1
+        current = conv_clear_one(mut s, current, sorted[i], stx)?
+    }
+    tactic_replace(mut f, [current])
+}
+
+/// Lean's `convClear` for one hypothesis: both sides lose it when they can.
+priv fn conv_clear_one(mut s: State, g: u64, fid: u64, stx: u64) -> u64 fails { ElabError } {
+    let id = tactic_id(s, g)?
+    let (lhs, rhs) = conv_sides(mut s, g, stx)?
+    let rhs = instantiate_mvars(mut s, rhs)?
+    let x = s.terms.mk(.FVar { id: fid })
+    let goal = conv_clear_goal(mut s, g, [x], stx)?
+    let .MVar { id: rid } = s.terms.at(s.terms.head(rhs)) else { return goal }
+    if s.mvars[rid].value.is_some() { return goal }
+    let kind = s.mvars[rid].kind
+    let cleared = conv_clear_goal(mut s, rhs, [x], stx)?
+    let .MVar { id: cid } = s.terms.at(s.terms.head(cleared)) else { return goal }
+    s.mvars[cid].kind = kind
+    let new_rhs = s.terms.apps(cleared, s.terms.args(rhs))
+    let new_goal = mk_mvar(mut s, conv_eq(mut s, lhs, new_rhs)?, .SyntheticOpaque, s.mvars[id].user)?
+    let hint = tactic_constant_app(mut s, "id", [0], [conv_eq(mut s, lhs, rhs)?, new_goal])?
+    tactic_assign(mut s, g, hint, stx)?
+    conv_clear_goal(mut s, new_goal, [x], stx)?
+}
+
+/// Lean's `MVarId.clear` of a goal: the new goal without `x`, assigned `?new`.
+priv fn conv_clear_goal(mut s: State, g: u64, xs: Vec<u64>, stx: u64) -> u64 fails { ElabError } {
+    let id = tactic_id(s, g)?
+    if s.mvars[id].value.is_some() { fail tactic_err(s, stx, "cannot clear of an assigned goal") }
+    let d = s.mvars[id]
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let new_ctx = 0u64
+    for local in s.locals(d.ctx) {
+        if !xs.contains(local) { s.contexts.push(Context { parent: new_ctx, fvar: local }); new_ctx = s.contexts.len()-1 }
+    }
+    for x in xs { if tactic_depends(mut s, d.ty, [x])? { fail tactic_err(s, stx, "cannot clear hypothesis the goal depends on") } }
+    s.ctx = new_ctx
+    let sub = mk_mvar(mut s, d.ty, .SyntheticOpaque, d.user)?
+    s.ctx = d.ctx
+    tactic_assign(mut s, g, sub, stx)?
+    sub
+}

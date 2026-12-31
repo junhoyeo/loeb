@@ -1,0 +1,105 @@
+namespace loeb.elab
+
+/// Lean's `extCore` for a `let`: `let_body_congr` and a conv goal for the body.
+priv fn conv_ext_let_body(mut s: State, g: u64, lhs: u64, rhs: u64, stx: u64) -> u64 fails { ElabError } {
+    let .Let { name, ty: t, value: v, body: b, .. } = s.terms.at(lhs) else { fail .Unsupported("conv ext let") }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let u1 = term_type_level(mut s, t)?
+    let f = s.terms.mk(.Lam { name, info: .Default, ty: t, body: b })
+    let a = s.push_local(LocalDecl { name, info: .Default, ty: t })
+    let f_a = meta_beta_apps(mut s.terms, f, [a])
+    let ftype = infer_type(mut s, f_a)?
+    let beta = mk_lambda(mut s, [a], ftype)?
+    let u2 = term_type_level(mut s, ftype)?
+    let rhs_body = mk_mvar(mut s, ftype, .Natural, 0)?
+    let f2 = mk_lambda(mut s, [a], rhs_body)?
+    let .Lam { body: open_body, .. } = s.terms.at(f2) else { fail .Unsupported("conv ext let abstraction") }
+    let rhs2 = s.terms.mk(.Let { name, ty: t, value: v, body: open_body, nondep: false })
+    if !is_def_eq(mut s, rhs, rhs2, .SemiReducible)? { fail tactic_err(s, stx, "failed to go inside let-declaration, type error") }
+    let x = s.push_local(LocalDecl { name, info: .Default, ty: t })
+    let eq_lhs = meta_beta_apps(mut s.terms, f, [x])
+    let eq_rhs = meta_beta_apps(mut s.terms, f2, [x])
+    let new = mk_mvar(mut s, conv_eq(mut s, eq_lhs, eq_rhs)?, .SyntheticOpaque, s.mvars[tactic_id(s, g)?].user)?
+    let arg = mk_lambda(mut s, [x], new)?
+    let val = tactic_constant_app(mut s, "let_body_congr", [u1, u2], [t, beta, f, f2, v, arg])?
+    tactic_assign(mut s, g, val, g)?
+    new
+}
+
+/// Lean's `extCore`: go under the binder of a `∀` or a function type.
+priv fn conv_ext_core(mut s: State, mut f: TacticFrame, g: u64, user: Option<u64>, stx: u64) fails { ElabError } {
+    let (lhs, rhs) = conv_sides(mut s, g, stx)?
+    let lhs = conv_cleanup(s, instantiate_mvars(mut s, lhs)?)
+    if s.terms.at(lhs) is .Pi { name, info, ty: d, body } {
+        let ctx = s.ctx
+        defer s.ctx = ctx
+        let u = term_type_level(mut s, d)?
+        let p = s.terms.mk(.Lam { name, info, ty: d, body })
+        let a = s.push_local(LocalDecl { name: user ?? name, info, ty: d })
+        let pa = s.terms.instantiate(body, [a])
+        let (qa, new) = conv_goal_for(mut s, pa, 0)?
+        let q = mk_lambda(mut s, [a], qa)?
+        let h = mk_lambda(mut s, [a], new)?
+        conv_resolve_rhs(mut s, g, mk_pi(mut s, [a], qa)?, "ext", stx)?
+        let proof = tactic_constant_app(mut s, "forall_congr", [u], [d, p, q, h])?
+        tactic_assign(mut s, g, proof, stx)?
+        return tactic_replace(mut f, [new])
+    }
+    if s.terms.at(lhs) is .Let { .. } { return tactic_replace(mut f, [conv_ext_let_body(mut s, g, lhs, rhs, stx)?]) }
+    let lhs_type = whnf(mut s, infer_type(mut s, lhs)?, .SemiReducible)?
+    if !(s.terms.at(lhs_type) is .Pi { .. }) { fail tactic_err(s, stx, "invalid 'ext' conv tactic, function or arrow expected") }
+    let goals = tactic_apply_expr(mut s, g, term_const(mut s, s.name("funext"), [], stx)?, stx)?
+    if goals.len() != 1 { fail tactic_err(s, stx, "'apply funext' unexpected result") }
+    let goal = goals[0]
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    s.ctx = s.mvars[tactic_id(s, goal)?].ctx
+    let binders: Vec<u64> = []
+    if user is .Some(n) {
+        s.stx.push(SyntaxNode { node: .Ident { name: n, raw: s.names.last(n), scopes: [] }, start: s.stx[stx].start, end: s.stx[stx].end })
+        binders.push(s.stx.len() - 1)
+    }
+    let xs = s.stx_node(s.name("null"), move binders, 0, 0)
+    let intro = s.stx_node(s.name("Lean.Parser.Tactic.intro"), [0, xs], s.stx[stx].start, s.stx[stx].end)
+    f.goals = [goal]
+    tactic_eval(mut s, mut f, intro)?
+    let sub = f.goals[0]
+    if conv_is_lhs_goal(mut s, sub)? { return }
+    let marked = conv_retarget_annotated(mut s, sub)?
+    f.goals = [marked]
+}
+
+/// Lean's `evalExt` and `evalEnter`.
+priv fn conv_ext_tactic(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let kind = s.names.last(s.stx_kind(stx))
+    if kind == "ext" {
+        let ids = s.stx_arg(stx, 1)
+        if tactic_arity(s, ids) == 0 {
+            let g = conv_main(mut s, f, stx)?
+            return conv_ext_core(mut s, mut f, g, .None, stx)?
+        }
+        for i in 0..tactic_arity(s, ids) {
+            let one = s.stx_arg(ids, i)
+            let g = conv_main(mut s, f, stx)?
+            let user: Option<u64> = if term_kind(s, one) == "Lean.binderIdent" && s.stx[s.stx_arg(one, 0)].node is .Ident { .. } { Option.Some(term_id(s, s.stx_arg(one, 0))?) } else { Option.None<u64> }
+            conv_ext_core(mut s, mut f, g, user, stx)?
+        }
+        return
+    }
+    let args = s.stx_arg(stx, 2)
+    let n = (tactic_arity(s, args) + 1) / 2
+    for i in 0..n {
+        let one = s.stx_arg(args, 2 * i)
+        let k = term_kind(s, one)
+        let sub = if k == "Lean.Parser.Tactic.Conv.enterArg" && term_kind(s, s.stx_arg(one, 0)) == "Lean.Parser.Tactic.Conv.argArg" {
+            s.stx_node(s.name("Lean.Parser.Tactic.Conv.arg"), [0, s.stx_arg(one, 0)], s.stx[one].start, s.stx[one].end)
+        } else if k == "Lean.Parser.Tactic.Conv.enterArg" {
+            let ext = s.stx_node(s.name("Lean.Parser.Tactic.Conv.ext"), [0, s.stx_node(s.name("null"), [s.stx_arg(one, 0)], s.stx[one].start, s.stx[one].end)], s.stx[one].start, s.stx[one].end)
+            ext
+        } else {
+            s.stx_node(s.name("Lean.Parser.Tactic.Conv.pattern"), [0, s.stx_arg(one, 1), s.stx_arg(one, 2)], s.stx[one].start, s.stx[one].end)
+        }
+        conv_eval(mut s, mut f, sub)?
+    }
+}
