@@ -144,7 +144,9 @@ def whole_file(entry, args, env, lean):
         if args.verify and not entry.endswith(".lean") else None
     m = row["median"]
     # loeb-elab reports a rejected command in its rows, without a position in Lean's format.
-    if verdicts["lean"] == ["accepted"] and verdicts["loeb_elab"] == ["accepted"]:
+    # `loeb check` stops there as Lean does not: a rejected file compares less work.
+    same = verdicts["lean"] == verdicts.get("loeb") and verdicts["loeb_elab"] == ["rejected"]
+    if verdicts["lean"] == verdicts["loeb_elab"] == ["accepted"] or same and verdicts["lean"][0] == "rejected":
         row["ratio"] = {other: {k: round(m["loeb_elab"][k] / m[other][k], 3) for k in MEASURES}
                         for other in ("lean", "lean_reduced")}
         if verdicts["loeb_header"] == verdicts["lean_header"] == ["accepted"]:
