@@ -23,6 +23,16 @@ private partial def firstTactic : InfoTree → Option Syntax
   | .node _ cs => cs.toArray.findSome? firstTactic
   | .hole _ => none
 
+private def writeCase (env : Environment) (out : IO.FS.Handle) (handler : Name) (input observed : Syntax) : IO Unit := do
+  let some entry := (macroAttribute.getEntries env input.getKind).find? (·.declName == handler) | return
+  let ctx : Command.Context := { fileName := "", fileMap := default, ref := input, quotContext? := some env.mainModule, snap? := none, cancelTk? := none }
+  let st := { Command.mkState env with nextMacroScope := 2 }
+  let step : Command.CommandElabM Syntax := liftMacroM <| withFreshMacroScope <| entry.value input
+  let next := match ← EIO.toIO' ((step ctx).run st) with
+    | .ok (result, _) => shape result
+    | .error _ => Json.null
+  out.putStrLn <| (Json.arr #[toJson input.getKind.toString, toJson handler.toString, shape input, shape observed, next]).compress
+
 private partial def walk (env : Environment) (out : IO.FS.Handle) (ctx : Option ElabInfo)
     (tree : InfoTree) : StateT Stats IO Unit := do
   match tree with
@@ -35,7 +45,7 @@ private partial def walk (env : Environment) (out : IO.FS.Handle) (ctx : Option 
         let key := (t.stx.getKind,t.elaborator,true)
         modify fun s => { s with counts := s.counts.insert key (s.counts[key]?.getD 0 + 1) }
         if let some next := children.toArray.findSome? firstTactic then
-          out.putStrLn <| (Json.arr #[toJson t.stx.getKind.toString, toJson t.elaborator.toString, shape t.stx, shape next]).compress
+          writeCase env out t.elaborator t.stx next
     if let .ofMacroExpansionInfo x := i then
       let k := x.stx.getKind
       let handler := ctx.map (·.elaborator) |>.getD .anonymous
@@ -43,7 +53,7 @@ private partial def walk (env : Environment) (out : IO.FS.Handle) (ctx : Option 
       let key := (k,handler,registered)
       modify fun s => { s with counts := s.counts.insert key (s.counts[key]?.getD 0 + 1) }
       if registered then
-        out.putStrLn <| (Json.arr #[toJson k.toString, toJson handler.toString, shape x.stx, shape x.output]).compress
+        writeCase env out handler x.stx x.output
     for child in children do walk env out (i.toElabInfo?.orElse fun _ => ctx) child
 
 unsafe def main (args : List String) : IO Unit := do

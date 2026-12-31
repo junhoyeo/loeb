@@ -5,7 +5,7 @@ priv struct InductCopied { field: u64, ty: u64, value: u64, from_class: bool }
 priv struct InductParents {
     names: Vec<u64> = [], labels: Vec<u64> = [], fields: Set<u64> = Set.new(), binders: Vec<u64> = [],
     subobjects: Set<u64> = Set.new(), copied: Vec<InductCopied> = [], values: Map<u64,u64> = Map.new(),
-    parent_types: Vec<u64> = [],
+    parent_types: Vec<u64> = [], override_rhs: Map<u64,u64> = Map.new(),
 }
 
 /// Visit the parent constructor telescope. An already seen subobject is reused
@@ -168,7 +168,7 @@ priv fn induct_inherited_defaults(mut s: State, ind: ConstInfo, ps: Vec<u64>, pa
         let pt = instantiate_mvars(mut s,parents.parent_types[i])?
         let .Const { levels, .. } = s.terms.at(s.terms.head(pt)) else { fail .Unsupported("parent default type") }
         for field in parents.fields.items_view() {
-            if used.contains(field) { continue }
+            if used.contains(field) || parents.override_rhs.contains(field) { continue }
             let n = s.names.append(parents.names[i],field)
             let id = find_const(mut s,s.names.str(n,"_default"))?
             if id.is_none() { id = find_const(mut s,s.names.str(n,"_inherited_default"))? }
@@ -220,4 +220,106 @@ priv fn induct_update_object(mut s: State, ty: u64, base: u64, mut vals: Map<u64
         v = s.terms.apps(v,[x])
     }
     if changed { v } else { base }
+}
+
+/// Elaborate an override in the flattened field context; abstract just the
+/// field variables used by the RHS, in their original telescope order.
+priv fn induct_override_defaults(mut s: State,ind: ConstInfo,ctor: ConstInfo,ps: Vec<u64>,parents: InductParents,mut added: Set<u64>) fails { ElabError } {
+    if parents.override_rhs.is_empty() { return }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let flat = s.names.str(ctor.name,"_flat_ctor")
+    let .Some(id) = find_const(mut s,flat)? else { fail .Unsupported("override needs flat constructor") }
+    let ty = induct_apply_pi(mut s.terms,s.env.consts[id].ty,ps)?
+    let fields: Vec<u64> = []
+    let _ = induct_open(mut s,ty,mut fields,std.u64.MAX)
+    let natives: Map<u64,u64> = Map.new()
+    for f in fields { natives.insert(induct_decl(s,f)?.name,f) }
+    let reconstructed: Vec<u64> = []
+    for parent in parents.binders {
+        let d = induct_decl(s,parent)?
+        if parents.subobjects.contains(d.name) {
+            let snapshot = s.ctx
+            let (obj,fs) = induct_parent_flat(mut s,d.ty)?
+            s.ctx = snapshot
+            let mapped: Vec<u64> = []
+            for x in fs {
+                let .Some(f) = natives.get_cloned(induct_decl(s,x)?.name) else { fail .Unsupported("missing flattened field") }
+                mapped.push(f)
+            }
+            reconstructed.push(s.terms.instantiate(s.terms.abstract_over(obj,fs),mapped))
+        } else {
+            let .Some(f) = natives.get_cloned(d.name) else { fail .Unsupported("missing copied field") }
+            reconstructed.push(f)
+        }
+    }
+    for f in fields {
+        let d = induct_decl(s,f)?
+        let .Some(rhs) = parents.override_rhs.get_cloned(d.name) else { continue }
+        let v = elab_term_and_synthesize(mut s,rhs,.Some(d.ty))?
+        v = s.terms.instantiate(s.terms.abstract_over(v,parents.binders),reconstructed)
+        let reduced: Map<u64,u64> = Map.new()
+        v = induct_reduce_projections(mut s,v,mut reduced)?
+        let level = term_type_level(mut s,d.ty)?
+        let body = induct_builtin_app(mut s,"id",[level],[d.ty,v])?
+        let j = fields.len()
+        while j > 0 {
+            j -= 1
+            let x = fields[j]
+            let abs = s.terms.abstract_over(body,[x])
+            if abs != body {
+                if x == f { fail .Unsupported("self-referential field default") }
+                let fd = induct_decl(s,x)?
+                body = s.terms.mk(.Lam { name:fd.name,info:.Default,ty:fd.ty,body:abs })
+            }
+        }
+        let lam = induct_set_bi(mut s.terms,mk_lambda(mut s,ps,body)?,ps.len(),false,.Implicit)
+        let n = s.names.str(s.names.append(ind.name,d.name),"_default")
+        induct_add(mut s,ConstInfo { name:n,params:ind.params.clone(),ty:infer_type(mut s,lam)?,
+            kind:.Definition { value:lam,height:0,abbreviation:true } })?
+        let _ = added.insert(n)
+    }
+}
+
+/// Reduce only projections whose receiver is an actual constructor. This
+/// retains the global constants in field defaults (ordinary whnf unfolds them).
+priv fn induct_reduce_projections(mut s: State,t: u64,mut cache: Map<u64,u64>) -> u64 fails { ElabError } {
+    if cache.get_cloned(t) is .Some(v) { return v }
+    let result = match s.terms.at(t) {
+        .App { fun,arg } => {
+            let f = induct_reduce_projections(mut s,fun,mut cache)?
+            let a = induct_reduce_projections(mut s,arg,mut cache)?
+            let e = s.terms.apps(f,[a])
+            let h = s.terms.head(e)
+            if s.terms.at(h) is .Const { name,.. } && s.env.projections.get_cloned(name) is .Some(pi) {
+                let args = s.terms.args(e)
+                if args.len() > pi.nparams {
+                    let major = args[pi.nparams]
+                    if s.terms.at(s.terms.head(major)) is .Const { name:n,.. } && find_const(mut s,n)? is .Some(id) &&
+                        s.env.consts[id].kind is .Constructor { induct,nparams,nfields,.. } && induct == pi.strukt {
+                        let xs = s.terms.args(major)
+                        if xs.len() == nparams+nfields && pi.index < nfields {
+                            e = meta_beta_apps(mut s.terms,xs[nparams+pi.index],args.slice(pi.nparams+1,args.len()))
+                        }
+                    }
+                }
+            }
+            e
+        },
+        .Lam { name,ty,info,body } | .Pi { name,ty,info,body } => {
+            let d = induct_reduce_projections(mut s,ty,mut cache)?
+            let b = induct_reduce_projections(mut s,body,mut cache)?
+            if s.terms.at(t) is .Pi { .. } { s.terms.mk(.Pi { name,ty:d,info,body:b }) }
+            else { s.terms.mk(.Lam { name,ty:d,info,body:b }) }
+        },
+        .Let { name,ty,value,body,nondep } => {
+            let d = induct_reduce_projections(mut s,ty,mut cache)?
+            let v = induct_reduce_projections(mut s,value,mut cache)?
+            s.terms.mk(.Let { name,ty:d,value:v,nondep,body:induct_reduce_projections(mut s,body,mut cache)? })
+        },
+        .Proj { strukt,index,value } => s.terms.mk(.Proj { strukt,index,value:induct_reduce_projections(mut s,value,mut cache)? }),
+        _ => t,
+    }
+    cache.insert(t,result)
+    result
 }
