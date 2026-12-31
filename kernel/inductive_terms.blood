@@ -1,0 +1,134 @@
+namespace loeb
+
+// What inductive.cpp uses from find_fn.h, replace_fn.h and Expr.lean, on whole terms. Terms share
+// subterms, so each function visits a term once.
+
+/// Whether the declaration `id` is one of `types`.
+priv fn is_block_type(types: Vec<BlockType>, id: u64) -> bool {
+    for t in types { if t.decl == id { return true } }
+    false
+}
+
+/// Whether one of `types` occurs in `t` as a constant.
+priv fn mentions_types(k: Kernel, types: Vec<BlockType>, t: u64) -> bool {
+    let seen = Set.new<u64>()
+    find(k, t, mut seen) { e => e is .Const { id, .. } && is_block_type(types, id) }
+}
+
+/// Lean's `find`: whether `p` holds for a subterm of `t` that is not in `seen`.
+priv fn find(k: Kernel, t: u64, mut seen: Set<u64>, p: Expr -> bool) -> bool {
+    let e = k.nodes[t]
+    if p(e) { return true }
+    match e {
+        .Sort(_) | .Var(_) | .FVar(_) | .Const { .. } | .NatLit(_) | .StrLit(_) => false
+        .App { fun, arg } => seen.insert(t) && (find(k, fun, mut seen, p) || find(k, arg, mut seen, p))
+        .Lam { domain, body } | .Pi { domain, body } =>
+            seen.insert(t) && (find(k, domain, mut seen, p) || find(k, body, mut seen, p))
+        .Let { ty, value, body } =>
+            seen.insert(t) && (find(k, ty, mut seen, p) || find(k, value, mut seen, p) || find(k, body, mut seen, p))
+        .Proj { value, .. } => find(k, value, mut seen, p)
+    }
+}
+
+/// Lean's `check_no_metavar_no_fvar`. A term with a loose variable has no type either.
+priv fn check_closed(k: Kernel, t: u64) fails { Error } {
+    let _ = k.expr(t)?
+    if has_fvars(k, t) { fail .BadDeclaration }
+    if loose_range(k, t) > 0 { fail .UnboundVariable }
+}
+
+/// Lean's `check_no_nested_aux`: `t` does not use a name with the prefix `_nested`.
+priv fn check_no_nested_aux(k: Kernel, t: u64) fails { Error } {
+    let seen = Set.new<u64>()
+    let reserved = find(k, t, mut seen) { e =>
+        match e {
+            .Const { id, .. } | .Proj { strukt: id, .. } => k.env[id].name == "_nested" || k.env[id].name.starts_with("_nested.")
+            _ => false
+        }
+    }
+    if reserved { fail .BadInductive }
+}
+
+/// Lean's `consumeTypeAnnotations`: `ty` without `optParam`, `autoParam`, `outParam` and
+/// `semiOutParam` at its head.
+priv fn consume_type_annotations(k: Kernel, ty: u64) -> u64 {
+    loop (t = ty) {
+        let (head, n) = spine(k, t)
+        let .Const { id, .. } = k.nodes[head] else { break t }
+        let name = k.env[id].name
+        if n == 2 && (name == "optParam" || name == "autoParam") { continue(spine_args(k, t, 2)[0]) }
+        if n == 1 && (name == "outParam" || name == "semiOutParam") { continue(spine_args(k, t, 1)[0]) }
+        break t
+    }
+}
+
+/// `t` with `Param us[i]` for `Param i`. Unlike `instantiate_params` this only gives the
+/// parameters another number: Lean does not simplify the levels of a term when it stays the
+/// same term with the same parameter names.
+priv fn renumber(mut k: Kernel, t: u64, ranks: Vec<u64>) -> u64 {
+    if last_is_own(ranks) { return t }
+    let done = Map.new<u64, u64>()
+    renumber_at(mut k, t, ranks, mut done)
+}
+
+/// Whether every parameter keeps its number. `ranks` grows, so the last one decides.
+priv fn last_is_own(ranks: Vec<u64>) -> bool {
+    ranks.is_empty() || ranks[ranks.len() - 1] == ranks.len() - 1
+}
+
+priv fn renumber_at(mut k: Kernel, t: u64, ranks: Vec<u64>, mut done: Map<u64, u64>) -> u64 {
+    if done.lookup(t) is .Some(r) { return r }
+    let new = match k.nodes[t] {
+        .Sort(level) => {
+            let l = renumber_level(mut k.levels, level, ranks)
+            if l == level { t } else { mk(mut k, .Sort(l)) }
+        }
+        .Const { id, levels } => {
+            let us = k.instances[levels].us.clone()
+            let new_us = [renumber_level(mut k.levels, u, ranks) for u in us]
+            intern(mut k, id, move new_us)
+        }
+        _ => rebuild(mut k, t, 0) { k, x, _ => renumber_at(mut k, x, ranks, mut done) }
+    }
+    done.insert(t, new)
+    new
+}
+
+priv fn renumber_level(mut ls: Vec<Level>, l: u64, ranks: Vec<u64>) -> u64 {
+    match ls[l] {
+        .Zero => l
+        .Param { id } => if ranks[id] == id { l } else { param(mut ls, ranks[id]) }
+        .Succ { x } => {
+            let y = renumber_level(mut ls, x, ranks)
+            if y == x { l } else { succ(mut ls, y) }
+        }
+        .Max { a, b } => {
+            let x = renumber_level(mut ls, a, ranks)
+            let y = renumber_level(mut ls, b, ranks)
+            if x == a && y == b { l } else { raw_max(mut ls, x, y) }
+        }
+        .IMax { a, b } => {
+            let x = renumber_level(mut ls, a, ranks)
+            let y = renumber_level(mut ls, b, ranks)
+            if x == a && y == b { l } else { raw_imax(mut ls, x, y) }
+        }
+    }
+}
+
+/// Lean's `==` on terms.
+priv fn same_term(k: Kernel, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    match (k.nodes[a], k.nodes[b]) {
+        (.Sort(u), .Sort(v)) => level_same(k.levels, u, v)
+        (.Var(i), .Var(j)) | (.FVar(i), .FVar(j)) | (.NatLit(i), .NatLit(j)) | (.StrLit(i), .StrLit(j)) => i == j
+        (.App { fun, arg }, .App { fun: g, arg: x }) => same_term(k, fun, g) && same_term(k, arg, x)
+        (.Lam { domain, body }, .Lam { domain: d, body: c }) => same_term(k, domain, d) && same_term(k, body, c)
+        (.Pi { domain, body }, .Pi { domain: d, body: c }) => same_term(k, domain, d) && same_term(k, body, c)
+        (.Let { ty, value, body }, .Let { ty: t, value: v, body: c }) =>
+            same_term(k, ty, t) && same_term(k, value, v) && same_term(k, body, c)
+        (.Proj { strukt, index, value }, .Proj { strukt: s, index: i, value: v }) =>
+            strukt == s && index == i && same_term(k, value, v)
+        // Equal constants are one term, see `Instance`.
+        _ => false
+    }
+}
