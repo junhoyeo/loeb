@@ -35,7 +35,7 @@ def cached_oracle(cfg, mod, source, macro, env, tmp):
     log = (tmp/'stderr').read_text(errors='replace')
     info = {}
     if code or not (tmp/'tree').exists():
-        info.update(oracle_error=log[-600:] or f'exit {code}')
+        info.update(oracle_error=(next((line for line in log.splitlines() if 'error:' in line), log[-600:]) or f'exit {code}')[:600])
     else:
         m = re.search(r'^\s+parsing\s+([.\d]+)(ms|s|us|µs)\s*$', log, re.M)
         info['lean_ms'] = float(m[1]) * {'ms': 1, 's': 1000, 'us': .001, 'µs': .001}[m[2]] if m else None
@@ -92,7 +92,7 @@ def inspect(cfg, mod, macro, env, tmp):
     want.pop()
     row['commands'] = len(want)
     timer = tmp/'time'
-    env = dict(env, LOEB_PARSER_TIME=str(timer))
+    env = dict(env, LOEB_PARSER_TIME=str(timer), LOEB_PARSER_MODULE=mod)
     rc = proc([cfg.parser,source],tmp,env)
     try:
         actual = commands((tmp/'stdout').read_text())
@@ -145,10 +145,19 @@ if __name__ == '__main__':
     p.add_argument('--phase',choices=['tune','final'],required=True)
     p.add_argument('--macros',action='store_true')
     p.add_argument('--limit',type=int,default=1000)
+    p.add_argument('--retry-errors',action='store_true',help='retry setup failures after installing dependencies')
     cfg=p.parse_args()
     manifest=json.loads(Path(__file__).with_name('parser_holdout_files.json').read_text())
     for d in ['oracle','tmp']: (cfg.cache/d).mkdir(parents=True,exist_ok=True)
-    done={json.loads(l)['module'] for l in cfg.out.read_text().splitlines()} if cfg.out.exists() else set()
+    records=[json.loads(l) for l in cfg.out.read_text().splitlines()] if cfg.out.exists() else []
+    if cfg.retry_errors:
+        retry = {r['module'] for r in records if r.get('oracle_error') or r.get('setup_error') or r.get('macro_error')}
+        for r in records:
+            if r.get('oracle_error'):
+                (cfg.cache/'oracle'/(r['module']+'.json')).unlink(missing_ok=True)
+        records=[r for r in records if r['module'] not in retry]
+        cfg.out.write_text(''.join(json.dumps(r,ensure_ascii=False)+'\n' for r in records))
+    done={r['module'] for r in records}
     env=dict(os.environ,LEAN_SYSROOT=str(cfg.lean),LOEB_PARSER_PATH=os.environ['LEAN_PATH'])
     for mod in [n for n in manifest[cfg.phase] if n not in done][:cfg.limit]:
         with tempfile.TemporaryDirectory(dir=cfg.cache/'tmp') as d:
