@@ -1,0 +1,99 @@
+namespace loeb.elab
+
+priv fn check_position(src: str, pos: u64) -> (u64,u64) {
+    let line = 1u64
+    let col = 1u64
+    for i in 0..std.num.min(pos,src.len()) {
+        let c = src.byte(i)
+        if c == 10 { line += 1; col = 1 } else if c < 128 || c >= 192 { col += 1 }
+    }
+    (line,col)
+}
+
+priv fn check_strict(source: str, search: Vec<str>, module_name: str, mut pos: u64, mut axioms: Vec<str>)
+    needs { std.sys.Fs } fails { ElabError } {
+    let s = State.new()
+    s.scope.strict_check = true
+    s.scope.main_module = s.name(module_name)
+    s.fuel = 1000000
+    let (imports, at) = parse_header(mut s,source)?
+    pos = parser_space(source,0)?
+    s.scope.module_mode = parser_header_kw(mut s,source,pos,"module")? != pos
+    module_search_path(mut s,search)
+    for name in imports {
+        if s.scope.module_mode { import_module(mut s,search,name)? } else { import_private_module(mut s,search,name)? }
+    }
+    parser_prepare_imports(mut s)?
+    command_import_noncomputable(mut s)?
+    check_commands(mut s,source,at,mut pos,mut axioms)?
+}
+
+priv fn check_commands(mut s: State, source: str, at: u64, mut pos: u64, mut axioms: Vec<str>) fails { ElabError } {
+    let b = Bridge.new(1000000)
+    let visiting: Set<u64> = Set.new()
+    loop (offset = at) {
+        s.fuel = 1000000
+        pos = parser_space(source,offset)?
+        if pos == source.len() { break }
+        let .Some((cmd,next)) = parse_command(mut s,source,pos)? else { fail .Unsupported("parser stopped before end of source") }
+        if next <= pos || next > source.len() { fail .Unsupported("invalid parser boundary") }
+        let first = s.env.consts.len()
+        let saved = s.terms_elab.clone()
+        elab_command(mut s,cmd)?
+        s.terms_elab = move saved
+        if s.scope.incomplete_aux is .Some(what) { fail .Unsupported(what.clone()) }
+        for m in s.scope.missing_generated {
+            fail .Unsupported("missing ${m.name ?? m.attribute} for ${m.declaration}: ${m.status}")
+        }
+        for i in first..s.env.consts.len() {
+            let c = s.env.consts[i]
+            if s.modules.constants.contains(c.name) { continue }
+            if c.safety != .Safe { fail .Unsupported("kernel admission of unsafe implementation: ${s.names.show(c.name)}") }
+            command_admit_tree(mut b,mut s,i,mut visiting)?
+            if s.env.consts[i].kind is .Axiom { axioms.push(s.names.show(s.env.consts[i].name)) }
+        }
+        if s.env.by_name.get_cloned(s.name("sorryAx")) is .Some(id) && b.admitted.contains(id) { fail .Unsupported("proof depends on sorryAx") }
+        continue(next)
+    }
+}
+
+pub fn check_file_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if args.len() < 2 || !args[1].ends_with(".lean") { std.sys.Stdio.eprintln("usage: loeb check FILE.lean [--search DIR]..."); return 2 }
+    let roots: Vec<str> = []
+    let file = args[1]
+    let i = 2u64
+    while i < args.len() {
+        if args[i] != "--search" || i+1 >= args.len() || args[i+1].is_empty() { std.sys.Stdio.eprintln("expected --search DIR"); return 2 }
+        roots.push(args[i+1].clone())
+        i += 2
+    }
+    let absolute = std.sys.Fs.resolve(file)?
+    let source = std.sys.Fs.read_text(absolute)?
+    let pos = 0u64
+    let axioms: Vec<str> = []
+    let project = check_search(absolute,mut roots) catch {
+        CheckProjectError.Unsupported(what) => { std.sys.Stdio.eprintln("not supported yet: $what at 1:1"); return 3 },
+        _ => ?,
+    }
+    let mod = if project.is_empty() { module_of_file(absolute,roots)? } else { module_of_file(absolute,[project])? }
+    let result = try check_strict(source,roots,mod,mut pos,mut axioms)
+    if !axioms.is_empty() { std.sys.Stdio.eprintln("axioms: ${std.text.join(axioms,", ")}") }
+    if result is .Err(reason) {
+        let why = match reason {
+            .Message { text,pos:offset } => {
+                let (l,c) = check_position(source,if offset == 0 { pos } else { offset })
+                std.sys.Stdio.eprintln("$file:$l:$c: $text")
+                return 1
+            },
+            .Unsupported(what) => what.clone(),
+            .Postpone => "postponed elaboration",
+            .Timeout => "heartbeat limit",
+            .Kernel { error,name } => "kernel rejected the elaborated term for $name: $error",
+        }
+        let (l,c) = check_position(source,pos)
+        std.sys.Stdio.eprintln("not supported yet: $why at $l:$c")
+        return 3
+    }
+    std.sys.Stdio.write_out("checked: $file\n")?
+    0
+}
