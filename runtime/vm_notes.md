@@ -34,3 +34,47 @@ These are single measurements on the shared host. Each timed loop invoked the in
 | sumBench | 11.44 | 40,210,000 | 7.85 | 4.78 |
 
 The VM ran all five loops in one process: 2.80 s wall, including 2.44 s to index 2,375 imports of the oracle's umbrella Lean module. No full-frontend timing is implied. With the extern stub the first missing primitives in the larger corpus are lean_nat_dec_eq, lean_mk_empty_array_with_capacity, lean_nat_mul, lean_mk_array, lean_nat_add, lean_string_hash, lean_nat_to_int and lean_nat_mod.
+
+## The import phase of a file run
+
+The first request for a compiled elaborator starts the VM: `fr_start` in `file_runtime.blood`. It has three parts. These are single runs on a very busy host (load above 200), so compare the steps rather than the times. A step is one iteration of the dispatch loop.
+
+| File | Index the IR | Initializers | Import the header | Steps after the initializers | Steps after the header | Heap slots |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `runtime/live/Reject.lean` (only `Init`) | 0.6 s | 3.1 s | 13.4 s | 27.8 million | 133.4 million | 11.9 million |
+| `Mathlib/Logic/Relation.lean` | 2.2 s | 5.1 s | 41.0 s | 28.7 million | 256.6 million | 29.9 million |
+
+`import_ir` indexes all of Lean's own modules (2,376 IR images), because the adapter imports `Lean`. That is not the import of the file. The third part is `Loeb.FileRuntime.beginFile`: Lean's `processHeader`, so `importModules` with `loadExts := true`.
+
+One initializer is expensive: the builtin parser `Lean.Parser.Command.declaration` takes 10.0 million of the 27.8 million steps. `Lean.Parser.Command.recallCmd` takes 1.4 million, and no other takes more than 0.35 million.
+
+### Where the steps of the import go
+
+The call stack was sampled every 1,009 steps in the third part for `Reject.lean`: 101,484 samples. The shares are inclusive and overlap. They are lower bounds, for two reasons: a tail call removes its caller, and a call that starts in host code (`Vm.call`, `apply_io`) has a stack of its own.
+
+| Lean function | Share | What it does |
+| --- | ---: | --- |
+| `importModules` | 98% | |
+| `importModulesCore` | 18% | Finds and reads the `.olean` and `.ir` parts of each module |
+| `finalizeImport` | 80% | |
+| its loop over `data.constNames` | 17% | Fills `privateConstantMap` and `const2ModIdx`, one constant at a time |
+| `setImportedEntries` | 4% | Sorts the raw entries by extension; called three times |
+| `finalizePersistentExtensions` | 54% | Calls `addImportedFn` of each extension |
+| `ScopedEnvExtension.addImportedFn` | 51% | Replays every imported entry through `ofOLeanEntry` and `addEntry` |
+| `SimpTheorems.addSimpTheorem`, in it | 21% | Inserts into the discrimination trees |
+| `ParserExtension.addEntryImpl`, in it | 9% | Tokens, kinds and parsers |
+| `Grind.ExtensionState.addEntry`, in it | 3% | |
+| `System.FilePath.posOfLastSep` | 12% | Splits file names |
+
+Not measured: the time of host code inside the import. `lean_region_read` copies every object of a module into the heap, where Lean maps the file, and `Vm.persist` walks object graphs. Neither shows up in the steps.
+
+### What a different import has to keep
+
+These follow from the code, and are not tested:
+
+* The VM asks its own environment for declarations. The kernel bridge uses `lean_environment_find`, and `lean_eval_const` uses `lean_ir_find_env_decl`, which reads `const2ModIdx`, `irBaseExts` and the entries of `declMapExt`.
+* The environment is not the only result. `finalizePersistentExtensions` runs the `[init]` declarations of the imported modules (`runInitAttrs`), and these change global references such as `persistentEnvExtensionsRef` and the attribute table. A saved environment needs the references that belong to it, so the heap, `constants`, `initialized`, `region_handles` and `read_regions` of the `Vm` go together.
+* The order of the entries matters: `addEntry` runs in the order of the modules and of the entries in each.
+* No table was shown to be unused. Which extensions `omega`, `grind` and the other compiled elaborators read is not measured.
+
+A linked step in `ir.linked` saves the map lookup of `ir_step` for straight-line code. On `Reject.lean` it took the user time from 8.8 and 8.5 s to 7.3 and 7.7 s, two runs each.
