@@ -9,7 +9,7 @@ MATHLIB_PROOFS := reference/mathlib/Mathlib.Tactic.GCongr.imp_mono.proof \
 
 build:
 	mkdir -p .build
-	$(BLOOD) build loeb.cli.main -o .build/loeb
+	$(BLOOD) build loeb.main -o .build/loeb
 
 test: check-fixtures
 	$(BLOOD) check
