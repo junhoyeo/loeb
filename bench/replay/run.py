@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import random
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -72,7 +71,7 @@ async def capture(stream, overflow):
 
 async def execute(cmd, timeout, mib):
     proc = await asyncio.create_subprocess_exec(
-        'nice', *cmd, start_new_session=True,
+        'nice', *cmd,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     overflow = asyncio.Event()
     done = asyncio.gather(proc.wait(), capture(proc.stdout, overflow), capture(proc.stderr, overflow))
@@ -91,10 +90,7 @@ async def execute(cmd, timeout, mib):
         pass
     finally:
         if proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            proc.kill()
         rc, out, err = await done
     if overflow.is_set():
         return 'output limit', '', ''
@@ -116,7 +112,10 @@ def verdict(name, reference, rc, out, err):
         counts = {k: report[k] for k in COUNTS}
         if counts['rejected'] or counts['unsupported']:
             status = 'rejected' if counts['rejected'] else 'unsupported'
-            return dict(status=status, cause=report['cause'][:200], **counts)
+            if not isinstance(report['cause'], str) or not report['cause']:
+                return error
+            return dict(status=status, cause=report['cause'][:200],
+                        phase=report['phase'], target=report['target'][:200], **counts)
         if rc == 0 and report['complete'] is True:
             return dict(status='complete', **counts)
     except (KeyError, TypeError, ValueError):

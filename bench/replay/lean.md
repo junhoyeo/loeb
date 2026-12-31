@@ -12,8 +12,61 @@ the first 40 leaf modules in the same shuffle. All 40 are in the sample.
 | Lean | 1,227 | 27 | 15 / 15 |
 | Total | 2,374 | 60 | 40 / 40 |
 
-These are reference results, not evidence of Löb acceptance. The Löb run
-requires the replay executable from `verify/cli`.
+## Independent bridge probe
+
+While waiting for `verify/cli`, `lean_probe.blood` exercised the reader and
+bridge directly on `73a531f`. These are not results from `loeb-replay-olean`.
+
+| Selection | Modules complete / attempted | Accepted targets | Rejected | Unsupported | Timeouts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sample: Init | 21 / 22 | 1,226 | 1 | 0 | 0 |
+| Sample: Std | 11 / 11 | 691 | 0 | 0 | 0 |
+| Sample: Lean | 27 / 27 | 1,740 | 0 | 0 | 0 |
+| Sample total | 59 / 60 | 3,657 | 1 | 0 | 0 |
+| Paired subset | 39 / 40 | 2,947 | 1 | 0 | 0 |
+| First 600 in import order | 599 / 600 | 57,027 | 1 | 0 | 0 |
+| Distinct modules in both runs combined | 639 / 640 | 59,606 | 1 | 0 | 0 |
+
+Rows overlap. For each module the probe imports private parts, takes names
+whose index points to the final module image, skips unsafe and partial
+constants and calls `command_admit_tree` with a fresh bridge per module and
+the command driver's 1,000,000 budget. Counts include only successful target
+calls, not the dependencies they also check. They include targets already
+admitted as dependencies. The probe stops at the first failure. Unvisited
+targets are not counted. Completion is relative to the reader's index, not
+an independent check that every Lean constant appears there. Seven sample
+modules completed without safe targets. This does not establish compatibility
+with the full library.
+
+### First cause for verify-cli: implicit dependencies of string literals
+
+`Init.Data.String.PosRaw` was the only difference in the paired sample. Lean
+accepted `String.rawEndPos_empty` (`Init/Data/String/PosRaw.lean:97`); the
+probe accepted 34 targets before reporting `Error.TypeMismatch` there. It
+also fails with just that target, without earlier module targets:
+
+```sh
+lib=$(elan run leanprover/lean4:v4.35.0 lean --print-libdir)
+nice .build/lean-probe Init.Data.String.PosRaw "$lib" String.rawEndPos_empty String String.ofList Char List.nil Char.ofNat List.cons
+nice elan run leanprover/lean4:v4.35.0 leanchecker -v Init.Data.String.PosRaw
+```
+
+Lean also accepts this with `lean --stdin`:
+
+```lean
+prelude
+import Init.Data.String.PosRaw
+#print String.rawEndPos_empty
+example : "".rawEndPos = 0 := rfl
+```
+
+The probe found `String.ofList` and `Char.ofNat` absent from the bridge's
+admitted map after the failed call. `elab/bridge.blood:command_admit_tree`
+adds `String` for literals. `kernel/literal.blood:str_lit_to_constructor`
+requires `String.ofList`, `Char` and `List.nil` even for the empty string;
+`Char.ofNat` is needed only for nonempty strings. This points to the bridge's
+dependency selection, **not** an isolated defect in the kernel. No kernel
+change or retry with extra admissions was used.
 
 ## Reproduce
 
@@ -26,6 +79,9 @@ nice python3 bench/replay/run.py 'Std.Data.*' --list
 nice python3 bench/replay/run.py --seed 27 --limit 60 --list
 nice python3 bench/replay/run.py --leanchecker --out .build/leanchecker --seed 27 --limit 40
 nice python3 bench/replay/run_tests.py
+nice blood build loeb.lean_probe.main -o .build/lean-probe
+nice python3 bench/replay/run.py --binary .build/lean-probe --out .build/probe --compare .build/leanchecker --seed 27 --limit 60
+nice python3 bench/replay/run.py --binary .build/lean-probe --out .build/probe --compare .build/leanchecker --limit 600
 ```
 
 Without `--seed`, `lean --deps-json` reads the installed source headers.
