@@ -12,6 +12,7 @@ priv struct ParserSyntaxRule {
     parts: Vec<ParserPart>, rhs: u64, mixfix: bool, quotation: bool,
 }
 priv struct ParserRegistry {
+    abbreviations: Map<u64,u64> = Map.new(),
     unsupported_refs: Map<u64,str> = Map.new(),
     local_executable: Map<u64,bool> = Map.new(),
     nonreserved_heads: Set<u64> = Set.new(),
@@ -78,6 +79,10 @@ priv fn parser_syntax_rules(mut s: State) {
     parser_rule(mut s,"tokenAntiquotTail","[ '% '$$ tight < id '_ tokenAntiquotNested > ]")
     parser_rule_kind(mut s,"tokenAntiquotNested","[ '( tm ') ]",.Some(s.name("antiquotNestedExpr")))
     parser_rule(mut s,"antiquotNested","[ '( tm ') ]")
+    parser_rule(mut s,"T.precheckedQuot","[ '` T.quot ]")
+    parser_rule(mut s,"tickTerm","< T.precheckedQuot T.doubleQuotedName >")
+    parser_rule(mut s,"T.unsafe","[ 'unsafe tm ]")
+    parser_rule(mut s,"T.dbgTrace","[ ^ [ 'dbg_trace < interp tm tm > ] semi tm ]")
     parser_rule(mut s, "T.doubleQuotedName", "[ '` tight rawTick id ]")
     parser_rule(mut s, "T.doReturn", "^ [ 'return ? [ sameLine tm ] ]")
     parser_rule(mut s, "T.doLet", "[ 'let ? 'mut T.letConfig T.letDecl ]")
@@ -273,16 +278,17 @@ priv fn parser_part(mut s: State, item: u64, binder: u64) -> ParserPart fails { 
             s.parser.grammar.code[pc].next = s.parser.grammar.code.len()
             .Program {pc,binder,fragment,tokens:move tokens}
         },
-        "Lean.Parser.Syntax.unary" | "Lean.Parser.Syntax.paren" | "stx_?" | "stx_*" | "stx_+" => {
+        "stx_<|>_" | "Lean.Parser.Syntax.unary" | "Lean.Parser.Syntax.paren" | "stx_?" | "stx_*" | "stx_+" => {
             let unary = k == "Lean.Parser.Syntax.unary"
             let paren = k == "Lean.Parser.Syntax.paren"
-            let op: ParserOp = if unary { parser_descr_alias(mut s,s.name(parser_text(s,s.stx_arg(item,0))),1)? }
+            let alt = k == "stx_<|>_"
+            let op: ParserOp = if alt { .Alt } else if unary { parser_descr_alias(mut s,s.name(parser_text(s,s.stx_arg(item,0))),1)? }
                 else if paren { .Seq } else if k == "stx_?" { .Optional } else if k == "stx_*" { .Many } else { .Many1 }
             let pc = parser_emit(mut s.parser.grammar,move op)
-            let seq = parser_emit(mut s.parser.grammar,.Seq)
+            let seq = if alt { pc } else { parser_emit(mut s.parser.grammar,.Seq) }
             let tokens: Vec<str> = []
             let fragment = ""
-            let children: Vec<u64> = if unary || paren { parser_args(s,s.stx_arg(item,if unary {2} else {1})) } else { [s.stx_arg(item,0)] }
+            let children: Vec<u64> = if alt { [s.stx_arg(item,0),s.stx_arg(item,2)] } else if unary || paren { parser_args(s,s.stx_arg(item,if unary {2} else {1})) } else { [s.stx_arg(item,0)] }
             for child in children {
                 match parser_part(mut s,child,0)? {
                     .Token {sym,reserved,alias} => {
@@ -316,6 +322,15 @@ priv fn parser_part(mut s: State, item: u64, binder: u64) -> ParserPart fails { 
             let cat = if notation { s.name("term") } else { name }
             let atoms: Vec<str> = ["ident", "num", "str", "char"]
             if !s.parser.registry.cats.contains(cat) && !atoms.contains(s.names.show(cat)) {
+                let ns = s.scope.curr_namespace
+                loop {
+                    let n = s.names.append(ns,cat)
+                    if s.parser.registry.abbreviations.get_cloned(n) is .Some(body) {
+                        return .Program {pc:parser_emit(mut s.parser.grammar,.Call(body)),binder,fragment:"_",tokens:[]}
+                    }
+                    if ns == 0 { break }
+                    ns = s.names.parent(ns)
+                }
                 let resolved = resolve_global(mut s,cat)?
                 if resolved.len() == 1 && resolved[0].1 == 0 && s.modules.extensions.descr_by_name.get_cloned(resolved[0].0) is .Some(entry) {
                     let pc = parser_descr_code(mut s,entry.1,0)?
@@ -367,6 +382,28 @@ priv fn parser_install(mut s: State, stx: u64) fails { ElabError } {
     parser_builtins(mut s)
     let k = s.names.show(s.stx_kind(stx))
     let args = parser_args(s, stx)
+    if k == "Lean.Parser.Command.syntaxAbbrev" && args.len() == 6 {
+        let name = s.names.append(s.scope.curr_namespace,parser_ident_id(s,args[3])?)
+        let pc = parser_emit(mut s.parser.grammar,.LongestAnti)
+        let _ = parser_emit(mut s.parser.grammar,.AntiAlias {kind:name,alias:parser_ident_id(s,args[3])?})
+        let node = parser_emit(mut s.parser.grammar,.Node(name))
+        let seq = parser_emit(mut s.parser.grammar,.Seq)
+        for item in parser_args(s,args[5]) {
+            match parser_part(mut s,item,0)? {
+                .Slot {cat,prec,..} => { let _ = parser_emit(mut s.parser.grammar,.Category {name:cat,prec}) },
+                .Token {sym,alias,..} => {
+                    if !alias.is_empty() { fail .Unsupported("unicode syntax abbreviation") }
+                    let _ = parser_emit(mut s.parser.grammar,.Sym(sym))
+                },
+                .Program {..} => {},
+                _ => fail .Unsupported("separated syntax abbreviation"),
+            }
+        }
+        let end = s.parser.grammar.code.len()
+        s.parser.grammar.code[pc].next = end; s.parser.grammar.code[node].next = end; s.parser.grammar.code[seq].next = end
+        s.parser.registry.abbreviations.insert(name,pc)
+        return
+    }
     if k == "Mathlib.Notation3.notation3" && args.len() == 11 {
         let items: Vec<u64> = []
         for wrapped in parser_args(s,args[8]) {
@@ -449,7 +486,7 @@ priv fn parser_install(mut s: State, stx: u64) fails { ElabError } {
     if parts.is_empty() { fail .Unsupported("empty syntax production") }
     let trailing = parts[0] is .Slot { cat: head, .. } && head == cat
     let first = if trailing { 1u64 } else { 0u64 }
-    if first >= parts.len() || !(parts[first] is .Token { .. }) { fail .Unsupported("unindexed syntax rule") }
+    if first >= parts.len() { fail .Unsupported("unindexed syntax rule") }
     let atom_like = parts[0] is .Token { .. } && parts[parts.len() - 1] is .Token { .. }
     let prec = parser_precedence(mut s, args[4], if atom_like { 1024 } else { 1022 })?
     let name = s.names.last(cat)
@@ -473,13 +510,30 @@ priv fn parser_install(mut s: State, stx: u64) fails { ElabError } {
     }
     if mode == "local" { kind = command_private_name(mut s, kind) }
     if s.parser.registry.kinds.contains(kind) || s.env.by_name.contains(kind) { fail .Unsupported("syntax kind collision") }
-    let .Token { sym, alias, .. } = parts[first].clone() else { fail .Unsupported("syntax token") }
-    if first == 0 && s.parser.registry.nonreserved_heads.contains(cat) {
-        parts[first] = .Token {sym:sym.clone(),alias:alias.clone(),reserved:false}
+    let keys: Vec<u64> = []
+    for j in first..parts.len() {
+        match parts[j].clone() {
+            .Token {sym,alias,..} => {
+                if j == 0 && s.parser.registry.nonreserved_heads.contains(cat) { parts[j] = .Token {sym:sym.clone(),alias:alias.clone(),reserved:false} }
+                keys.push(s.names.str(0,sym)); if !alias.is_empty() { keys.push(s.names.str(0,alias)) }; break
+            },
+            .Slot {cat:child,..} => {
+                let label = s.names.show(child)
+                if label == "num" || label == "str" || label == "char" || label == "ident" {
+                    keys.push(child); keys.push(s.names.str(0,"$$"))
+                }
+                break
+            },
+            .Program {pc,..} => {
+                let syms: Vec<str> = []
+                let nullable = parser_first(s,pc,mut syms,0)
+                for t in syms { keys.push(s.names.str(0,t)) }
+                if !nullable { break }
+            },
+            _ => break,
+        }
     }
-    let keys: Vec<u64> = [s.names.str(0, sym)]
-    if !alias.is_empty() { keys.push(s.names.str(0, alias)) }
-    
+    if keys.is_empty() { fail .Unsupported("unindexed syntax rule") }
     if mode == "local" { s.scope.scoped.push(scope) }
     for part in parts {
         if part is .Program {tokens,..} { for t in tokens { parser_scoped_token(mut s,scope,t) } }
