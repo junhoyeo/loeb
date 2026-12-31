@@ -56,12 +56,17 @@ def replay (s : Session) (pos : Nat) (stx : Syntax) : IO Session := runAt s pos 
     Command.elabCommand stx
 
 /-- Add axioms and theorems that the native kernel accepted, with the modifiers of the command.
-    `main` is the last of them, after its auxiliary theorems. -/
+    `main` is the last of them, after its auxiliary theorems. Later commands may use the theorems in
+    `reusable` again: `mkAuxLemma` made them outside of a proof. -/
 def add (s : Session) (pos : Nat) (ds : Array Declaration) (main : Name) (isProtected : Nat)
-    (attrs : Syntax) : IO Session :=
+    (attrs : Syntax) (reusable : Array Name) : IO Session :=
   runAt s pos <| Command.liftTermElabM do
     for d in ds do
       withExporting (isExporting := !d.getNames.all isPrivateName) do addDecl d
+      if let .thmDecl t := d then
+        if reusable.contains t.name then
+          let key := {type := t.type, isPrivate := !(← getEnv).header.isModule || isPrivateName t.name, defeq := false}
+          modifyEnv (Meta.auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert key (t.name, t.levelParams)⟩)
     if isProtected == 1 then modifyEnv (addProtected · main)
     withExporting (isExporting := !isPrivateName main) do
         let attrs ← if attrs.isMissing then pure #[] else elabDeclAttrs attrs
