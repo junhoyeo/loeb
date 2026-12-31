@@ -1,0 +1,53 @@
+# Comparing source elaborators
+
+Run `python3 bench/elab/compare.py FILE.lean` with `loeb-elab` on PATH or
+pass `--loeb-elab /path/to/binary`. Set LEAN_PATH for external imports; pass
+`--mathlib /absolute/path/to/mathlib` for a Mathlib source. The driver is invoked
+as `loeb-elab FILE.lean --search SOURCE_ROOT --search LEAN_LIB [--mathlib DIR]`. Use `--details` for per-constant
+results or `--evidence saved.jsonl` to replay stdout from a previous run.
+The exit status is zero only for a nonempty match up to binder names with no unmatched rows
+or driver errors. The alphabetically first differences are included by default.
+
+Generate reference JSONL with Lean 4.35.0:
+
+    lean --run bench/elab/DumpEnv.lean Init.Prelude
+    lean --run bench/elab/DumpEnv.lean /real/source/Init/Prelude.lean Init.Prelude
+
+The file form runs the frontend on the given bytes. The module form reads the
+private module part, including generated constants and opaque bodies; neither
+form includes imports. Names have a printable `name` and a lossless `id` (an
+array of string or natural limbs). Each declaration has `params`, `meta`
+(kind and kernel data), `nodes` (a child-first DAG), and integer `type` and
+nullable `value` roots. For an example, dump a one-line file. Node and metadata
+layouts are in DumpEnv.lean. Kernel-irrelevant expression metadata is removed;
+binder names and annotations are retained. A second comparison ignores only the names on lambda, forall and let nodes: matching terms receive the separate `same term, other binder names` verdict, which counts toward full coverage. Binder annotations, bound-variable indices, constants and universe parameter names must still match. DAG numbering and sharing may differ.
+
+The first JSONL row is `{"file": "...", "import_ms": 0.0}`. Following
+rows carry `name`, `names` (all constants introduced), `status`, byte
+offsets `start` and `end`, and `parse_ms`, `elab_ms`, `kernel_ms`.
+Earlier driver builds omit the header and `names`; their import time is
+unavailable. A command can add a `declarations` array of objects in
+this format. It may contain any number of generated constants. A successful
+named row without evidence is an error, even if it claims kernel acceptance.
+Unsupported or failed rows should include a name and reason; a failure that
+cannot be attributed to a particular declaration is reported separately.
+Missing declarations remain in the denominator. For a different body with
+identical universes, type and metadata, the oracle decodes the candidate and
+calls Lean's kernel using the reference type. Such a result is weaker than
+exact equality (even a different natural number may typecheck). Rechecks
+conservatively disallow self-reference, sorryAx, and new local dependencies.
+No schema field can request or override a passing verdict.
+
+    nice python3 bench/elab/compare_tests.py
+
+With `--trust-olean`, failed commands remain failed for every name even if the
+driver recovered their terms from the installed module. Benchmarks use the
+default without recovery. A recovered declaration is never term evidence.
+
+Run the 100-file suite with `nice python3 bench/elab/features.py`, optionally
+filtering by substring (e.g. `meta/`) or passing `--loeb-elab /path/to/driver`.
+Lean must reject negative examples with an error diagnostic; a missing executable,
+crash or unsupported response is not a passing negative test. With `--replay`,
+fixtures are built in a temporary project and the installed `loeb-replay`
+second-checks the exact named positive theorems. Exit 2 means incomplete export
+coverage. These replay verdicts are separate from source elaborator results.

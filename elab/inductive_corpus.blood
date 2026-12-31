@@ -1,0 +1,120 @@
+namespace loeb.elab
+
+priv fn induct_same_constant(a: ConstInfo, b: ConstInfo) -> bool {
+    if a.name != b.name || a.params != b.params || a.ty != b.ty { return false }
+    match (a.kind, b.kind) {
+        (.Definition { value: x, height: h, abbreviation: ab }, .Definition { value: y, height: k, abbreviation: bb }) => x == y && h == k && ab == bb,
+        (.Theorem(x), .Theorem(y)) => x == y,
+        (.Inductive { nparams: p, nindices: i, all: as_, ctors: cs, nested: n, recursive: r },
+         .Inductive { nparams: q, nindices: j, all: bs, ctors: ds, nested: m, recursive: v }) =>
+             p == q && i == j && as_ == bs && cs == ds && n == m && r == v,
+        (.Constructor { induct: f, index: i, nparams: p, nfields: n },
+         .Constructor { induct: g, index: j, nparams: q, nfields: m }) => f == g && i == j && p == q && n == m,
+        (.Recursor { all: as_, nparams: p, nindices: i, nmotives: m, nminors: n, rules: rs, k },
+         .Recursor { all: bs, nparams: q, nindices: j, nmotives: o, nminors: v, rules: ss, k: l }) => {
+            if as_ != bs || p != q || i != j || m != o || n != v || k != l || rs.len() != ss.len() { return false }
+            for z in 0..rs.len() {
+                if rs[z].ctor != ss[z].ctor || rs[z].nfields != ss[z].nfields || rs[z].rhs != ss[z].rhs { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Focused differential driver: prior dependencies come from the real module;
+/// hide the target name and its descendants before elaborating each command.
+/// Arguments: module name, syntax dump, Lean library directory.
+pub fn inductive_compare() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 3 { std.sys.Stdio.eprintln("usage: inductive-compare MODULE DUMP LEAN_LIB"); return 2 }
+    let s = State.new()
+    let search: Vec<str> = [args[2].clone()]
+    let module_name = s.name(args[0])
+    s.scope.main_module = module_name
+    s.scope.module_mode = true
+    module_search_path(mut s, search)
+    if (try module_prepare_recovery(mut s, module_name)) is .Err(e) {
+        std.sys.Stdio.eprintln(command_status(e)); return 2
+    }
+    let r = std.mem.replace(mut s.modules.recovery, ModuleRecovery {})
+    if (try import_private_module(mut s, search, module_name)) is .Err(e) {
+        std.sys.Stdio.eprintln(command_status(e)); return 2
+    }
+    let text = std.sys.Fs.read_text(args[1])?
+    let .Ok(cmds) = try read_syntax_dump(mut s, text) else { return 2 }
+    let different = false
+    for top in cmds {
+        s.fuel = 500000
+        let cmd = top
+        let saved = s.scope.options.clone()
+        defer s.scope.options = saved
+        if term_kind(s, cmd) == "Lean.Parser.Command.in" {
+            let modifier = s.stx_arg(cmd, 0)
+            if term_kind(s, modifier) == "Lean.Parser.Command.set_option" {
+                if (try term_id(s, s.stx_arg(modifier, 1))) is .Ok(option) {
+                    s.scope.options.insert(option, term_atom(s, s.stx_arg(modifier, 3)))
+                }
+            }
+            cmd = s.stx_arg(cmd, 2)
+        }
+        let kind = term_kind(s, cmd)
+        if kind == "Lean.Parser.Command.namespace" || kind == "Lean.Parser.Command.section" ||
+            kind == "Lean.Parser.Command.end" || kind == "Lean.Parser.Command.universe" ||
+            kind == "Lean.Parser.Command.open" || kind == "Lean.Parser.Command.variable" || kind == "Lean.Parser.Command.export" {
+            if (try elab_command(mut s, cmd)) is .Err(e) { std.sys.Stdio.eprintln("scope: ${command_status(e)}") }
+            continue
+        }
+        if kind != "Lean.Parser.Command.declaration" && kind != "Lean.Parser.Command.mutual" { continue }
+        let d = s.stx_arg(cmd, 1)
+        let dk = term_kind(s, d)
+        if kind != "Lean.Parser.Command.mutual" && dk != "Lean.Parser.Command.inductive" && dk != "Lean.Parser.Command.classInductive" && dk != "Lean.Parser.Command.structure" { continue }
+        let target = command_decl_name(mut s, cmd)
+        let hidden: Vec<(u64, (u64, u64))> = []
+        let loaded: Vec<(u64, u64)> = []
+        if target != 0 {
+            for n in r.constants.keys_view() {
+                let p = n
+                while p != 0 && p != target { p = s.names.parent(p) }
+                if p != target { continue }
+                if s.modules.constants.remove(n) is .Some(loc) { hidden.push((n, loc)) }
+                if s.env.by_name.remove(n) is .Some(id) { loaded.push((n, id)) }
+            }
+        }
+        let first = s.env.consts.len()
+        let result = try elab_command(mut s, cmd)
+        let name = s.names.show(target)
+        if result is .Err(e) {
+            std.sys.Stdio.write_out("command\t$name\t${command_status(e)}\n")?
+        } else {
+            std.sys.Stdio.write_out("command\t$name\tok\n")?
+            for i in first..s.env.consts.len() {
+                let c = s.env.consts[i]
+                if s.modules.constants.contains(c.name) { continue }
+                let status = "unexpected"
+                if r.constants.get_cloned(c.name) is .Some(loc) {
+                    let ref = try module_constant(mut r.image, mut s.names, mut s.terms, loc, c.name)
+                    status = match ref {
+                        .Ok(expected) => if induct_same_constant(c, expected) { "equal" } else { "different" },
+                        .Err(_) => "unreadable",
+                    }
+                }
+                different = different || status != "equal"
+                std.sys.Stdio.write_out("constant\t${s.names.show(c.name)}\t$status\n")?
+            }
+        }
+        for i in first..s.env.consts.len() {
+            let n = s.env.consts[i].name
+            if !s.modules.constants.contains(n) { command_forget(mut s, i) }
+        }
+        for (n, loc) in hidden { s.modules.constants.insert(n, loc) }
+        for (n, id) in loaded { s.env.by_name.insert(n, id) }
+    }
+    if different { 1 } else { 0 }
+}
+
+namespace loeb.inductive_corpus
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } { loeb.elab.inductive_compare()? }
+}

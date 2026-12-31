@@ -2,6 +2,7 @@ namespace loeb.elab
 
 priv enum ParserPart {
     Token { sym: str, alias: str = "", reserved: bool = true },
+    Sep { cat: u64, prec: u64, binder: u64, sep: str, nonempty: bool, trailing: bool },
     Slot { cat: u64, prec: u64, binder: u64 },
 }
 priv struct ParserSyntaxRule {
@@ -9,10 +10,11 @@ priv struct ParserSyntaxRule {
     parts: Vec<ParserPart>, rhs: u64, mixfix: bool, quotation: bool,
 }
 priv struct ParserRegistry {
+    scoped_tokens: Map<u64, ParserTrie> = Map.new(),
     imported: u64 = 0, blocked_macros: Set<u64> = Set.new(), imported_macros: u64 = 0,
     clauses: Map<u64,Vec<ParserMacroClause>> = Map.new(),
     rules: Vec<ParserSyntaxRule> = [],
-    by_token: Map<(u64, bool, u64), u64> = Map.new(),
+    by_token: Map<(u64, u64, bool, u64), u64> = Map.new(),
     kinds: Map<u64, u64> = Map.new(), cats: Set<u64> = Set.new(),
     scope: u64 = 0,
 }
@@ -38,7 +40,10 @@ priv fn parser_syntax_rules(mut s: State) {
     parser_rule(mut s, "S.paren", "[ '( ~ + stxItem ') ]")
     parser_rule(mut s, "S.unary", "[ id tight '( ~ + stxItem ') ]")
     parser_rule(mut s, "S.binary", "[ id tight '( ~ [ + stxItem ', + stxItem ] ') ]")
-    parser_rule(mut s, "stxItem", "< S.atom S.nonReserved S.unicodeAtom S.paren S.binary S.unary S.cat >")
+    for sep in ["sepBy", "sepBy1"] {
+        parser_rule(mut s, "S.$sep", "[ '${sep}( ~ [ + stxItem ', str ? [ ', + stxItem ] ? [ ', 'allowTrailingSep ] ] ') ]")
+    }
+    parser_rule(mut s, "stxItem", "< S.sepBy S.sepBy1 S.atom S.nonReserved S.unicodeAtom S.paren S.binary S.unary S.cat >")
     parser_rule(mut s, "C.syntax", "[ syntaxMods 'syntax syntaxOpts + stxItem ': id ]")
     parser_rule(mut s, "C.macroArg", "[ ? [ id tight ': ] stxItem ]")
     parser_rule(mut s, "C.macroRhs", "tm")
@@ -89,6 +94,14 @@ priv fn parser_part(mut s: State, item: u64, binder: u64) -> ParserPart fails { 
     let k = s.names.show(s.stx_kind(item))
     match k {
         "str" | "Lean.Parser.Syntax.atom" => .Token { sym: parser_symbol(s, item)? },
+        "Lean.Parser.Syntax.sepBy" | "Lean.Parser.Syntax.sepBy1" => {
+            let elems = parser_args(s, s.stx_arg(item, 1))
+            if elems.len() != 1 || !parser_args(s, s.stx_arg(item, 4)).is_empty() { fail .Unsupported("complex separated syntax") }
+            let elem = parser_part(mut s, elems[0], binder)?
+            let .Slot { cat, prec, .. } = elem else { fail .Unsupported("separated parser element") }
+            .Sep { cat, prec, binder, sep: parser_symbol(s, s.stx_arg(item, 3))?, nonempty: k.ends_with("1"),
+                trailing: !parser_args(s, s.stx_arg(item, 5)).is_empty() }
+        },
         "Lean.Parser.Syntax.nonReserved" => .Token { sym: parser_symbol(s, s.stx_arg(item, 1))?, reserved: false },
         "Lean.Parser.Syntax.unicodeAtom" => .Token { sym: parser_symbol(s, s.stx_arg(item, 1))?, alias: parser_symbol(s, s.stx_arg(item, 3))? },
         "Lean.Parser.Command.identPrec" | "Lean.Parser.Syntax.cat" => {
@@ -133,7 +146,12 @@ priv fn parser_install(mut s: State, stx: u64) fails { ElabError } {
     let mac = k == "Lean.Parser.Command.macro"
     if !mixfix && !notation && !mac && k != "Lean.Parser.Command.syntax" { fail .Unsupported(k) }
     if args.len() != (if mac { 9 } else { 10 }) { fail .Unsupported("malformed syntax command") }
-    if !parser_args(s, s.stx_arg(args[2], 0)).is_empty() { fail .Unsupported("scoped or local syntax") }
+    let mode = parser_text(s, args[2])
+
+    let scope = if mode == "scoped" { s.scope.curr_namespace } else if mode == "local" {
+        s.names.num(s.name("_loebParserLocalScope"), s.parser.registry.rules.len())
+    } else { 0u64 }
+    if mode == "scoped" && scope == 0 { fail .Message { text: "scoped syntax outside namespace", pos: s.stx[stx].start } }
     if !parser_args(s, args[6]).is_empty() { fail .Unsupported("syntax priority") }
     let cat = if notation || mixfix { s.name("term") } else {
         parser_ident_id(s, if mac { s.stx_arg(args[8], 1) } else { args[9] })?
@@ -165,26 +183,38 @@ priv fn parser_install(mut s: State, stx: u64) fails { ElabError } {
     let prec = parser_precedence(s, args[4], if atom_like { 1024 } else { 1022 })?
     let name = s.names.last(cat)
     for part in parts {
-        match part { .Token { sym, .. } => name.push(parser_capitalize(sym)), .Slot { .. } => name.push("_") }
+        match part { .Token { sym, .. } => name.push(parser_capitalize(sym)), .Slot { .. } => name.push("_"), .Sep { sep, .. } => { name.push("_"); name.push(parser_capitalize(sep)) } }
     }
     let named = s.stx_arg(args[5], 0)
     let kind = if named != 0 { parser_ident_id(s, s.stx_arg(named, 3))? } else { s.names.str(0, name) }
     kind = s.names.append(s.scope.curr_namespace, kind)
+    if mode == "local" { kind = command_private_name(mut s, kind) }
     if s.parser.registry.kinds.contains(kind) || s.env.by_name.contains(kind) { fail .Unsupported("syntax kind collision") }
     let .Token { sym, alias, .. } = parts[first] else { fail .Unsupported("syntax token") }
     let keys: Vec<u64> = [s.names.str(0, sym)]
     if !alias.is_empty() { keys.push(s.names.str(0, alias)) }
     for token in keys {
-        if s.parser.registry.by_token.contains((cat, trailing, token)) { fail .Unsupported("overlapping syntax productions") }
+        if s.parser.registry.by_token.contains((scope, cat, trailing, token)) { fail .Unsupported("overlapping syntax productions") }
     }
+    if mode == "local" { s.scope.scoped.push(scope) }
     for part in parts {
+        if part is .Sep { sep, .. } { parser_scoped_token(mut s, scope, sep) }
         if part is .Token { sym, alias, reserved } && reserved {
-            parser_add_token(mut s, sym)
-            if !alias.is_empty() { parser_add_token(mut s, alias) }
+            parser_scoped_token(mut s, scope, sym)
+            if !alias.is_empty() { parser_scoped_token(mut s, scope, alias) }
         }
     }
     let id = s.parser.registry.rules.len()
-    for token in keys { s.parser.registry.by_token.insert((cat, trailing, token), id) }
+    for token in keys { s.parser.registry.by_token.insert((scope, cat, trailing, token), id) }
     s.parser.registry.kinds.insert(kind, id)
     s.parser.registry.rules.push(ParserSyntaxRule { cat, kind, prec, trailing, parts: move parts, rhs, mixfix, quotation: mac })
+}
+
+
+priv fn parser_scoped_token(mut s: State, scope: u64, sym: str) {
+    if scope == 0 { parser_add_token(mut s, sym)
+        return }
+    let trie = s.parser.registry.scoped_tokens.remove(scope) ?? ParserTrie {}
+    parser_trie_add(mut trie, sym)
+    s.parser.registry.scoped_tokens.insert(scope, move trie)
 }
