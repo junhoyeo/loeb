@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare definitions with `do` blocks from Init, Std and Lean with the terms of Lean 4.35.0.
 
-    do_sample.py draw --out DIR            write the sample: 100 files with 3 definitions each
+    do_sample.py draw --out DIR            write the sample: 30, 60 and 210 definitions
     do_sample.py run --out DIR --loeb-elab EXE
     do_sample.py reject --loeb-elab EXE    the invalid files in do_reject.txt
 
@@ -23,9 +23,10 @@ import time
 from compare import HERE, LEAN, SAME_TERMS, absolute, frontend, lines, report
 
 SEED = 435
-FILES, PER_FILE = 100, 3
-# Definitions of Init, Std and Lean in the proportions 30, 60, 210.
-SHARE = {"Init": 10, "Std": 20, "Lean": 70}
+PER_FILE = 3
+# Definitions to draw, and the fewest that a module has to give. Only three modules of Init give
+# three definitions that Lean accepts on their own, so there one is enough.
+SHARE = {"Init": (30, 1), "Std": (60, PER_FILE), "Lean": (210, PER_FILE)}
 
 
 def lean(args, **kw):
@@ -34,10 +35,10 @@ def lean(args, **kw):
 
 def modules(src, rng):
     out = []
-    for top, count in SHARE.items():
+    for top in SHARE:
         names = sorted(p for p in (src/top).rglob("*.lean") if re.search(r"\bdo\b", p.read_text()))
         rng.shuffle(names)
-        out.append((top, count, names))
+        out.append((top, names))
     return out
 
 
@@ -93,10 +94,11 @@ def draw(args):
         with skipped.open("a") as f:
             f.write(module + "\n")
 
-    for top, count, names in modules(src, rng):
-        done = 0
+    for top, names in modules(src, rng):
+        count, fewest = SHARE[top]
+        done, drawn = 0, 0
         for file in names:
-            if done == count:
+            if drawn == count:
                 break
             module = ".".join(file.relative_to(src).with_suffix("").parts)
             target = args.out/f"{top}{done:02}.lean"
@@ -104,8 +106,10 @@ def draw(args):
                 continue
             # The JSON file is written last: without it the Lean file is from an interrupted run.
             if target.with_suffix(".json").exists():
-                if json.loads(target.with_suffix(".json").read_text())["module"] == module:
+                old = json.loads(target.with_suffix(".json").read_text())
+                if old["module"] == module:
                     done += 1
+                    drawn += len(old["definitions"])
                 continue
             if time.monotonic() > stop:
                 print(f"stopped at {target.name}; run again to continue")
@@ -117,7 +121,7 @@ def draw(args):
             raw = file.read_bytes()
             kept, origin = [], []
             for cand in cands[:8]:
-                if len(kept) == PER_FILE:
+                if len(kept) == min(PER_FILE, count - drawn):
                     break
                 text = closed(specimen(raw, cand, len(kept) + 1))
                 target.write_text(header(raw, module) + text)
@@ -125,7 +129,7 @@ def draw(args):
                     kept.append(text)
                     origin.append(raw[slice(*cand["name"])].decode())
             target.unlink(missing_ok=True)
-            if len(kept) < PER_FILE:
+            if len(kept) < fewest:
                 skip(module)
                 continue
             target.write_text(header(raw, module) + "\n".join(kept))
@@ -135,6 +139,7 @@ def draw(args):
                 continue
             target.with_suffix(".json").write_text(json.dumps(dict(module=module, definitions=origin)))
             done += 1
+            drawn += len(kept)
             print(target.name, module, *origin, flush=True)
 
 
