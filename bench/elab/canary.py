@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast check of ten library files against a recorded result, by declaration name.
+"""Fast check of twelve library files against a recorded result, by declaration name.
 
     canary.sh BASE.json                     prints lost names and newly wrong types
     canary.py --from-survey DIR OUT.json    make BASE.json from a library survey
@@ -7,6 +7,7 @@
 Exit 0: nothing lost. Exit 1: a lost declaration or a newly wrong type. Exit 2: a file was not
 measured (killed, timeout, no reference); this says nothing about the change, so run it again.
 The present result is written to .build/canary.json and can serve as the next BASE.json.
+A file that BASE.json does not have yet is measured and recorded, not compared.
 """
 import argparse
 from collections import Counter
@@ -24,18 +25,21 @@ from declarations import compare_module, describe, digest, unmatched
 from library import Budget, reference, run_measured
 from type_audit import ALARM
 
-# Module, driver peak in MB on f6ccda4, seconds. The area is what the file is here for.
+# Module, driver peak in MB on 86ec84a, CPU seconds. The area is what the file is here for.
+# A file in which a survey finds a loss that the canary missed is added here.
 FILES = {
-    "Mathlib.Analysis.Calculus.TangentCone.Basic": (5150, 29),    # auxiliary _simp_ lemmas, compiled tactics
-    "Std.Data.DHashMap.Internal.Model": (1250, 15),               # auxiliary proofs and equations, omega
-    "Lean.Data.Lsp.LanguageFeatures": (290, 10),                  # deriving, structures
-    "Mathlib.Logic.Equiv.Basic": (660, 10),                       # terms, simps
-    "Mathlib.Geometry.Convex.Cone.Pointed": (1600, 9),            # unification, instances
-    "Init.Data.Nat.Control": (1000, 5),                           # local recursion
+    "Mathlib.Analysis.Calculus.TangentCone.Basic": (5150, 31),    # auxiliary _simp_ lemmas, compiled tactics
+    "Std.Data.DHashMap.Internal.Model": (1250, 13),               # auxiliary proofs and equations, omega
+    "Lean.Data.Lsp.LanguageFeatures": (290, 1),                   # deriving, structures
+    "Mathlib.Logic.Equiv.Basic": (3100, 40),                      # terms, simps
+    "Mathlib.Geometry.Convex.Cone.Pointed": (5150, 25),           # unification, instances
+    "Init.Data.Nat.Control": (1070, 9),                           # local recursion
     "Lean.Attributes": (270, 4),                                  # do notation, attributes
     "Init.Data.Order.PackageFactories": (110, 4),                 # factories of the command driver
     "Init.Data.Array.MinMax": (100, 3),                           # native tactics
     "Std.Tactic.BVDecide.Bitblast.BVExpr.Circuit.Impl.Operations.Extract": (140, 1),  # inductive headers
+    "Mathlib.Probability.ConditionalProbability": (5450, 31),     # scoped macros, unexpanders
+    "Mathlib.Tactic.DefEqAbuse": (310, 4),                        # syntax, elab and elab_rules commands
 }
 PYTHON_MB = 150
 LIMIT = 300
@@ -82,9 +86,11 @@ def from_survey(directory):
 def judge(old, new):
     lost, wrong, unmeasured = [], [], []
     for mod in FILES:
-        a, b = old[mod], new[mod]
+        a, b = old.get(mod), new[mod]
         if b["status"] != "ok":
             unmeasured.append((mod, b["status"]))
+            continue
+        if a is None:
             continue
         lost += [(mod, n, describe(after)) for n, _, after in compare_module(a, b)[0]]
         wrong += [(mod, n, k) for n, k in b["alarms"].items() if n not in a["different"]]
@@ -108,7 +114,7 @@ def main():
     ap.add_argument("--from-survey", nargs=2, type=Path, metavar=("DIR", "OUT"))
     ap.add_argument("--driver", default=".build/loeb-elab")
     ap.add_argument("--cache", default=".build/reference")
-    ap.add_argument("--memory", type=float, default=8, help="GB")
+    ap.add_argument("--memory", type=float, default=13, help="GB for the drivers that run at the same time; the merge train reserves 14")
     ap.add_argument("--out", type=Path, default=Path(".build/canary.json"))
     ap.add_argument("--one", help=argparse.SUPPRESS)
     ap.add_argument("--reference-only", action="store_true", help=argparse.SUPPRESS)
@@ -129,21 +135,22 @@ def main():
     if not Path(args.driver).is_file():
         raise SystemExit(f"no driver at {args.driver}")
     old, begin = json.loads(args.base.read_text()), time.monotonic()
-    if missing := FILES.keys() - old.keys():
-        raise SystemExit("not in the base: "+", ".join(sorted(missing)))
+    known = {m: old[m]["different"] if m in old else [] for m in FILES}
+    for m in FILES.keys() - old.keys():
+        print(f"NOT IN THE BASE {m}: recorded, not compared")
     # Lean needs more memory than most drivers, so the references come first. Later runs find them in the cache.
     with ThreadPoolExecutor(3) as pool:
         list(pool.map(lambda m: child(m, args, [], ["--reference-only"]), FILES))
     ready = time.monotonic()
     budget = Budget(args.memory*1024)
     with ThreadPoolExecutor(len(FILES)) as pool:
-        runs = {m: pool.submit(budget, mb+PYTHON_MB, lambda m=m: child(m, args, old[m]["different"]))
+        runs = {m: pool.submit(budget, mb+PYTHON_MB, lambda m=m: child(m, args, known[m]))
                 for m, (mb, _) in sorted(FILES.items(), key=lambda t: -t[1][1])}
         new = {m: runs[m].result() for m in FILES}
     # Whatever died beside the others gets one run alone.
     for m, r in new.items():
         if r["status"] != "ok":
-            new[m] = child(m, args, old[m]["different"])
+            new[m] = child(m, args, known[m])
     lost, wrong, unmeasured = judge(old, new)
     for mod, n, why in lost:
         print(f"LOST {mod} {n} -> {why}")
@@ -151,7 +158,7 @@ def main():
         print(f"NEW WRONG TYPE {mod} {n}: {why}")
     for mod, why in unmeasured:
         print(f"NOT MEASURED {mod}: {why}")
-    same = lambda rows: sum(sum(r["counts"][k] for k in SAME_TERMS) for r in rows.values() if r["status"] == "ok")
+    same = lambda rows: sum(sum(r["counts"][k] for k in SAME_TERMS) for m, r in rows.items() if m in old and m in FILES and r["status"] == "ok")
     print(f"canary: {same(old)} -> {same(new)} matched, {len(lost)} lost, {len(wrong)} newly wrong, {len(unmeasured)} not measured; "
           f"{time.monotonic()-begin:.0f} s ({ready-begin:.0f} s references)")
     if not unmeasured:
