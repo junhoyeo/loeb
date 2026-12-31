@@ -10,8 +10,15 @@ priv struct MetaScopeCheck {
     seen: Map<u64, Option<u64>> = Map.new(),
 }
 
-/// Check the RHS and all metavariable types reachable from it (including
-/// dependencies hidden in those types). Rebuild only when pruning or zeta is needed.
+/// Lean's checkAssignment: the checked value, unless the type of a metavariable in it needs the
+/// assigned one.
+priv fn meta_check_assignment(mut s: State, t: u64, mut c: MetaScopeCheck) -> Option<u64> fails { ElabError } {
+    let .Some(r) = meta_scope_check(mut s, t, mut c)? else { return .None }
+    let r = instantiate_mvars(mut s, r)?
+    if meta_type_occurs(s, c.id, r) { .None } else { .Some(r) }
+}
+
+/// CheckAssignment.check. Rebuild only when pruning or zeta is needed.
 priv fn meta_scope_check(mut s: State, t: u64, mut c: MetaScopeCheck) -> Option<u64> fails { ElabError } {
     let facts = s.terms.facts[t]
     if !facts.mvar && !facts.fvar { return .Some(t) }
@@ -35,9 +42,8 @@ priv fn meta_scope_check(mut s: State, t: u64, mut c: MetaScopeCheck) -> Option<
             }
             if c.in_ctx { return .None }
             if s.meta.delayed.get_view(id) is .Some(delay) {
-                if meta_delayed_occurs(s, c.id, delay.pending) { return .None }
+                if meta_occurs(s, c.id, delay.pending) { return .None }
             }
-            let .Some(ty) = meta_scope_check(mut s, d.ty, mut c)? else { return .None }
             let small = true
             if c.ctx != d.ctx {
                 for l in s.locals(d.ctx) { if !meta_ctx_has(s, c.ctx, l) && !c.vars.contains(l) { small = false; break } }
@@ -46,6 +52,7 @@ priv fn meta_scope_check(mut s: State, t: u64, mut c: MetaScopeCheck) -> Option<
                 if !s.meta.ctx_approx { return .None }
                 for l in s.locals(c.ctx) { if !meta_ctx_has(s, d.ctx, l) { return .None } }
                 if d.depth != s.depth || (!s.meta.assign_opaque && d.kind == .SyntheticOpaque) || s.meta.delayed.contains(id) { return .None }
+                let .Some(ty) = meta_scope_check(mut s, d.ty, mut c)? else { return .None }
                 let old = s.ctx
                 defer { s.ctx = old }
                 // A variable of the assignment stays, unless its type needs a dropped one.
@@ -148,7 +155,7 @@ priv fn meta_assign_core(mut s: State, mvar: u64, value: u64, transparency: Redu
     let v = instantiate_mvars(mut s, value)?
     if s.terms.facts[v].loose != 0 || mvar == v { return false }
     let c = MetaScopeCheck { id, ctx: d.ctx, mode: transparency }
-    let .Some(r) = meta_scope_check(mut s, v, mut c)? else { return false }
+    let .Some(r) = meta_check_assignment(mut s, v, mut c)? else { return false }
     let old = s.ctx
     s.ctx = d.ctx
     defer { s.ctx = old }
@@ -165,7 +172,7 @@ priv fn meta_assign_core(mut s: State, mvar: u64, value: u64, transparency: Redu
     if s.mvars[id].value is .Some(now) { return meta_eq(mut s, now, r, transparency)? }
     let final_value = instantiate_mvars(mut s, r)?
     let again = MetaScopeCheck { id, ctx: d.ctx, mode: transparency }
-    let .Some(checked) = meta_scope_check(mut s, final_value, mut again)? else { return false }
+    let .Some(checked) = meta_check_assignment(mut s, final_value, mut again)? else { return false }
     meta_set_expr(mut s, id, checked)
     true
 }
@@ -216,7 +223,7 @@ priv fn meta_pattern(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool 
     // checkAssignment runs before the abstraction. Afterwards a hole in `rhs` would still depend on
     // hypotheses that are neither in scope nor among the arguments.
     let c = MetaScopeCheck { id, ctx: d.ctx, vars, in_ctx: quasi, mode: t }
-    let .Some(checked) = meta_scope_check(mut s, instantiate_mvars(mut s, rhs)?, mut c)? else {
+    let .Some(checked) = meta_check_assignment(mut s, instantiate_mvars(mut s, rhs)?, mut c)? else {
         return meta_approx(mut s, lhs, rhs, args.len(), t)?
     }
     let v = meta_assignment_lambda(mut s,args,checked)?
@@ -250,7 +257,8 @@ priv fn meta_assignment_lambda(mut s: State, args: Vec<u64>, rhs: u64) -> u64 fa
     v
 }
 
-priv fn meta_delayed_occurs(s: State, needle: u64, root: u64) -> bool {
+/// Lean's occursCheck, which does not look into types.
+priv fn meta_occurs(s: State, needle: u64, root: u64) -> bool {
     let todo: Vec<u64> = [root]
     let seen: Set<u64> = Set.new()
     while !todo.is_empty() {
@@ -259,10 +267,28 @@ priv fn meta_delayed_occurs(s: State, needle: u64, root: u64) -> bool {
         match s.terms.at(e) {
             .MVar { id } => {
                 if id == needle { return true }
-                todo.push(s.mvars[id].ty)
                 if s.mvars[id].value is .Some(v) { todo.push(v) }
                 if s.meta.delayed.get_view(id) is .Some(d) { todo.push(d.pending) }
             },
+            .App { fun, arg } => { todo.push(fun); todo.push(arg) },
+            .Pi { ty, body, .. } | .Lam { ty, body, .. } => { todo.push(ty); todo.push(body) },
+            .Let { ty, body, value, .. } => { todo.push(ty); todo.push(body); todo.push(value) },
+            .Proj { value, .. } => todo.push(value),
+            _ => {},
+        }
+    }
+    false
+}
+
+/// typeOccursCheck: `v` contains a metavariable whose type contains `needle`.
+priv fn meta_type_occurs(s: State, needle: u64, v: u64) -> bool {
+    let todo: Vec<u64> = [v]
+    let seen: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let e = todo.pop() ?? (break)
+        if !s.terms.facts[e].mvar || !seen.insert(e) { continue }
+        match s.terms.at(e) {
+            .MVar { id } => { if meta_occurs(s, needle, s.mvars[id].ty) { return true } },
             .App { fun, arg } => { todo.push(fun); todo.push(arg) },
             .Pi { ty, body, .. } | .Lam { ty, body, .. } => { todo.push(ty); todo.push(body) },
             .Let { ty, body, value, .. } => { todo.push(ty); todo.push(body); todo.push(value) },
