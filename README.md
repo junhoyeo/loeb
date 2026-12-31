@@ -451,11 +451,10 @@ Other limits:
   the size of its numbers, so `2 ^ 1000000` is not computed. Lean has none
   of these limits. `make hostile` runs 350 hostile files against them.
 - Memory grows with the file, to several times its size.
-- `loeb check` trusts imported `.olean` files as Lean does: it checks the
-  header of each file, and the bounds, tag, size, backward pointers and text
-  of each object when it reads it, but not the objects that it never reads,
-  nor that a pointer leads to the start of an object, while `--deep` checks
-  every object of every file first.
+- `loeb check` and `loeb-elab` check an object of an imported `.olean` file
+  when they read it: its bounds, tag, size, text and backward pointers, but
+  not that a pointer leads to the start of an object. Damage in a part that is
+  never read is not reported. `loeb-replay-olean` checks the whole file first.
 - A compiled tactic such as `omega` runs Lean's own code. The state of that
   code after Lean's initializers is kept in `$XDG_CACHE_HOME/loeb`, or
   `~/.cache/loeb`, and only in a folder that no other user can open. Löb uses
