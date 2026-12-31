@@ -1,0 +1,198 @@
+// The compact-object primitives belong to loeb.elab. This adapter borrows their
+// validated spans; the runtime never reinterprets a file pointer as a host pointer.
+namespace loeb.elab
+
+pub fn rt_import(mut store: loeb.rt.IrStore, roots: Vec<str>, mod: u64, mut visiting: Set<u64>) needs { std.sys.Fs } fails { ElabError } {
+    if store.loaded.contains(mod) { return }
+    if !visiting.insert(mod) || visiting.len() > 512 { fail module_error("invalid IR import chain") }
+    let olean = module_file(store.names,roots,mod)?
+    let prefix = olean[0..olean.len()-6]
+    let file = "$prefix.ir"
+    let img = ModuleImage {}
+    let sig = "$file.sig"
+    let exists = try { std.sys.Fs.exists(sig)? } catch { _ => fail module_error("cannot inspect $sig") }
+    if exists { module_load_part(mut img,sig)? }
+    let ir = try { std.sys.Fs.exists(file)? } catch { _ => fail module_error("cannot inspect $file") }
+    if ir { module_load_part(mut img,file)? } else if !exists { module_load_part(mut img,olean)? }
+    let root = module_root(img)?
+    let imports = module_array(img,module_child(img,root,0)?)?
+    for i in 0..module_count(img,imports) {
+        let imp = module_obj(img,module_item(img,imports,i)?)?
+        let dep = module_named(mut img,mut store.names,imp,0)?
+        rt_import(mut store,roots,dep,mut visiting)?
+    }
+    let entries = module_array(img,module_child(img,root,4)?)?
+    let decl_ext = store.names.of("Lean.IR.declMapExt")
+    let init_ext = store.names.of("Lean.regularInitAttr")
+    let id = store.images.len()
+    let regular: Vec<(u64,u64)> = []
+    for i in 0..module_count(img,entries) {
+        let pair = module_obj(img,module_item(img,entries,i)?)?
+        let key = module_named(mut img,mut store.names,pair,0)?
+        if key != decl_ext && key != init_ext { continue }
+        let ds = module_array(img,module_child(img,pair,1)?)?
+        for j in 0..module_count(img,ds) {
+            let p = module_item(img,ds,j)?
+            let d = module_obj(img,p)?
+            let name = module_named(mut img,mut store.names,d,0)?
+            if key == init_ext { regular.push((name,module_named(mut img,mut store.names,d,1)?)) }
+            else { store.locs.insert(name,(id,p)) }
+        }
+    }
+    store.images.push(move img)
+    store.init_parts.push(loeb.rt.IrInitPart { file: olean,regular: move regular })
+    let _ = store.loaded.insert(mod)
+    let _ = visiting.remove(mod)
+}
+
+priv fn rt_nat(img: ModuleImage, o: ModuleObj, i: u64) -> u64 fails { ElabError } { module_field_nat(img,o,i)? }
+priv fn rt_arg(img: ModuleImage, p: u64) -> u64 fails { ElabError } {
+    if p == 3 { return 0 }
+    let o = module_obj(img,p)?
+    module_shape(o,0,1)?
+    rt_nat(img,o,0)?
+}
+priv fn rt_args(img: ModuleImage, p: u64) -> Vec<u64> fails { ElabError } {
+    let a = module_array(img,p)?
+    let out: Vec<u64> = []
+    for i in 0..module_count(img,a) { out.push(rt_arg(img,module_item(img,a,i)?)?) }
+    out
+}
+priv fn rt_type(img: ModuleImage, p: u64) -> u64 fails { ElabError } {
+    if p%2 != 0 { return module_small(p)? }
+    let o = module_obj(img,p)?
+    if o.tag == 10 || o.tag == 11 { return o.tag.to_u64() }
+    fail module_bad(o.at)
+}
+priv fn rt_params(img: ModuleImage, p: u64) -> (Vec<u64>,Vec<u64>) fails { ElabError } {
+    let a = module_array(img,p)?
+    let ps: Vec<u64> = []
+    let ts: Vec<u64> = []
+    for i in 0..module_count(img,a) {
+        let o = module_obj(img,module_item(img,a,i)?)?
+        ps.push(rt_nat(img,o,0)?)
+        ts.push(rt_type(img,module_child(img,o,1)?)?)
+    }
+    (move ps,move ts)
+}
+
+pub fn rt_decl(mut img: ModuleImage, mut ns: Names, image: u64, ptr: u64) -> (loeb.rt.IrDecl,Option<str>) fails { ElabError } {
+    let d = module_obj(img,ptr)?
+    let (ps,ts) = rt_params(img,module_child(img,d,1)?)?
+    let result = rt_type(img,module_child(img,d,2)?)?
+    let body = module_child(img,d,3)?
+    let sym: Option<str> = .None
+    if d.tag == 1 {
+        let name = module_named(mut img,mut ns,d,0)?
+        sym = .Some(ns.show(name))
+        for entry in module_list(img,body)? {
+            if entry%2 != 0 { continue }
+            let e = module_obj(img,entry)?
+            if e.tag != 2 { continue }
+            let backend = module_named(mut img,mut ns,e,0)?
+            if backend == ns.of("all") || backend == ns.of("c") {
+                sym = .Some(module_string(img,module_child(img,e,1)?)?)
+                break
+            }
+        }
+    } else if d.tag != 0 { fail module_bad(d.at) }
+    (loeb.rt.IrDecl { params: move ps,types: move ts,result,body,image,ext: .None },move sym)
+}
+
+priv fn rt_ctor(img: ModuleImage, p: u64) -> loeb.rt.Ctor fails { ElabError } {
+    let o = module_obj(img,p)?
+    module_shape(o,0,5)?
+    loeb.rt.Ctor { tag: rt_nat(img,o,1)?,fields: rt_nat(img,o,2)?,words: rt_nat(img,o,3)?,bytes: rt_nat(img,o,4)? }
+}
+
+priv fn rt_op(mut img: ModuleImage, mut ns: Names, p: u64, ty: u64) -> loeb.rt.Op fails { ElabError } {
+    let e = module_obj(img,p)?
+    let a = module_child(img,e,0)?
+    match e.tag {
+        0 => .Make { ctor: rt_ctor(img,a)?,args: rt_args(img,module_child(img,e,1)?)? },
+        1 => .Reset { count: module_small(a)?,x: rt_nat(img,e,1)? },
+        2 => .Reuse { x: module_small(a)?,ctor: rt_ctor(img,module_child(img,e,1)?)?,tag: module_byte(img,e,0)? != 0,args: rt_args(img,module_child(img,e,2)?)? },
+        3 => .Proj { i: module_small(a)?,x: rt_nat(img,e,1)? },
+        4 => .Scalar { i: module_small(a)?,offset: 0,x: rt_nat(img,e,1)?,ty: 5 },
+        5 => .Scalar { i: module_small(a)?,offset: rt_nat(img,e,1)?,x: rt_nat(img,e,2)?,ty },
+        6 | 7 => {
+            let name = module_name(mut img,mut ns,a)?
+            let args = rt_args(img,module_child(img,e,1)?)?
+            if e.tag == 6 { .Call { name,args: move args } } else { .Pap { name,args: move args } }
+        },
+        8 => .Apply { x: module_small(a)?,args: rt_args(img,module_child(img,e,1)?)? },
+        9 => .Boxed { ty: rt_type(img,a)?,x: rt_nat(img,e,1)? },
+        10 => .Unbox { x: module_small(a)?,ty },
+        11 => {
+            let lit = module_obj(img,a)?
+            let v = module_child(img,lit,0)?
+            match lit.tag { 0 => .Num { digits: module_nat_text(img,v)? }, 1 => .String { text: module_string(img,v)? }, _ => fail module_bad(lit.at) }
+        },
+        12 => .Shared { x: module_small(a)? },
+        _ => fail module_bad(e.at),
+    }
+}
+
+pub fn rt_step(mut img: ModuleImage, mut ns: Names, p: u64) -> loeb.rt.Step fails { ElabError } {
+    if p == 25 { return .Unreachable }
+    let o = module_obj(img,p)?
+    let a = module_child(img,o,0)?
+    match o.tag {
+        0 => {
+            let x = module_small(a)?
+            let ty = rt_type(img,module_child(img,o,1)?)?
+            let ep = module_child(img,o,2)?
+            let op = rt_op(mut img,mut ns,ep,ty)?
+            let next = module_child(img,o,3)?
+            let tail = false
+            if next%2 == 0 {
+                let ret = module_obj(img,next)?
+                if ret.tag == 10 { tail = rt_arg(img,module_child(img,ret,0)?)? == x }
+            }
+            .Let { x,ty,op: move op,next,tail }
+        },
+        1 => {
+            let (params,_) = rt_params(img,module_child(img,o,1)?)?
+            .Join { j: module_small(a)?,params: move params,body: module_child(img,o,2)?,next: module_child(img,o,3)? }
+        },
+        2 => .Set { x: module_small(a)?,i: rt_nat(img,o,1)?,y: rt_arg(img,module_child(img,o,2)?)?,next: module_child(img,o,3)? },
+        3 => .SetTag { x: module_small(a)?,tag: rt_nat(img,o,1)?,next: module_child(img,o,2)? },
+        4 => .ScalarSet { x: module_small(a)?,i: rt_nat(img,o,1)?,offset: 0,y: rt_nat(img,o,2)?,ty: 5,next: module_child(img,o,3)? },
+        5 => .ScalarSet { x: module_small(a)?,i: rt_nat(img,o,1)?,offset: rt_nat(img,o,2)?,y: rt_nat(img,o,3)?,ty: rt_type(img,module_child(img,o,4)?)?,next: module_child(img,o,5)? },
+        6 | 7 => .Rc { x: module_small(a)?,n: rt_nat(img,o,1)?,inc: o.tag == 6,next: module_child(img,o,2)? },
+        8 => .Del { x: module_small(a)?,next: module_child(img,o,1)? },
+        9 => {
+            let ar = module_array(img,module_child(img,o,3)?)?
+            let alts: Vec<(u64,u64)> = []
+            for i in 0..module_count(img,ar) {
+                let alt = module_obj(img,module_item(img,ar,i)?)?
+                if alt.tag == 1 { alts.push((std.u64.MAX,module_child(img,alt,0)?)) }
+                else { alts.push((rt_ctor(img,module_child(img,alt,0)?)?.tag,module_child(img,alt,1)?)) }
+            }
+            .Case { x: rt_nat(img,o,1)?,alts: move alts }
+        },
+        10 => .Ret { x: rt_arg(img,a)? },
+        11 => .Jump { j: module_small(a)?,args: rt_args(img,module_child(img,o,1)?)? },
+        _ => fail module_bad(o.at),
+    }
+}
+
+// builtin_init is saved in the .olean, not in exportIREntries' regularInitAttr array.
+pub fn rt_builtin_inits(mut names: Names, path: str) -> Vec<(u64,u64)> needs { std.sys.Fs } fails { ElabError } {
+    let img = ModuleImage {}
+    module_load_part(mut img,path)?
+    let root = module_root(img)?
+    let a = module_array(img,module_child(img,root,4)?)?
+    let key = names.of("Lean.builtinInitAttr")
+    let out: Vec<(u64,u64)> = []
+    for i in 0..module_count(img,a) {
+        let pair = module_obj(img,module_item(img,a,i)?)?
+        if module_named(mut img,mut names,pair,0)? != key { continue }
+        let es = module_array(img,module_child(img,pair,1)?)?
+        for j in 0..module_count(img,es) {
+            let e = module_obj(img,module_item(img,es,j)?)?
+            out.push((module_named(mut img,mut names,e,0)?,module_named(mut img,mut names,e,1)?))
+        }
+    }
+    out
+}
