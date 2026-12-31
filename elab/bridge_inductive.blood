@@ -1,0 +1,108 @@
+namespace loeb.elab
+
+priv fn bridge_result(r: Result<u64, loeb.Error>, name: str) -> u64 fails { ElabError } {
+    match r {
+        .Ok(v) => v,
+        .Err(.Unsupported) => fail .Unsupported("kernel admission"),
+        .Err(e) => fail .Kernel { error: e, name: name.clone() },
+    }
+}
+
+priv fn bridge_lower(mut b: Bridge, mut l: Lowering, s: State, t: u64) -> u64 fails { ElabError } {
+    try { lower_term(mut b, mut l, s, t)? } catch {
+        ElabError.Unsupported(w) => fail ElabError.Unsupported(w.clone()),
+        loeb.Error.BadLevel => fail ElabError.Kernel { error: .BadLevel, name: "lowering" },
+        loeb.Error.UnknownConstant => fail ElabError.Kernel { error: .UnknownConstant, name: "lowering" },
+        loeb.Error.UnboundVariable => fail ElabError.Kernel { error: .UnboundVariable, name: "lowering" },
+        _ => fail ElabError.Unsupported("inductive term lowering"),
+    }
+}
+
+priv fn bridge_cid(mut s: State, n: u64) -> u64 fails { ElabError } {
+    find_const(mut s, n)? ?? fail ElabError.Unsupported("missing member of inductive block: ${s.names.show(n)}")
+}
+
+priv fn bridge_forget_types(mut b: Bridge, ids: Vec<u64>) {
+    // Any subsequent kernel admission aborts a pending begin_inductive.
+
+    for id in ids { let _ = b.admitted.remove(id) }
+}
+
+priv fn bridge_inductive(mut b: Bridge, mut s: State, id: u64, mut visiting: Set<u64>) fails { ElabError } {
+    let .Inductive { nparams, all, nested, .. } = s.env.consts[id].kind.clone() else { fail .Unsupported("inductive block expected") }
+    if nested { fail .Unsupported("nested inductive bridge") }
+    let params = s.env.consts[id].params.clone()
+    let ranked = bridge_ranked(s.names, params)
+    let l = Lowering { ranked: ranked.clone(), levels: Map.new(), terms: Map.new() }
+    let use = CommandUses {}
+    let ids: Vec<u64> = []
+    let ctors: Vec<Vec<u64>> = []
+    let recs: Vec<u64> = []
+    let rank: u64 = 0
+    for n in all {
+        let i = bridge_cid(mut s, n)?
+        let .Inductive { ctors: names, .. } = s.env.consts[i].kind.clone() else { fail .Unsupported("invalid mutual member") }
+        if s.env.consts[i].params != params { fail .Unsupported("mutual universe parameter mismatch") }
+        ids.push(i)
+        command_uses(s.terms, mut use, s.env.consts[i].ty)?
+        let cs: Vec<u64> = []
+        for name in names {
+            let cid = bridge_cid(mut s, name)?
+            if s.env.consts[cid].params != params { fail .Unsupported("constructor universe parameter mismatch") }
+            cs.push(cid)
+            command_uses(s.terms, mut use, s.env.consts[cid].ty)?
+        }
+        ctors.push(move cs)
+        let rec_id = bridge_cid(mut s, s.names.str(n, "rec"))?
+        recs.push(rec_id)
+        let ps = s.env.consts[rec_id].params
+        if ps.len() == params.len()+1 {
+            let sorted = bridge_ranked(s.names, ps)
+            let .Some(k) = sorted.find_index { p => !params.contains(p) } else { fail .Unsupported("missing motive universe") }
+            rank = k
+        } else if ps != params { fail .Unsupported("recursor universe parameter mismatch") }
+    }
+    for dep in use.consts.items_view() {
+        if all.contains(dep) { continue }
+        let cid = bridge_cid(mut s, dep)?
+        command_admit_tree(mut b, mut s, cid, mut visiting)?
+    }
+    let types: Vec<loeb.TypeSpec> = []
+    for i in ids {
+        let ty = bridge_lower(mut b, mut l, s, s.env.consts[i].ty)?
+        types.push(loeb.TypeSpec { name: s.names.show(s.env.consts[i].name), ty })
+    }
+    let label = s.names.show(s.env.consts[id].name)
+    let res = try b.kernel.begin_inductive(params.len(), nparams, types)
+    let kids = match move res { .Ok(v) => move v, .Err(e) => fail .Kernel { error: e, name: label.clone() } }
+    for i in 0..ids.len() { b.admitted.insert(ids[i], kids[i]) }
+    errdefer bridge_forget_types(mut b, ids)
+    let specs: Vec<Vec<loeb.CtorSpec>> = []
+    for cs in ctors {
+        let row: Vec<loeb.CtorSpec> = []
+        for i in cs {
+            let ty = bridge_lower(mut b, mut l, s, s.env.consts[i].ty)?
+            row.push(loeb.CtorSpec { name: s.names.show(s.env.consts[i].name), ty })
+        }
+        specs.push(move row)
+    }
+    let finished = try b.kernel.finish_inductive(specs, rank)
+    let block = match move finished { .Ok(v) => move v, .Err(e) => fail .Kernel { error: e, name: label.clone() } }
+    for i in 0..ids.len() {
+        for j in 0..ctors[i].len() { b.admitted.insert(ctors[i][j], block.ctors[i][j]) }
+    }
+    // Recursor types come from the kernel. Check the elaborator's type at the same parameters.
+    for i in 0..recs.len() {
+        let c = s.env.consts[recs[i]]
+        let rl = Lowering { ranked: bridge_ranked(s.names, c.params), levels: Map.new(), terms: Map.new() }
+        let ty = bridge_lower(mut b, mut rl, s, c.ty)?
+        let levels: Vec<u64> = []
+        for j in 0..c.params.len() { levels.push(b.kernel.parameter(j)) }
+        let term = bridge_result(try b.kernel.constant(block.recursors[i], levels), label)?
+        if (try b.kernel.check(term, ty)) is .Err(e) { fail .Kernel { error: e, name: s.names.show(c.name) } }
+    }
+    for i in 0..ids.len() {
+        for j in 0..ctors[i].len() { b.admitted.insert(ctors[i][j], block.ctors[i][j]) }
+        b.admitted.insert(recs[i], block.recursors[i])
+    }
+}

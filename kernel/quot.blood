@@ -1,0 +1,145 @@
+namespace loeb
+
+/// Structural equality with a primitive signature built by this kernel, not conversion.
+/// The expected statement contains only the five forms below, and its depth bounds the walk.
+priv fn same_primitive_type(k: Kernel, expected: u64, actual: u64) -> bool {
+    if expected == actual { return true }
+    if actual >= k.nodes.len() { return false }
+    match (k.nodes[expected], k.nodes[actual]) {
+        (.Sort(l), .Sort(r)) => level_same(k.levels, l, r),
+        (.Var(i), .Var(j)) => i == j,
+        (.Const { levels: l, .. }, .Const { levels: r, .. }) => l == r,
+        (.App { fun: f, arg: x }, .App { fun: g, arg: y }) =>
+            same_primitive_type(k, f, g) && same_primitive_type(k, x, y),
+        (.Pi { domain: a, body: b }, .Pi { domain: c, body: d }) =>
+            same_primitive_type(k, a, c) && same_primitive_type(k, b, d),
+        _ => false,
+    }
+}
+
+// Both arguments are expressed using free variables, so the new binder needs no lifting.
+priv fn primitive_arrow(mut k: Kernel, domain: u64, body: u64) -> u64 {
+    mk(mut k, .Pi { domain, body })
+}
+
+priv fn relation_type(mut k: Kernel, alpha: u64, prop: u64) -> u64 {
+    let right = primitive_arrow(mut k, alpha, prop)
+    primitive_arrow(mut k, alpha, right)
+}
+
+/// The unique checked constructor of an inductive type, at the expected universe arity.
+priv fn single_primitive_ctor(k: Kernel, induct: u64, arity: u64) -> Option<u64> {
+    let i = k.env[induct]
+    if i.arity != arity { return .None }
+    let .Inductive(info) = i.kind else { return .None }
+    if k.inductives[info].ctors.len() != 1 { return .None }
+    let ctor = k.inductives[info].ctors[0]
+    let c = k.env[ctor]
+    if c.arity != arity { return .None }
+    let .Constructor(ctor_info) = c.kind else { return .None }
+    if k.constructors[ctor_info].induct != induct { return .None }
+    .Some(ctor)
+}
+
+/// Lean's `check_eq_type`.
+priv fn check_eq_type(mut k: Kernel) -> Option<u64> {
+    let .Some(eq) = known(k, .Eq) else { return .None }
+    let .Some(refl) = single_primitive_ctor(k, eq, 1) else { return .None }
+    let u = k.parameter(0)
+    let sort_u = mk(mut k, .Sort(u))
+    let prop = mk(mut k, .Sort(0))
+    let alpha = fresh_fvar(mut k, sort_u)
+    let relation = relation_type(mut k, alpha, prop)
+    let eq_type = pi_over(mut k, [alpha], relation)
+    if !same_primitive_type(k, eq_type, k.env[eq].ty) { return .None }
+    let a = fresh_fvar(mut k, alpha)
+    let eq_u = intern(mut k, eq, [u])
+    let refl_result = mk_app(mut k, eq_u, [alpha, a, a])
+    let refl_type = pi_over(mut k, [alpha, a], refl_result)
+    if !same_primitive_type(k, refl_type, k.env[refl].ty) { return .None }
+    .Some(eq)
+}
+
+/// Lean's `environment::add_quot`.
+pub fn Kernel.add_quot(mut k: Kernel) -> Vec<u64> fails { Error } {
+    abort_pending(mut k)
+    if known(k, .Quot) is .Some(id) && k.env[id].kind is .Quot(.Type) {
+        let .Some(ctor) = known(k, .QuotMk) else { fail .BadQuot }
+        let .Some(lift) = known(k, .QuotLift) else { fail .BadQuot }
+        let .Some(ind) = known(k, .QuotInd) else { fail .BadQuot }
+        return [id, ctor, lift, ind]
+    }
+    let start = mark(k)
+    errdefer rollback(mut k, start)
+    k.remaining = k.budget
+    let .Some(eq) = check_eq_type(mut k) else { fail .BadQuot }
+    for name in [Known.Quot, .QuotMk, .QuotLift, .QuotInd] {
+        if known(k, name).is_some() { fail .BadDeclaration }
+    }
+
+    // Lean's universe names `u` and `v` rank in that order.
+    let u = k.parameter(0)
+    let v = k.parameter(1)
+    let prop = mk(mut k, .Sort(0))
+    let sort_u = mk(mut k, .Sort(u))
+    let sort_v = mk(mut k, .Sort(v))
+    let alpha = fresh_fvar(mut k, sort_u)
+    let rel_ty = relation_type(mut k, alpha, prop)
+    let rel = fresh_fvar(mut k, rel_ty)
+    let quot_type = pi_over(mut k, [alpha, rel], sort_u)
+    let quot = install(mut k, Declaration { name: "Quot", arity: 1, ty: quot_type, kind: .Quot(.Type) })
+
+    let quot_u = intern(mut k, quot, [u])
+    let quot_rel = mk_app(mut k, quot_u, [alpha, rel])
+    let a = fresh_fvar(mut k, alpha)
+    let mk_type = pi_over(mut k, [alpha, rel, a], quot_rel)
+    let ctor = install(mut k, Declaration { name: "Quot.mk", arity: 1, ty: mk_type, kind: .Quot(.Mk) })
+
+    let beta = fresh_fvar(mut k, sort_v)
+    let f_ty = primitive_arrow(mut k, alpha, beta)
+    let f = fresh_fvar(mut k, f_ty)
+    let b = fresh_fvar(mut k, alpha)
+    let rel_a_b = mk_app(mut k, rel, [a, b])
+    let f_a = mk_app(mut k, f, [a])
+    let f_b = mk_app(mut k, f, [b])
+    let eq_v = intern(mut k, eq, [v])
+    let res_eq = mk_app(mut k, eq_v, [beta, f_a, f_b])
+    let preserves = primitive_arrow(mut k, rel_a_b, res_eq)
+    let respects = pi_over(mut k, [a, b], preserves)
+    let lift_end = primitive_arrow(mut k, quot_rel, beta)
+    let lift_body = primitive_arrow(mut k, respects, lift_end)
+    let lift_ty = pi_over(mut k, [alpha, rel, beta, f], lift_body)
+    let lift = install(mut k, Declaration { name: "Quot.lift", arity: 2, ty: lift_ty, kind: .Quot(.Lift) })
+
+    let motive_ty = primitive_arrow(mut k, quot_rel, prop)
+    let motive = fresh_fvar(mut k, motive_ty)
+    let mk_u = intern(mut k, ctor, [u])
+    let mk_a = mk_app(mut k, mk_u, [alpha, rel, a])
+    let motive_a = mk_app(mut k, motive, [mk_a])
+    let on_mk = pi_over(mut k, [a], motive_a)
+    let q = fresh_fvar(mut k, quot_rel)
+    let motive_q = mk_app(mut k, motive, [q])
+    let all_q = pi_over(mut k, [q], motive_q)
+    let ind_body = primitive_arrow(mut k, on_mk, all_q)
+    let ind_ty = pi_over(mut k, [alpha, rel, motive], ind_body)
+    let ind = install(mut k, Declaration { name: "Quot.ind", arity: 1, ty: ind_ty, kind: .Quot(.Ind) })
+    [quot, ctor, lift, ind]
+}
+
+/// Lean's `quot_reduce_rec`. The constants are recognized by name, independent of levels.
+priv fn quot_reduce(mut k: Kernel, t: u64) -> Option<u64> fails { Error } {
+    let (head, nargs) = spine(k, t)
+    let .Const { id, .. } = k.nodes[head] else { return .None }
+    let major = if known(k, .QuotLift) == .Some(id) { 5 }
+        else if known(k, .QuotInd) == .Some(id) { 4 }
+        else { return .None }
+    if nargs <= major { return .None }
+    let args = spine_args(k, t, nargs)
+    let mk_term = tc_whnf(mut k, args[major])?
+    let (mk_head, mk_nargs) = spine(k, mk_term)
+    let .Const { id: mk_id, .. } = k.nodes[mk_head] else { return .None }
+    if known(k, .QuotMk) != .Some(mk_id) || mk_nargs != 3 { return .None }
+    let .App { arg, .. } = k.nodes[mk_term] else { return .None }
+    let result = mk(mut k, .App { fun: args[3], arg })
+    .Some(mk_app(mut k, result, args[major + 1..nargs].to_vec()))
+}
