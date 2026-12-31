@@ -150,3 +150,4 @@ def main : IO Unit := do
   for w in [8,16,32,64,64] do printGroup (signedOps w) 25
   IO.println (digest memcmpSample)
   IO.println (digest containsSample)
+  IO.println (digest fun _ x _ => x.toFloat.toBits)
