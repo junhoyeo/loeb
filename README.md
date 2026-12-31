@@ -13,16 +13,31 @@ what is missing. Each verified entry has a command below that reproduces it.
 
 | Area | Verified today | Missing |
 | --- | --- | --- |
-| Proof kernel | Dependent types, universe levels with `max` and `imax`, β, δ, ζ and ι reduction, function η, proof irrelevance, the K rule for `Eq` | Lazy unfolding, unfolding of theorems, structure η, fast `Nat` arithmetic |
-| Lean primitives | 37 constants of `Eq`, `And`, `Or`, `Iff`, `Exists`, `True`, `False`, `Nat`, `Bool` and `List`. Lean 4.35.0 supplies each type and the kernel checks that its own type is the same. | Arbitrary `inductive` declarations, structures and classes, quotients, the axioms `propext`, `Classical.choice` and `Quot.sound` |
-| Proofs exported by Lean | A declaration with all its dependencies, at any universe levels | `.olean` files and the `lean4export` format |
+| Proof kernel | Dependent types, universe levels with `max` and `imax`, β, δ, ζ and ι reduction, function η, proof irrelevance, the K rule for `Eq` | Lazy unfolding, unfolding of theorems and fast `Nat` arithmetic ([#14](https://github.com/junhoyeo/loeb/issues/14)). Structure η ([#11](https://github.com/junhoyeo/loeb/issues/11)). |
+| Lean primitives | 37 constants of `Eq`, `And`, `Or`, `Iff`, `Exists`, `True`, `False`, `Nat`, `Bool` and `List`. Lean 4.35.0 supplies each type and the kernel checks that its own type is the same. | Arbitrary `inductive` declarations, structures and classes ([#11](https://github.com/junhoyeo/loeb/issues/11)). Quotients and the axioms `propext`, `Classical.choice` and `Quot.sound` ([#12](https://github.com/junhoyeo/loeb/issues/12)). |
+| Proofs exported by Lean | A declaration with all its dependencies, at any universe levels | `.olean` files and the `lean4export` format ([#16](https://github.com/junhoyeo/loeb/issues/16)) |
 | Mathlib v4.35.0 | 181 of the 1,139 public theorems in 12 modules. The kernel accepted every theorem that Lean could export. | The other 958 need a missing feature and are not exported. See [Mathlib benchmark](#mathlib-benchmark). |
 | Agreement with Lean's kernel | 181 Mathlib proofs and 10,860 mutated proofs were replayed in the kernel of Lean 4.35.0. Lean accepted nothing that Löb rejected. | Löb accepted 19 mutants that Lean rejects. All have one cause in universe levels ([#9](https://github.com/junhoyeo/loeb/issues/9)). See [Differential test](#differential-test). |
-| `.lean` source | One `theorem` per file: typed and implicit binders, `@`, `_` arguments, four tactics | Imports, definitions, constants, notation, type classes, pattern matching, the tactic framework |
+| `.lean` source | One `theorem` per file: typed and implicit binders, `@`, `_` arguments, four tactics | Imports, definitions, constants, notation, type classes, pattern matching, the tactic framework ([#13](https://github.com/junhoyeo/loeb/issues/13)) |
 
 Löb is a research prototype. Do not use it as a trusted proof checker.
 
-## Run
+## Install
+
+Download a binary from the
+[releases page](https://github.com/junhoyeo/loeb/releases). Each release lists
+the platforms that it has a binary for. Check the file against
+`SHA256SUMS.txt`, unpack it and run `loeb`:
+
+```sh
+tar xzf loeb-0.1.0-macos-arm64.tar.gz
+cd loeb-0.1.0-macos-arm64
+./loeb check examples/Tactic.lean
+```
+
+For another platform, build from source.
+
+## Build from source
 
 Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28),
 pinned in `package.blood`. If you use the Blood launcher, run
@@ -221,9 +236,10 @@ that the test runs first.
 - The budget does not bound memory, recursion depth or substitution. Source
   files and single-term proofs are limited to 64 KiB and 1,024 tokens.
   Bundles have [their own limits](reference/Format.md). Use small inputs
-  from a source you trust.
+  from a source you trust ([#15](https://github.com/junhoyeo/loeb/issues/15)).
 - Theorems never unfold. Lean can unfold a theorem when a recursor needs a
-  constructor. This matters only for elimination into a type, not for proofs.
+  constructor. This matters only for elimination into a type, not for proofs
+  ([#14](https://github.com/junhoyeo/loeb/issues/14)).
 - Löb compares universe levels by their values. It accepts some equalities
   that Lean's kernel rejects ([#9](https://github.com/junhoyeo/loeb/issues/9)).
   Under a nested `imax` it can also miss an equality.
