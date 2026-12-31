@@ -25,6 +25,14 @@ GOALS = [
      "(a b c d x : ℚ) (hx : 0 ≤ x) (h1 : a ≤ b) (h2 : c ≤ d) : x*a + c ≤ x*b + d := by\n  gcongr"),
     ("gcongr2", "Mathlib.Tactic.GCongr Mathlib.Tactic.Positivity Mathlib.Algebra.Order.Ring.Rat Mathlib.Algebra.Order.Field.Basic",
      "(a b n : ℕ) (h : a ≤ b) : (a + 3)^n * 2 ≤ (b + 3)^n * 2 := by\n  gcongr"),
+    ("grind1", "Batteries.Data.List.Lemmas Mathlib.Data.List.Defs Mathlib.Tactic.Common",
+     "{ι : Type*} [BEq ι] [LawfulBEq ι] {l : List ι} {i : ℕ} (hi : i < l.length) :\n"
+     "    List.Perm (l.erase l[i]) (l.eraseIdx i) := by\n  induction l generalizing i with\n"
+     "  | nil => simp\n  | cons a l IH => cases i with grind"),
+    ("grind2", "Mathlib.Logic.Relation",
+     "{α : Type*} {r : α → α → Prop} [IsTrans α r]\n"
+     "    (h : ∀ a b c, r a b → r a c → Relation.Join r b c) : IsTrans α (Relation.Join r) := by\n"
+     "  grind [isTrans_def, Relation.Join]"),
     ("linarith1", "Mathlib.Tactic.Linarith Mathlib.Algebra.Order.Ring.Rat",
      "(x y z : ℚ) (h1 : 2*x + y ≤ 4) (h2 : x - y ≤ 2) (h3 : z ≤ 0) : 3*x + z ≤ 6 := by\n  linarith"),
     ("linarith2", "Mathlib.Tactic.Linarith Mathlib.Algebra.Order.Ring.Rat",

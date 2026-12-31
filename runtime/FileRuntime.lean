@@ -58,6 +58,15 @@ def replay (s : Session) (pos : Nat) (stx : Syntax) : IO Session := runAt s pos 
   Command.withInitQuotContext (text.map (hash ·.toString.trimAscii.copy)) do
     Command.elabCommand stx
 
+/-- `elabVariable` without the elaboration of the binders, which only checks them. Each binder has a
+    type, so none changes the annotation of an earlier one. -/
+def addVariables (s : Session) (pos : Nat) (binders : Syntax) : IO Session := runAt s pos do
+  for binder in binders.getArgs do
+    let ids ← Command.getBracketedBinderIds binder
+    let uids ← ids.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
+    Command.modifyScope fun scope =>
+      { scope with varDecls := scope.varDecls.push ⟨binder⟩, varUIds := scope.varUIds ++ uids }
+
 /-- The declarations that the statement of the last one needs, and the rest. -/
 private def splitStatement (ds : Array Declaration) : Array Declaration × Array Declaration := Id.run do
   let some (.thmDecl main) := ds.back? | return (ds, #[])
