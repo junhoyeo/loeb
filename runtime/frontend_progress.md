@@ -13,6 +13,9 @@ The target is to run Lean 4.35.0's frontend on `theorem Tiny.answer : 1 = 1 := r
 | Frontend execution | lean_uint64_to_float | First reported after initialization at 27,815,903 dispatches. a488cca matches Lean on 128 UInt64 conversions plus rounding boundaries. |
 | Frontend execution | lean_io_as_task | Direct replay with a488cca and rt/vm 933e086: all 5,006 initializers and 2,375 modules complete, 28,261,161 dispatches. Reported to the IO/task owner. No Tiny declaration returned. |
 | Frontend execution | lean_string_utf8_set | Reported by the VM owner after IO.asTask and the profiler-disabled closure path: 28,650,930 dispatches. |
+| Frontend execution | lean_string_posof | Reported after 28,666,842 dispatches. Character search returns the first UTF-8 byte offset, or byte size on a miss. |
+| Frontend execution | lean_string_pushn | Direct replay on rt/vm 7be44d8 after position lookup: 28,666,893 dispatches. Added repeated character append. |
+| Frontend execution | lean_get_stdout | The same probe with both string externs completed all 5,006 initializers and 2,375 modules, then stopped at 28,667,627 dispatches. Handed to the host IO owner. No Tiny declaration returned. |
 
 The VM owner maintains the effectful execution entry, including initialization, and the native local/metavariable context adapter. The pure runtime lane maintains conversions between native term/name/level arenas and owned Lean objects. Neither frontend declaration equivalence nor a native-goal proof from compiled omega/grind has been established here.
 
