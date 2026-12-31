@@ -26,3 +26,11 @@ unsafe def vmRejectBadProof (_ : Unit) : IO Bool := do
   let env ← importModules #[{module := `Init}] {} (loadExts := true)
   let invalid : Declaration := .thmDecl { name := `Tiny.bad, levelParams := [], type := mkConst `False, value := mkConst `True.intro }
   return (env.addDeclCore 1000000 1000 invalid none).isOk
+
+/-- A deliberately ill-typed declaration submitted directly to the same checked
+    add-declaration boundary. The VM must refuse even when Lean requests unchecked insertion. -/
+unsafe def vmRejectUncheckedBadProof (_ : Unit) : IO Bool := do
+  enableInitializersExecution
+  let env ← importModules #[{module := `Init}] {} (loadExts := true)
+  let invalid : Declaration := .thmDecl { name := `Tiny.badUnchecked, levelParams := [], type := mkConst `False, value := mkConst `True.intro }
+  return (env.addDeclCore 1000000 1000 invalid none (doCheck := false)).isOk
