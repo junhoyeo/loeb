@@ -73,76 +73,180 @@ priv fn tactic_replace_local(mut s: State, mut frame: TacticFrame, goal: u64, fi
     sub
 }
 
-priv fn tactic_simp_at(mut s: State, mut f: TacticFrame, goal: u64, loc: u64, mut set: TacticSimpSet, stx: u64) fails { ElabError } {
+/// getNondepPropHyps: hypotheses that neither the target nor another local uses.
+priv fn tactic_nondep_props(mut s: State, d: MVarDecl) -> Vec<u64> fails { ElabError } {
+    let found: Set<u64> = Set.new()
+    for id in s.locals(d.ctx) {
+        let l = s.fvars[id]
+        if l.hidden { continue }
+        tactic_remove_used(mut s,l.ty,mut found)?
+        if l.value is .Some(v) { tactic_remove_used(mut s,v,mut found)?; continue }
+        if term_type_level(mut s,l.ty)? == 0 { let _ = found.insert(id) }
+    }
+    tactic_remove_used(mut s,d.ty,mut found)?
+    [id for id in s.locals(d.ctx) if found.contains(id)]
+}
+
+priv fn tactic_remove_used(mut s: State, term: u64, mut found: Set<u64>) fails { ElabError } {
+    if found.is_empty() { return }
+    let uses = CommandUses { locals_only: true }
+    command_uses(s.terms,mut uses,instantiate_mvars(mut s,term)?)?
+    for id in uses.fvars.items_view() { let _ = found.remove(id) }
+}
+
+/// The hypotheses of a location, and whether the target is one of its places.
+priv fn tactic_simp_location(mut s: State, g: u64, loc: u64) -> (Vec<u64>,bool) fails { ElabError } {
     let where = s.stx_arg(loc,1)
-    let d = s.mvars[tactic_id(s,goal)?]
+    if term_kind(s,where) == "Lean.Parser.Tactic.locationWildcard" {
+        return (tactic_nondep_props(mut s,s.mvars[tactic_id(s,g)?])?,true)
+    }
+    if term_kind(s,where) != "Lean.Parser.Tactic.locationHyp" { fail .Unsupported("simp location syntax") }
     let ids: Vec<u64> = []
     let target = false
-    if term_kind(s,where) == "Lean.Parser.Tactic.locationWildcard" {
-        target = true
-        let locals = s.locals(d.ctx)
-        for i in 0..locals.len() {
-            let id = locals[i]
-            let l = s.fvars[id]
-            if l.hidden || l.value.is_some() || term_type_level(mut s,l.ty)? != 0 { continue }
-            let x = s.terms.mk(.FVar { id })
-            if tactic_depends(mut s,d.ty,[x])? { continue }
-            let dependency = for j in (i+1)..locals.len() {
-                let later = s.fvars[locals[j]]
-                if !later.hidden && (tactic_depends(mut s,later.ty,[x])? || (later.value is .Some(v) && tactic_depends(mut s,v,[x])?)) { break true }
-            } else { false }
-            if !dependency { ids.push(id) }
-        }
-    } else if term_kind(s,where) == "Lean.Parser.Tactic.locationHyp" {
-        let refs = s.stx_arg(where,0)
-        for j in 0..tactic_arity(s,refs) {
-            let arg = s.stx_arg(refs,j)
-            if term_kind(s,arg) == "Lean.Parser.Tactic.locationType" { target = true; continue }
-            let e = term_head(mut s,arg)?
-            let .FVar { id } = s.terms.at(e) else { fail tactic_err(s,arg,"expected local hypothesis") }
-            if ids.contains(id) { fail .Unsupported("duplicate simp location") }
-            ids.push(id)
-        }
-    } else { fail .Unsupported("simp location syntax") }
-    let changed: Vec<(u64,u64,u64)> = []
-    for id in ids {
-        let e = s.terms.mk(.FVar { id })
+    let refs = s.stx_arg(where,0)
+    for j in 0..tactic_arity(s,refs) {
+        let arg = s.stx_arg(refs,j)
+        if term_kind(s,arg) == "Lean.Parser.Tactic.locationType" { target = true; continue }
+        let .FVar { id } = s.terms.at(term_head(mut s,arg)?) else { fail tactic_err(s,arg,"expected local hypothesis") }
+        ids.push(id)
+    }
+    (move ids,target)
+}
+
+/// applySimpResult for `proof : ty`: the new proof and its type, or nothing when `False`
+/// closed the goal.
+priv fn tactic_simp_proof(mut s: State, g: u64, proof: u64, ty: u64, mut set: TacticSimpSet, stx: u64) -> Option<(u64,u64)> fails { ElabError } {
+    let r = tactic_simp_run(mut s,ty,mut set)?
+    let v = proof
+    if r.proof is .Some(h) { v = tactic_constant_app(mut s,"Eq.mp",[term_type_level(mut s,ty)?],[ty,r.expr,h,proof])? }
+    else if r.expr != ty && !tactic_is_const(mut s,r.expr,"False") { v = tactic_hint(mut s,proof,r.expr)? }
+    if tactic_is_const(mut s,r.expr,"False") {
+        let goal = s.mvars[tactic_id(s,g)?].ty
+        tactic_assign(mut s,g,tactic_constant_app(mut s,"False.elim",[term_type_level(mut s,goal)?],[goal,v])?,stx)?
+        return .None
+    }
+    .Some((v,r.expr))
+}
+
+/// simpGoal and dsimpGoal: the new goal and the hypotheses that it asserts at the end.
+priv fn tactic_simp_goal(mut s: State, mut f: TacticFrame, start: u64, hyps: Vec<u64>, target: bool, mut set: TacticSimpSet, stx: u64) -> Option<(u64,Vec<u64>)> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let g = start
+    let ids = hyps.clone()
+    let clear: Vec<u64> = []
+    let names: Vec<u64> = []
+    let types: Vec<u64> = []
+    let values: Vec<u64> = []
+    for i in 0..ids.len() {
+        let id = ids[i]
+        s.ctx = s.mvars[tactic_id(s,g)?].ctx
         let ty = instantiate_mvars(mut s,s.fvars[id].ty)?
         let local = set.clone()
-        if set.local_origins.contains(id) {
-            local.explicit = [h for h in set.explicit if h.0 != e && set.parent_proof.get_cloned(h.0) != .Some(e)]
-            let erase: Vec<u64> = []
-            for k in local.rules.keys_view() { if local.rules.get_view(k) is .Some(rule) && rule.origin == id { erase.push(k) } }
-            for k in erase { let _ = local.rules.remove(k) }
-            local.cache.clear()
+        if set.thms.any({ t => t.origin == TacticSimpOrigin.Local(id) }) { tactic_simp_erase_local(mut local,id); local.cache.clear() }
+        let r = tactic_simp_run(mut s,ty,mut local)?
+        let x = s.terms.mk(.FVar { id })
+        if tactic_is_const(mut s,r.expr,"False") {
+            let goal = s.mvars[tactic_id(s,g)?].ty
+            let v = if r.proof is .Some(h) { tactic_constant_app(mut s,"Eq.mp",[0],[ty,r.expr,h,x])? } else { x }
+            tactic_assign(mut s,g,tactic_constant_app(mut s,"False.elim",[term_type_level(mut s,goal)?],[goal,v])?,stx)?
+            return .None
         }
-        let step = tactic_simp_expr(mut s,ty,mut local)?
-        let value = e
-        if step.proof is .Some(h) { value = tactic_constant_app(mut s,"Eq.mp",[term_type_level(mut s,ty)?],[ty,step.expr,h,e])? }
-        if s.terms.at(step.expr) is .Const { name, .. } && name == s.name("False") {
-            let closed = tactic_constant_app(mut s,"False.elim",[term_type_level(mut s,d.ty)?],[d.ty,value])?
-            tactic_assign(mut s,goal,closed,stx)?
-            tactic_replace(mut f,[])
-            return
-        }
-        if step.expr != ty {
-            if step.proof.is_none() { fail .Unsupported("in-place definitional hypothesis change") }
-            changed.push((id,step.expr,value))
+        if r.proof is .Some(h) {
+            names.push(s.fvars[id].name)
+            types.push(r.expr)
+            values.push(tactic_constant_app(mut s,"Eq.mp",[term_type_level(mut s,ty)?],[ty,r.expr,h,x])?)
+            clear.push(id)
+        } else if r.expr != ty {
+            let (sub,from,to) = tactic_retype_local(mut s,mut f,g,id,r.expr,stx)?
+            g = sub
+            for j in 0..ids.len() { ids[j] = tactic_moved(s,ids[j],from,to) }
+            for j in 0..clear.len() { clear[j] = tactic_moved(s,clear[j],from,to) }
+            for j in 0..values.len() {
+                values[j] = s.terms.instantiate(s.terms.abstract_over(values[j],from),to)
+                types[j] = s.terms.instantiate(s.terms.abstract_over(types[j],from),to)
+            }
         }
     }
-    let old_count = f.goals.len()
     if target {
-        tactic_simp_target(mut s,mut f,goal,d,mut set,stx,changed.is_empty() && set.unchanged)?
-    } else if changed.is_empty() && set.unchanged { fail tactic_err(s,stx,"simp made no progress") }
-    if changed.is_empty() { return }
-    let g = goal
-    if target && s.mvars[tactic_id(s,goal)?].value.is_some() {
-        if f.goals.len() < old_count { return }
-        g = f.goals[0]
+        let .Some(sub) = tactic_simp_target(mut s,g,mut set,stx)? else { return .None }
+        g = sub
     }
-    for item in changed {
-        s.ctx = s.mvars[tactic_id(s,g)?].ctx
-        g = tactic_replace_local(mut s,mut f,g,item.0,item.1,item.2,true,stx)?
+    if values.is_empty() { return .Some((g,[])) }
+    let (sub,added) = tactic_assert_all(mut s,mut f,g,names,types,values,clear,stx)?
+    .Some((sub,move added))
+}
+
+priv fn tactic_moved(s: State, id: u64, from: Vec<u64>, to: Vec<u64>) -> u64 {
+    for i in 0..from.len() {
+        if s.terms.at(from[i]) is .FVar { id: a } && a == id && s.terms.at(to[i]) is .FVar { id: b } { return b }
     }
-    tactic_replace(mut f,[g])
+    id
+}
+
+/// replaceLocalDeclDefEq. Our locals have one type each, so the changed hypothesis and the
+/// ones that depend on it get new variables with the same names.
+priv fn tactic_retype_local(mut s: State, mut f: TacticFrame, g: u64, id: u64, ty: u64, stx: u64) -> (u64,Vec<u64>,Vec<u64>) fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = 0
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    for v in s.locals(d.ctx) {
+        let l = s.fvars[v]
+        let next = l
+        if v == id { next.ty = ty } else if !from.is_empty() {
+            next.ty = s.terms.instantiate(s.terms.abstract_over(l.ty,from),to)
+            if l.value is .Some(z) { next.value = .Some(s.terms.instantiate(s.terms.abstract_over(z,from),to)) }
+        }
+        if v != id && next.ty == l.ty && next.value == l.value {
+            s.contexts.push(Context { parent: s.ctx,fvar: v })
+            s.ctx = s.contexts.len()-1
+            continue
+        }
+        if tactic_is_aux(s,v) { fail .Unsupported("recursive reference that depends on a changed hypothesis") }
+        to.push(s.push_local(next))
+        from.push(s.terms.mk(.FVar { id: v }))
+    }
+    let sub = mk_mvar(mut s,s.terms.instantiate(s.terms.abstract_over(d.ty,from),to),.SyntheticOpaque,d.user)?
+    f.binders.push(TacticBinder { goal: g,body: sub,locals: [],rename_old: from.clone(),rename_new: to.clone() })
+    (sub,move from,move to)
+}
+
+/// assertHypotheses, then tryClearMany.
+priv fn tactic_assert_all(mut s: State, mut f: TacticFrame, g: u64, names: Vec<u64>, types: Vec<u64>, values: Vec<u64>, clear: Vec<u64>, stx: u64) -> (u64,Vec<u64>) fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    let signature = d.ty
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        signature = s.terms.mk(.Pi { name: names[i],info: .Default,ty: types[i],body: signature })
+    }
+    let aux = mk_mvar(mut s,signature,.SyntheticOpaque,d.user)?
+    tactic_assign(mut s,g,s.terms.apps(aux,values),stx)?
+    let added: Vec<u64> = []
+    for i in 0..names.len() { added.push(s.push_local(LocalDecl { name: names[i],info: .Default,ty: types[i] })) }
+    let keep = s.locals(s.ctx)
+    let k = clear.len()
+    while k > 0 {
+        k -= 1
+        let x = s.terms.mk(.FVar { id: clear[k] })
+        if tactic_depends(mut s,d.ty,[x])? { continue }
+        let used = for id in keep {
+            let l = s.fvars[id]
+            if tactic_depends(mut s,l.ty,[x])? || (l.value is .Some(v) && tactic_depends(mut s,v,[x])?) { break true }
+        } else { false }
+        if !used { keep = [v for v in keep if v != clear[k]] }
+    }
+    s.ctx = 0
+    for id in keep { s.contexts.push(Context { parent: s.ctx,fvar: id }); s.ctx = s.contexts.len()-1 }
+    let sub = mk_mvar(mut s,d.ty,.SyntheticOpaque,d.user)?
+    f.binders.push(TacticBinder { goal: aux,body: sub,locals: added.clone() })
+    let ids: Vec<u64> = []
+    for x in added { if s.terms.at(x) is .FVar { id } { ids.push(id) } }
+    (sub,move ids)
 }

@@ -39,7 +39,7 @@ priv fn term_op_tree(mut s: State, mut tree: TermOpTree, stx: u64, leaf: bool, d
 
 @derive(Copy)
 
-priv struct TermOpTypes { max: Option<u64>, incomparable: bool = false }
+priv struct TermOpTypes { max: Option<u64>, incomparable: bool = false, unknown: bool = false }
 
 priv fn term_coe_exists(mut s: State, a: u64, b: u64) -> bool fails { ElabError } {
     if find_const(mut s,s.name("CoeT"))?.is_none() { return false }
@@ -63,7 +63,7 @@ priv fn term_op_analyze(mut s: State, tree: TermOpTree, i: u64, mut state: TermO
         },
         .Value(e) => {
             let ty = term_arg_domain(mut s,instantiate_mvars(mut s,infer_type(mut s,e)?)?)
-            if s.terms.at(s.terms.head(ty)) is .MVar { return }
+            if s.terms.at(s.terms.head(ty)) is .MVar { state.unknown = true; return }
             let .Some(curr) = state.max else { state.max = .Some(ty); return }
             let equal = term_op_rigid_eq(mut s,curr,ty)?
             if equal || term_coe_exists(mut s,ty,curr)? { return }
@@ -72,11 +72,15 @@ priv fn term_op_analyze(mut s: State, tree: TermOpTree, i: u64, mut state: TermO
     }
 }
 
+/// `withNewMCtxDepth` with `isDefEqStuckEx`: a stuck subproblem counts as a difference.
 priv fn term_op_rigid_eq(mut s: State, a: u64, b: u64) -> bool fails { ElabError } {
     let depth = s.depth
+    let stuck = s.meta.stuck_ex
     defer s.depth = depth
+    defer s.meta.stuck_ex = stuck
     s.depth += 1
-    is_def_eq(mut s,a,b,.SemiReducible)?
+    s.meta.stuck_ex = true
+    try { is_def_eq(mut s,a,b,.SemiReducible)? } catch { ElabError.Postpone | ElabError.Message {..} => false, _ => ? }
 }
 
 priv fn term_op_homogeneous(mut s: State, f: u64, ty: u64) -> bool fails { ElabError } {
@@ -114,57 +118,128 @@ priv fn term_keep_unknown(mut s: State, parent: u64, max_ty: u64, left: bool) ->
     false
 }
 
-priv fn term_op_emit(mut s: State, tree: TermOpTree, i: u64, max_ty: Option<u64>, parent: Option<u64>, left_arg: bool, predicate: bool) -> u64 fails { ElabError } {
+/// Lean's mkBinOp and mkUnOp.
+priv fn term_op_mk(mut s: State, tree: TermOpTree, i: u64, args: Vec<u64>) -> u64 fails { ElabError } {
+    let vs = args.clone()
+    let sources: Vec<u64> = []
+    let f = match tree.nodes[i] {
+        .Unary {f:op,child} => { sources.push(child); op },
+        .Binary {f:op,left,right,lazy,..} => {
+            if lazy { vs[1] = s.terms.mk(.Lam {name:term_fresh_binder_name(mut s,"x"),info:.Default,ty:term_builtin(mut s,"Unit",[])?,body:s.terms.lift(vs[1],1)}) }
+            sources.push(left)
+            sources.push(right)
+            op
+        },
+        .Value(v) => return v,
+    }
+    let refs: Vec<u64> = []
+    for j in 0..vs.len() { refs.push(term_ref(mut s,tree.source[sources[j]],vs[j])) }
+    term_app_args(mut s,f,refs,.None,false,false)?
+}
+
+/// Lean's toExprCore.
+priv fn term_op_core(mut s: State, tree: TermOpTree, i: u64) -> u64 fails { ElabError } {
     match tree.nodes[i] {
-        .Value(v) => {
-            let .Some(ty) = max_ty else { return v }
-            let actual = instantiate_mvars(mut s,infer_type(mut s,v)?)?
-            if s.terms.at(s.terms.head(actual)) is .MVar && parent is .Some(f) && term_keep_unknown(mut s,f,ty,left_arg)? { return v }
-            ensure_has_type(mut s,ty,v,tree.source[i])?
-        },
-        .Unary {f,child} => {
-            let v = term_op_emit(mut s,tree,child,max_ty,.None,false,false)?
-            let ref = term_ref(mut s,tree.source[child],v)
-            term_apply(mut s,f,[ref],.None,false)?
-        },
-        .Binary { f,left,right,action,lazy } => {
-            let child_ty = max_ty
-            if action == 0 && !predicate && max_ty is .Some(ty) && !term_op_homogeneous(mut s,f,ty)? { child_ty = .None }
-            let a = term_op_emit(mut s,tree,left,if action == -1 { .None } else { child_ty },if action == 0 { Option.Some(f) } else { Option.None },true,false)?
-            let b = term_op_emit(mut s,tree,right,if action == 1 { .None } else { child_ty },if action == 0 { Option.Some(f) } else { Option.None },false,false)?
-            if predicate && max_ty.is_none() { b = ensure_has_type(mut s,infer_type(mut s,a)?,b,tree.source[right])? }
-            let x = term_ref(mut s,tree.source[left],a)
-            if lazy { b = s.terms.mk(.Lam {name:term_fresh_binder_name(mut s,"x"),info:.Default,ty:term_builtin(mut s,"Unit",[])?,body:s.terms.lift(b,1)}) }
-            let y = term_ref(mut s,tree.source[right],b)
-            term_apply(mut s,f,[x,y],.None,false)?
+        .Value(v) => v,
+        .Unary {child,..} => { let v = term_op_core(mut s,tree,child)?; term_op_mk(mut s,tree,i,[v])? },
+        .Binary {left,right,..} => {
+            let a = term_op_core(mut s,tree,left)?
+            let b = term_op_core(mut s,tree,right)?
+            term_op_mk(mut s,tree,i,[a,b])?
         },
     }
 }
 
-priv fn term_operator(mut s: State, stx: u64, expected: Option<u64>, kind: str) -> u64 fails { ElabError } {
-    let pending = s.terms_elab.pending.len()
-    let tree = TermOpTree {}
-    let pred = kind == "Lean.Parser.Term.binrel" || kind == "Lean.Parser.Term.binrel_no_prop"
-    let root = if pred {
-        let f = term_op_head(mut s,s.stx_arg(stx,1))?
-        let left = term_op_tree(mut s,mut tree,s.stx_arg(stx,2),false,0)?
-        let right = term_op_tree(mut s,mut tree,s.stx_arg(stx,3),false,0)?
-        tree.nodes.push(.Binary { f,left,right,action: 0,lazy:false })
-        tree.source.push(stx)
-        tree.nodes.len()-1
-    } else { term_op_tree(mut s,mut tree,stx,false,0)? }
-    term_synthesis_loop(mut s,pending,false,false)?
-    let initial: Option<u64> = if !pred && expected is .Some(e) {
-        let t = instantiate_mvars(mut s,e)?
-        if s.terms.at(s.terms.head(t)) is .MVar { .None } else { .Some(t) }
-    } else { .None }
-    let state = TermOpTypes { max: initial }
-    term_op_analyze(mut s,tree,root,mut state)?
-    if state.incomparable { state.max = .None }
-    if kind == "Lean.Parser.Term.binrel_no_prop" {
-        if state.max is .Some(t) && s.terms.at(t) is .Sort { level: 0 } { state.max = .Some(term_builtin(mut s,"Bool",[])?) }
-        else if state.max.is_none() { fail .Unsupported("incomparable binrel_no_prop operands") }
+/// Lean's applyCoe: a tree with the same shape, or a leaf for a subterm without a homogeneous instance.
+priv fn term_op_coe(mut s: State, mut tree: TermOpTree, i: u64, max_ty: u64, parent: Option<u64>, left_arg: bool, predicate: bool)
+    -> u64 fails { ElabError } {
+    let node = match tree.nodes[i] {
+        .Value(v) => {
+            let actual = term_arg_domain(mut s,instantiate_mvars(mut s,infer_type(mut s,v)?)?)
+            if s.terms.at(s.terms.head(actual)) is .MVar && parent is .Some(f) && term_keep_unknown(mut s,f,max_ty,left_arg)? { return i }
+            if is_def_eq(mut s,max_ty,actual,.SemiReducible)? { return i }
+            TermOp.Value(term_mk_coe(mut s,max_ty,v,tree.source[i])?)
+        },
+        .Unary {f,child} => TermOp.Unary {f,child:term_op_coe(mut s,mut tree,child,max_ty,.None,false,false)?},
+        .Binary {f,left,right,action,lazy} => {
+            if action == -1 { TermOp.Binary {f,left,right:term_op_coe(mut s,mut tree,right,max_ty,.None,false,false)?,action,lazy} }
+            else if action == 1 { TermOp.Binary {f,left:term_op_coe(mut s,mut tree,left,max_ty,.None,false,false)?,right,action,lazy} }
+            else if predicate || term_op_homogeneous(mut s,f,max_ty)? {
+                let a = term_op_coe(mut s,mut tree,left,max_ty,.Some(f),true,false)?
+                let b = term_op_coe(mut s,mut tree,right,max_ty,.Some(f),false,false)?
+                TermOp.Binary {f,left:a,right:b,action,lazy}
+            } else {
+                let a = term_op_expr(mut s,mut tree,left,.None)?
+                let b = term_op_expr(mut s,mut tree,right,.None)?
+                TermOp.Value(term_op_mk(mut s,tree,i,[a,b])?)
+            }
+        },
     }
-    let r = term_op_emit(mut s,tree,root,state.max,.None,false,pred)?
-    if !pred && expected is .Some(t) { ensure_has_type(mut s,t,r,stx)? } else { r }
+    tree.nodes.push(node)
+    tree.source.push(tree.source[i])
+    tree.nodes.len()-1
+}
+
+/// Lean's toExpr.
+priv fn term_op_expr(mut s: State, mut tree: TermOpTree, i: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let state = TermOpTypes { max: .None }
+    if expected is .Some(e) {
+        let t = term_arg_domain(mut s,instantiate_mvars(mut s,e)?)
+        if !(s.terms.at(s.terms.head(t)) is .MVar) { state.max = .Some(t) }
+    }
+    term_op_analyze(mut s,tree,i,mut state)?
+    let result = if !state.incomparable && state.max is .Some(max_ty) {
+        let root = term_op_coe(mut s,mut tree,i,max_ty,.None,false,false)?
+        let r = term_op_core(mut s,tree,root)?
+        if !state.unknown { let _ = is_def_eq(mut s,infer_type(mut s,r)?,max_ty,.SemiReducible)? }
+        r
+    } else { term_op_core(mut s,tree,i)? }
+    if expected is .Some(e) { ensure_has_type(mut s,e,result,tree.source[i])? } else { result }
+}
+
+priv fn term_operator(mut s: State, stx: u64, expected: Option<u64>, kind: str) -> u64 fails { ElabError } {
+    let start = s.terms_elab.pending.len()
+    let floor = s.terms_elab.synth_floor
+    let tree = TermOpTree {}
+    if kind != "Lean.Parser.Term.binrel" && kind != "Lean.Parser.Term.binrel_no_prop" {
+        let root = term_op_tree(mut s,mut tree,stx,false,0)?
+        term_synth(mut s,std.num.min(floor,s.terms_elab.pending.len()),.Light)?
+        return term_op_expr(mut s,mut tree,root,expected)?
+    }
+    // elabBinRelCore runs in withSynthesizeLight.
+    defer s.terms_elab.synth_floor = floor
+    s.terms_elab.synth_floor = start
+    let r = term_relation(mut s,mut tree,stx,expected,kind == "Lean.Parser.Term.binrel_no_prop")?
+    term_synth(mut s,start,.Light)?
+    r
+}
+
+priv fn term_relation(mut s: State, mut tree: TermOpTree, stx: u64, expected: Option<u64>, no_prop: bool) -> u64 fails { ElabError } {
+    let start = s.terms_elab.pending.len()
+    let f = term_op_head(mut s,s.stx_arg(stx,1))?
+    let left = term_op_tree(mut s,mut tree,s.stx_arg(stx,2),false,0)?
+    term_synth(mut s,start,.Light)?
+    let right = term_op_tree(mut s,mut tree,s.stx_arg(stx,3),false,0)?
+    term_synth(mut s,start,.Light)?
+    tree.nodes.push(.Binary { f,left,right,action: 0,lazy:false })
+    tree.source.push(stx)
+    let root = tree.nodes.len()-1
+    let state = TermOpTypes { max: .None }
+    term_op_analyze(mut s,tree,root,mut state)?
+    let prop = s.terms.mk(.Sort {level:0})
+    if !state.incomparable && state.max is .Some(ty) {
+        let max_ty = if no_prop && term_op_rigid_eq(mut s,ty,prop)? { term_builtin(mut s,"Bool",[])? } else { ty }
+        let i = term_op_coe(mut s,mut tree,root,max_ty,.None,false,true)?
+        return term_op_core(mut s,tree,i)?
+    }
+    let a = term_op_core(mut s,tree,left)?
+    let b = term_op_core(mut s,tree,right)?
+    if no_prop {
+        let bool_ty = term_builtin(mut s,"Bool",[])?
+        if term_op_rigid_eq(mut s,infer_type(mut s,a)?,prop)? { a = ensure_has_type(mut s,bool_ty,a,tree.source[left])? }
+        if term_op_rigid_eq(mut s,infer_type(mut s,b)?,prop)? { b = ensure_has_type(mut s,bool_ty,b,tree.source[right])? }
+    }
+    b = ensure_has_type(mut s,infer_type(mut s,a)?,b,tree.source[right])?
+    let refs: Vec<u64> = [term_ref(mut s,tree.source[left],a),term_ref(mut s,tree.source[right],b)]
+    term_app_args(mut s,f,refs,expected,false,false)?
 }
