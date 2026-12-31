@@ -116,10 +116,16 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     let matcher_count = s.matching.by_value.len()
     let sparse_count = s.matching.sparse.len()
     let helper_count = s.scope.local_helpers.len()
+    let call_count = s.scope.local_calls.len()
+    defer s.scope.local_calls.truncate(call_count)
+    let old_code = s.scope.no_code
+    defer s.scope.no_code = old_code
+    s.scope.no_code = mode == "noncomputable" || example
     errdefer s.scope.local_helpers.truncate(helper_count)
     let forked_proof = false
     defer { if forked_proof { command_end_proof_cache(mut s,matcher_count,sparse_count) } }
-    s.matching.decl_name = name
+    // An initializer runs `with_decl_name%` the constant that it initializes.
+    s.matching.decl_name = if s.scope.init_target != 0 { s.scope.init_target } else { name }
     let clean = term_clean_locals(mut s)
     defer term_restore_locals(mut s, clean)
     let previous_rec = s.terms_elab.rec_name
@@ -146,7 +152,7 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
         if command_present(s, s.stx_arg(d, sig_idx + 2)) { fail .Unsupported("deriving clause") }
         let body = s.stx_arg(rhs, 1)
         if term_kind(s, rhs) == "Lean.Parser.Command.whereStructInst" {
-            body = s.stx_node(s.name("Lean.Parser.Term.structInst"), [0, 0, body, 0, 0, 0], s.stx[rhs].start, s.stx[rhs].end)
+            body = command_struct_inst(mut s,rhs)
             body = command_where(mut s,s.stx_arg(rhs,2),body)?
         } else if term_kind(s, rhs) == "Lean.Parser.Command.declValSimple" {
             body = command_where(mut s,s.stx_arg(rhs,3),body)?
@@ -177,7 +183,8 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
                 if rec_fun is .Some(f) { s.terms_elab.rec_name = .Some((public_name,f)) }
             } else if termination.is_some() { fail .Unsupported("well-founded declaration without explicit definition type") }
         }
-        value = .Some(elab_term_and_synthesize(mut s, body, expected)?)
+        let raw = elab_term_and_synthesize(mut s, body, expected)?
+        value = .Some(term_letrec_calls(mut s,raw,call_count)?)
     }
     let ty = if expected is .Some(t) { instantiate_mvars(mut s, t)? }
         else if value is .Some(v) { infer_type(mut s, v)? } else { fail command_fail(s, d, "missing declaration type") }
@@ -185,38 +192,43 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     term_restore_locals(mut s, clean)
     ty = mk_pi(mut s, xs, ty)?
     let raw_rec = false
+    let recursive = false
+    let source = value
     if (partial || is_unsafe) && rec_fun is .Some(f) && value is .Some(v) { raw_rec = s.terms.abstract_over(v,[f]) != v }
     if raw_rec && termination.is_some() { fail command_fail(s,d,"unexpected termination hint on unsafe or partial definition") }
     if termination is .Some(hint) && rec_fun is .Some(f) && value is .Some(v) {
         if s.terms.abstract_over(v,[f]) != v {
             s.ctx = outer
+            recursive = true
             value = .Some(match_wf_fix(mut s,name,f,ty,v,hint.measure,hint.decreasing)?)
         }
     } else if !raw_rec && rec_fun is .Some(f) && value is .Some(v) && s.terms.facts[v].fvar && s.terms.abstract_over(v,[f]) != v {
         let defs = compile_recursion(mut s, [name], [f], [ty], [v])?
         value = .Some(defs[0])
+        recursive = true
     }
     if !theorem { selected = command_section_vars(mut s, outer, ty, value, false)? }
     ty = meta_section_pi(mut s, selected, ty)?
-    if value is .Some(v) { value = .Some(mk_lambda(mut s, selected, v)?) }
+    let rec_var = rec_fun
+    if (recursive || raw_rec) && source is .Some(v) && rec_fun is .Some(f) {
+        let (g,closed) = command_close_rec(mut s,name,f,induct_decl(s,f)?.ty,v,selected)?
+        rec_var = .Some(g)
+        source = .Some(closed)
+    }
+    if raw_rec { value = source } else if value is .Some(v) { value = .Some(mk_lambda(mut s, selected, v)?) }
     if !meta_process_postponed(mut s, true)? { fail .Unsupported("unresolved declaration constraints") }
     ty = command_generalize(mut s, ty)?
     if value is .Some(v) { value = .Some(instantiate_mvars(mut s, v)?) }
     let params = command_params(s, scope_count, ty, value,header_levels)?
     if s.scope.local_helpers.len() > helper_count && (partial || is_unsafe) { fail .Unsupported("local recursion in a partial or unsafe definition") }
     command_check_helpers(mut s,helper_count,params)?
-    let partial_impl: Option<ConstInfo> = .None
-    if raw_rec && rec_fun is .Some(f) && value is .Some(v) {
-        let impl = if partial { s.names.str(name,"_unsafe_rec") } else { name }
-        let us = s.terms.list([s.terms.level(.Param(n)) for n in params])
-        let c = s.terms.mk(.Const { name:impl,levels:us })
-        let body = s.terms.instantiate(s.terms.abstract_over(v,[f]),[c])
-        if partial {
-            if find_const(mut s,impl)?.is_some() { fail command_fail(s,d,"partial implementation name already declared") }
-            partial_impl = .Some(ConstInfo { name:impl,params:params.clone(),ty,safety:.Partial,opaque_hint:true,
-                kind:.Definition {value:body,height:0,abbreviation:false} })
-            value = .Some(command_partial_witness(mut s,ty)?)
-        } else { value = .Some(body) }
+    let code_ty = ty
+    if raw_rec && rec_var is .Some(f) && value is .Some(v) {
+        if partial { value = .Some(command_partial_witness(mut s,ty)?) } else {
+            let us = s.terms.list([s.terms.level(.Param(n)) for n in params])
+            let c = s.terms.mk(.Const { name,levels:us })
+            value = .Some(s.terms.instantiate(s.terms.abstract_over(v,[f]),[c]))
+        }
     }
     if theorem && term_type_level(mut s,ty)? != 0 { fail command_fail(s,d,"type of theorem is not a proposition") }
     let prop_instance = instance && term_type_level(mut s,ty)? == 0
@@ -227,13 +239,20 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
         s.scope.proof_index = 1
         value = .Some(command_proof_visit(mut s,owner,v,mut memo)?)
     }
+    // addNonRecAux cleans the type, and the value when it is no proof and did not recurse.
+    if !example && kind != "axiom" && !(raw_rec && is_unsafe) { ty = command_cleanup_lets(mut s,ty)? }
+    if !example && !theorem && !prop_instance && !raw_rec && !recursive && kind != "opaque" && value is .Some(v) && term_type_level(mut s,ty)? != 0 {
+        value = .Some(command_cleanup_lets(mut s,v)?)
+    }
     let info: ConstKind = if value is .Some(v) {
-        if theorem || prop_instance { .Theorem(v) } else if kind == "opaque" || partial_impl.is_some() { .Opaque(v) }
+        if theorem || prop_instance { .Theorem(v) } else if kind == "opaque" || (raw_rec && partial) { .Opaque(v) }
         else { .Definition { value: v, abbreviation: kind == "abbrev", height: if kind == "abbrev" || (raw_rec && is_unsafe) { 0 } else { command_height(mut s, v)? } } }
     } else { .Axiom }
-    let id = s.add_const(ConstInfo { name, params: move params, ty, kind: move info, safety: if is_unsafe { .Unsafe } else { .Safe }, opaque_hint: raw_rec && is_unsafe })
+    let id = s.add_const(ConstInfo { name, params: params.clone(), ty, kind: move info, safety: if is_unsafe { .Unsafe } else { .Safe }, opaque_hint: raw_rec && is_unsafe })
     if s.scope.strict_check { command_check_computable(mut s,id,mode == "noncomputable" || s.scope.noncomputable)? }
-    if partial_impl is .Some(ci) { let _ = s.add_const(ci.clone()) }
+    if ((raw_rec && partial) || recursive) && !theorem && !example && mode != "noncomputable" && source is .Some(v) && rec_var is .Some(f) {
+        command_add_unsafe_rec(mut s,[name],[f],[code_ty],[v],params)?
+    }
     if example { let _ = s.env.by_name.remove(name); return }
     errdefer command_forget(mut s, id)
     if instance {
@@ -253,6 +272,7 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
 
 priv fn command_forget(mut s: State, id: u64) {
     let name = s.env.consts[id].name
+    if s.modules.kernel_private.prepared_source.contains(name) { s.modules.kernel_private.prepared_source = Map.new() }
     let _ = s.env.by_name.remove(name)
     let _ = s.env.protected.remove(name)
     let _ = s.env.reducibility.remove(name)
@@ -285,4 +305,17 @@ priv fn command_end_proof_cache(mut s: State, matchers: u64, sparse: u64) {
         let k = s.matching.sparse.keys_view()[s.matching.sparse.len()-1].clone()
         let _ = s.matching.sparse.remove(k)
     }
+}
+
+/// expandWhereStructInst: the fields of `where` as `{ f₁, f₂ }`, in the layout of the parser.
+priv fn command_struct_inst(mut s: State, rhs: u64) -> u64 {
+    let fields = s.stx_arg(rhs,1)
+    let items = term_children(s,s.stx_arg(fields,0))
+    for i in 0..items.len() { if i%2 == 1 { items[i] = parser_matom(mut s,",",rhs) } }
+    let row = parser_mnode(mut s,"null",move items)
+    let empty = parser_mnode(mut s,"null",[])
+    let list = parser_mnode(mut s,"Lean.Parser.Term.structInstFields",[row])
+    let dots = parser_mnode(mut s,"Lean.Parser.Term.optEllipsis",[empty])
+    let args: Vec<u64> = [parser_matom(mut s,"{",rhs),empty,list,dots,empty,parser_matom(mut s,"}",rhs)]
+    s.stx_node(s.name("Lean.Parser.Term.structInst"),move args,s.stx[rhs].start,s.stx[rhs].end)
 }

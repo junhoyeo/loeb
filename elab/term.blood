@@ -106,11 +106,13 @@ pub fn Terms.string(mut ts: Terms, text: str) -> u64 {
 pub fn Terms.at(ts: Terms, id: u64) -> Term { ts.terms.keys_view()[id] }
 
 pub fn Terms.mk(mut ts: Terms, t: Term) -> u64 {
-    if ts.terms.get_cloned(t) is .Some(id) { return id }
-    let facts = facts_of(ts, t)
-    let id = ts.terms.len()
-    ts.terms.insert(t, id)
-    ts.facts.push(facts)
+    // An id is the position in the map, so one probe finds the term or adds it.
+    let next = ts.terms.len()
+    let id = ts.terms.ensure(t, next)
+    if id == next {
+        let facts = facts_of(ts, t)
+        ts.facts.push(facts)
+    }
     id
 }
 
@@ -186,8 +188,6 @@ pub fn Terms.args(ts: Terms, t: u64) -> Vec<u64> {
 // ------------------------------------------------------------ substitution
 
 priv enum Subst {
-    /// The loose variable i becomes values[values.len() - 1 - i], as in Lean's `instantiateRev`.
-    Instantiate { values: Vec<u64> },
     /// The free variable or metavariable term fvars[i] becomes the variable of the i-th binder,
     /// where the last one is the innermost, as in Lean's `abstract`.
     Abstract { fvars: Vec<u64> },
@@ -199,7 +199,8 @@ priv enum Subst {
 /// Lean's `instantiateRev`: `values` are in the order of the binders, outermost first.
 pub fn Terms.instantiate(mut ts: Terms, t: u64, values: Vec<u64>) -> u64 {
     if values.is_empty() || ts.facts[t].loose == 0 { return t }
-    substitute(mut ts, t, .Instantiate { values: values.clone() })
+    let memo = SubstMemo {}
+    instantiate_at(mut ts, mut memo, values, t, 0)
 }
 
 /// Lean's `Expr.abstract`. `fvars` are terms (`FVar` or `MVar`), outermost binder first.
@@ -245,29 +246,82 @@ pub fn Terms.level_instantiate(mut ts: Terms, level: u64, params: Vec<u64>, leve
     }
 }
 
+/// The results for (term, depth) of one substitution. Most substitutions visit a few nodes, which
+/// cost less than the table: it starts after `SUBST_PLAIN_STEPS` nodes. From there on each shared
+/// node is visited once.
+priv struct SubstMemo { steps: u64 = 0, done: Map<(u64, u64), u64> = Map.new() }
+
+priv const SUBST_PLAIN_STEPS: u64 = 24
+
+priv fn SubstMemo.find(mut m: SubstMemo, t: u64, depth: u64) -> Option<u64> {
+    if m.steps < SUBST_PLAIN_STEPS { m.steps += 1; return .None }
+    m.done.get_cloned((t, depth))
+}
+
+priv fn SubstMemo.keep(mut m: SubstMemo, t: u64, depth: u64, r: u64) {
+    if m.steps >= SUBST_PLAIN_STEPS { m.done.insert((t, depth), r) }
+}
+
+/// The loose variable i becomes values[values.len() - 1 - i].
+priv fn instantiate_at(mut ts: Terms, mut memo: SubstMemo, values: Vec<u64>, t: u64, depth: u64) -> u64 {
+    if ts.facts[t].loose <= depth { return t }
+    let node = ts.at(t)
+    if node is .BVar { index } {
+        let i = index - depth
+        if i < values.len() { return ts.lift(values[values.len() - 1 - i], depth) }
+        return ts.mk(.BVar { index: index - values.len() })
+    }
+    if memo.find(t, depth) is .Some(r) { return r }
+    let r = match node {
+        .App { fun, arg } => {
+            let f = instantiate_at(mut ts, mut memo, values, fun, depth)
+            let a = instantiate_at(mut ts, mut memo, values, arg, depth)
+            ts.mk(.App { fun: f, arg: a })
+        },
+        .Lam { name, info, ty, body } => {
+            let d = instantiate_at(mut ts, mut memo, values, ty, depth)
+            let b = instantiate_at(mut ts, mut memo, values, body, depth + 1)
+            ts.mk(.Lam { name, info, ty: d, body: b })
+        },
+        .Pi { name, info, ty, body } => {
+            let d = instantiate_at(mut ts, mut memo, values, ty, depth)
+            let b = instantiate_at(mut ts, mut memo, values, body, depth + 1)
+            ts.mk(.Pi { name, info, ty: d, body: b })
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let d = instantiate_at(mut ts, mut memo, values, ty, depth)
+            let v = instantiate_at(mut ts, mut memo, values, value, depth)
+            let b = instantiate_at(mut ts, mut memo, values, body, depth + 1)
+            ts.mk(.Let { name, ty: d, value: v, body: b, nondep })
+        },
+        .Proj { strukt, index, value } => {
+            let v = instantiate_at(mut ts, mut memo, values, value, depth)
+            ts.mk(.Proj { strukt, index, value: v })
+        },
+        _ => t,
+    }
+    memo.keep(t, depth, r)
+    r
+}
+
 priv fn substitute(mut ts: Terms, t: u64, move s: Subst) -> u64 {
-    let done: Map<(u64, u64), u64> = Map.new()
-    subst_at(mut ts, mut done, s, t, 0)
+    let memo = SubstMemo {}
+    subst_at(mut ts, mut memo, s, t, 0)
 }
 
 priv fn untouched(f: Facts, s: Subst, depth: u64) -> bool {
     match s {
-        .Instantiate { .. } | .Lift { .. } => f.loose <= depth,
+        .Lift { .. } => f.loose <= depth,
         .Abstract { .. } => !f.fvar && !f.mvar,
         .Params { .. } => !f.level_param,
     }
 }
 
-priv fn subst_at(mut ts: Terms, mut done: Map<(u64, u64), u64>, s: Subst, t: u64, depth: u64) -> u64 {
+priv fn subst_at(mut ts: Terms, mut done: SubstMemo, s: Subst, t: u64, depth: u64) -> u64 {
     if untouched(ts.facts[t], s, depth) { return t }
-    if done.get_cloned((t, depth)) is .Some(r) { return r }
+    if done.find(t, depth) is .Some(r) { return r }
     let r = match ts.at(t) {
         .BVar { index } => match s {
-            .Instantiate { values } => {
-                let i = index - depth
-                if i < values.len() { ts.lift(values[values.len() - 1 - i], depth) }
-                else { ts.mk(.BVar { index: index - values.len() }) }
-            },
             .Lift { amount } => ts.mk(.BVar { index: index + amount }),
             _ => t,
         },
@@ -320,6 +374,6 @@ priv fn subst_at(mut ts: Terms, mut done: Map<(u64, u64), u64>, s: Subst, t: u64
         },
         .NatLit { .. } | .StrLit { .. } => t,
     }
-    done.insert((t, depth), r)
+    done.keep(t, depth, r)
     r
 }
