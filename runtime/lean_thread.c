@@ -52,3 +52,12 @@ uint64_t loeb_native_stack(void) {
 #else
 uint64_t loeb_native_stack(void) { return 0; }
 #endif
+
+// Where the stack of the caller ends now.
+uint64_t loeb_native_stack_pointer(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint64_t)(uintptr_t)__builtin_frame_address(0);
+#else
+    return 0;
+#endif
+}
