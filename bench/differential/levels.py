@@ -535,10 +535,12 @@ def edit_get(l, at):
     return l
 
 
+from typed_terms import gen_let, gen_unfold  # Here, because typed_terms uses the functions above.
+
 # Family, generator, share of the cases in percent. `sort` takes what the others leave.
-FAMILIES = [("order", gen_order, 20), ("const", gen_const, 15), ("instantiate", gen_instantiate, 20),
-            ("product", gen_product, 15), ("prop", gen_prop, 12), ("numbers", gen_numbers, 3),
-            ("sort", gen_sort, None)]
+FAMILIES = [("order", gen_order, 15), ("const", gen_const, 10), ("instantiate", gen_instantiate, 15),
+            ("product", gen_product, 12), ("prop", gen_prop, 10), ("numbers", gen_numbers, 3),
+            ("let", gen_let, 10), ("unfold", gen_unfold, 15), ("sort", gen_sort, None)]
 
 
 def generate(seed, count):
@@ -569,8 +571,17 @@ def _below_max(p, q, r):
     return imax(p, m), m
 
 
+def let_product(l):
+    """fun (b : Sort (imax u 1)) => let p : Sort (imax u 0) := True; p → b, stated in Sort l."""
+    domain = sort(imax(U, ONE))
+    body = sort(imax(U, ZERO)) + TRUE + pi(var(0), var(2)) + ["let"]
+    return bundle(block("def", "D", 1, pi(domain, sort(l)), lam(domain, body)))
+
+
 # (title, bundle, verdict of the kernel of Lean 4.35.0); the title starts with the family.
 SELFTEST = [
+    ("let: a local type has the declared sort", let_product(imax(U, ONE)), "rejected"),
+    ("let: and not the sort of its value", let_product(lmax(imax(U, ZERO), imax(U, ONE))), "accepted"),
     ("sort: max u v is max v u", sort_sort(2, lmax(U, V), lmax(V, U)), "accepted"),
     ("sort: imax 1 u is u", sort_sort(1, imax(ONE, U), U), "accepted"),
     ("sort: (max u v)+1 is max (u+1) (v+1)", sort_sort(2, succ(lmax(U, V)), lmax(succ(U), succ(V))), "accepted"),

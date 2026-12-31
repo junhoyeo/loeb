@@ -110,11 +110,7 @@ priv fn tactic_rewrite_rule(mut s: State, g: u64, rule: u64, config: TacticOccs,
     let named = s.terms_elab.named_holes.len()
     defer s.terms_elab.pending.truncate(pending)
     defer s.terms_elab.named_holes.truncate(named)
-    let h = if s.stx[stx].node is .Ident { term_head(mut s,stx)? } else {
-        let term = elab_term(mut s,stx,.None)?
-        term_synthesis_loop(mut s,pending,false,false)?
-        instantiate_mvars(mut s,term)?
-    }
+    let h = tactic_elab_apply_arg(mut s,stx,pending,false)?
     if s.stx[stx].node is .Ident && s.terms.at(h) is .Const { name, .. } && find_const(mut s,name)? is .Some(id) &&
         s.env.consts[id].kind is .Definition && term_type_level(mut s,s.env.consts[id].ty)? != 0 {
         let eqs = tactic_equations(mut s,name)?
@@ -137,9 +133,14 @@ priv fn tactic_rewrite_rule(mut s: State, g: u64, rule: u64, config: TacticOccs,
     // Matching may determine implicit arguments and unblock synthetic obligations.
     term_synthesize(mut s,pending)?
     if !meta_process_postponed(mut s,true)? { fail .Unsupported("unsolved rewrite universe constraints") }
-    let solved = instantiate_mvars(mut s,h)?
-    if !tactic_holes(s,solved,first).is_empty() { fail .Unsupported("rewrite with remaining rule holes") }
-    goals
+    let result: Vec<u64> = [goals[0]]
+    for i in 1..goals.len() {
+        let id = tactic_id(s,goals[i])?
+        if id < first || s.mvars[id].value.is_some() { continue }
+        if term_type_level(mut s,instantiate_mvars(mut s,s.mvars[id].ty)?)? == 0 { s.mvars[id].kind = .SyntheticOpaque }
+        result.push(goals[i])
+    }
+    result
 }
 
 priv fn tactic_rewrite_using(mut s: State,g: u64,rule: u64,config: TacticOccs,local: Option<u64>,mut frame: TacticFrame,term: u64) -> Vec<u64> fails { ElabError } {
@@ -198,20 +199,33 @@ priv fn tactic_rewrite_using(mut s: State,g: u64,rule: u64,config: TacticOccs,lo
     let new_ty = instantiate_mvars(mut s, s.terms.instantiate(abst, [rhs]))?
     let skip = s.scope.options.get_cloned(s.name("tactic.skipAssignedInstances")) != .Some("false")
     tactic_synth_arguments(mut s,move instances,skip,rule)?
-    for m in params { if s.mvars[tactic_id(s, m)?].value.is_none() { fail .Unsupported("rewrite with side conditions") } }
+    let side = [m for m in params if s.mvars[tactic_id(s,m)?].value.is_none()]
+    for m in side {
+        let id = tactic_id(s,m)?
+        if params.len() == 1 { s.mvars[id].user = d.user }
+        else if d.user != 0 { s.mvars[id].user = tactic_append_tag(mut s.names,d.user,s.mvars[id].user) }
+    }
+    for id in tactic_open_holes(s,instantiate_mvars(mut s,term)?) {
+        let m = s.terms.mk(.MVar {id})
+        if !side.contains(m) { side.push(m) }
+    }
     let level = term_type_level(mut s, target)?
     if local is .Some(fid) {
         let x = s.terms.mk(.FVar { id: fid })
         let cast = tactic_constant_app(mut s,"Eq.mp",[level],[target,new_ty,pr,x])?
         let sub = tactic_replace_local(mut s,mut frame,g,fid,new_ty,cast,false,rule)?
-        return [sub]
+        let gs: Vec<u64> = [sub]
+        gs.append_move(move side)
+        return gs
     }
     let eq = tactic_constant_app(mut s, "Eq", [v], [beta, target, new_ty])?
     let hint = tactic_constant_app(mut s, "id", [0], [eq, pr])?
     let sub = mk_mvar(mut s, new_ty, .SyntheticOpaque, d.user)?
     let proof = tactic_constant_app(mut s, "Eq.mpr", [level], [target, new_ty, hint, sub])?
     tactic_assign(mut s, g, proof, rule)?
-    [sub]
+    let gs: Vec<u64> = [sub]
+    gs.append_move(move side)
+    gs
 }
 
 priv fn tactic_rw_location(mut s: State, mut f: TacticFrame, rule: u64, local: Option<u64>, cfg: TacticOccs, stx: u64) fails { ElabError } {
@@ -266,4 +280,57 @@ priv fn tactic_rewrite(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabE
         }
         i += 2
     }
+}
+
+priv fn tactic_rwa(mut s: State, mut f: TacticFrame, stx: u64, at_hyp: bool) fails { ElabError } {
+    let g = tactic_main(s,f,stx)?
+    let tail = f.goals.slice(1,f.goals.len())
+    f.goals = [g]
+    let cx = s.ctx
+    defer s.ctx = cx
+    s.ctx = s.mvars[tactic_id(s,g)?].ctx
+    let local: Option<u64> = .None
+    if at_hyp {
+        let ref = s.stx_arg(stx,3)
+        let val = term_head(mut s,ref)?
+        let .FVar {id} = s.terms.at(val) else { fail tactic_err(s,ref,"local hypothesis expected") }
+        local = .Some(id)
+    }
+    let rules = s.stx_arg(s.stx_arg(stx,1),1)
+    let i = 0u64
+    while i < tactic_arity(s,rules) {
+        let old = if local is .Some(_) { s.fvars.len() } else { 0u64 }
+        tactic_rw_location(mut s,mut f,s.stx_arg(rules,i),local,TacticOccs {},stx)?
+        if local.is_some() {
+            let ctx = s.mvars[tactic_id(s,f.goals[0])?].ctx
+            let ids = [id for id in s.locals(ctx) if id >= old]
+            if ids.len() != 1 { fail .Unsupported("rwa rewritten local identity") }
+            local = .Some(ids[0])
+        }
+        i += 2
+    }
+    let rewritten = std.mem.take(mut f.goals)
+    let next: Vec<u64> = []
+    for j in 0..rewritten.len() {
+        f.goals = [rewritten[j]]
+        let d = s.mvars[tactic_id(s,rewritten[j])?]
+        s.ctx = d.ctx
+        let rfl = s.stx_node(s.name("Lean.Parser.Tactic.tacticRfl"),[],0,0)
+        let mode = f.transparency
+        f.transparency = .Reducible
+        let cheap = tactic_attempt(mut s,mut f,rfl)?
+        f.transparency = mode
+        if cheap { continue }
+        if j == 0 && local is .Some(id) {
+            tactic_assign(mut s,rewritten[j],s.terms.mk(.FVar {id}),stx)?
+        } else {
+            let a = s.stx_node(s.name("Lean.Parser.Tactic.assumption"),[],0,0)
+            if !tactic_attempt(mut s,mut f,a)? {
+                if j == 0 { fail tactic_err(s,stx,"assumption failed") }
+                next.push(rewritten[j])
+            }
+        }
+    }
+    next.append_move(move tail)
+    f.goals = move next
 }

@@ -1,6 +1,7 @@
 namespace loeb.elab
 
 pub fn is_def_eq(mut s: State, a: u64, b: u64, t: Reducibility) -> bool fails { ElabError } {
+    if a == b {return true}
     meta_begin(mut s)
     defer { meta_end(mut s) }
     let pt = save(mut s)?
@@ -54,10 +55,7 @@ priv fn meta_congr(mut s: State, a: u64, b: u64, t: Reducibility) -> bool fails 
     match (s.terms.at(h), s.terms.at(g)) {
         (.Const { name: x, levels: ls }, .Const { name: y, levels: rs }) => {
             if x != y { return false }
-            let l = s.terms.list_at(ls)
-            let r = s.terms.list_at(rs)
-            if l.len() != r.len() { return false }
-            for i in 0..l.len() { if !meta_eq_level(mut s, l[i], r[i])? { return false } }
+            if s.terms.lists.keys_view()[ls].len()!=s.terms.lists.keys_view()[rs].len() {return false}
         },
         (.Proj { strukt: x, index: i, value: v }, .Proj { strukt: y, index: j, value: w }) => {
             if x != y || i != j || !meta_eq(mut s, v, w, t)? { return false }
@@ -67,8 +65,54 @@ priv fn meta_congr(mut s: State, a: u64, b: u64, t: Reducibility) -> bool fails 
     let xs = s.terms.args(a)
     let ys = s.terms.args(b)
     if xs.len() != ys.len() { return false }
-    for j in 0..xs.len() { if !meta_eq(mut s, xs[j], ys[j], t)? { return false } }
+    if !meta_eq_args(mut s,h,xs,ys,t)? {return false}
+    if s.terms.at(h) is .Const {levels:ls,..} && s.terms.at(g) is .Const {levels:rs,..} && ls!=rs {
+        let left=s.terms.list_at(ls)
+        let right=s.terms.list_at(rs)
+        for j in 0..left.len() {if !meta_eq_level(mut s,left[j],right[j])? {return false}}
+    }
     true
+}
+
+// Lean.Meta.isDefEqArgsFirstPass defers nontrivial implicit arguments. At an
+// instance binder, try resolving the pending instance before comparing its value.
+priv fn meta_eq_args(mut s:State,h:u64,xs:Vec<u64>,ys:Vec<u64>,t:Reducibility) -> bool fails {ElabError} {
+    if xs==ys {return true}
+    let ty=infer_type(mut s,h)?
+    let respect=meta_respects(mut s,"backward.isDefEq.respectTransparency")
+    let bump=meta_respects(mut s,"backward.isDefEq.implicitBump")
+    let delayed:Vec<(u64,bool)>=[]
+    for i in 0..xs.len() {
+        let w=if s.terms.at(ty) is .Pi {ty} else {whnf(mut s,ty,.SemiReducible)?}
+        if s.terms.at(w) is .Pi {info,body,..} {
+            if xs[i]!=ys[i] {
+                let a=instance_eta(s.terms,xs[i])
+                let b=instance_eta(s.terms,ys[i])
+                let easy=meta_assignable_head(s,a) || meta_assignable_head(s,b)
+                if info!=.Default && !easy {delayed.push((i,info==.InstImplicit))}
+                else if info!=.Default && respect && (info==.InstImplicit || bump) {
+                    if !meta_eq_at_least(mut s,xs[i],ys[i],t,.Implicit)? {return false}
+                } else if !meta_eq(mut s,xs[i],ys[i],t)? {return false}
+            }
+            ty=s.terms.instantiate(body,[xs[i]])
+        } else if !meta_eq(mut s,xs[i],ys[i],t)? {return false}
+    }
+    for slot in delayed {
+        let i=slot.0
+        if slot.1 {
+            let _=meta_try_pending(mut s,xs[i],t)?
+            let _=meta_try_pending(mut s,ys[i],t)?
+        }
+        if !respect || slot.1 || bump {
+            if !meta_eq_at_least(mut s,xs[i],ys[i],t,if respect {.Implicit} else {.SemiReducible})? {return false}
+        } else if !meta_eq(mut s,xs[i],ys[i],t)? {return false}
+    }
+    true
+}
+
+priv fn meta_assignable_head(s:State,e:u64) -> bool {
+    let .MVar(id)=s.terms.at(e) else {return false}
+    (s.meta.assign_opaque || s.mvars[id].kind!=.SyntheticOpaque) && s.mvars[id].value.is_none() && s.mvars[id].depth==s.depth
 }
 
 priv fn meta_eq(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails { ElabError } {
@@ -87,6 +131,11 @@ priv fn meta_eq(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails
             return meta_eq(mut s, ty, d, t)? && meta_eq_binder(mut s, name, info, ty, body, e, false, t)?,
         _ => {},
     }
+    if s.meta.stuck_ex && s.terms.at(s.terms.head(a)) is .MVar {id:i} && s.terms.at(s.terms.head(b)) is .MVar {id:j} &&
+       i!=j && !meta_assignable_head(s,s.terms.head(a)) && !meta_assignable_head(s,s.terms.head(b)) {
+        if s.meta.proof_irrel && meta_is_proof(mut s,a)? {return meta_proof_types_eq(mut s,infer_type(mut s,a)?,infer_type(mut s,b)?,t)?}
+        fail .Postpone
+    }
     let alternatives = [(a, b), (b, a)]
     for (l, r) in alternatives {
         if s.terms.at(l) is .NatLit { id } && s.terms.at(r) is .Const { name, .. } && name == s.name("Nat.zero") {
@@ -103,19 +152,23 @@ priv fn meta_eq(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails
     }
     let ha = s.terms.at(s.terms.head(a))
     let hb = s.terms.at(s.terms.head(b))
-    if s.terms.head(a) == s.terms.head(b) || (ha is .Const { name, .. } && hb is .Const { name: right, .. } && name == right) {
+    if s.terms.head(a) == s.terms.head(b) ||
+       (ha is .Const { name, .. } && hb is .Const { name: right, .. } && name == right) ||
+       (ha is .Proj {strukt,index,..} && hb is .Proj {strukt:r,index:j,..} && strukt==r && index==j) {
         let pt = save(mut s)?
         if meta_congr(mut s, a, b, t)? { return true }
         restore(mut s, pt)?
     }
-    if !(x is .Lam | .Pi | .Sort | .NatLit | .StrLit) && !(y is .Sort) && meta_is_proof(mut s, a)? {
+    if !(x is .Lam | .Pi | .Sort | .NatLit | .StrLit) && !(y is .Sort) && s.meta.proof_irrel && meta_is_proof(mut s, a)? {
         let l = infer_type(mut s, a)?
         let r = infer_type(mut s, b)?
-        return meta_eq(mut s, l, r, t)?
+        return meta_proof_types_eq(mut s,l,r,t)?
     }
     let wa = meta_whnf_core(mut s, a, t, false)?
     let wb = meta_whnf_core(mut s, b, t, false)?
     if wa != a || wb != b { return meta_eq(mut s, wa, wb, t)? }
+    if x is .NatLit && meta_succ_literal(mut s,b,a,t)? is .Some(ok) {return ok}
+    if y is .NatLit && meta_succ_literal(mut s,a,b,t)? is .Some(ok) {return ok}
     if s.meta.hints_enabled && (s.meta.hints.len() != 0 || !s.meta.wildcard_hints.is_empty()) && (meta_try_hint(mut s, a, b, t)? || meta_try_hint(mut s, b, a, t)?) { return true }
     let ca = meta_delta_candidate(mut s, a, t)?
     let cb = meta_delta_candidate(mut s, b, t)?
@@ -149,11 +202,11 @@ priv fn meta_eq(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails
         restore(mut s, pt)?
     }
     if !(x is .Sort | .Pi | .Lam) && !(y is .Sort | .Pi | .Lam) && meta_unit_like(mut s, a, b, t)? { return true }
-    if meta_try_pending(mut s, a, t)? || meta_try_pending(mut s, b, t)? { return meta_eq(mut s, a, b, t)? }
+    if meta_try_pending(mut s, a, t,true)? || meta_try_pending(mut s, b, t,true)? { return meta_eq(mut s, a, b, t)? }
     false
 }
 
-priv fn meta_try_pending(mut s: State, term: u64, t: Reducibility) -> bool fails { ElabError } {
+priv fn meta_try_pending(mut s: State, term: u64, t: Reducibility, on_failure: bool = false) -> bool fails { ElabError } {
     if !s.terms.facts[term].mvar { return false }
     let e = term
     while true {
@@ -161,6 +214,7 @@ priv fn meta_try_pending(mut s: State, term: u64, t: Reducibility) -> bool fails
         match s.terms.at(h) {
             .MVar { id } => {
                 let d = s.mvars[id]
+                if on_failure && s.meta.stuck_ex && d.depth < s.depth {fail .Postpone}
                 if d.kind == .SyntheticOpaque || d.depth != s.depth || s.meta.synth_active.contains(id) { return false }
                 let old = s.ctx
                 s.ctx = d.ctx
@@ -168,7 +222,8 @@ priv fn meta_try_pending(mut s: State, term: u64, t: Reducibility) -> bool fails
                 if s.env.classes.len() == 0 || class_of(mut s, d.ty)?.is_none() { return false }
                 let _ = s.meta.synth_active.insert(id)
                 defer { let _ = s.meta.synth_active.remove(id) }
-                let .Some(v) = synth_instance(mut s, d.ty)? else { return false }
+                let candidate: Option<u64> = try { synth_instance(mut s,d.ty)? } catch { ElabError.Postpone => Option.None, _ => ? }
+                let .Some(v) = candidate else { return false }
                 if s.mvars[id].value.is_some() { return false }
                 return meta_assign_core(mut s, h, v, t, false)?
             },
@@ -194,7 +249,7 @@ priv fn meta_delta_candidate(mut s: State, e: u64, t: Reducibility) -> Option<(u
     let .Definition { height, abbreviation, .. } = s.env.consts[i].kind else { return .None }
     if e != s.terms.head(e) && (s.modules.extensions.matchers.contains(name) || s.matching.rec_info.contains(name)) { return .None }
     let status = s.env.reducibility.get_cloned(name) ?? Reducibility.SemiReducible
-    if meta_rank(status) > meta_rank(t) { return .None }
+    if meta_rank(status) > meta_rank(t) && !(t == .Implicit && s.modules.extensions.implicit_reducible.contains(name)) { return .None }
     let priority = if abbreviation { std.u64.MAX } else { height }
     .Some((i, levels, priority))
 }

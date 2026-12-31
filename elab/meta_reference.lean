@@ -117,3 +117,51 @@ run_meta do
   withLocalDeclD `f (mkForall `n .default nat family) fun f => do
     let e := mkLet `n nat one (mkApp f (mkBVar 0)) true
     unless (← inferType e) == mkLet `n nat one family true do throwError "lost nondep flag"
+
+run_meta do
+  let u := Level.param `u
+  let v := Level.param `v
+  let m ← mkFreshLevelMVar
+  unless ← isLevelDefEq (.succ m) (.max (.succ u) (.succ v)) do throwError "universe predecessor"
+  unless (← instantiateLevelMVars m) == .max u v do throwError "max predecessor assignment"
+
+run_meta do
+  let u := Level.param `u
+  let p := Level.param `p
+  let one := Level.succ Level.zero
+  let e := mkSort (.max one p)
+  unless e.instantiateLevelParams [`p] [.succ u] == mkSort (.succ u) do
+    throwError "explicit universe was not subsumed"
+
+run_meta do
+  let m ← mkFreshLevelMVar
+  let u := Level.succ (.param `u)
+  let v := Level.max .one m
+  let .mvar id := m | throwError "expected a universe metavariable"
+  assignLevelMVar id u
+  unless (← instantiateLevelMVars v) == .max .one u do throwError "ordinary level instantiation"
+  let r := (← getMCtx).levelMVarToParam (fun _ => false) (fun _ => true) (mkSort v)
+  unless r.expr == mkSort u do throwError "section level instantiation"
+
+namespace MetaTransparencyOracle
+def Carrier := Nat
+@[implicit_reducible] def ImplicitCarrier := Nat
+
+run_meta do
+  let nat := mkConst `Nat
+  let carrier := mkConst `MetaTransparencyOracle.Carrier
+  let implicitCarrier := mkConst `MetaTransparencyOracle.ImplicitCarrier
+  for (parent, types, ok) in [(true, true, false), (true, false, true), (false, true, true)] do
+    withOptions (fun o => (o.setBool `backward.isDefEq.respectTransparency parent).setBool `backward.isDefEq.respectTransparency.types types) do
+      for (domain, expected) in [(carrier, ok), (implicitCarrier, true)] do
+        withLocalDeclD `x domain fun x => withTransparency .reducible do
+          let m ← mkFreshExprMVar nat
+          unless (← isDefEq m x) == expected do throwError "assignment transparency"
+          unless (← m.mvarId!.isAssigned) == expected do throwError "assignment rollback"
+      let source ← mkArrow carrier nat
+      let target ← mkArrow nat nat
+      withLocalDeclD `f source fun f => withTransparency .reducible do
+        let m ← mkFreshExprMVar target
+        m.mvarId!.markInstanceTyped
+        unless (← isDefEq m f) == ok do throwError "instance telescope transparency"
+end MetaTransparencyOracle

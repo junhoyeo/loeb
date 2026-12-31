@@ -20,6 +20,7 @@ pub struct TermElabState {
     check_binder_annotations: bool = true,
     aux_owner: u64 = 0,
     rec_name: Option<(u64,u64)> = .None,
+    family_names: Map<u64,u64> = Map.new(),
     pattern_binders: Set<u64> = Set.new(),
     auto_decls: Set<u64> = Set.new(),
     auto_syntax: Map<(u64,u64),u64> = Map.new(),
@@ -92,18 +93,42 @@ pub fn elab_term(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { E
     if kind == "num" || kind == "str" || kind == "char" || kind == "Lean.Parser.Term.rawNatLit" {
         return term_literal(mut s, stx, kind, expected)?
     }
+    if kind == "choice" { return term_choice_app(mut s,stx,expected)? }
+    if kind == "Lean.Parser.Term.unreachable" {
+        let msg = term_ref(mut s,stx,s.terms.string("unreachable code has been reached"))
+        let panic = s.stx_node(s.name("Lean.Parser.Term.panic"),[s.stx_arg(stx,0),msg],s.stx[stx].start,s.stx[stx].end)
+        return term_panic(mut s,panic,expected)?
+    }
+    if kind == "Lean.Parser.Term.panic" { return term_panic(mut s,stx,expected)? }
     if kind == "Lean.Parser.Term.tuple" { return term_tuple(mut s,stx,expected)? }
     if kind == "Lean.Parser.Term.paren" {
         if term_section(mut s, stx, expected)? is .Some(e) { return e }
         return elab_term(mut s, s.stx_arg(stx, 1), expected)?
     }
-    if kind == "Lean.Parser.Term.binop" || kind == "Lean.Parser.Term.leftact" || kind == "Lean.Parser.Term.rightact" || kind == "Lean.Parser.Term.binrel" || kind == "Lean.Parser.Term.binrel_no_prop" {
+    if kind == "Lean.Parser.Term.unop" || kind == "Lean.Parser.Term.binop" || kind == "Lean.Parser.Term.binop_lazy" || kind == "Lean.Parser.Term.leftact" || kind == "Lean.Parser.Term.rightact" || kind == "Lean.Parser.Term.binrel" || kind == "Lean.Parser.Term.binrel_no_prop" {
         return term_operator(mut s, stx, expected, kind)?
     }
     if kind == "Lean.Parser.Term.hole" { return term_hole(mut s, expected, false, 0)? }
+    if kind == "Lean.Parser.Term.letMVar" || kind == "Lean.Parser.Term.waitIfTypeMVar" {
+        let id = s.stx_arg(stx,2)
+        let .Ident {name,..} = s.stx[id].node else { fail .Unsupported("invalid named metavariable") }
+        let found = s.terms_elab.named_holes.find_index({ pair => pair.0 == name })
+        if kind == "Lean.Parser.Term.letMVar" {
+            if found.is_some() { fail .Message {text:"metavariable name already used",pos:s.stx[id].start} }
+            let value = elab_term(mut s,s.stx_arg(stx,4),.None)?
+            let hole = term_hole(mut s,.Some(infer_type(mut s,value)?),true,name)?
+            if !assign(mut s,hole,value)? { fail .Unsupported("named metavariable assignment") }
+            return elab_term(mut s,s.stx_arg(stx,6),expected)?
+        }
+        let .Some(i) = found else { fail .Message {text:"unknown metavariable",pos:s.stx[id].start} }
+        let value = instantiate_mvars(mut s,s.terms_elab.named_holes[i].1)?
+        let ty = instantiate_mvars(mut s,infer_type(mut s,value)?)?
+        if s.terms.at(s.terms.head(ty)) is .MVar { fail .Postpone }
+        return elab_term(mut s,s.stx_arg(stx,4),expected)?
+    }
     if kind == "Lean.Parser.Term.syntheticHole" {
         let id = s.stx_arg(stx, 1)
-        let name = if s.stx[id].node is .Ident { .. } { term_id(s, id)? } else { 0 }
+        let name = if s.stx[id].node is .Ident { name:n,.. } { n } else { 0 }
         return term_hole(mut s, expected, true, name)?
     }
     if kind == "Lean.Parser.Term.noImplicitLambda" {
@@ -113,15 +138,18 @@ pub fn elab_term(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { E
         s.terms_elab.no_implicit_at = .Some(child)
         return elab_term(mut s,child,expected)?
     }
+    if kind == "Lean.Parser.Term.privateDecl" { return command_private_term(mut s,s.stx_arg(stx,1),expected)? }
     if kind == "Lean.Parser.Term.byTactic" {
         let .Some(ty) = expected else { fail .Postpone }
         return term_pending(mut s, ty, .Tactic { stx: s.stx_arg(stx, 1) })?
     }
     if kind == "Lean.Parser.Term.typeAscription" {
+        let hyg = s.stx_arg(s.stx_arg(s.stx_arg(stx,0),1),0)
+        let inner = parser_cdot_expand(mut s,s.stx_arg(stx,1),hyg)?
         let ann = s.stx_arg(s.stx_arg(stx, 3), 0)
-        if ann == 0 { return elab_term_and_synthesize(mut s, s.stx_arg(stx, 1), .None)? }
+        if ann == 0 { return elab_term_and_synthesize(mut s, inner, .None)? }
         let ty = elab_type(mut s, ann)?
-        return term_checked(mut s, s.stx_arg(stx, 1), .Some(ty))?
+        return term_checked(mut s, inner, .Some(ty))?
     }
     if kind == "Lean.Parser.Term.fun" || kind == "Lean.Parser.Term.depArrow" ||
         kind == "Lean.Parser.Term.forall" || kind == "Lean.Parser.Term.arrow" {
@@ -144,6 +172,17 @@ pub fn elab_term(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { E
     }
     if kind == "Lean.Parser.Term.subst" { return term_subst(mut s, stx, expected)? }
     if kind == "termIfThenElse" || kind == "termDepIfThenElse" { return term_if(mut s, stx, expected)? }
+    if kind == "Lean.Parser.Term.inferInstanceAs" {
+        let .Some(target) = expected else { fail .Postpone }
+        let ty = instantiate_mvars(mut s,target)?
+        if s.terms.facts[ty].mvar { fail .Postpone }
+        let args = term_children(s,stx)
+        let start = s.terms_elab.pending.len()
+        let source = elab_type(mut s,args[args.len()-1])?
+        let _ = is_def_eq(mut s,source,ty,.SemiReducible)?
+        term_synthesize(mut s,start)?
+        return infer_instance_as(mut s,source,ty)?
+    }
     if kind == "coeNotation" || kind == "coeFunNotation" || kind == "coeSortNotation" {
         let arg = s.stx_arg(stx, 1)
         if kind == "coeNotation" {
@@ -155,15 +194,21 @@ pub fn elab_term(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { E
         let t = elab_term(mut s, arg, .None)?
         return term_coerce(mut s, t, if kind == "coeFunNotation" { TermCoe.Function } else { TermCoe.Sort }, stx)?
     }
-    if kind == "Lean.Parser.Term.let" || kind == "Lean.Parser.Term.have" { return term_let(mut s, stx, expected)? }
+    if kind == "Lean.Parser.Term.letrec" { return term_letrec(mut s,stx,expected)? }
+    if kind == "Lean.Parser.Term.let" || kind == "Lean.Parser.Term.have" || kind == "Lean.Parser.Term.letI" || kind == "Lean.Parser.Term.haveI" { return term_let(mut s, stx, expected)? }
     if kind == "Lean.Parser.Term.match" || kind == "Lean.Parser.Term.nomatch" { return elab_match(mut s, stx, expected)? }
     if kind == "Lean.Parser.Term.structInst" { return elab_struct_instance(mut s, stx, expected)? }
     if kind == "Lean.Parser.Term.show" {
+        let pending = s.terms_elab.pending.len()
         let ty = elab_type(mut s, s.stx_arg(stx, 1))?
-        if expected is .Some(e) { let _ = is_def_eq(mut s, ty, e, .SemiReducible)? }
+        if expected is .Some(e) { let _ = is_def_eq(mut s, e, ty, .SemiReducible)? }
+        term_synthesis_loop(mut s,pending,false,false)?
         let from = s.stx_arg(stx, 2)
-        if term_kind(s, from) != "Lean.Parser.Term.fromTerm" { fail .Unsupported("show without from") }
-        let value = term_checked(mut s, s.stx_arg(from, 1), .Some(ty))?
+        let source = if term_kind(s,from) == "Lean.Parser.Term.fromTerm" { s.stx_arg(from,1) }
+            else if term_kind(s,from) == "Lean.Parser.Term.byTactic'" {
+                s.stx_node(s.name("Lean.Parser.Term.byTactic"),term_children(s,from),s.stx[from].start,s.stx[from].end)
+            } else { fail .Unsupported("show proof syntax") }
+        let value = term_checked(mut s,source,.Some(ty))?
         return s.terms.mk(.Let { name: s.name("this"), ty, value, body: s.terms.mk(.BVar { index: 0 }), nondep: true })
     }
     if expand_macro(mut s, stx)? is .Some(next) {
@@ -231,12 +276,19 @@ priv fn term_synthesis_loop(mut s: State, start: u64, defaults: bool, finish: bo
             let p = s.terms_elab.pending[i]
             s.ctx = p.ctx
             let .MVar { id } = s.terms.at(p.goal) else { fail .Unsupported("invalid synthesis goal") }
-            if s.mvars[id].value.is_some() { progress = true; continue }
+            if s.mvars[id].value.is_some() && !(p.problem is .Instance) { progress = true; continue }
             let done = match p.problem {
-                .Tactic { stx } => if run_tactics { run_tactic(mut s, p.goal, stx)?; true } else { false },
+                .Tactic { stx } => if run_tactics {
+                    run_tactic(mut s,p.goal,stx)?
+                    if s.scope.proof_owner != 0 { command_abstract_tactic(mut s,p.goal)? }
+                    true
+                } else { false },
                 .Instance => {
                     let ty = instantiate_mvars(mut s, p.ty)?
-                    if term_attempt_instance(mut s, ty)? is .Some(v) { assign(mut s, p.goal, v)? } else { false }
+                    if term_attempt_instance(mut s, ty)? is .Some(v) {
+                        if s.mvars[id].value.is_some() { is_def_eq(mut s,p.goal,v,.SemiReducible)? }
+                        else { assign(mut s,p.goal,v)? }
+                    } else { false }
                 },
                 .Coercion { value, stx } => {
                     let checkpoint = save(mut s)?
