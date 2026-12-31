@@ -6,7 +6,7 @@ namespace loeb.elab
 // whatever finishes first.
 
 /// The result of a step: its exit code and what it wrote.
-priv struct RunResult { code: u8, out: Vec<u8> = [], err: Vec<u8> = [] }
+priv struct RunResult { code: u8, out: Vec<u8> = [], err: Vec<u8> = [], peak: Option<u64> = .None }
 
 priv struct RunState {
     /// How many imports of each step are not finished, and the steps that import it.
@@ -23,7 +23,7 @@ priv struct RunState {
 priv fn projects_worse(a: u8, b: u8) -> u8 { if a == 1 || b == 1 { 1 } else { std.num.max(a,b) } }
 
 /// Check the targets of a job and what they need, with at most `width` processes.
-priv fn projects_run(job: ProjectsJob, width: u64) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError,std.Malformed } {
+priv fn projects_run(job: ProjectsJob, width: u64, limited: bool) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError,std.Malformed } {
     let names: Set<str> = Set.new()
     for t in job.targets { if !names.insert(t.module.clone()) { std.sys.Stdio.eprintln("two files are the module ${t.module}"); return 1 } }
     let p = projects_plan(job) catch {
@@ -47,7 +47,7 @@ priv fn projects_run(job: ProjectsJob, width: u64) -> u8 needs { std.sys.Process
     }
     if p.steps.len() == 1 && p.steps[0].error.is_none() {
         let x = p.steps[0]
-        return check_one(x.shown,x.module.source,roots,x.module.name,"")?
+        return check_one(x.shown,x.module.source,roots,x.module.name,"",job.options)?
     }
     let program = std.sys.Process.self_path()?
     let commands: Vec<std.sys.Command> = []
@@ -60,29 +60,37 @@ priv fn projects_run(job: ProjectsJob, width: u64) -> u8 needs { std.sys.Process
         std.sys.arg(mut c,x.module.source)
         std.sys.arg(mut c,x.module.name)
         std.sys.arg(mut c,outs[i])
+        for o in job.options { std.sys.arg(mut c,"-D"); std.sys.arg(mut c,"${o.0}=${o.1}") }
         for r in roots { std.sys.arg(mut c,r) }
         commands.push(move c)
     }
-    run_steps(p,commands,width)
+    run_steps(p,commands,width,limited)
 }
 
 /// A process that checks a step, and what it has written so far.
 priv struct RunChild { step: u64, child: std.sys.IoChild }
 
-/// Start each step when its imports are finished, at most `width` at a time. One loop looks after all
+/// Start each step when its imports are finished, at most `width` at a time, and with `limited` no
+/// more than fit into the memory. One loop looks after all
 /// processes: threads would need a service that only `main` can provide.
-priv fn run_steps(p: ProjectsPlan, commands: Vec<std.sys.Command>, width: u64) -> u8 needs { std.sys.Process,std.sys.Stdio } {
+priv fn run_steps(p: ProjectsPlan, commands: Vec<std.sys.Command>, width: u64, limited: bool = false) -> u8 needs { std.sys.Fs,std.sys.Process,std.sys.Stdio } {
     let n = p.steps.len()
     let s = RunState { waiting: Vec.filled(n,0u64),users: [Vec.new<u64>() for _ in 0..n],results: [Option.None for _ in 0..n],failed: Vec.filled(n,false) }
     for i in 0..n { for j in run_imports(p,i) { s.waiting[i] += 1; s.users[j].push(i) } }
     for i in 0..n { if s.waiting[i] == 0 { s.ready.push(i) } }
     let running: Vec<RunChild> = []
     let next = 0u64
+    let memory = memory_begin(limited)
     while s.finished < n {
         while next < s.ready.len() && running.len() < width {
             let i = s.ready[next]
+            if run_known(p,s,i) is .Some(r) { next += 1; run_finish(p,mut s,i,r); continue }
+            memory_look(mut memory)
+            if !memory_allows(memory,running.len()) {
+                if !memory.told { std.sys.Stdio.eprintln(run_note(memory,width)); memory.told = true }
+                break
+            }
             next += 1
-            if run_known(p,s,i) is .Some(r) { run_finish(p,mut s,i,r); continue }
             let started = try std.sys.spawn_io(commands[i],std.sys.SpawnOptions { stdin: .Null,stdout: .Capture,stderr: .Capture,own_group: false,reset_sigpipe: false })
             match move started {
                 .Ok(child) => running.push(RunChild { step: i,child: move child }),
@@ -99,7 +107,10 @@ priv fn run_steps(p: ProjectsPlan, commands: Vec<std.sys.Command>, width: u64) -
             idle = false
             let done = running.swap_remove(k) catch { std.NotFound { .. } => break }
             let i = done.step
-            run_finish(p,mut s,i,run_collect(p.steps[i].shown,move done))
+            let r = run_collect(p.steps[i].shown,move done)
+            memory.finished += 1
+            memory.largest = std.num.max(memory.largest,r.peak ?? 0)
+            run_finish(p,mut s,i,move r)
         }
     }
     for left in move running { left.child.abort() }
@@ -116,8 +127,39 @@ priv fn run_collect(shown: str, move r: RunChild) -> RunResult needs { std.sys.P
         while child.read_stderr_some(mut err)? != 0 {}
     }
     let status = child.close_exit() catch { std.sys.IoError { .. } => .Unknown }
-    if read.is_ok() && status is .Code { code } { return RunResult { code,out: out.into_vec(),err: err.into_vec() } }
-    RunResult { code: 3,err: std.bytes.of_str("not checked: the process for $shown was ended\n") }
+    if read.is_ok() && status is .Code { code } {
+        let text = err.into_vec()
+        let peak = run_peak(mut text)
+        return RunResult { code,out: out.into_vec(),err: move text,peak }
+    }
+    // It may have been ended because it needed too much.
+    RunResult { code: 3,err: std.bytes.of_str("not checked: the process for $shown was ended\n"),peak: if status is .Signal { .. } { .Some(MEMORY_FIRST) } else { .None } }
+}
+
+/// Take the last line of `check_step` off the messages: the memory that the check needed.
+priv fn run_peak(mut err: Vec<u8>) -> Option<u64> {
+    if err.is_empty() || err[err.len()-1] != '\n' { return .None }
+    let at = err.len()-1
+    while at > 0 && err[at-1] != '\n' { at -= 1 }
+    let line = try std.text.from_utf8_slice(err[at..err.len()])
+    let .Ok(text) = line else { return .None }
+    if !text.starts_with(PEAK_LINE) { return .None }
+    let n = memory_number(text[PEAK_LINE.len()..text.len()].clone())
+    err.truncate(at)
+    n
+}
+
+priv const PEAK_LINE: str = "loeb: peak memory "
+
+priv fn run_note(m: RunMemory, width: u64) -> str {
+    let free = std.num.min(m.start ?? 0,m.free ?? std.u64.MAX)
+    let some = std.num.min(memory_width(m),width)
+    "loeb: checking about $some files at a time instead of $width: ${memory_shown(free)} of memory are free, and a file can need ${memory_shown(memory_needed(m))}. -j N sets the number."
+}
+
+priv fn memory_shown(n: u64) -> str {
+    let tenths = n/(MEMORY_GB/10)
+    "${tenths/10}.${tenths%10} GB"
 }
 
 /// The steps that step `i` imports, each once, in the order of its header.
@@ -167,8 +209,16 @@ priv fn run_print(r: RunResult) needs { std.sys.Stdio } fails { std.sys.IoError 
     std.sys.Stdio.write_out(r.out)?
 }
 
-/// `loeb check --one SHOWN FILE MODULE OUT ROOT...`: the check of one step.
+/// `loeb check --one SHOWN FILE MODULE OUT [-D NAME=VALUE]... ROOT...`: the check of one step.
 priv fn check_step(args: Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError,std.Malformed } {
     if args.len() < 4 { return 2 }
-    check_one(args[0],args[1],args.slice(4,args.len()),args[2],args[3])?
+    let options: Vec<(str,str)> = []
+    let i = 4u64
+    while i+1 < args.len() && args[i] == "-D" {
+        options.push(check_option(args[i+1]) ?? (return 2))
+        i += 2
+    }
+    let code = check_one(args[0],args[1],args.slice(i,args.len()),args[2],args[3],options)?
+    if std.perf.peak_rss_bytes() is .Some(n) { std.sys.Stdio.eprintln("$PEAK_LINE$n") }
+    code
 }
