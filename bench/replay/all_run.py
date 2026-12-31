@@ -121,7 +121,9 @@ def read_replay(name: str, rc: int, out: str, err: str) -> dict:
     return dict(status="complete" if complete else "rejected" if rejected else "unsupported",
                 own=totals["own"], accepted=totals["accepted"], kinds=dict(accepted),
                 rejected=totals["rejected"], unsupported=totals["unsupported"],
-                skipped_unsafe=totals["skipped_unsafe"], skipped_partial=totals["skipped_partial"],
+                # A binary with the kernel's safety rules checks these declarations and skips none.
+                unsafe=totals.get("unsafe", 0), partial=totals.get("partial", 0),
+                skipped_unsafe=totals.get("skipped_unsafe", 0), skipped_partial=totals.get("skipped_partial", 0),
                 axioms=sorted(axioms), failures=failures[:FAILURES_KEPT])
 
 
