@@ -1,0 +1,464 @@
+namespace loeb.elab
+
+// Lean.Meta.Tactic.Simp.Arith for Nat: sums and relations in linear normal form, with proofs by
+// reflection. Int is refused.
+
+/// Nat.Internal.Linear.Expr. The operands are positions in `ArithTerms.nodes`.
+priv enum ArithNode { Num { n: std.bigint.BigInt }, Var { i: u64 }, Add { a: u64, b: u64 }, MulL { k: std.bigint.BigInt, a: u64 }, MulR { a: u64, k: std.bigint.BigInt } }
+
+priv struct ArithTerms { nodes: Vec<ArithNode> = [], atoms: Vec<u64> = [] }
+
+/// Poly is a list of coefficients and variables. The variable `arith_unit()` stands for 1.
+priv fn arith_unit() -> u64 { 100000000 }
+
+/// simpArith, for the terms that rewriting and simprocs leave. An `uncached` result says that the
+/// enclosing sum or relation has to normalize `e`.
+priv fn tactic_simp_arith(mut s: State, e: u64, set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    if arith_relation_type(mut s, e, true) is .Some(int) {
+        if int { fail .Unsupported("simp configuration: arith on Int") }
+        return arith_simp_relation(mut s, e)?
+    }
+    if arith_sum_type(mut s, e) is .Some(int) {
+        if set.parent is .Some(p) && (arith_sum_type(mut s, p).is_some() || arith_relation_type(mut s, p, true).is_some() || arith_divides(mut s, p)) {
+            return .Some(TacticSimpStep { expr: e, uncached: true })
+        }
+        if int { fail .Unsupported("simp configuration: arith on Int") }
+        return arith_simp_sum(mut s, e)?
+    }
+    if arith_divides(mut s, e) && tactic_is_const(mut s, s.terms.args(e)[0], "Int") { fail .Unsupported("simp configuration: arith on Int") }
+    .None
+}
+
+// ------------------------------------------------------------ which terms are linear
+
+/// isSupportedType: whether the type is Int, or nothing for another type than Nat and Int.
+priv fn arith_type(mut s: State, ty: u64) -> Option<bool> {
+    if tactic_is_const(mut s, ty, "Nat") { .Some(false) } else if tactic_is_const(mut s, ty, "Int") { .Some(true) } else { .None }
+}
+
+/// isLinearCnstr
+priv fn arith_relation_type(mut s: State, e: u64, negated: bool) -> Option<bool> {
+    let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return .None }
+    let a = s.terms.args(e)
+    match (s.names.show(name), a.len()) {
+        ("Not", 1) if negated => arith_relation_type(mut s, a[0], false),
+        ("Eq" | "Ne", 3) | ("LE.le" | "LT.lt" | "GE.ge" | "GT.gt", 4) => arith_type(mut s, a[0]),
+        _ => .None,
+    }
+}
+
+/// isLinearTerm?
+priv fn arith_sum_type(mut s: State, e: u64) -> Option<bool> {
+    let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return .None }
+    let a = s.terms.args(e)
+    match (s.names.show(name), a.len()) {
+        ("HAdd.hAdd", 6) => arith_type(mut s, a[0]),
+        ("HMul.hMul", 6) => if arith_numeral(mut s, a[4]) || arith_numeral(mut s, a[5]) { arith_type(mut s, a[0]) } else { .None },
+        ("HSub.hSub", 6) | ("Neg.neg", 3) => if arith_type(mut s, a[0]) == .Some(true) { .Some(true) } else { .None },
+        ("Nat.succ", 1) => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn arith_numeral(mut s: State, e: u64) -> bool {
+    if s.terms.at(e) is .NatLit { .. } { return true }
+    let t = if tactic_app_of(mut s, e, "Neg.neg", 3) is .Some(a) { a[2] } else { e }
+    if tactic_app_of(mut s, t, "OfNat.ofNat", 3) is .Some(a) { s.terms.at(a[1]) is .NatLit { .. } } else { false }
+}
+
+priv fn arith_divides(mut s: State, e: u64) -> bool {
+    if tactic_app_of(mut s, e, "Dvd.dvd", 4) is .Some(a) { arith_type(mut s, a[0]).is_some() } else { false }
+}
+
+// ------------------------------------------------------------ from terms
+
+/// The operands of a binary operation on Nat, with the name of the operation, when its instance is
+/// the standard one: syntactically, or by definition if `defeq`.
+priv fn arith_operands(mut s: State, e: u64, defeq: bool) -> Option<(str, u64, u64)> fails { ElabError } {
+    let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return .None }
+    let a = s.terms.args(e)
+    let n = a.len()
+    let op = match (s.names.show(name), n) {
+        ("Nat.add", 2) | ("Add.add", 4) | ("HAdd.hAdd", 6) => "Add",
+        ("Nat.mul", 2) | ("Mul.mul", 4) | ("HMul.hMul", 6) => "Mul",
+        _ if defeq => return .None,
+        ("Nat.sub", 2) | ("Sub.sub", 4) | ("HSub.hSub", 6) => "Sub",
+        ("Nat.div", 2) | ("Div.div", 4) | ("HDiv.hDiv", 6) => "Div",
+        ("Nat.mod", 2) | ("Mod.mod", 4) | ("HMod.hMod", 6) => "Mod",
+        ("Nat.pow", 2) | ("NatPow.pow", 4) | ("Pow.pow", 5) | ("HPow.hPow", 6) => "Pow",
+        _ => return .None,
+    }
+    if n > 2 {
+        let nat = match_const(mut s, s.name("Nat"), 0)
+        let base = match op { "Div" | "Mod" => "Nat.inst$op", "Pow" => "instNatPowNat", _ => "inst${op}Nat" }
+        let inst = match_const(mut s, s.name(base), 0)
+        let zero = s.terms.list([0])
+        if op == "Pow" && n > 4 { inst = s.terms.apps(match_const(mut s, s.name("instPowNat"), zero), [nat, inst]) }
+        if n == 6 {
+            let f = match_const(mut s, s.name("instH$op"), if op == "Pow" { s.terms.list([0, 0]) } else { zero })
+            inst = s.terms.apps(f, if op == "Pow" { [nat, nat, inst] } else { [nat, inst] })
+        }
+        if a[n - 3] != inst && !(defeq && is_def_eq(mut s, a[n - 3], inst, .Instances)?) { return .None }
+    }
+    .Some((op.clone(), a[n - 2], a[n - 1]))
+}
+
+/// The numeral in `OfNat.ofNat _ n i`, when `i` is the instance of Nat.
+priv fn arith_of_nat(mut s: State, e: u64, defeq: bool) -> Option<u64> fails { ElabError } {
+    let .Some(a) = tactic_app_of(mut s, e, "OfNat.ofNat", 3) else { return .None }
+    if tactic_app_of(mut s, a[2], "instOfNatNat", 1).is_some() { return .Some(a[1]) }
+    if !defeq { return .None }
+    let inst = s.terms.apps(match_const(mut s, s.name("instOfNatNat"), 0), [a[1]])
+    if is_def_eq(mut s, a[2], inst, .Instances)? { .Some(a[1]) } else { .None }
+}
+
+priv fn arith_literal(s: State, id: u64) -> std.bigint.BigInt fails { ElabError } {
+    std.bigint.BigInt.parse(s.terms.nats.keys_view()[id]) ?? (fail .Unsupported("invalid natural literal"))
+}
+
+/// evalNat
+priv fn arith_eval(mut s: State, e: u64) -> Option<std.bigint.BigInt> fails { ElabError } {
+    s.tick()?
+    if s.terms.at(e) is .NatLit { id } { return .Some(arith_literal(s, id)?) }
+    if tactic_is_const(mut s, e, "Nat.zero") { return .Some(std.bigint.BigInt.zero()) }
+    if arith_of_nat(mut s, e, false)? is .Some(n) { return arith_eval(mut s, n)? }
+    if tactic_app_of(mut s, e, "Nat.succ", 1) is .Some(a) {
+        return if arith_eval(mut s, a[0])? is .Some(n) { .Some(n.add(std.bigint.BigInt.from_u64(1))) } else { .None }
+    }
+    let .Some((op, x, y)) = arith_operands(mut s, e, false)? else { return .None }
+    let .Some(a) = arith_eval(mut s, x)? else { return .None }
+    let .Some(b) = arith_eval(mut s, y)? else { return .None }
+    .Some(match op {
+        "Add" => a.add(b),
+        "Mul" => a.mul(b),
+        "Sub" => if a < b { std.bigint.BigInt.zero() } else { a.sub(b) },
+        "Div" => a.div(b) ?? std.bigint.BigInt.zero(),
+        "Mod" => a.rem(b) ?? a.clone(),
+        _ => {
+            if b > std.bigint.BigInt.from_u64(256) { return .None }
+            a.pow(b.to_u64_wrapping().to_u32())
+        },
+    })
+}
+
+priv fn arith_push(mut ts: ArithTerms, move n: ArithNode) -> u64 {
+    ts.nodes.push(n)
+    ts.nodes.len() - 1
+}
+
+/// The HeadIndex of an atom.
+priv fn arith_head(s: State, e: u64) -> (u64, u64, u64) fails { ElabError } {
+    match s.terms.at(s.terms.head(e)) {
+        .FVar { id } => (1, id, 0),
+        .MVar { id } => (2, id, 0),
+        .Const { name, .. } => (4, name, 0),
+        .Proj { strukt, index, .. } => (11, strukt, index),
+        _ => fail .Unsupported("simp arithmetic: head of an atom"),
+    }
+}
+
+priv fn arith_atom(mut s: State, mut ts: ArithTerms, e: u64) -> u64 fails { ElabError } {
+    let head = arith_head(s, e)?
+    for i in 0..ts.atoms.len() {
+        let x = ts.atoms[i]
+        if arith_head(s, x)? == head && is_def_eq(mut s, e, x, .Reducible)? { return arith_push(mut ts, .Var { i }) }
+    }
+    ts.atoms.push(e)
+    arith_push(mut ts, .Var { i: ts.atoms.len() - 1 })
+}
+
+priv fn arith_succ(mut ts: ArithTerms, a: u64) -> u64 {
+    let one = arith_push(mut ts, .Num { n: std.bigint.BigInt.from_u64(1) })
+    arith_push(mut ts, .Add { a, b: one })
+}
+
+/// toLinearExpr
+priv fn arith_linear(mut s: State, mut ts: ArithTerms, e: u64) -> u64 fails { ElabError } {
+    s.tick()?
+    if s.terms.at(e) is .NatLit { id } { return arith_push(mut ts, .Num { n: arith_literal(s, id)? }) }
+    if tactic_is_const(mut s, e, "Nat.zero") { return arith_push(mut ts, .Num { n: std.bigint.BigInt.zero() }) }
+    if arith_of_nat(mut s, e, true)? is .Some(n) { return arith_linear(mut s, mut ts, n)? }
+    if tactic_app_of(mut s, e, "Nat.succ", 1) is .Some(a) {
+        let x = arith_linear(mut s, mut ts, a[0])?
+        return arith_succ(mut ts, x)
+    }
+    let .Some((op, x, y)) = arith_operands(mut s, e, true)? else { return arith_atom(mut s, mut ts, e)? }
+    if op == "Add" {
+        let a = arith_linear(mut s, mut ts, x)?
+        let b = arith_linear(mut s, mut ts, y)?
+        return arith_push(mut ts, .Add { a, b })
+    }
+    if arith_eval(mut s, x)? is .Some(k) {
+        let a = arith_linear(mut s, mut ts, y)?
+        return arith_push(mut ts, .MulL { k, a })
+    }
+    if arith_eval(mut s, y)? is .Some(k) {
+        let a = arith_linear(mut s, mut ts, x)?
+        return arith_push(mut ts, .MulR { a, k })
+    }
+    arith_atom(mut s, mut ts, e)?
+}
+
+/// sortExprs on the atoms and applyPerm on all terms.
+priv fn arith_sort(s: State, mut ts: ArithTerms) fails { ElabError } {
+    let order: Vec<u64> = []
+    for i in 0..ts.atoms.len() {
+        let j = i
+        order.push(i)
+        while j > 0 && arith_term_cmp(s, ts.atoms[i], ts.atoms[order[j - 1]])? is .Less { order.swap(j, j - 1); j -= 1 }
+    }
+    let place = Vec.filled(order.len(), 0u64)
+    let atoms: Vec<u64> = []
+    for k in 0..order.len() {
+        place[order[k]] = k
+        atoms.push(ts.atoms[order[k]])
+    }
+    ts.atoms = atoms
+    for n in 0..ts.nodes.len() { if ts.nodes[n] is .Var { i } { ts.nodes[n] = .Var { i: place[i] } } }
+}
+
+/// Expr.lt of the kernel, which compares variables by the order of their creation.
+priv fn arith_term_cmp(s: State, a: u64, b: u64) -> std.Ordering fails { ElabError } {
+    if a == b { return .Equal }
+    let pairs: Vec<(u64, u64)> = match (s.terms.at(a), s.terms.at(b)) {
+        (.BVar { index: x }, .BVar { index: y }) | (.FVar { id: x }, .FVar { id: y }) | (.MVar { id: x }, .MVar { id: y }) => return x.cmp(y),
+        (.Const { name: x, .. }, .Const { name: y, .. }) => {
+            if x == y { fail .Unsupported("simp arithmetic: order of universe levels") }
+            return command_name_cmp(s.names, x, y)
+        },
+        (.Sort { .. }, .Sort { .. }) => fail .Unsupported("simp arithmetic: order of universe levels"),
+        (.NatLit { id: x }, .NatLit { id: y }) => return arith_literal(s, x)?.cmp(arith_literal(s, y)?),
+        (.StrLit { id: x }, .StrLit { id: y }) => return s.terms.strs.keys_view()[x].cmp(s.terms.strs.keys_view()[y]),
+        (.App { fun: f, arg: x }, .App { fun: g, arg: y }) => [(f, g), (x, y)],
+        (.Lam { ty: t, body: x, .. }, .Lam { ty: u, body: y, .. }) | (.Pi { ty: t, body: x, .. }, .Pi { ty: u, body: y, .. }) => [(t, u), (x, y)],
+        (.Let { .. }, .Let { .. }) => fail .Unsupported("simp arithmetic: order of let terms"),
+        (.Proj { strukt: n, index: i, value: x }, .Proj { strukt: m, index: j, value: y }) => {
+            let c = arith_term_cmp(s, x, y)?
+            if !(c is .Equal) { return c }
+            return if n != m { command_name_cmp(s.names, n, m) } else { i.cmp(j) }
+        },
+        _ => return arith_term_rank(s, a).cmp(arith_term_rank(s, b)),
+    }
+    for (x, y) in pairs {
+        let c = arith_term_cmp(s, x, y)?
+        if !(c is .Equal) { return c }
+    }
+    .Equal
+}
+
+priv fn arith_term_rank(s: State, e: u64) -> u64 {
+    match s.terms.at(e) {
+        .BVar { .. } => 0, .FVar { .. } => 1, .MVar { .. } => 2, .Sort { .. } => 3, .Const { .. } => 4, .App { .. } => 5,
+        .Lam { .. } => 6, .Pi { .. } => 7, .Let { .. } => 8, .NatLit { .. } => 9, .StrLit { .. } => 10, .Proj { .. } => 11,
+    }
+}
+
+// ------------------------------------------------------------ polynomials
+
+/// toPoly and Poly.norm: one monomial for each variable, in the order of the variables.
+priv fn arith_poly(ts: ArithTerms, e: u64) -> Vec<(std.bigint.BigInt, u64)> {
+    let out: Vec<(std.bigint.BigInt, u64)> = []
+    arith_collect(ts, e, std.bigint.BigInt.from_u64(1), mut out)
+    out
+}
+
+priv fn arith_collect(ts: ArithTerms, e: u64, scale: std.bigint.BigInt, mut out: Vec<(std.bigint.BigInt, u64)>) {
+    let (k, v) = match ts.nodes[e].clone() {
+        .Num { n } => { if n.is_zero() { return }; (scale.mul(n), arith_unit()) },
+        .Var { i } => (scale.clone(), i),
+        .Add { a, b } => { arith_collect(ts, a, scale, mut out); arith_collect(ts, b, scale, mut out); return },
+        .MulL { k, a } | .MulR { a, k } => { if !k.is_zero() { arith_collect(ts, a, scale.mul(k), mut out) }; return },
+    }
+    let i = out.len()
+    while i > 0 && out[i - 1].1 > v { i -= 1 }
+    if i > 0 && out[i - 1].1 == v { out[i - 1] = (out[i - 1].0.add(k), v); return }
+    let j = out.len()
+    out.push((k, v))
+    while j > i { out.swap(j, j - 1); j -= 1 }
+}
+
+/// Poly.cancel
+priv fn arith_cancel(p: Vec<(std.bigint.BigInt, u64)>, q: Vec<(std.bigint.BigInt, u64)>) -> (Vec<(std.bigint.BigInt, u64)>, Vec<(std.bigint.BigInt, u64)>) {
+    let a: Vec<(std.bigint.BigInt, u64)> = []
+    let b: Vec<(std.bigint.BigInt, u64)> = []
+    let i = 0u64
+    let j = 0u64
+    while i < p.len() || j < q.len() {
+        if j == q.len() || (i < p.len() && p[i].1 < q[j].1) { a.push(p[i].clone()); i += 1; continue }
+        if i == p.len() || q[j].1 < p[i].1 { b.push(q[j].clone()); j += 1; continue }
+        let v = p[i].1
+        if p[i].0 < q[j].0 { b.push((q[j].0.sub(p[i].0), v)) } else if q[j].0 < p[i].0 { a.push((p[i].0.sub(q[j].0), v)) }
+        i += 1
+        j += 1
+    }
+    (a, b)
+}
+
+/// Poly.toExpr
+priv fn arith_of_poly(mut ts: ArithTerms, p: Vec<(std.bigint.BigInt, u64)>) -> u64 {
+    if p.is_empty() { return arith_push(mut ts, .Num { n: std.bigint.BigInt.zero() }) }
+    let e: Option<u64> = .None
+    for (k, v) in p {
+        let m = if v == arith_unit() { arith_push(mut ts, .Num { n: k.clone() }) } else {
+            let x = arith_push(mut ts, .Var { i: v })
+            if k == std.bigint.BigInt.from_u64(1) { x } else { arith_push(mut ts, .MulL { k: k.clone(), a: x }) }
+        }
+        e = .Some(if e is .Some(a) { arith_push(mut ts, .Add { a, b: m }) } else { m })
+    }
+    e ?? 0
+}
+
+// isNonZero on a normal form.
+priv fn arith_positive(p: Vec<(std.bigint.BigInt, u64)>) -> bool { p.any({ m => m.1 == arith_unit() }) }
+
+// ------------------------------------------------------------ to terms and proofs
+
+/// toArith
+priv fn arith_term(mut s: State, ts: ArithTerms, e: u64) -> u64 fails { ElabError } {
+    match ts.nodes[e].clone() {
+        .Num { n } => match_nat_lit(mut s, n.to_str()),
+        .Var { i } => ts.atoms[i],
+        .Add { a, b } => arith_apply(mut s, "Add", arith_term(mut s, ts, a)?, arith_term(mut s, ts, b)?)?,
+        .MulL { k, a } => arith_apply(mut s, "Mul", match_nat_lit(mut s, k.to_str()), arith_term(mut s, ts, a)?)?,
+        .MulR { a, k } => arith_apply(mut s, "Mul", arith_term(mut s, ts, a)?, match_nat_lit(mut s, k.to_str()))?,
+    }
+}
+
+// mkNatAdd and mkNatMul.
+priv fn arith_apply(mut s: State, op: str, a: u64, b: u64) -> u64 fails { ElabError } {
+    let nat = match_const(mut s, s.name("Nat"), 0)
+    let inst = match_builtin_app(mut s, "instH$op", [0], [nat, match_const(mut s, s.name("inst${op}Nat"), 0)])?
+    match_builtin_app(mut s, if op == "Add" { "HAdd.hAdd" } else { "HMul.hMul" }, [0, 0, 0], [nat, nat, nat, inst, a, b])?
+}
+
+// mkNatEq and mkNatLE.
+priv fn arith_relation(mut s: State, eq: bool, a: u64, b: u64) -> u64 fails { ElabError } {
+    let nat = match_const(mut s, s.name("Nat"), 0)
+    if eq { return arith_equation(mut s, nat, a, b)? }
+    match_builtin_app(mut s, "LE.le", [0], [nat, match_const(mut s, s.name("instLENat"), 0), a, b])?
+}
+
+priv fn arith_equation(mut s: State, ty: u64, a: u64, b: u64) -> u64 fails { ElabError } {
+    match_builtin_app(mut s, "Eq", [s.terms.level(.Succ { of: 0 })], [ty, a, b])?
+}
+
+/// ToExpr of a linear term.
+priv fn arith_quote(mut s: State, ts: ArithTerms, e: u64) -> u64 fails { ElabError } {
+    let (op, args) = match ts.nodes[e].clone() {
+        .Num { n } => ("num", [match_nat_lit(mut s, n.to_str())].to_vec()),
+        .Var { i } => ("var", [match_nat_lit(mut s, "$i")].to_vec()),
+        .Add { a, b } => ("add", [arith_quote(mut s, ts, a)?, arith_quote(mut s, ts, b)?].to_vec()),
+        .MulL { k, a } => ("mulL", [match_nat_lit(mut s, k.to_str()), arith_quote(mut s, ts, a)?].to_vec()),
+        .MulR { a, k } => ("mulR", [arith_quote(mut s, ts, a)?, match_nat_lit(mut s, k.to_str())].to_vec()),
+    }
+    match_builtin_app(mut s, "Nat.Internal.Linear.Expr.$op", [], args)?
+}
+
+priv fn arith_quote_relation(mut s: State, ts: ArithTerms, eq: bool, a: u64, b: u64) -> u64 fails { ElabError } {
+    let kind = match_const(mut s, s.name(if eq { "Bool.true" } else { "Bool.false" }), 0)
+    match_builtin_app(mut s, "Nat.Internal.Linear.ExprCnstr.mk", [], [kind, arith_quote(mut s, ts, a)?, arith_quote(mut s, ts, b)?])?
+}
+
+/// toContextExpr: the balanced tree of RArray.ofFn.
+priv fn arith_context(mut s: State, atoms: Vec<u64>) -> u64 fails { ElabError } {
+    if atoms.is_empty() { arith_branch(mut s, [match_nat_lit(mut s, "0")], 0, 1)? } else { arith_branch(mut s, atoms, 0, atoms.len())? }
+}
+
+priv fn arith_branch(mut s: State, atoms: Vec<u64>, lo: u64, hi: u64) -> u64 fails { ElabError } {
+    let nat = match_const(mut s, s.name("Nat"), 0)
+    if lo + 1 == hi { return match_builtin_app(mut s, "Lean.RArray.leaf", [0], [nat, atoms[lo]])? }
+    let mid = (lo + hi) / 2
+    let l = arith_branch(mut s, atoms, lo, mid)?
+    let r = arith_branch(mut s, atoms, mid, hi)?
+    match_builtin_app(mut s, "Lean.RArray.branch", [0], [nat, s.terms.nat("$mid"), l, r])?
+}
+
+/// An application of a theorem of Nat.Internal.Linear, whose last premise `true = true` decides.
+priv fn arith_reflect(mut s: State, ts: ArithTerms, thm: str, args: Vec<u64>, ty: u64) -> u64 fails { ElabError } {
+    let yes = match_const(mut s, s.name("Bool.true"), 0)
+    let goal = arith_equation(mut s, match_const(mut s, s.name("Bool"), 0), yes, yes)?
+    let refl = match_builtin_app(mut s, "eagerReduce", [0], [goal, match_bool_refl(mut s, true)?])?
+    let all = [arith_context(mut s, ts.atoms)?].to_vec()
+    for x in args { all.push(x) }
+    all.push(refl)
+    match_builtin_app(mut s, "id", [0], [ty, match_builtin_app(mut s, "Nat.Internal.Linear.$thm", [], all)?])?
+}
+
+/// simpExpr?
+priv fn arith_simp_sum(mut s: State, e: u64) -> Option<TacticSimpStep> fails { ElabError } {
+    let ts = ArithTerms {}
+    let a = arith_linear(mut s, mut ts, e)?
+    arith_sort(s, mut ts)?
+    let b = arith_of_poly(mut ts, arith_poly(ts, a))
+    let old = arith_quote(mut s, ts, a)?
+    let new = arith_quote(mut s, ts, b)?
+    if old == new { return .None }
+    let r = arith_term(mut s, ts, b)?
+    let ty = arith_relation(mut s, true, arith_term(mut s, ts, a)?, r)?
+    .Some(TacticSimpStep { expr: r, proof: .Some(arith_reflect(mut s, ts, "Expr.eq_of_toNormPoly_eq", [old, new], ty)?) })
+}
+
+/// simpCnstr?
+priv fn arith_simp_relation(mut s: State, e: u64) -> Option<TacticSimpStep> fails { ElabError } {
+    let .Some(neg) = tactic_app_of(mut s, e, "Not", 1) else { return arith_simp_positive(mut s, e)? }
+    let p = neg[0]
+    let .Const { name, .. } = s.terms.at(s.terms.head(p)) else { return .None }
+    let args = s.terms.args(p)
+    if args.len() != 4 { return .None }
+    let a = args[2]
+    let b = args[3]
+    let one = match_nat_lit(mut s, "1")
+    let (thm, l, r) = match s.names.show(name) {
+        "LE.le" => ("Nat.not_le_eq", arith_apply(mut s, "Add", b, one)?, a),
+        "GE.ge" => ("Nat.not_ge_eq", arith_apply(mut s, "Add", a, one)?, b),
+        "LT.lt" => ("Nat.not_lt_eq", b, a),
+        "GT.gt" => ("Nat.not_gt_eq", a, b),
+        _ => return .None,
+    }
+    let new = arith_relation(mut s, false, l, r)?
+    let h = match_builtin_app(mut s, thm, [], [a, b])?
+    if arith_simp_positive(mut s, new)? is .Some(next) && next.proof is .Some(k) {
+        let us = [s.terms.level(.Succ { of: 0 })].to_vec()
+        let prop = s.terms.mk(.Sort { level: 0 })
+        return .Some(TacticSimpStep { expr: next.expr, proof: .Some(match_builtin_app(mut s, "Eq.trans", us, [prop, e, new, next.expr, h, k])?) })
+    }
+    .Some(TacticSimpStep { expr: new, proof: .Some(h) })
+}
+
+/// simpCnstrPos?
+priv fn arith_simp_positive(mut s: State, e: u64) -> Option<TacticSimpStep> fails { ElabError } {
+    let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return .None }
+    let args = s.terms.args(e)
+    let n = args.len()
+    let (eq, strict, swap) = match s.names.show(name) {
+        "Eq" => (true, false, false), "LE.le" => (false, false, false), "LT.lt" => (false, true, false),
+        "GE.ge" => (false, false, true), "GT.gt" => (false, true, true), _ => return .None,
+    }
+    if !eq {
+        let inst = match_const(mut s, s.name(if strict { "instLTNat" } else { "instLENat" }), 0)
+        if args[1] != inst && !is_def_eq(mut s, args[1], inst, .Instances)? { return .None }
+    }
+    let ts = ArithTerms {}
+    let l = arith_linear(mut s, mut ts, args[if swap { n - 1 } else { n - 2 }])?
+    if strict { l = arith_succ(mut ts, l) }
+    let r = arith_linear(mut s, mut ts, args[if swap { n - 2 } else { n - 1 }])?
+    arith_sort(s, mut ts)?
+    let lhs = arith_relation(mut s, eq, arith_term(mut s, ts, l)?, arith_term(mut s, ts, r)?)?
+    let old = arith_quote_relation(mut s, ts, eq, l, r)?
+    let prop = s.terms.mk(.Sort { level: 0 })
+    let (p, q) = arith_cancel(arith_poly(ts, l), arith_poly(ts, r))
+    let unsat = arith_positive(p) && q.is_empty() || (eq && p.is_empty() && arith_positive(q))
+    if unsat || (p.is_empty() && (!eq || q.is_empty())) {
+        let rhs = match_const(mut s, s.name(if unsat { "False" } else { "True" }), 0)
+        let ty = arith_equation(mut s, prop, lhs, rhs)?
+        let thm = if unsat { "ExprCnstr.eq_false_of_isUnsat" } else { "ExprCnstr.eq_true_of_isValid" }
+        return .Some(TacticSimpStep { expr: rhs, proof: .Some(arith_reflect(mut s, ts, thm, [old], ty)?) })
+    }
+    let x = arith_of_poly(mut ts, p)
+    let y = arith_of_poly(mut ts, q)
+    let rhs = arith_relation(mut s, eq, arith_term(mut s, ts, x)?, arith_term(mut s, ts, y)?)?
+    if rhs == lhs { return .None }
+    let ty = arith_equation(mut s, prop, lhs, rhs)?
+    let new = arith_quote_relation(mut s, ts, eq, x, y)?
+    .Some(TacticSimpStep { expr: rhs, proof: .Some(arith_reflect(mut s, ts, "ExprCnstr.eq_of_toNormPoly_eq", [old, new], ty)?) })
+}
