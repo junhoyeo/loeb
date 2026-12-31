@@ -182,7 +182,7 @@ the kernel accepts every declaration. Rejection exits with 1.
 | `make verify-export` | Lean writes the [export fixtures](reference/export) and the [pinned digests](kernel/pins_table.blood) again byte for byte. Lean's kernel and Löb give the same verdict on hand-written exports, on 133 inductive declarations (with equal recursors), on 1,500 comparisons of universe levels, and on 33 theorems about literals and quotients with three wrong variants. | Lean 4.35.0 and 4.37.1 through `elan`, Python 3, network for the first build of `lean4export` |
 | `make verify` | `make test`, `make verify-audit` and `make verify-export`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. The verdicts on 160 recorded proofs and 3,200 questions about universe levels equal those of Lean's kernel. | The same |
 | `make verify-mathlib MATHLIB=DIR` | Lean regenerates the three [Mathlib fixtures](reference/Mathlib.md) from a built checkout. | A built Mathlib v4.35.0 checkout |
-| `make hostile` | 350 deep, huge and malformed `lean4export` files end with an answer: no crash, no more than 60 s and no more than 2 GB | Python 3 |
+| `make hostile` | 350 deep, huge and malformed `lean4export` files end with an answer: no crash, no more than 60 s and no more than 2 GB. A kernel that ran out of its budget at any step answers afterwards like a new one ([budgets.blood](bench/hostile/budgets.blood)). | Python 3 |
 | `make benchmark-export MATHLIB=DIR` | The [Mathlib benchmark](#mathlib-benchmark) on `lean4export` files, and the same for 189 declarations of Lean core | A built Mathlib v4.35.0 checkout |
 | `make differential-export MATHLIB=DIR` | The [differential test](#differential-test) on mutated `lean4export` files | A built Mathlib v4.35.0 checkout |
 | `make benchmark MATHLIB=DIR` | The older benchmark of the `.proof` format: 181 theorems | A built Mathlib v4.35.0 checkout |
@@ -374,11 +374,13 @@ Results for seed 1, with 20 mutants for each file:
 | Corpus | Mutants | Accepted by both | Rejected by both | Refused by Löb's stricter rules only | Different verdict | Crashes |
 | --- | --- | --- | --- | --- | --- | --- |
 | Lean core, 189 files | 3,754 | 205 | 3,535 | 14 | 0 | 0 |
+| Mathlib, 1,139 files | 22,780 | 1,386 | 21,377 | 17 | 0 | 0 |
 
-The 14 are mutants that Lean's kernel accepts and that Löb refuses by a rule
-of its own (see [Limits](#limits)): 13 change a universe level or a numeral
-inside `Nat`, `List`, `Char` or `String`, and one changes the axiom
-`Classical.choice`. They are not counted as different verdicts.
+The 31 are mutants that Lean's kernel accepts and that Löb refuses by a rule
+of its own (see [Limits](#limits)): 30 change a universe level or a numeral
+inside `Nat`, `Nat.div`, `Bool`, `List`, `Char` or `String`, or inside what
+they depend on (mostly `String.utf8EncodeChar` and `Nat.isValidChar`), and one
+changes the axiom `Classical.choice`. They are not counted as different verdicts.
 
 [oracle.py](bench/inductive/oracle.py) asks Lean's kernel about 133
 hand-written inductive declarations, 46 of which it rejects. Löb gives the
@@ -426,12 +428,11 @@ source found. `make verify` checks them. Löb gives Lean's verdict on all 160.
   Lean's statements, and no other axiom. Lean's kernel admits every
   well-typed axiom.
 - **Names that the kernel knows.** Lean's kernel finds 32 constants by
-  name, such as `Nat`, `Nat.add`, `String` and `outParam`. It computes with
-  them, or reads them as type annotations, and never checks what a file
-  declares under these names. Löb refuses a file that declares one of them
-  differently from Lean 4.35.0 or 4.37.1. The kernel itself also refuses an
-  inductive type named `outParam`, `semiOutParam`, `optParam` or
-  `autoParam`.
+  name, such as `Nat`, `Nat.add`, `String` and `outParam`, to compute with
+  them or to read them as type annotations. Löb compares what a file
+  declares under these names with Lean 4.35.0 and 4.37.1, and refuses a file
+  with a difference. The kernel itself also refuses an inductive type named
+  `outParam`, `semiOutParam`, `optParam` or `autoParam`.
 - **Unsafe and partial declarations** are refused.
 - **`mdata`.** Files written with `--export-mdata` are refused. Lean's kernel
   does not ignore `mdata` inside an inductive declaration, and Löb's terms
