@@ -47,11 +47,11 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     defer s.scope.universes.truncate(scope_count)
     let name: u64 = 0
     if !example && !generated {
-        let ident = command_ident(s, s.stx_arg(decl_id, 0))?
+        let ident = command_decl_ident(s, s.stx_arg(decl_id, 0))?
         let root = s.name("_root_")
         let absolute = command_replace_prefix(mut s.names,ident,root,0)
         name = absolute ?? s.names.append(namespace_id,ident)
-        if absolute.is_none() { s.scope.curr_namespace = s.names.parent(name) }
+        if absolute.is_none() { s.scope.curr_namespace = s.names.parent(term_erase_scopes(s.names, name)) }
         if protected_decl && s.names.parent(name) == 0 { fail command_fail(s, d, "protected declaration outside a namespace") }
         if command_lookup(mut s, name)?.is_some() { fail command_fail(s, decl_id, "already declared: ${s.names.show(name)}") }
         if vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public") {
@@ -60,7 +60,7 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
         command_add_universes(mut s, s.stx_arg(s.stx_arg(decl_id, 1), 1))?
     }
     let root = s.name("_root_")
-    let original_id = if !example && !generated { command_ident(s,s.stx_arg(decl_id,0))? } else { 0u64 }
+    let original_id = if !example && !generated { command_decl_ident(s,s.stx_arg(decl_id,0))? } else { 0u64 }
     let public_name = command_replace_prefix(mut s.names,original_id,root,0) ?? s.names.append(namespace_id,original_id)
     let old_levels = s.terms_elab.level_names.clone()
     let old_auto = s.terms_elab.auto_bound_levels
@@ -122,11 +122,14 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     let matcher_count = s.matching.by_value.len()
     let sparse_count = s.matching.sparse.len()
     let helper_count = s.scope.local_helpers.len()
-    let call_count = s.scope.local_calls.len()
-    defer s.scope.local_calls.truncate(call_count)
+    let letrecs = std.mem.replace(mut s.scope.letrecs,[])
+    defer s.scope.letrecs = move letrecs
     let old_code = s.scope.no_code
     defer s.scope.no_code = old_code
     s.scope.no_code = mode == "noncomputable" || example
+    let old_partial = s.scope.partial_def
+    defer s.scope.partial_def = old_partial
+    s.scope.partial_def = partial
     errdefer s.scope.local_helpers.truncate(helper_count)
     let realized = s.matching.realized.clone()
     let forked_proof = false
@@ -142,10 +145,14 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     let rec_fun: Option<u64> = .None
     let value: Option<u64> = .None
     let selected: Vec<u64> = []
-    if theorem && expected is .Some(t) {
-        let (header, result) = command_generalize_header(mut s, xs, t)?
+    let header = 0u64
+    if kind != "axiom" && expected is .Some(t) && (theorem || induct_is_prop(mut s, t)?) {
+        let (closed, result) = command_generalize_header(mut s, xs, t)?
+        header = closed
         expected = .Some(result)
         header_levels=s.terms_elab.level_names.clone()
+    }
+    if theorem && expected.is_some() {
         let async = (s.scope.options.get_cloned(s.name("Elab.async")) ?? "true") == "true"
         forked_proof = async && !s.terms.facts[header].mvar && !s.terms.facts[header].level_mvar
         if forked_proof { s.matching.parent_indices = [1]; proof_count = s.scope.proof_cache.len() }
@@ -198,7 +205,7 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
             expected = .Some(mk_mvar(mut s, sort, .Natural, 0)?)
         }
         let raw = elab_term_and_synthesize(mut s, body, expected)?
-        value = .Some(term_letrec_calls(mut s,raw,call_count)?)
+        value = .Some(term_letrec_finish(mut s,raw,rec_fun)?)
     }
     let ty = if expected is .Some(t) { instantiate_mvars(mut s, t)? }
         else { fail command_fail(s, d, "missing declaration type") }
@@ -208,7 +215,21 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     let raw_rec = false
     let recursive = false
     let source = value
-    if (partial || is_unsafe) && rec_fun is .Some(f) && value is .Some(v) { raw_rec = s.terms.abstract_over(v,[f]) != v }
+    let views = std.mem.replace(mut s.scope.joint,[])
+    let joint: Option<LetRecJoint> = .None
+    if !views.is_empty() && rec_fun is .Some(f) && value is .Some(v) {
+        if theorem || is_unsafe || example || termination.is_some() { fail .Unsupported("local recursion uses its enclosing declaration") }
+        let used = term_letrec_put(mut s,v,views,[h.fun for h in views])?
+        for h in views { used = s.terms.apps(used,[h.ty,h.uses]) }
+        selected = command_section_vars(mut s,outer,ty,.Some(used),false)?
+        s.ctx = outer
+        let g = term_letrec_close(mut s,views,name,f,ty,v,selected)?
+        raw_rec = partial
+        recursive = !partial
+        source = .Some(g.bodies[views.len()])
+        joint = .Some(move g)
+    }
+    if joint.is_none() && (partial || is_unsafe) && rec_fun is .Some(f) && value is .Some(v) { raw_rec = s.terms.abstract_over(v,[f]) != v }
     if raw_rec && termination.is_some() { fail command_fail(s,d,"unexpected termination hint on unsafe or partial definition") }
     if termination is .Some(hint) && rec_fun is .Some(f) && value is .Some(v) {
         if s.terms.abstract_over(v,[f]) != v {
@@ -216,25 +237,32 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
             recursive = true
             value = .Some(match_wf_fix(mut s,name,f,ty,v,hint.measure,hint.decreasing)?)
         }
-    } else if !raw_rec && rec_fun is .Some(f) && value is .Some(v) && s.terms.facts[v].fvar && s.terms.abstract_over(v,[f]) != v {
+    } else if joint.is_none() && !raw_rec && rec_fun is .Some(f) && value is .Some(v) && s.terms.facts[v].fvar && s.terms.abstract_over(v,[f]) != v {
         let defs = compile_recursion(mut s, [name], [f], [ty], [v])?
         value = .Some(defs[0])
         recursive = true
     }
-    if !theorem { selected = command_section_vars(mut s, outer, ty, value, false)? }
+    if !theorem && joint.is_none() { selected = command_section_vars(mut s, outer, ty, value, false)? }
     ty = meta_section_pi(mut s, selected, ty)?
     let rec_var = rec_fun
-    if (recursive || raw_rec) && source is .Some(v) && rec_fun is .Some(f) {
+    if joint is .Some(g) { rec_var = .Some(g.funs[views.len()]) }
+    else if (recursive || raw_rec) && source is .Some(v) && rec_fun is .Some(f) {
         let (g,closed) = command_close_rec(mut s,name,f,induct_decl(s,f)?.ty,v,selected)?
         rec_var = .Some(g)
         source = .Some(closed)
     }
-    if raw_rec { value = source } else if value is .Some(v) { value = .Some(mk_lambda(mut s, selected, v)?) }
+    if raw_rec || joint.is_some() { value = source } else if value is .Some(v) { value = .Some(mk_lambda(mut s, selected, v)?) }
     if !meta_process_postponed(mut s, true)? { fail .Unsupported("unresolved declaration constraints") }
     ty = command_generalize(mut s, ty)?
     if value is .Some(v) { value = .Some(instantiate_mvars(mut s, v)?) }
-    let params = command_params(s, scope_count, ty, value,header_levels)?
-    if s.scope.local_helpers.len() > helper_count && (partial || is_unsafe) { fail .Unsupported("local recursion in a partial or unsafe definition") }
+    let level_uses = value
+    if joint is .Some(g) && value is .Some(v) { level_uses = .Some(s.terms.apps(s.terms.apps(v,g.types),g.bodies)) }
+    let params = command_params(s, scope_count, ty, level_uses, header_levels)?
+    if joint is .Some(g) {
+        let compiled = term_letrec_joint(mut s,views,g,params)?
+        if !partial { value = .Some(instantiate_mvars(mut s,compiled)?) }
+    }
+    if s.scope.local_helpers.len() > helper_count && is_unsafe { fail .Unsupported("local recursion in an unsafe definition") }
     command_check_helpers(mut s,helper_count,params)?
     let code_ty = ty
     if raw_rec && rec_var is .Some(f) && value is .Some(v) {
@@ -246,7 +274,7 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     }
     if theorem && term_type_level(mut s,ty)? != 0 { fail command_fail(s,d,"type of theorem is not a proposition") }
     let prop_instance = instance && term_type_level(mut s,ty)? == 0
-    if !example && !theorem && !prop_instance && !raw_rec && !is_unsafe && value is .Some(v) && !meta_is_proof(mut s,v)? {
+    if !example && !theorem && !prop_instance && !raw_rec && value is .Some(v) && !meta_is_proof(mut s,v)? {
         let owner = if s.matching.private_aux && command_project(s.names,name) != s.name("_private") { command_private_name(mut s,name) } else { name }
         let memo: Map<u64,u64> = Map.new()
         s.scope.proof_owner = 0
@@ -265,7 +293,8 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     let id = s.add_const(ConstInfo { name, params: params.clone(), ty, kind: move info, safety: if is_unsafe { .Unsafe } else { .Safe }, opaque_hint: raw_rec && is_unsafe })
     if s.scope.strict_check { command_check_computable(mut s,id,mode == "noncomputable" || s.scope.noncomputable)? }
     if ((raw_rec && partial) || recursive) && !theorem && !example && mode != "noncomputable" && source is .Some(v) && rec_var is .Some(f) {
-        command_add_unsafe_rec(mut s,[name],[f],[code_ty],[v],params)?
+        if joint is .Some(g) { command_add_unsafe_rec(mut s,g.names,g.funs,g.types,g.bodies,params)? }
+        else { command_add_unsafe_rec(mut s,[name],[f],[code_ty],[v],params)? }
     }
     if example {
         if s.scope.strict_check && command_present(s,s.stx_arg(mods,1)) { fail .Unsupported("attributes of an example") }
@@ -280,6 +309,7 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
         if !prop_instance { s.env.reducibility.insert(name, .Instances) }
     }
     if s.matching.private_aux && command_project(s.names,name) != s.name("_private") { let _ = s.scope.unexposed.insert(name) }
+    if value.is_some() && command_rfl_value(s,s.stx_arg(d,sig_idx+1)) { command_mark_defeq(mut s,name)? }
     if forked_proof { command_end_aux_lemmas(mut s,proof_count) }
     command_apply_attrs(mut s, name, attrs)?
     command_collect_raw(mut s,name,s.stx_arg(s.stx_arg(s.stx_arg(mods,1),0),1))?
@@ -301,6 +331,7 @@ priv fn command_forget(mut s: State, id: u64) {
     let _ = s.env.classes.remove(name)
     let _ = s.env.structures.remove(name)
     let _ = s.env.projections.remove(name)
+    let _ = s.env.copied_parents.remove(name)
     forget_instance(mut s,name)
     s.env.default_instances.retain { e => e.name != name }
     let attrs = s.env.attributes.keys_view().to_vec()
