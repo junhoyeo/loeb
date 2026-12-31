@@ -1,0 +1,150 @@
+namespace loeb.elab
+
+priv fn induct_quote_name(ns: Names,n: u64) -> str fails { ElabError } {
+    let parts: Vec<str> = []
+    for k in command_limbs(ns,n) {
+        if !(ns.node(k) is .Str { .. }) { fail .Unsupported("numeric constructor name in deriving matcher") }
+        let limb = ns.last(k)
+        if limb.contains("»") { fail .Unsupported("quoted constructor name in deriving matcher") }
+        parts.push("«$limb»")
+    }
+    std.text.join(parts,".")
+}
+
+/// Construct the old-style BEq/DecidableEq matrix of Lean.Elab.Deriving.
+/// The shared term elaborator compiles the generated match and tactics.
+priv fn induct_derive_match(mut s: State,ind: ConstInfo,label: str,mut added: Set<u64>) fails { ElabError } {
+    let .Inductive { nparams,nindices,ctors,all,recursive,.. } = ind.kind else { fail .Unsupported("deriving target") }
+    if all.len() != 1 || nindices > 0 || recursive || ctors.len() >= 10 { fail .Unsupported("recursive, indexed or linear-size deriving matcher") }
+    if ctors.is_empty() { fail .Unsupported("deriving empty matcher") }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    s.ctx = 0
+    let wrapper: Vec<u64> = []
+    for j in 0..ind.params.len() { wrapper.push(s.name("u_${j+1}")) }
+    let lvs = induct_levels(mut s.terms,wrapper)
+    let ls = s.terms.list_at(lvs)
+    let head_ty = s.terms.instantiate_params(ind.ty,ind.params,ls)
+    let ps: Vec<u64> = []
+    let rest = induct_open(mut s,head_ty,mut ps,nparams)
+    let .Sort(sort) = s.terms.at(rest) else { fail .Unsupported("deriving sort") }
+    let u = if label == "DecidableEq" { sort } else { induct_dec_level(mut s.terms,sort)? }
+    let dty = s.terms.apps(s.terms.mk(.Const { name:ind.name,levels:lvs }),ps)
+    let cu = if label == "DecidableEq" { sort } else { u }
+    let cl = induct_builtin_app(mut s,label,[cu],[dty])?
+    let iname = command_instance_name(mut s,mk_pi(mut s,ps,cl)?)?
+    let aux = s.names.str(iname,if label == "BEq" { "beq" } else if label == "Repr" { "repr" } else { "decEq" })
+    let bs = ps.clone()
+    for p in ps {
+        if s.terms.at(p) is .FVar(id) { s.fvars[id].info = .Implicit }
+        let t = induct_decl(s,p)?.ty
+        if s.terms.at(t) is .Sort(l) {
+            let l1 = l
+            if label != "DecidableEq" {
+                let .Succ(k) = s.terms.level_at(l) else { continue }
+                l1 = k
+            }
+            let want = induct_builtin_app(mut s,label,[l1],[p])?
+            bs.push(induct_local(mut s,term_fresh_binder_name(mut s,"inst"),want,.InstImplicit))
+        }
+    }
+    let params = bs.clone()
+    let x = induct_local(mut s,s.name("deriveLhs"),dty,.Default)
+    bs.push(x)
+    let nat = term_builtin(mut s,"Nat",[])?
+    let snd_ty = if label == "Repr" { nat } else { dty }
+    let y = induct_local(mut s,s.name("deriveRhs"),snd_ty,.Default)
+    bs.push(y)
+    let ret = if label == "BEq" { term_builtin(mut s,"Bool",[])? }
+        else if label == "Repr" { term_builtin(mut s,"Std.Format",[])? }
+        else { induct_builtin_app(mut s,"Decidable",[],[induct_eq(mut s,x,y)?])? }
+    let code = if label == "Repr" { "#check match deriveLhs with" } else { "#check match deriveLhs, deriveRhs with" }
+    for i in 0..ctors.len() {
+        let ct = s.terms.mk(.Const { name:ctors[i],levels:lvs })
+        let fs: Vec<u64> = []
+        let _ = induct_open(mut s,infer_type(mut s,s.terms.apps(ct,ps))?,mut fs,std.u64.MAX)
+        let pat = "@${induct_quote_name(s.names,ctors[i])?}"
+        for _ in ps { pat.push(" _") }
+        let left = pat.clone()
+        let right = pat.clone()
+        let rhs = "true"
+        let repr = "(Std.Format.text ${std.json.encode(s.names.show(ctors[i]))})"
+        for j in 0..fs.len() {
+            left.push(" a$j")
+            right.push(" b$j")
+            let d = induct_decl(s,fs[j])?
+            if s.terms.abstract_over(d.ty,fs.slice(0,j)) != d.ty { fail .Unsupported("dependent field in deriving matcher") }
+            if label == "Repr" && d.info == .Default {
+                let piece = if term_type_level(mut s,d.ty)? == 0 || s.terms.at(d.ty) is .Sort(_) { "\"_\"" } else { "(reprArg a$j)" }
+                repr = "($repr ++ Std.Format.line ++ $piece)"
+            }
+        }
+        if label == "Repr" {
+            if s.env.structures.contains(ind.name) { fail .Unsupported("record formatting for deriving Repr") }
+            code.push("\n| $left => Repr.addAppParen (Std.Format.group (Std.Format.nest (if deriveRhs ≥ 1024 then 1 else 2) $repr)) deriveRhs")
+            continue
+        }
+        if label == "BEq" {
+            let k = fs.len()
+            while k > 0 {
+                k -= 1
+                if term_type_level(mut s,induct_decl(s,fs[k])?.ty)? == 0 { continue }
+                rhs = if rhs == "true" { "(BEq.beq a$k b$k)" } else { "(and (BEq.beq a$k b$k) $rhs)" }
+            }
+            code.push("\n| $left, $right => $rhs")
+        } else {
+            rhs = "isTrue rfl"
+            let k = fs.len()
+            while k > 0 {
+                k -= 1
+                if term_type_level(mut s,induct_decl(s,fs[k])?.ty)? == 0 { fail .Unsupported("proof substitution in derived DecidableEq") }
+                rhs = "(if h$k : a$k = b$k then by subst h$k; exact $rhs else isFalse (by intro hn; injection hn; apply h$k; assumption))"
+            }
+            for j in 0..ctors.len() {
+                if i == j { code.push("\n| $left, $right => $rhs") }
+                else {
+                    let p1 = induct_quote_name(s.names,ctors[i])?
+                    let p2 = induct_quote_name(s.names,ctors[j])?
+                    code.push("\n| $p1 .., $p2 .. => isFalse (by intro h; injection h)")
+                }
+            }
+        }
+    }
+    if label == "BEq" && ctors.len() > 1 { code.push("\n| _, _ => false") }
+    let .Some((cmd,end)) = parse_command(mut s,code,0)? else { fail .Unsupported("empty generated deriving command") }
+    if end < code.len() { fail .Unsupported("incomplete deriving matcher syntax") }
+    let private_aux = s.matching.private_aux
+    defer s.matching.private_aux = private_aux
+    s.matching.private_aux = s.scope.module_mode
+    let saved = s.matching.decl_name
+    defer s.matching.decl_name = saved
+    s.matching.decl_name = aux
+    let start = s.env.consts.len()
+    let parsed = try elab_term_and_synthesize(mut s,s.stx_arg(cmd,1),.Some(ret))
+    for j in start..s.env.consts.len() { if !s.modules.constants.contains(s.env.consts[j].name) { let _ = added.insert(s.env.consts[j].name) } }
+    let val = match parsed { .Ok(v) => v, .Err(e) => fail e }
+    let body = mk_lambda(mut s,bs,val)?
+    let ty = mk_pi(mut s,bs,ret)?
+    induct_add(mut s,ConstInfo { name:aux, params:wrapper.clone(),ty,kind:.Definition { value:body,height:command_height(mut s,body)?,abbreviation:false } })?
+    let _ = added.insert(aux)
+    let impl = s.terms.apps(s.terms.mk(.Const { name:aux,levels:lvs }),params)
+    let inst = if label == "DecidableEq" { impl } else { induct_builtin_app(mut s,"$label.mk",[u],[dty,impl])? }
+    let instance_val = mk_lambda(mut s,params,inst)?
+    induct_add(mut s,ConstInfo { name:iname,params:wrapper.clone(),ty:mk_pi(mut s,params,cl)?,
+        kind:.Definition { value:instance_val,height:command_height(mut s,instance_val)?,abbreviation:false } })?
+    let _ = added.insert(iname)
+    add_instance(mut s,iname,1000)?
+    s.env.reducibility.insert(iname,.Instances)
+}
+
+priv fn induct_dec_level(mut ts: Terms,l: u64) -> u64 fails { ElabError } {
+    match ts.level_at(l) {
+        .Succ(u) => u,
+        .Max { a,b } => {
+            let x = induct_dec_level(mut ts,a)?
+            let y = induct_dec_level(mut ts,b)?
+            term_level_max(mut ts,x,y,false)
+        },
+        _ => fail .Unsupported("deriving on Sort"),
+    }
+}
