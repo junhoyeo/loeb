@@ -53,7 +53,10 @@ priv fn term_head(mut s: State, stx: u64) -> u64 fails { ElabError } {
         }
         let candidates = resolve_global(mut s, name)?
         if candidates.len() == 1 && candidates[0].1 == 0 { return term_const(mut s, candidates[0].0, us, stx)? }
-        if candidates.is_empty() { fail .Unsupported("unresolved identifier or field: ${s.names.show(name)}") }
+        if candidates.is_empty() {
+            if s.terms_elab.auto_bound_levels { fail .Unsupported("auto-bound implicit local") }
+            fail .Message { text: "unknown identifier: ${s.names.show(name)}", pos: s.stx[id].start }
+        }
         fail .Unsupported("overloaded name or field notation")
     }
     elab_term(mut s, id, .None)?
@@ -68,7 +71,26 @@ priv fn term_application(mut s: State, stx: u64, expected: Option<u64>) -> u64 f
     }
     let explicit = term_kind(s, head) == "Lean.Parser.Term.explicit"
     if explicit { head = s.stx_arg(head, 1) }
-    let f = term_head(mut s, head)?
+    let k = term_kind(s, head)
+    if k == "Lean.Parser.Term.proj" {
+        let x = elab_term(mut s, s.stx_arg(head, 0), .None)?
+        let field = s.stx_arg(head, 2)
+        if term_kind(s, field) == "fieldIdx" {
+            let i = std.num.parse_u64(term_nat_digits(s, field)?) ?? (fail .Unsupported("oversized projection index"))
+            return term_field(mut s, x, 0, .Some(i), args, expected, explicit, stx)?
+        }
+        return term_field(mut s, x, term_id(s, field)?, .None, args, expected, explicit, stx)?
+    }
+    if s.stx[head].node is .Ident { name, .. } && s.names.parent(name) != 0 &&
+        term_local(mut s, name).is_none() && term_local(mut s, s.names.parent(name)) is .Some(x) {
+        let field = s.names.str(0, s.names.last(name))
+        return term_field(mut s, x, field, .None, args, expected, explicit, stx)?
+    }
+    if explicit && !(s.stx[head].node is .Ident { .. }) &&
+        k != "Lean.Parser.Term.explicitUniv" && k != "Lean.Parser.Term.dotIdent" {
+        fail .Unsupported("explicit mode for non-identifier")
+    }
+    let f = if k == "Lean.Parser.Term.dotIdent" { term_dotted(mut s, head, expected)? } else { term_head(mut s, head)? }
     if explicit && args.is_empty() { return f }
     term_apply(mut s, f, args, expected, explicit)?
 }
@@ -80,6 +102,48 @@ priv fn term_default(ts: Terms, ty: u64, opt: u64, auto: u64) -> (bool, Option<u
         if name == auto { return (true, .Some(arg)) }
     }
     (false, .None)
+}
+
+priv fn term_has_defaults(ts: Terms, tail: u64, opt: u64, auto: u64) -> bool {
+    let t = tail
+    while ts.at(t) is .Pi { ty, body, .. } {
+        if term_default(ts, ty, opt, auto).1.is_some() { return true }
+        t = body
+    }
+    false
+}
+
+priv fn term_result_type(s: State, tail: u64, left: u64, named: Map<u64,u64>, explicit: bool,
+        opt: u64, auto: u64) -> Option<u64> {
+    let n = left
+    let names = named.clone()
+    let t = tail
+    while s.terms.at(t) is .Pi { name, info, ty, body } {
+        if names.remove(name).is_none() {
+            if !explicit && info == .StrictImplicit && n == 0 && names.is_empty() { break }
+            if explicit || info == .Default {
+                if n > 0 { n -= 1 }
+                else if explicit || term_default(s.terms, ty, opt, auto).1.is_none() { break }
+            }
+        }
+        t = body
+    }
+    if n == 0 && names.is_empty() && s.terms.facts[t].loose == 0 &&
+        (explicit || !term_has_defaults(s.terms, t, opt, auto)) { .Some(t) } else { .None }
+}
+
+priv fn term_named_depends(mut s: State, body: u64, x: u64, named: Map<u64,u64>, opt: u64, auto: u64) -> bool {
+    let tail = s.terms.instantiate(body, [x])
+    let names = named.clone()
+    while s.terms.at(tail) is .Pi { name, ty, body: rest, .. } {
+        if names.remove(name).is_some() {
+            let args = s.terms.args(ty)
+            let dom = if term_default(s.terms, ty, opt, auto).1.is_some() { args[0] } else { ty }
+            if s.terms.abstract_over(dom, [x]) != dom { return true }
+        }
+        tail = rest
+    }
+    false
 }
 
 priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, explicit: bool) -> u64 fails { ElabError } {
@@ -97,6 +161,7 @@ priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, 
     let opt = s.name("optParam")
     let auto = s.name("autoParam")
     let i = 0u64
+    let eta: Vec<u64> = []
     let result = f
     let ty = infer_type(mut s, f)?
     let propagate = expected.is_some()
@@ -114,7 +179,12 @@ priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, 
     loop {
         let reduced = whnf(mut s, ty, .SemiReducible)?
         let .Pi { name, info, ty: dom, body } = s.terms.at(reduced) else {
-            if i != positional.len() { fail .Unsupported("coercion to function or unknown function type") }
+            if i != positional.len() {
+                if s.terms.at(reduced) is .MVar { .. } { fail .Postpone }
+                result = term_coerce(mut s, result, .Function, positional[i])?
+                ty = infer_type(mut s, result)?
+                continue
+            }
             if !named.is_empty() { fail .Unsupported("unmatched named argument") }
             break
         }
@@ -126,10 +196,12 @@ priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, 
             i += 1
         }
         let v = if supplied is .Some(arg) {
-            if propagate && expected is .Some(e) && i == positional.len() && named.is_empty() &&
-                s.terms.facts[body].loose == 0 && !(s.terms.at(e) is .Sort { level: 0 }) &&
-                !(s.terms.at(body) is .Pi { .. }) && !(s.terms.at(body) is .MVar { .. }) {
-                let _ = is_def_eq(mut s, e, body, .SemiReducible)?
+            let kind = term_kind(s, arg)
+            if propagate && !s.terms_elab.references.contains(arg) && eta.is_empty() && expected is .Some(e) && kind != "Lean.Parser.Term.hole" &&
+                kind != "Lean.Parser.Term.syntheticHole" && kind != "Lean.Parser.Term.byTactic" &&
+                !(s.terms.at(e) is .Sort { level: 0 }) &&
+                term_result_type(s, body, positional.len() - i, named, explicit, opt, auto) is .Some(ret) {
+                if is_def_eq(mut s, e, ret, .SemiReducible)? { propagate = false }
             }
             if explicit && info == .InstImplicit && term_kind(s, arg) == "Lean.Parser.Term.hole" {
                 term_pending(mut s, dom, .Instance)?
@@ -146,20 +218,21 @@ priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, 
             let (tactic, default_value) = term_default(s.terms, dom, opt, auto)
             if !explicit && tactic { fail .Unsupported("auto parameter tactic syntax") }
             if !explicit && default_value is .Some(d) { d } else {
-                if !named.is_empty() { fail .Unsupported("eta expansion for named arguments") }
-                if !explicit {
-                    let tail = body
-                    while s.terms.at(tail) is .Pi { ty: next_dom, body: next, .. } {
-                        if term_default(s.terms, next_dom, opt, auto).1.is_some() { fail .Unsupported("eta expansion for optional arguments") }
-                        tail = next
-                    }
+                if named.is_empty() && (explicit || !term_has_defaults(s.terms, body, opt, auto)) { break }
+                let ctx = s.ctx
+                let x = s.push_local(LocalDecl { name, info: .Default, ty: dom, hidden: true })
+                if !named.is_empty() && term_named_depends(mut s, body, x, named, opt, auto) {
+                    s.ctx = ctx
+                    mk_mvar(mut s, dom, .Natural, 0)?
+                } else {
+                    eta.push(x)
+                    x
                 }
-                break
             }
         }
         result = s.terms.mk(.App { fun: result, arg: v })
         ty = s.terms.instantiate(body, [v])
     }
-    result
+    if eta.is_empty() { result } else { mk_lambda(mut s, eta, result)? }
 }
 
