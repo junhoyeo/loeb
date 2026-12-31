@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from full_survey import inventory, order
+from full_survey import draw, inventory, order
 
 
 class Full(unittest.TestCase):
@@ -18,6 +18,13 @@ class Full(unittest.TestCase):
                     (root/f).parent.mkdir(parents=True, exist_ok=True)
                     (root/f).touch()
             self.assertEqual(sorted(inventory(src, lib, ["Init"])), ["Init", "Init.A"])
+
+
+    def test_a_sample_leaves_out_the_tuning_files(self):
+        names = [f"M.N{i}" for i in range(50)]
+        got = draw([*names, "Init.Prelude", "Init.Data.Queue"], 50, 1)
+        self.assertEqual(sorted(got), sorted(names))
+        self.assertEqual(got, draw([*reversed(names), "Init.Prelude"], 50, 1))
 
 
 if __name__ == "__main__":
