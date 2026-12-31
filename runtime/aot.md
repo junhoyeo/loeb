@@ -19,16 +19,25 @@ Blood is as direct as the code from C would be.
 ## How it works
 
 * **The list.** `aot_functions.txt` has the functions to translate, one per line. It comes from
-  counting the steps of each function in live files. A name that Lean no longer has is ignored.
+  counting the steps of each function in `Mathlib/Data/List/Basic.lean` and in 20 files with goals for
+  tactics; the functions that save the most steps for each byte of generated code are first. The
+  generator names the functions that it does not find or cannot translate. `aot_mathlib.txt` is the
+  same for the tactics of Mathlib, Batteries, Aesop and Qq.
 * **The code.** Each function becomes one Blood function. A scalar register is a `u64`, any other a
   `Value`. Join points and calls to itself become the blocks of a `match pc` in a loop. Every other
   instruction is a call of a function in `aot.blood` or, for the externs on small numbers, names and
   arrays, `aot_inline.blood`. These have the common case in line and leave every other case to the
   function that the interpreter uses, so there is one definition of each result.
+* **Large functions** become several functions of Blood (`aot_split.blood`), because the time to
+  compile one grows faster than its length. The IR is a tree of steps, so a piece is everything after
+  some step and gets the variables that it uses. What can jump back to the start stays in one piece.
 * **The table.** `aot_table.blood` has the names, the shapes and the way from a position to a
   function. In the repository it is empty, and Löb without generated code is the interpreter.
 * **From the interpreter to native code.** `ir_decl` gives a translated function an extern id when its
-  declaration has the shape that the translation is from. Lean's IR stays callable under a second
+  declaration has the shape and its module the IR that the translation is from (`aot_module.blood`).
+  For Lean's own modules the commit in the header of the file decides, for all others the content of
+  the file. The same must hold for every module that the translated code calls into. This is asked
+  once for a module, when its first function is needed, so it needs no import. Lean's IR stays callable under a second
   name.
 * **From native code to the interpreter.** `aot_call` and `aot_apply` call what has no translation:
   constants, functions of Mathlib and of the file, and what the list does not have.
@@ -48,43 +57,50 @@ Blood is as direct as the code from C would be.
   a cycle together, which takes minutes for thousands of functions. So the generator finds the calls
   that close a cycle and sends them through the service `AotCode`, whose signatures are fixed. This
   costs nothing at run time.
-* **Depth.** Translated calls use the stack, and the interpreter keeps its frames in the heap. After 512
+* **Depth.** Translated calls use the stack, and the interpreter keeps its frames in the heap. After 384
   translated calls inside each other the interpreter takes over. Every cycle of calls goes through
   `AotCode`, `aot_apply` or the interpreter, so only these three look at the limit.
 
 ## Build it
 
-`sh runtime/aot_build.sh [ENTRY] [OUTPUT]` generates the code from the `.ir` files of Lean into a copy
-of the tree in `.build/aot` and builds there. The generated code is not in the repository. `blood
-build` without the script gives Löb with the interpreter only.
+    sh runtime/aot_build.sh [ENTRY] [OUTPUT]       # loeb.elab.main and .build/loeb-elab when left out
+    AOT_MATHLIB=1 sh runtime/aot_build.sh ...      # with the tactics of Mathlib, from LEAN_PATH
 
-`loeb.aot_check.main` runs calls whose results Lean has written, translated and interpreted, and
-compares the results with Lean and the heartbeats with each other.
+The script generates the code from the `.ir` files of Lean into a copy of the tree in `.build/aot` and
+builds there. The generated code is not in the repository. This is the build for a release and for
+every measurement of speed. `blood build` gives Löb with the interpreter only: the results are the
+same, so use it for development and wherever the time of the build counts more than the time of the
+runs. A second build after a change outside of the generated code reuses the compiled code.
 
-## Measured (M1 Pro, Blood 0.0.28, a machine with other work)
+`loeb.aot_check.main` runs calls whose results Lean has written: translated, interpreted, and with a
+limit of two translated calls. It compares the results with Lean and the heartbeats with each other.
 
-* In four files with `omega` and `grind`, one of them with an import of Mathlib, 51,211 functions ran.
-  15 of them make 50% of the steps, 163 make 90% and 984 make 99%.
-* The list has 886 of the 984. The build takes 15 to 43 s and 1.9 GB, and gives 2.1 MB of generated
-  code.
-* The same binary, translated and with `LOEB_AOT=0`, has the same output in each of these files:
+## Measured (M1 Pro, Blood 0.0.28, base 86ec84a)
 
-| File | CPU translated | CPU interpreted | Instructions translated | Instructions interpreted |
-| --- | --- | --- | --- | --- |
-| one `omega` | 2.38 s | 3.66 s | 20.8 G | 38.8 G |
-| two `omega` | 2.78 s | 4.20 s | 25.6 G | 44.3 G |
-| one `grind` | 1.89 s | 3.29 s | 17.6 G | 35.6 G |
-| two `omega`, one `grind` | 3.17 s | 4.92 s | 29.3 G | 50.1 G |
-| `omega` and `grind` with `Mathlib.Order.Basic` | 4.83 s | 7.40 s | 41.6 G | 75.7 G |
+The machine had other work, so compare the instructions. The output is the same in each pair.
 
-* What is left in the first file: 39% is reading and indexing `.olean` files, 20% the kernel, and about
-  25% Lean's code with the functions it calls. So more translation alone cannot make it much shorter.
+| File | Instructions translated | Interpreted | Lean | CPU translated | Interpreted | Lean |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Mathlib/Logic/Function/Basic.lean` | 94.6 G | 233.3 G | 12.2 G | 11.8 s | 27.3 s | 2.9 s |
+| `Mathlib/Logic/Relation.lean` | 247.6 G | 550.3 G | 12.2 G | 33.9 s | 61.3 s | 2.8 s |
+| `Mathlib/Data/List/Basic.lean` | 333.5 G | 935.2 G | 26.5 G | 46.1 s | 87.3 s | 5.5 s |
+
+The interpreted runs are from the commit before the merge of the base. The list has 1,576 functions
+and covers 97% of the steps. They become 4.8 MB of Blood in 22 files. The build takes 62 s and
+3.0 GB, and the program has 12 MB instead of 5 MB.
+
+### What native tactics of Mathlib can win
+
+Lean interprets the tactics of Mathlib, and has its own library as machine code. The time in Lean's
+interpreter itself is the most that native tactics can save. Samples of Lean on files with 25 to 150
+theorems, without waiting threads: `nlinarith` 25% and 16%, `aesop` 21%, `linarith` 17%, `gcongr` 13%,
+`positivity` 9%, `ring` 9%, `norm_num` 9%. In Löb only 0 to 3.3% of the steps of a tactic are in
+functions from outside of Lean's library. So native tactics alone make at most 1.1 to 1.34 times
+Lean's speed, and only when everything else is as fast as in Lean.
 
 ## Open
 
-* `simp_all` and `aesop` are not measured: their files stop at an extern that the VM does not have.
-* 85 functions of the 984 are not in the list, most because their code is too large: above 12 KB of
-  text for a function the build takes longer than a minute. 13 are not in Lean but in Mathlib.
+* The functions with a loop of their own are not split; the largest has 55 KB of text.
 * A translated call uses less fuel than an interpreted one, and the 65,536 frames of the interpreter
   start again after the limit. So a call that is close to one of these two limits can succeed
   translated and fail interpreted.

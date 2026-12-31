@@ -11,15 +11,18 @@ pub struct AotPlan {
     skipped: Vec<(u64,str)> = [],
     /// The calls between translated functions, and those of them that go through `AotCode`.
     calls: Map<u64,Vec<u64>> = Map.new(), cut: Set<(u64,u64)> = Set.new(), targets: Map<u64,str> = Map.new(),
+    /// For each module with a translated function: a name in each module that its functions call.
+    needs: Map<u64,Map<u64,u64>> = Map.new(),
 }
 
 priv struct AotBody {
-    fun: u64, image: u64, types: Map<u64,u64> = Map.new(),
+    fun: u64, image: u64, start: u64, types: Map<u64,u64> = Map.new(),
     /// The block of each join point, its parameters and its text.
     blocks: Map<u64,u64> = Map.new(), params: Vec<Vec<u64>> = [[]], texts: Vec<str> = [""],
     /// The block that defines each variable, and the variables that another block uses.
     home: Map<u64,u64> = Map.new(), shared: Set<u64> = Set.new(),
     self_params: Vec<u64> = [], again: bool = false,
+    split: AotSplit = AotSplit {},
 }
 
 priv fn aot_scalar_type(ty: u64) -> bool { ty <= 5 || ty == 9 }
@@ -116,6 +119,10 @@ priv fn aot_call_text(mut vm: Vm, mut p: AotPlan, mut b: AotBody, name: u64, arg
     ir_decl(mut vm,name)?
     let .Some(d) = vm.ir.decls.get_cloned(name) else { fail .Panic }
     if d.params.len() != args.len() { fail aot_stop("a call with a wrong number of arguments") }
+    if vm.ir.locs.get_cloned(name) is .Some((there,_)) && there != b.image {
+        let known = p.needs.get_cloned(b.image) ?? Map.new()
+        if !known.contains(there) { known.insert(there,name); p.needs.insert(b.image,move known) }
+    }
     if args.is_empty() {
         return aot_result(ty,"aot_const(mut vm,${aot_name_index(mut p,name)})?")
     }
@@ -123,7 +130,8 @@ priv fn aot_call_text(mut vm: Vm, mut p: AotPlan, mut b: AotBody, name: u64, arg
         let xs = [aot_arg(mut b,args[k],d.types[k],block)? for k in 0..args.len()]
         if aot_scalar_type(d.result) != aot_scalar_type(ty) { fail aot_stop("a call with another result type") }
         let head = "f$i"
-        if name != b.fun {
+        // A call to itself that is not a jump: a cycle, so it must look at the limit for the depth.
+        if name == b.fun { head = "AotCode.r$i"; p.targets.insert(name,"") } else {
             let known = p.calls.get_cloned(b.fun) ?? []
             if !known.contains(name) { known.push(name); p.calls.insert(b.fun,move known) }
             if p.cut.contains((b.fun,name)) { head = "AotCode.r$i"; p.targets.insert(name,"") }
@@ -133,6 +141,10 @@ priv fn aot_call_text(mut vm: Vm, mut p: AotPlan, mut b: AotBody, name: u64, arg
     if d.symbol is .Some(symbol) {
         let lowered = [args[k] for k in 0..args.len() if d.types[k] != 6 && d.types[k] != 13]
         if aot_inline(mut b,symbol,lowered,block)? is .Some(text) { return text }
+        if d.ext is .Some(id) && id < AOT_OP {
+            let xs = [aot_value(mut b,a,block)? for a in lowered]
+            return aot_result(ty,"aot_extern(mut vm,$id,${aot_name_index(mut p,name)},[${std.text.join(xs,",")}])?")
+        }
     }
     let xs = [aot_value(mut b,a,block)? for a in args]
     aot_result(ty,"aot_call(mut vm,${aot_name_index(mut p,name)},[${std.text.join(xs,",")}])?")
@@ -177,6 +189,19 @@ priv fn aot_op(mut vm: Vm, mut p: AotPlan, mut b: AotBody, op: Op, ty: u64, bloc
     }
 }
 
+/// Return the result of a piece of the function. A join point gets the arguments of the jump.
+priv fn aot_piece_call(p: AotPlan, mut b: AotBody, k: u64, params: Vec<u64>, args: Vec<u64>, block: u64) -> str fails { RtError } {
+    let xs: Vec<str> = []
+    for v in b.split.free[k].clone() {
+        let at = for i in 0..params.len() { if params[i] == v { break i } } else { std.u64.MAX }
+        let x = if at == std.u64.MAX { v } else { args[at] }
+        if x != 0 && aot_scalar_var(b,x) != aot_scalar_type(b.split.types.get_cloned(v) ?? 7) { fail aot_stop("a jump with other types") }
+        xs.push(aot_var(mut b,x,block)?)
+    }
+    let more = if xs.is_empty() { "" } else { "," }
+    "return f${p.index.get_cloned(b.fun) ?? 0}_$k(mut vm$more${std.text.join(xs,",")})?\n"
+}
+
 /// `x = value` for several variables at once.
 priv fn aot_assign(xs: Vec<u64>, vals: Vec<str>) -> str {
     if xs.len() == 1 { return "x${xs[0]} = ${vals[0]}\n" }
@@ -191,7 +216,10 @@ priv fn aot_steps(mut vm: Vm, mut p: AotPlan, mut b: AotBody, start: u64, block:
     let out = ""
     let pc = start
     while true {
-        if out.len() > 400000 { fail aot_stop("a long function") }
+        if pc != b.start && b.split.pieces.get_cloned(pc) is .Some(k) {
+            out.push(aot_piece_call(p,mut b,k,[],[],block)?)
+            return out
+        }
         let id = ir_step(mut vm,b.image,pc)?
         let step = vm.ir.code[id].clone()
         match step {
@@ -212,6 +240,7 @@ priv fn aot_steps(mut vm: Vm, mut p: AotPlan, mut b: AotBody, start: u64, block:
                 pc = next
             },
             .Join { j,params,body,next } => {
+                if b.split.pieces.contains(body) { pc = next; continue }
                 let k = b.params.len()
                 if b.blocks.contains(j) { fail aot_stop("a join point with two definitions") }
                 b.blocks.insert(j,k)
@@ -225,6 +254,11 @@ priv fn aot_steps(mut vm: Vm, mut p: AotPlan, mut b: AotBody, start: u64, block:
                 return out
             },
             .Jump { j,args } => {
+                if b.split.joins.get_cloned(j) is .Some((body,params)) && b.split.pieces.get_cloned(body) is .Some(k) {
+                    if params.len() != args.len() { fail aot_stop("a jump with a wrong number of arguments") }
+                    out.push(aot_piece_call(p,mut b,k,params,args,block)?)
+                    return out
+                }
                 let .Some(k) = b.blocks.get_cloned(j) else { fail aot_stop("a jump without a target") }
                 if b.params[k].len() != args.len() { fail aot_stop("a jump with a wrong number of arguments") }
                 let vals = [aot_var(mut b,a,block)? for a in args]
@@ -296,28 +330,45 @@ priv fn aot_function(mut vm: Vm, mut p: AotPlan, name: u64) -> str fails { RtErr
     let .Some(d) = vm.ir.decls.get_cloned(name) else { fail .Panic }
     if d.ext.is_some() { fail aot_stop("an extern or a native function") }
     if d.params.is_empty() { fail aot_stop("a constant") }
-    let b = AotBody { fun:name,image:d.image,self_params:d.params.clone() }
+    let shown = vm.ir.names.show(name)
+    if native_function(shown).is_some() || delayed_function(shown).is_some() { fail aot_stop("a function in projects_native.blood or projects_delayed.blood") }
     if !aot_known_type(d.result) { fail aot_stop("a struct or union type") }
-    let sig = ""
-    for i in 0..d.params.len() {
-        if !aot_known_type(d.types[i]) { fail aot_stop("a struct or union type") }
-        b.types.insert(d.params[i],d.types[i])
-        b.home.insert(d.params[i],0)
-        sig.push(",x${d.params[i]}: ${if aot_scalar_type(d.types[i]) { "u64" } else { "Value" }}")
-    }
-    let entry = aot_steps(mut vm,mut p,mut b,d.body,0,0)?
+    for t in d.types { if !aot_known_type(t) { fail aot_stop("a struct or union type") } }
+    let split = aot_split(mut vm,d,name)?
     let i = p.index.get_cloned(name) ?? 0
-    let result = if aot_scalar_type(d.result) { "u64" } else { "Value" }
-    let out = "// ${vm.ir.names.show(name)}\npriv fn f$i(mut vm: Vm$sig) -> $result needs { ${AOT_NEEDS} } fails { RtError } {\naot_enter(mut vm)?\n"
+    let out = "// ${vm.ir.names.show(name)}\n"
+    for start in split.pieces.keys_view() {
+        let k = split.pieces.get_cloned(start) ?? 0
+        let b = AotBody { fun:name,image:d.image,start,split:split.clone() }
+        out.push(aot_body_text(mut vm,mut p,mut b,"f${i}_$k",split.free[k],split.types,d.result)?)
+    }
+    let b = AotBody { fun:name,image:d.image,start:d.body,self_params:d.params.clone(),split:split.clone() }
+    out.push(aot_body_text(mut vm,mut p,mut b,"f$i",d.params,split.types,d.result)?)
+    out
+}
+
+/// A function of Blood for the steps from `b.start`.
+priv fn aot_body_text(mut vm: Vm, mut p: AotPlan, mut b: AotBody, name: str, params: Vec<u64>, types: Map<u64,u64>, ty: u64) -> str fails { RtError } {
+    let sig = ""
+    for q in params {
+        let t = types.get_cloned(q) ?? 7
+        b.types.insert(q,t)
+        b.home.insert(q,0)
+        sig.push(",x$q: ${if aot_scalar_type(t) { "u64" } else { "Value" }}")
+    }
+    let entry = aot_steps(mut vm,mut p,mut b,b.start,0,0)?
+    let result = if aot_scalar_type(ty) { "u64" } else { "Value" }
+    let out = "priv fn $name(mut vm: Vm$sig) -> $result needs { ${AOT_NEEDS} } fails { RtError } {\n"
+    if !b.self_params.is_empty() { out.push("aot_enter(mut vm)?\n") }
     if b.params.len() == 1 && !b.again {
         out.push(aot_finish(b,entry))
         if entry.ends_with("}\n") { out.push("fail .Panic\n") }
         out.push("}\n")
         return out
     }
-    for q in d.params { if b.shared.contains(q) && b.again { out.push("let x$q = x$q\n") } }
+    for q in params { if b.shared.contains(q) && b.again { out.push("let x$q = x$q\n") } }
     for q in b.shared.items_view() {
-        if (b.home.get_cloned(q) ?? 0) == 0 && d.params.contains(q) { continue }
+        if (b.home.get_cloned(q) ?? 0) == 0 && params.contains(q) { continue }
         out.push(if aot_scalar_var(b,q) { "let x$q = 0u64\n" } else { "let x$q: Value = .Tagged(0)\n" })
     }
     out.push("let pc = 0u64\nwhile true {\nmatch pc {\n0 => {\n")
@@ -382,7 +433,7 @@ pub fn Vm.aot_translate(mut vm: Vm, wanted: Vec<str>, part: u64) -> (Vec<str>,Ve
         ranges.push(i+1)
         files.push(std.mem.replace(mut cur,head.clone()))
     }
-    files.push(aot_table_text(vm,p,chosen,ranges,head))
+    files.push(aot_table_text(mut vm,mut p,chosen,ranges,head)?)
     (move files,p.skipped.clone())
 }
 
@@ -422,7 +473,7 @@ priv fn aot_dispatch_text(vm: Vm, chosen: Vec<u64>, k: u64, first: u64, last: u6
     out
 }
 
-priv fn aot_table_text(vm: Vm, p: AotPlan, chosen: Vec<u64>, ranges: Vec<u64>, head: str) -> str {
+priv fn aot_table_text(mut vm: Vm, mut p: AotPlan, chosen: Vec<u64>, ranges: Vec<u64>, head: str) -> str fails { RtError } {
     let out = head.clone()
     out.push("priv const AOT_COUNT: u64 = ${chosen.len()}\n")
     let ops = ""
@@ -444,15 +495,34 @@ priv fn aot_table_text(vm: Vm, p: AotPlan, chosen: Vec<u64>, ranges: Vec<u64>, h
     out.push("fn run(mut vm: Vm,i: u64,a: Vec<Value>) -> Value fails { RtError } { provide { AotCode.Native } { aot_run(mut vm,i,a)? } }\n$impls}\n")
     out.push("priv fn aot_run(mut vm: Vm,i: u64,a: Vec<Value>) -> Value needs { ${AOT_NEEDS} } fails { RtError } {\n")
     for k in 0..ranges.len()-1 { out.push("if i < ${ranges[k+1]} { return aot_part$k(mut vm,i,a)? }\n") }
-    out.push("fail .Panic\n}\npriv fn aot_names_text() -> str {\n")
-    let all = ""
-    for n in p.names.keys_view() { all.push(aot_spell(vm.ir.names,n)); all.push("\n") }
-    out.push("${aot_quote(all)}\n}\n")
+    out.push("fail .Panic\n}\n")
     // The parameter and result types, to bind a function only to the declaration that it is from.
     let shapes = ""
     for n in chosen {
         if vm.ir.decls.get_view(n) is .Some(d) { for t in d.types { shapes.push_byte((97+t).to_u8() & 127) }; shapes.push_byte((65+d.result).to_u8() & 127) }
     }
+    // Every module that a translated function calls into has a line, also without translated functions.
+    let images: Vec<u64> = []
+    let place: Map<u64,u64> = Map.new()
+    for n in chosen { if vm.ir.locs.get_cloned(n) is .Some((image,_)) && !place.contains(image) { place.insert(image,images.len()); images.push(image) } }
+    let at = 0u64
+    let homes = std.text.join(["${place.get_cloned((vm.ir.locs.get_cloned(n) ?? (0,0)).0) ?? 0}" for n in chosen]," ")
+    let modules = ""
+    while at < images.len() {
+        modules.push("${aot_image_hash(mut vm,images[at])?}")
+        if p.needs.get_cloned(images[at]) is .Some(others) {
+            for image in others.keys_view() {
+                if !place.contains(image) { place.insert(image,images.len()); images.push(image) }
+                modules.push(" ${aot_name_index(mut p,others.get_cloned(image) ?? 0)} ${place.get_cloned(image) ?? 0}")
+            }
+        }
+        modules.push("\n")
+        at += 1
+    }
+    out.push("priv fn aot_modules_text() -> str {\n${aot_quote(modules)}\n}\npriv fn aot_homes_text() -> str {\n${aot_quote(homes)}\n}\n")
+    let all = ""
+    for n in p.names.keys_view() { all.push(aot_spell(vm.ir.names,n)); all.push("\n") }
+    out.push("priv fn aot_names_text() -> str {\n${aot_quote(all)}\n}\n")
     out.push("priv fn aot_shapes_text() -> str {\n${aot_quote(shapes)}\n}\n")
     out
 }
