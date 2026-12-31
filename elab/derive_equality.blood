@@ -1,0 +1,131 @@
+namespace loeb.elab
+
+// Lean.Elab.Deriving.BEq and DecEq for types with fields: the matrix of all constructor pairs.
+// Its rows are written as source text, which is much shorter than the syntax of the tactics.
+
+priv fn derive_equality(mut s: State, target: u64, decidable: bool) -> Vec<u64> fails { ElabError } {
+    let class = if decidable { "DecidableEq" } else { "BEq" }
+    let ctx = derive_context(mut s, class, if decidable { "decEq" } else { "beq" }, target, true)?
+    if decidable && ctx.types[0].nested { fail .Message { text: "deriving DecidableEq does not support nested inductive types", pos: 0 } }
+    let defs: Vec<u64> = []
+    for i in 0..ctx.types.len() {
+        let t = ctx.types[i]
+        // deriving.beq.linear_construction_threshold, deriving.decEq.linear_construction_threshold
+        if t.ctors.len() >= 10 { fail .Unsupported("deriving $class through casesOnSameCtor") }
+        let h = derive_header(mut s, class, 2, t)?
+        let rows = if decidable { derive_dec_eq_rows(mut s, ctx, t)? } else { derive_beq_rows(mut s, ctx.aux_names[i], t)? }
+        let body = derive_matrix(mut s, h, t, rows)?
+        let partial = ctx.use_partial && !decidable
+        if partial { body = derive_local_instances(mut s, ctx, class, h.arg_names, body)? }
+        let ty = if !decidable { derive_global(mut s, "Bool") } else {
+            let eq = derive_call(mut s, "Eq", [derive_ident(mut s, h.target_names[0]), derive_ident(mut s, h.target_names[1])])
+            derive_call(mut s, "Decidable", [derive_paren(mut s, eq)])
+        }
+        defs.push(derive_definition(mut s, derive_modifiers(mut s, [], partial), ctx.aux_names[i], h.binders.clone(), ty, body))
+    }
+    let cmds: Vec<u64> = [derive_mutual(mut s, move defs)]
+    cmds.append_move(derive_instance_cmds(mut s, ctx, class, [target], !decidable)?)
+    cmds
+}
+
+/// `match indices, x, y with rows`
+priv fn derive_matrix(mut s: State, h: DeriveHeader, t: DeriveType, rows: Vec<str>) -> u64 fails { ElabError } {
+    let code = "#check match x, y with"
+    for r in rows { code.push("\n"); code.push(r) }
+    let .Some((cmd, end)) = parse_command(mut s, code, 0)? else { fail .Unsupported("empty deriving matrix") }
+    let term = s.stx_arg(cmd, 1)
+    if end < code.len() || term_kind(s, term) != "Lean.Parser.Term.match" { fail .Unsupported("deriving matrix syntax") }
+    let alts = s.stx_arg(term, 5)
+    derive_node(mut s, "Lean.Parser.Term.match", [derive_atom(mut s, "match"), 0, 0, derive_sep(mut s, derive_discrs(mut s, h, t), ","),
+        derive_atom(mut s, "with"), alts])
+}
+
+priv struct DeriveSides { left: str, right: str, compared: Vec<u64> }
+
+/// The two patterns `@Ctor _ a₀ ...` and `@Ctor _ b₀ ...`. A field that the result type fixes is
+/// inaccessible on the right, and is not compared.
+priv fn derive_sides(mut s: State, c: DeriveCtor) -> DeriveSides fails { ElabError } {
+    let head = "@${induct_ctor_spelling(mut s, c.name)?}"
+    for _ in 0..c.nparams { head.push(" _") }
+    let out = DeriveSides { left: head.clone(), right: head.clone(), compared: [] }
+    for i in 0..c.nfields {
+        out.left.push(" a$i")
+        if derive_occurs_or_in_type(mut s, c, c.xs[c.nparams + i])? { out.right.push(" .(a$i)") } else { out.right.push(" b$i"); out.compared.push(i) }
+    }
+    out
+}
+
+priv fn derive_row(t: DeriveType, left: str, right: str, rhs: str) -> str {
+    let row = "| "
+    for _ in 0..t.nindices { row.push("_, ") }
+    row.push("$left, $right => $rhs")
+    row
+}
+
+priv fn derive_beq_rows(mut s: State, aux: u64, t: DeriveType) -> Vec<str> fails { ElabError } {
+    let outer = s.ctx
+    defer s.ctx = outer
+    let rows: Vec<str> = []
+    for ctor in t.ctors {
+        s.ctx = outer
+        let c = derive_ctor(mut s, ctor)?
+        let sides = derive_sides(mut s, c)?
+        let rhs = ""
+        for k in 0..sides.compared.len() {
+            let i = sides.compared[sides.compared.len() - 1 - k]
+            let x = c.xs[c.nparams + i]
+            let ty = derive_local(s, x)?.ty
+            if term_type_level(mut s, ty)? == 0 { continue }
+            let rec = derive_is_app_of(s, ty, t.name)
+            let same = "(${if rec { induct_quote_name(s.names, aux)? } else { "BEq.beq" }} a$i b$i)"
+            let dependent = for j in i + 1..c.nfields {
+                let later = derive_local(s, c.xs[c.nparams + j])?.ty
+                if s.terms.abstract_over(later, [x]) != later { break true }
+            } else { false }
+            if dependent && !rec {
+                let rest = if rhs.is_empty() { "true" } else { rhs.clone() }
+                rhs = "(if h$i : $same then by cases (eq_of_beq h$i); exact $rest else false)"
+            } else { rhs = if rhs.is_empty() { same } else { "(and $same $rhs)" } }
+        }
+        rows.push(derive_row(t, sides.left, sides.right, if rhs.is_empty() { "true" } else { rhs }))
+    }
+    rows.push(derive_row(t, "_", "_", "false"))
+    rows
+}
+
+priv fn derive_dec_eq_rows(mut s: State, ctx: DeriveContext, t: DeriveType) -> Vec<str> fails { ElabError } {
+    if t.ctors.is_empty() { fail .Unsupported("deriving DecidableEq for an empty type") }
+    // compatibleCtors: rows of constructors with different indices are left out.
+    if t.nindices != 0 && t.ctors.len() > 1 { fail .Unsupported("deriving DecidableEq for an indexed family") }
+    let outer = s.ctx
+    defer s.ctx = outer
+    let rows: Vec<str> = []
+    for left in t.ctors {
+        for right in t.ctors {
+            s.ctx = outer
+            if left != right {
+                let l = induct_ctor_spelling(mut s, left)?
+                let r = induct_ctor_spelling(mut s, right)?
+                rows.push(derive_row(t, "$l ..", "$r ..", "isFalse (by intro h; injection h)"))
+                continue
+            }
+            let c = derive_ctor(mut s, left)?
+            let sides = derive_sides(mut s, c)?
+            let rhs = "isTrue rfl"
+            for k in 0..sides.compared.len() {
+                let i = sides.compared[sides.compared.len() - 1 - k]
+                let ty = derive_local(s, c.xs[c.nparams + i])?.ty
+                if term_type_level(mut s, ty)? == 0 {
+                    rhs = "(have h$i : @a$i = @b$i := rfl; by subst h$i; exact $rhs)"
+                } else {
+                    rhs = "(if h$i : @a$i = @b$i then by subst h$i; exact $rhs else isFalse (by intro n; injection n; apply h$i _; assumption))"
+                }
+                if ctx.types.find_index({ u => derive_is_app_of(s, ty, u.name) }) is .Some(j) {
+                    rhs = "(let inst := ${induct_quote_name(s.names, ctx.aux_names[j])?} @a$i @b$i; $rhs)"
+                }
+            }
+            rows.push(derive_row(t, sides.left, sides.right, rhs))
+        }
+    }
+    rows
+}
