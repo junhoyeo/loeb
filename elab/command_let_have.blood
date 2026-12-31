@@ -1,0 +1,141 @@
+namespace loeb.elab
+
+// Lean.Meta.LetToHave. A `let` whose variable no type check of the body unfolds becomes a `have`.
+
+@derive(Copy)
+priv struct LetHaveResult { expr: u64, ty: Option<u64> = .None }
+
+priv struct LetHave {
+    results: Map<u64,LetHaveResult> = Map.new(),
+    /// Whether a term has a `let` that is not a `have`.
+    lets: Map<u64,bool> = Map.new(),
+}
+
+/// Lean.Meta.letToHave
+priv fn let_to_have(mut s: State, t: u64) -> u64 fails { ElabError } {
+    let e = instantiate_mvars(mut s,t)?
+    let m = LetHave {}
+    if !let_have_any(s.terms,mut m.lets,e) { return e }
+    if s.terms.facts[e].mvar || s.terms.facts[e].level_mvar { fail .Unsupported("letToHave with metavariables") }
+    let used = std.mem.replace(mut s.meta.zeta_used,.Some(Set.new()))
+    let ctx = s.ctx
+    defer { s.meta.zeta_used = used; s.ctx = ctx }
+    let_have_visit(mut s,mut m,e,false)?.expr
+}
+
+/// Lean.Elab.letToHaveType and letToHaveValue read this option.
+priv fn command_cleanup_lets(mut s: State, t: u64) -> u64 fails { ElabError } {
+    if (s.scope.options.get_cloned(s.name("cleanup.letToHave")) ?? "true") != "true" { return t }
+    let_to_have(mut s,t)?
+}
+
+priv fn let_have_any(ts: Terms, mut memo: Map<u64,bool>, t: u64) -> bool {
+    if command_proof_atomic(ts,t) { return false }
+    if memo.get_cloned(t) is .Some(b) { return b }
+    let r = match ts.at(t) {
+        .App {fun,arg} => let_have_any(ts,mut memo,fun) || let_have_any(ts,mut memo,arg),
+        .Lam {ty,body,..} | .Pi {ty,body,..} => let_have_any(ts,mut memo,ty) || let_have_any(ts,mut memo,body),
+        .Let {ty,value,body,nondep,..} =>
+            !nondep || let_have_any(ts,mut memo,ty) || let_have_any(ts,mut memo,value) || let_have_any(ts,mut memo,body),
+        .Proj {value,..} => let_have_any(ts,mut memo,value),
+        _ => false,
+    }
+    memo.insert(t,r)
+    r
+}
+
+priv fn let_have_type(mut s: State, mut m: LetHave, r: LetHaveResult) -> u64 fails { ElabError } {
+    if r.ty is .Some(t) { return t }
+    let t = infer_type(mut s,r.expr)?
+    m.results.insert(r.expr,LetHaveResult {expr:r.expr,ty:.Some(t)})
+    t
+}
+
+/// Visit a type. Under a dependent `let` its own type must reduce to a sort.
+priv fn let_have_sort(mut s: State, mut m: LetHave, t: u64, check: bool) -> LetHaveResult fails { ElabError } {
+    let r = let_have_visit(mut s,mut m,t,check)?
+    if !check { return r }
+    let ty = whnf(mut s,let_have_type(mut s,mut m,r)?,.Irreducible)?
+    if !(s.terms.at(ty) is .Sort(_)) { fail .Unsupported("letToHave: type expected") }
+    LetHaveResult {expr:r.expr,ty:.Some(ty)}
+}
+
+/// `check` is Lean's `!letFVars.isEmpty`: a dependent `let` is in scope, so that the term has
+/// to be type checked in full to find the variables that this unfolds.
+priv fn let_have_visit(mut s: State, mut m: LetHave, t: u64, check: bool) -> LetHaveResult fails { ElabError } {
+    if m.results.get_cloned(t) is .Some(r) { return r }
+    let facts = s.terms.facts[t]
+    if (!check || !facts.fvar) && !let_have_any(s.terms,mut m.lets,t) { return LetHaveResult {expr:t} }
+    s.tick()?
+    let r = match s.terms.at(t) {
+        .App {..} => let_have_app(mut s,mut m,t,check)?,
+        .Lam {..} | .Let {..} | .Pi {..} => let_have_binder(mut s,mut m,t,check)?,
+        .Proj {strukt,index,value} => {
+            let v = let_have_visit(mut s,mut m,value,check)?
+            let e = s.terms.mk(.Proj {strukt,index,value:v.expr})
+            LetHaveResult {expr:e,ty:if check { .Some(infer_type(mut s,e)?) } else { .None }}
+        },
+        _ => LetHaveResult {expr:t,ty:if check { .Some(infer_type(mut s,t)?) } else { .None }},
+    }
+    m.results.insert(t,r)
+    r
+}
+
+priv fn let_have_app(mut s: State, mut m: LetHave, t: u64, check: bool) -> LetHaveResult fails { ElabError } {
+    let r = let_have_visit(mut s,mut m,s.terms.head(t),check)?
+    for arg in s.terms.args(t) {
+        let a = let_have_visit(mut s,mut m,arg,check)?
+        let e = s.terms.apps(r.expr,[a.expr])
+        if !check { r = LetHaveResult {expr:e}; continue }
+        let ft = let_have_type(mut s,mut m,r)?
+        if !(s.terms.at(ft) is .Pi {..}) { ft = whnf(mut s,ft,.Irreducible)? }
+        let .Pi {ty,body,..} = s.terms.at(ft) else { fail .Unsupported("letToHave: function expected") }
+        if !is_def_eq(mut s,ty,let_have_type(mut s,mut m,a)?,.Irreducible)? { fail .Unsupported("letToHave: argument type mismatch") }
+        r = LetHaveResult {expr:e,ty:.Some(s.terms.instantiate(body,[a.expr]))}
+    }
+    r
+}
+
+priv fn let_have_binder(mut s: State, mut m: LetHave, t: u64, check: bool) -> LetHaveResult fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    match s.terms.at(t) {
+        .Pi {name,info,ty,body} => {
+            let d = let_have_sort(mut s,mut m,ty,check)?
+            let x = s.push_local(LocalDecl {name,info,ty:d.expr})
+            let b = let_have_sort(mut s,mut m,s.terms.instantiate(body,[x]),check)?
+            let e = s.terms.mk(.Pi {name,info,ty:d.expr,body:s.terms.abstract_over(b.expr,[x])})
+            if !check { return LetHaveResult {expr:e} }
+            let .Sort(u) = s.terms.at(d.ty ?? 0) else { fail .Unsupported("letToHave: domain level") }
+            let .Sort(v) = s.terms.at(b.ty ?? 0) else { fail .Unsupported("letToHave: codomain level") }
+            LetHaveResult {expr:e,ty:.Some(s.terms.mk(.Sort(meta_imax(mut s.terms,u,v))))}
+        },
+        .Lam {name,info,ty,body} => {
+            let d = let_have_sort(mut s,mut m,ty,check)?
+            let x = s.push_local(LocalDecl {name,info,ty:d.expr})
+            let b = let_have_visit(mut s,mut m,s.terms.instantiate(body,[x]),check)?
+            let e = s.terms.mk(.Lam {name,info,ty:d.expr,body:s.terms.abstract_over(b.expr,[x])})
+            let r: Option<u64> = .None
+            if b.ty is .Some(bt) { r = .Some(s.terms.mk(.Pi {name,info,ty:d.expr,body:s.terms.abstract_over(bt,[x])})) }
+            LetHaveResult {expr:e,ty:r}
+        },
+        .Let {name,ty,value,body,nondep} => {
+            let d = let_have_sort(mut s,mut m,ty,check)?
+            let v = let_have_visit(mut s,mut m,value,check)?
+            if check && !is_def_eq(mut s,d.expr,let_have_type(mut s,mut m,v)?,.Irreducible)? { fail .Unsupported("letToHave: let value type mismatch") }
+            let x = s.push_local(LocalDecl {name,info:.Default,ty:d.expr,value:.Some(v.expr),nondep})
+            let .FVar(id) = s.terms.at(x) else { fail .Unsupported("letToHave: local declaration") }
+            let b = let_have_visit(mut s,mut m,s.terms.instantiate(body,[x]),check || !nondep)?
+            let used = if s.meta.zeta_used is .Some(set) { set.contains(id) } else { true }
+            let flag = nondep || !used
+            let e = s.terms.mk(.Let {name,ty:d.expr,value:v.expr,body:s.terms.abstract_over(b.expr,[x]),nondep:flag})
+            let r: Option<u64> = .None
+            if b.ty is .Some(bt) {
+                let open = s.terms.abstract_over(bt,[x])
+                r = .Some(if open == bt { bt } else { s.terms.mk(.Let {name,ty:d.expr,value:v.expr,body:open,nondep:flag}) })
+            }
+            LetHaveResult {expr:e,ty:r}
+        },
+        _ => fail .Unsupported("letToHave: binder expected"),
+    }
+}

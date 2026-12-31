@@ -1,56 +1,131 @@
 namespace loeb.elab
 
-/// Recognize overloaded notation applications with identical operands. Elaborating
-/// source operands once prevents speculative branches from installing auxiliary declarations.
-priv fn term_choice_app(mut s: State, stx:u64, expected:Option<u64>) -> u64 fails { ElabError } {
-    let fs: Vec<u64> = []
-    let args: Vec<u64> = []
-    for alt in term_children(s,stx) {
-        let node = alt
-        while term_kind(s,node) != "Lean.Parser.Term.app" {
-            let .Some(next) = expand_macro(mut s,node)? else { fail .Unsupported("non-application notation choice: ${term_kind(s,node)}") }
-            s.tick()?
-            node = next
-        }
-        let head = s.stx_arg(node,0)
-        if !(s.stx[head].node is .Ident) { fail .Unsupported("computed notation choice") }
-        let f = term_head(mut s,head)?
-        let actuals = term_children(s,s.stx_arg(node,1))
-        if fs.is_empty() { args.append_copy(actuals) } else if args != actuals {
-            fail .Unsupported("notation choice with different operands")
-        }
-        fs.push(f)
+/// One reading of an overloaded name or of a `choice` node.
+@derive(Copy)
+priv enum TermAlt { Name { name: u64, fields: u64 }, Node(u64) }
+
+priv struct TermApp { args: Vec<u64>, expected: Option<u64>, explicit: bool, stx: u64 }
+
+/// What Lean's saveState holds and the assignment trail does not.
+priv struct TermPoint {
+    mark: u64, ctx: u64, pending: u64, holes: u64, levels: u64, consts: u64, matchers: u64, sparse: u64,
+    scope: u64, proof_index: u64, forks: u64, logged: bool, progress: Map<(u64,u64),(u64,u64,u64)>,
+}
+
+priv fn term_point(mut s: State) -> TermPoint fails { ElabError } {
+    TermPoint {
+        mark: save(mut s)?, ctx: s.ctx, pending: s.terms_elab.pending.len(), holes: s.terms_elab.named_holes.len(),
+        levels: s.terms_elab.level_names.len(), consts: s.env.consts.len(), matchers: s.matching.by_value.len(),
+        sparse: s.matching.sparse.len(), scope: s.terms_elab.next_macro_scope, proof_index: s.scope.proof_index,
+        forks: s.matching.pred_forks, logged: s.terms_elab.logged, progress: s.matching.aux_progress.clone(),
     }
-    let refs: Vec<u64> = []
-    for a in args {
-        let v = elab_term(mut s,a,.None)?
-        refs.push(term_ref(mut s,a,v))
+}
+
+priv fn term_rollback(mut s: State, p: TermPoint) fails { ElabError } {
+    restore(mut s,p.mark)?
+    s.ctx = p.ctx
+    s.terms_elab.pending.truncate(p.pending)
+    s.terms_elab.named_holes.truncate(p.holes)
+    s.terms_elab.level_names.truncate(p.levels)
+    s.terms_elab.next_macro_scope = p.scope
+    s.terms_elab.logged = p.logged
+    let added: Set<u64> = Set.new()
+    for i in p.consts..s.env.consts.len() {
+        let n = s.env.consts[i].name
+        if !s.modules.constants.contains(n) { let _ = added.insert(n) }
     }
-    let picked: Option<u64> = .None
-    let incomplete = false
-    for f in fs {
-        let point = save(mut s)?
-        let pending = s.terms_elab.pending.len()
-        let attempt = try {
-            let v = term_apply(mut s,f,refs,expected,false)?
-            if expected is .Some(e) { let _ = ensure_has_type(mut s,e,v,stx)? }
-            term_synthesis_loop(mut s,pending,false,false)?
-            s.terms_elab.pending.len() == pending
-        }
-        restore(mut s,point)?
-        s.terms_elab.pending.truncate(pending)
-        match attempt {
-            .Ok(false) => { incomplete = true },
-            .Ok(true) => {
-                if picked.is_some() { fail .Message {text:"ambiguous notation",pos:s.stx[stx].start} }
-                picked = .Some(f)
-            },
-            .Err(.Message {..}) => {},
-            .Err(.Unsupported {what}) => { if what != "monad lift or missing coercion" { fail .Unsupported(what) } },
-            .Err(e) => fail e,
+    if added.is_empty() { return }
+    induct_restore_env(mut s,p.consts,added)
+    command_end_proof_cache(mut s,p.matchers,p.sparse)
+    s.matching.aux_progress = p.progress.clone()
+    s.matching.pred_forks = p.forks
+    s.scope.proof_index = p.proof_index
+    let stale: Vec<(u64,bool)> = []
+    s.scope.proof_cache.for_each { k, v => if added.contains(v) { stale.push(k) } }
+    for k in stale { let _ = s.scope.proof_cache.remove(k) }
+}
+
+priv fn term_alternative(mut s: State, alt: TermAlt, app: TermApp) -> u64 fails { ElabError } {
+    let e = match alt {
+        .Name {name,fields} => {
+            let f = term_const(mut s,name,[],app.stx)?
+            if fields != 0 { term_fields(mut s,f,term_field_components(mut s,fields)?,app.args,app.expected,app.explicit,app.stx)? }
+            else if app.explicit && app.args.is_empty() { f }
+            else { term_apply(mut s,f,app.args,app.expected,app.explicit)? }
+        },
+        .Node(node) => {
+            let t = if app.args.is_empty() { node } else {
+                let list = s.stx_node(s.name("null"),app.args.clone(),s.stx[app.stx].start,s.stx[app.stx].end)
+                s.stx_node(s.name("Lean.Parser.Term.app"),[node,list],s.stx[app.stx].start,s.stx[app.stx].end)
+            }
+            term_step(mut s,t,app.expected,false)?
+        },
+    }
+    if app.expected is .Some(ty) { ensure_has_type(mut s,ty,e,app.stx)? } else { e }
+}
+
+/// Lean's elabAppAux with `observing`: elaborate every reading, and keep the only one that works.
+priv fn term_overloaded(mut s: State, alts: Vec<TermAlt>, app: TermApp) -> u64 fails { ElabError } {
+    let point = term_point(mut s)?
+    let observing = s.terms_elab.observing
+    defer s.terms_elab.observing = observing
+    s.terms_elab.observing = true
+    let works: Vec<u64> = []
+    let first: Option<ElabError> = .None
+    for i in 0..alts.len() {
+        if i != 0 { term_rollback(mut s,point)? }
+        let r = try term_alternative(mut s,alts[i],app)
+        match r {
+            .Ok(e) => { works.push(i); if i+1 == alts.len() && works.len() == 1 && (observing || !s.terms_elab.logged) { return e } },
+            .Err(e) => { if !(e is .Message) { fail e }; if first.is_none() { first = .Some(e) } },
         }
     }
-    if picked.is_none() && incomplete { fail .Postpone }
-    let .Some(f) = picked else { fail .Message {text:"no matching notation",pos:s.stx[stx].start} }
-    term_apply(mut s,f,refs,expected,false)?
+    term_rollback(mut s,point)?
+    if works.len() > 1 { works = term_successes(mut s,alts,app,works,point)? }
+    if works.len() > 1 { fail .Message {text:"ambiguous term",pos:s.stx[app.stx].start} }
+    if works.is_empty() { fail first ?? ElabError.Message {text:"no matching notation",pos:s.stx[app.stx].start} }
+    s.terms_elab.observing = observing
+    term_alternative(mut s,alts[works[0]],app)?
+}
+
+/// Lean's getSuccesses for more than one success.
+priv fn term_successes(mut s: State, alts: Vec<TermAlt>, app: TermApp, works: Vec<u64>, point: TermPoint) -> Vec<u64> fails { ElabError } {
+    let last = works.clone()
+    for full in [false,true] {
+        let kept: Vec<u64> = []
+        for i in works {
+            let r = try {
+                let e = term_alternative(mut s,alts[i],app)?
+                if full { term_synth(mut s,point.pending,.Full)?; true } else { term_not_delayed(mut s,e,point.pending)? }
+            }
+            term_rollback(mut s,point)?
+            match r {
+                .Ok(ok) => if ok { kept.push(i) },
+                .Err(.Message {..}) => {},
+                .Err(.Unsupported {what}) => if !what.starts_with("stuck ") { fail .Unsupported(what) },
+                .Err(e) => fail e,
+            }
+        }
+        // A pass that rejects every candidate decides nothing.
+        if kept.is_empty() { return last }
+        if kept.len() == 1 { return kept }
+        last = move kept
+    }
+    last
+}
+
+/// False for a result that is only a coercion still to be found.
+priv fn term_not_delayed(mut s: State, e: u64, start: u64) -> bool fails { ElabError } {
+    if !(s.terms.at(e) is .MVar) { return true }
+    term_synth(mut s,start,.Light)?
+    let v = instantiate_mvars(mut s,e)?
+    for i in start..s.terms_elab.pending.len() {
+        if s.terms_elab.pending[i].goal == v && s.terms_elab.pending[i].problem is .Coercion { return false }
+    }
+    true
+}
+
+priv fn term_choice(mut s: State, node: u64, args: Vec<u64>, expected: Option<u64>, explicit: bool, stx: u64) -> u64 fails { ElabError } {
+    let alts = [TermAlt.Node(alt) for alt in term_children(s,node)]
+    term_overloaded(mut s,alts,TermApp {args:args.clone(),expected,explicit,stx})?
 }

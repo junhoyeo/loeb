@@ -6,194 +6,24 @@ pub struct MatchState {
     decl_name: u64 = 0,
     /// Auxiliary declarations in an unexposed body are private, even for a public theorem.
     private_aux: bool = false,
+    /// Constants that `realizeConst` made on this branch. A theorem body is a branch of its own.
+    realized: Set<u64> = Set.new(),
+    /// The signature of a declaration numbers its auxiliaries apart from the body.
+    header: bool = false,
     /// Lean's DeclNameGenerator.parentIdxs, innermost first, for asynchronous elaboration.
     parent_indices: Vec<u64> = [],
     /// Next index and the declaration that anchors it in the current branch.
     /// Child generator forks consumed by structural-recursion trials before matcher creation.
     pred_forks: u64 = 0,
     aux_progress: Map<(u64,u64),(u64,u64,u64)> = Map.new(),
-    source_patterns: Vec<(u64,u64,u64)> = [],
-    pattern_holes: Vec<u64> = [],
+    /// Metavariables that stand for Lean's inaccessible annotation of their value.
+    inaccessible: Set<u64> = Set.new(),
+    /// Lean's Term.Context.inPattern, which also turns implicit lambdas off.
+    in_pattern: bool = false,
     by_value: Map<(u64, bool, bool), u64> = Map.new(),
     sparse: Map<(u64, Vec<u64>, bool), u64> = Map.new(),
     smart: Map<u64,MatchSmart> = Map.new(),
     rec_info: Map<u64, MatchRecInfo> = Map.new(),
-}
-
-/// Elaborate `match` and `fun` with alternatives (`Lean.Parser.Term.match`, `matchAlts`).
-pub fn elab_match(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
-    let ctx = s.ctx
-    defer s.ctx = ctx
-    let k = s.stx_kind(stx)
-    let nomatch = k == s.name("Lean.Parser.Term.nomatch")
-    let is_match = nomatch || k == s.name("Lean.Parser.Term.match")
-    let alts = if is_match { s.stx_arg(stx, 5) }
-        else if k == s.name("Lean.Parser.Term.fun") { s.stx_arg(stx, 1) } else { stx }
-    let rows: Vec<MatchAltSyntax> = if nomatch { [] } else { match_alts(mut s, alts)? }
-    if !nomatch && rows.is_empty() { fail .Unsupported("empty match alternatives") }
-    let ds: Vec<u64> = []
-    let tys: Vec<u64> = []
-    let ns: Vec<u64> = []
-    let hs: Vec<u64> = []
-    let gen = true
-    let extra: Vec<u64> = []
-    if is_match {
-        let discrs = match_separated(s, s.stx_arg(stx, if nomatch { 1 } else { 3 }))
-        let opt = if nomatch { 0 } else { s.stx_arg(s.stx_arg(stx, 1), 0) }
-        let motive_stx = s.stx_arg(s.stx_arg(stx, 2), 0)
-        let explicit_ty: Option<u64> = .None
-        if motive_stx != 0 { explicit_ty = .Some(elab_type(mut s, s.stx_arg(motive_stx, 3))?) }
-        let tel = explicit_ty
-        let actuals: Vec<u64> = []
-        if opt != 0 { gen = s.stx_kind(s.stx_arg(opt, 3)) != s.name("Lean.Parser.Term.falseVal") }
-        if motive_stx != 0 {
-            if opt != 0 && gen { fail .Message { text: "Cannot generalize with an explicit motive", pos: s.stx[opt].start } }
-            gen = false
-        }
-        for discr in discrs {
-            let h = if nomatch { 0 } else { s.stx_arg(s.stx_arg(discr, 0), 0) }
-            let hname = if h == 0 { 0 } else { match_ident(s, h)? }
-            hs.push(hname)
-            let arg = if nomatch { discr } else { s.stx_arg(discr, 1) }
-            let v = if tel is .Some(mt) {
-                if h != 0 { fail .Message { text: "Explicit motive with a discriminant equality", pos: s.stx[h].start } }
-                let .Pi { ty: dom, body, .. } = s.terms.at(whnf(mut s, mt, .SemiReducible)?) else {
-                    fail .Message { text: "Function type expected for match motive", pos: s.stx[motive_stx].start }
-                }
-                let d = instantiate_mvars(mut s, match_checked_rhs(mut s, arg, dom)?)?
-                tel = .Some(s.terms.instantiate(body, [d]))
-                d
-            } else { instantiate_mvars(mut s, elab_term(mut s, arg, .None)?)? }
-            let ty = instantiate_mvars(mut s, infer_type(mut s, v)?)?
-            let binder_ty = ty
-            for i in 0..actuals.len() {
-                if actuals[i] != ds[i] {
-                    binder_ty = s.terms.instantiate(kabstract(mut s, binder_ty, actuals[i], .SemiReducible)?, [ds[i]])
-                }
-            }
-            actuals.push(v)
-            if motive_stx == 0 && opt == 0 && rows.len() == 1 && discrs.len() == 1 && rows[0].pats.len() == 1 && h == 0 {
-                let p = rows[0].pats[0]
-                if s.stx[p].node is .Ident { .. } && (match_head_const(mut s, p)?).is_none() {
-                    let n = match_ident(s, p)?
-                    if s.names.parent(n) == 0 {
-                        let x = s.push_local(LocalDecl { name: n, info: .Default, ty, value: .Some(v) })
-                        let r = term_checked(mut s, rows[0].rhs, expected)?
-                        let b = s.terms.abstract_over(instantiate_mvars(mut s, r)?, [x])
-                        return s.terms.mk(.Let { name: n, ty, value: v, body: b, nondep: false })
-                    }
-                }
-            }
-            if s.terms.at(v) is .FVar { id } {
-                if ds.contains(v) { fail .Unsupported("repeated match discriminant") }
-                ds.push(v)
-                ns.push(s.fvars[id].name)
-            } else {
-                // Lean elaborates non-atomic scrutinees once before creating the matcher.
-                let n = s.name("x")
-                ds.push(s.push_local(LocalDecl { name: n, ty: binder_ty, info: .Default, hidden: true }))
-                ns.push(n)
-            }
-            tys.push(binder_ty)
-        }
-        if gen {
-            for id in s.locals(ctx) {
-                let d = s.fvars[id]
-                if d.value.is_none() && d.info != .InstImplicit && (!d.hidden || meta_is_proof(mut s,s.terms.mk(.FVar { id }))?) {
-                    let local_ty=instantiate_mvars(mut s,d.ty)?
-                    if s.terms.facts[s.terms.abstract_over(local_ty, ds)].loose != 0 {
-                        let v = s.terms.mk(.FVar { id })
-                        if ds.contains(v) { continue }
-                        // Avoid capture when a source pattern shadows the generalized name.
-                        for row in rows {
-                            for p in row.pats {
-                                if match_stx_mentions(s, p, d.name) { fail .Unsupported("shadowed generalized match variable") }
-                            }
-                        }
-                        let name=if d.name==0 || ns.contains(d.name) {
-                            if !d.hidden { fail .Unsupported("shadowed generalized match variable") }
-                            term_fresh_binder_name(mut s,"x")
-                        } else { d.name }
-                        ds.push(v)
-                        actuals.push(v)
-                        ns.push(name)
-                        tys.push(local_ty)
-                        hs.push(0)
-                        extra.push(name)
-                    }
-                }
-            }
-        }
-        let result = if explicit_ty is .Some(mt) {
-            let e = mt
-            for i in 0..ds.len() {
-                let .Pi { name, info, body, ty, .. } = s.terms.at(whnf(mut s, e, .SemiReducible)?) else {
-                    fail .Unsupported("explicit motive telescope")
-                }
-                if info != .Default || ty != tys[i] { fail .Unsupported("non-default explicit motive telescope") }
-                ns[i] = name
-                e = s.terms.instantiate(body, [ds[i]])
-            }
-            e
-        } else {
-            let e = if expected is .Some(t) {
-                let current=instantiate_mvars(mut s,t)?
-                if s.terms.facts[current].mvar {
-                    // Instance goals may have been created while elaborating a preceding
-                    // structure field. Solve them before abstracting its discriminants.
-                    let cx=s.ctx
-                    for i in 0..s.terms_elab.pending.len() {
-                        let p=s.terms_elab.pending[i]
-                        if !(p.problem is .Instance) || s.terms.abstract_over(current,[p.goal])==current { continue }
-                        s.ctx=p.ctx
-                        let d=instantiate_mvars(mut s,p.ty)?
-                        if term_attempt_instance(mut s,d)? is .Some(v) { let _=assign(mut s,p.goal,v)? }
-                    }
-                    s.ctx=cx
-                    current=instantiate_mvars(mut s,current)?
-                }
-                current
-            } else { term_fresh_type(mut s)? }
-            // Match.lean abstracts the last discriminant first.
-            let i = actuals.len()
-            while i > 0 {
-                i -= 1
-                if actuals[i] != ds[i] {
-                    e = s.terms.instantiate(kabstract(mut s, e, actuals[i], .SemiReducible)?, [ds[i]])
-                }
-            }
-            e
-        }
-        return match_core(mut s, ds, actuals, ns, tys, hs, rows, extra, result, s.stx[stx].start,gen)?
-    }
-    let .Some(result) = expected else { fail .Postpone }
-    for _ in rows[0].pats {
-        let tel = whnf(mut s, result, .SemiReducible)?
-        let .Pi { info, ty, body, .. } = s.terms.at(tel) else { fail .Unsupported("expected function type for alternatives") }
-        if info != .Default && k == s.name("Lean.Parser.Term.fun") && s.stx_arg(stx, 0) != 0 {
-            fail .Unsupported("implicit alternative binders")
-        }
-        let name = s.name("x")
-        // expandMatchAltsIntoMatch emits explicit lambda binders even when the
-        // corresponding parameters in the declaration's type are implicit.
-        let v = s.push_local(LocalDecl { name, info: .Default, ty, hidden: true })
-        ds.push(v)
-        ns.push(name)
-        tys.push(ty)
-        hs.push(0)
-        result = s.terms.instantiate(body, [v])
-    }
-    let r = match_core(mut s, ds, ds, ns, tys, hs, rows, extra, result, s.stx[stx].start)?
-    mk_lambda(mut s, ds, r)?
-}
-
-priv struct MatchAlt {
-    forced: Vec<u64> = [],
-    constructors: Vec<u64> = [],
-    indices: Vec<u64> = [],
-    vars: Vec<u64>,
-    pats: Vec<u64>,
-    pos: u64,
 }
 
 /// Lean's getLevel, which mkEq uses as it is.
@@ -220,17 +50,6 @@ priv fn match_eq(mut s: State, ty: u64, a: u64, b: Option<u64>) -> u64 fails { E
     s.terms.apps(c, args)
 }
 
-priv fn match_eq_vars(mut s: State, ds: Vec<u64>, tys: Vec<u64>, ps: Vec<u64>, hs: Vec<u64>) -> Vec<u64> fails { ElabError } {
-    let eqs: Vec<u64> = []
-    for i in 0..ds.len() {
-        if hs[i] != 0 {
-            let eq = match_eq(mut s, tys[i], ds[i], .Some(ps[i]))?
-            eqs.push(match_local(mut s, hs[i], eq))
-        }
-    }
-    eqs
-}
-
 priv fn match_thunk(mut s: State, t: u64, lambda: bool) -> u64 {
     let name = s.name("_")
     let unit = match_const(mut s, s.name("Unit"), 0)
@@ -238,74 +57,84 @@ priv fn match_thunk(mut s: State, t: u64, lambda: bool) -> u64 {
     else { s.terms.mk(.Pi { name, info: .Default, ty: unit, body: t }) }
 }
 
-priv fn match_build(mut s: State, ds: Vec<u64>, ns: Vec<u64>, tys: Vec<u64>, hs: Vec<u64>, alts: Vec<MatchAlt>, uelim: u64, pos: u64, predicate_let: Option<(u64,u64)> = .None) -> u64 fails { ElabError } {
-    let ctx = s.ctx
-    defer s.ctx = ctx
+/// Match.mkMatcher. `xs` are the opened discriminants, `ctx` is the context outside of them and
+/// `hs` has the names of the discriminant equations.
+priv fn match_build(mut s: State, ctx: u64, xs: Vec<u64>, hs: Vec<u64>, alts: Vec<MatchAlt>, uelim: u64, pos: u64,
+        predicate_let: Option<(u64,u64)> = .None) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
     // A numeric name cannot collide with a universe parameter from source syntax.
     let fresh = s.names.num(0, 0)
     let u = if uelim == 0 { 0 } else { s.terms.level(.Param { name: fresh }) }
-    let xs: Vec<u64> = []
-    for i in 0..ds.len() {
-        let ty = s.terms.instantiate(s.terms.abstract_over(tys[i], ds.slice(0, i)), xs)
-        xs.push(match_local(mut s, ns[i], ty))
-        if hs.any({ h => h != 0 }) && ty != tys[i] { fail .Unsupported("heterogeneous match discriminant equalities") }
-    }
     let sort = s.terms.mk(.Sort { level: u })
     let motive = match_local(mut s, s.name("motive"), mk_pi(mut s, xs, sort)?)
     let args: Vec<u64> = [motive]
     args.append_copy(xs)
     let rows: Vec<MatchRow> = []
-    let roots: Vec<u64> = tys.clone()
+    let roots: Vec<u64> = []
+    for x in xs { roots.push(infer_type(mut s, x)?) }
+    let with_h = hs.any { h => h != 0 }
+    let base = s.ctx
     for i in 0..alts.len() {
         let alt = alts[i]
+        s.ctx = base
         for v in alt.vars {
             let .FVar { id } = s.terms.at(v) else { fail .Unsupported("pattern variable") }
-            s.fvars[id].ty = instantiate_mvars(mut s, s.fvars[id].ty)?
             roots.push(s.fvars[id].ty)
+            s.contexts.push(Context { parent: s.ctx, fvar: id })
+            s.ctx = s.contexts.len() - 1
         }
-        roots.append_copy(alt.pats)
+        let ps: Vec<u64> = []
+        for p in alt.pats { ps.push(match_pat_term(mut s, p, true)?) }
+        roots.append_copy(ps)
         let binders = alt.vars.clone()
-        let eqs = match_eq_vars(mut s, xs, tys, alt.pats, hs)?
-        binders.append_copy(eqs)
-        let ty = s.terms.apps(motive, alt.pats)
+        for j in 0..xs.len() {
+            if hs[j] != 0 { binders.push(match_local(mut s, hs[j], match_eq_and_proof(mut s, xs[j], ps[j])?.0)) }
+        }
+        let ty = s.terms.apps(motive, ps)
         let minor_ty = if binders.is_empty() { match_thunk(mut s, ty, false) } else { mk_pi(mut s, binders, ty)? }
+        s.ctx = base
         let minor = match_local(mut s, s.name("h_${i + 1}"), minor_ty)
+        base = s.ctx
         args.push(minor)
         let rhs = if binders.is_empty() { s.terms.apps(minor, [match_const(mut s, s.name("Unit.unit"), 0)]) }
             else { s.terms.apps(minor, alt.vars) }
-        let seen: Set<u64> = Set.new()
-        let pats: Vec<MatchPat> = []
-        for j in 0..alt.pats.len() { pats.push(match_pat_of_term(mut s, alt.pats[j], alt.vars, alt.forced.contains(j), mut seen)?) }
-        rows.push(MatchRow { index: i, pos: alt.pos, pats: move pats, rhs, decls: alt.vars.clone() })
+        rows.push(MatchRow { index: i, pos: alt.pos, pats: alt.pats.clone(), rhs, decls: alt.vars.clone() })
     }
+    s.ctx = base
     let result = s.terms.apps(motive, xs)
     let (owner,_) = match_aux_owner(mut s)?
     let reserved = match_aux_name(mut s,owner,"match")?
     let run = MatchRun { pos }
     // withCleanLCtxFor: only what the matcher mentions can take part in its case analysis.
     let locals = match_outer_deps(mut s, ctx, roots)?
-    let with_h = hs.any { n => n != 0 }
+    locals.append_copy(xs)
+    locals.push(motive)
+    let minors = args.slice(xs.len() + 1, args.len())
     let body = if with_h {
         let ys: Vec<u64> = []
-        let refls: Vec<u64> = []
-        for i in 0..xs.len() {
-            ys.push(match_local(mut s, ns[i], tys[i]))
-            if hs[i] != 0 { refls.push(match_eq(mut s, tys[i], xs[i], .None)?) }
+        for x in xs {
+            let .FVar { id } = s.terms.at(x) else { fail .Unsupported("match discriminant") }
+            let ty = match_replace_vars(mut s, s.fvars[id].ty, xs.slice(0, ys.len()), ys)
+            ys.push(match_local(mut s, s.fvars[id].name, ty))
         }
-        let eqs = match_eq_vars(mut s, xs, tys, ys, hs)?
+        let eqs: Vec<u64> = []
+        let refls: Vec<u64> = []
+        for j in 0..xs.len() {
+            if hs[j] == 0 { continue }
+            let (ty, refl) = match_eq_and_proof(mut s, xs[j], ys[j])?
+            eqs.push(match_local(mut s, hs[j], ty))
+            refls.push(refl)
+        }
         let target = mk_pi(mut s, eqs, s.terms.apps(motive, ys))?
-        locals.append_copy(xs)
-        locals.push(motive)
         locals.append_copy(ys)
-        locals.append_copy(args.slice(xs.len() + 1, args.len()))
+        locals.append_copy(minors)
         let goal = match_goal_new(mut s, move locals, target)
         let tree = match_process(mut s, MatchProblem { goal: move goal, vars: ys.clone(), alts: move rows }, mut run)?
         let applied = s.terms.apps(mk_lambda(mut s, ys, tree)?, xs)
         s.terms.apps(applied, refls)
     } else {
-        locals.append_copy(xs)
-        locals.push(motive)
-        locals.append_copy(args.slice(xs.len() + 1, args.len()))
+        locals.append_copy(minors)
         let goal = match_goal_new(mut s, move locals, result)
         match_process(mut s, MatchProblem { goal: move goal, vars: xs.clone(), alts: move rows }, mut run)?
     }
@@ -314,15 +143,11 @@ priv fn match_build(mut s: State, ds: Vec<u64>, ns: Vec<u64>, tys: Vec<u64>, hs:
     }
     let ty = mk_pi(mut s, args, result)?
     let value = mk_lambda(mut s, args, body)?
-    let arities: Vec<u64> = []
     let eq_count = hs.filter { h => h != 0 }.len()
-    for alt in alts { arities.push(std.num.max(alt.vars.len() + eq_count, 1)) }
-    let split: Vec<u64> = []
-    for i in 0..ds.len() {
-        if (alts.any { alt => !alt.forced.contains(i) && !(s.terms.at(alt.pats[i]) is .FVar { .. }) }) { split.push(i) }
-    }
-    let constructors=[alt.constructors.clone() for alt in alts]
-    match_register(mut s,reserved,ctx,ty,value,fresh,uelim,ds.len(),move split,move arities,move constructors,[alt.forced.clone() for alt in alts],predicate_let)?
+    let arities = [std.num.max(alt.vars.len() + eq_count, 1) for alt in alts]
+    let split = [j for j in 0..xs.len() if alts.any({ alt => match_pat_refutable(alt.pats[j]) })]
+    let forced = [[j for j in 0..xs.len() if alt.pats[j] is .Inaccessible { .. }] for alt in alts]
+    match_register(mut s,reserved,ctx,ty,value,fresh,uelim,xs.len(),move split,move arities,move forced,predicate_let)?
 }
 
 /// The variables of `ctx` that occur in `roots`, and what their types depend on.
@@ -347,263 +172,4 @@ priv fn match_outer_deps(mut s: State, ctx: u64, roots: Vec<u64>) -> Vec<u64> fa
 priv fn match_checked_rhs(mut s: State, stx: u64, ty: u64) -> u64 fails { ElabError } {
     let rhs = elab_term(mut s, stx, .Some(ty))?
     ensure_has_type(mut s, ty, rhs, stx)?
-}
-
-priv fn match_core(mut s: State, ds: Vec<u64>, actuals: Vec<u64>, ns: Vec<u64>, tys: Vec<u64>, hs: Vec<u64>, rows: Vec<MatchAltSyntax>, extra: Vec<u64>, expected: u64, pos: u64,generalize: bool=false,refined_indices: Vec<u64>=[]) -> u64 fails { ElabError } {
-    let ctx = s.ctx
-    defer s.ctx = ctx
-    if ds.len() > 1 && (hs.any { h => h != 0 }) {
-        for i in 1..ds.len() {
-            if s.terms.abstract_over(tys[i], ds.slice(0, i)) != tys[i] { fail .Unsupported("heterogeneous match discriminant equalities") }
-        }
-    }
-    let indices: Vec<u64> = []
-    if extra.is_empty() && !hs.any({ h => h!=0 }) {
-        let ty = whnf(mut s,tys[ds.len()-1],.SemiReducible)?
-        if s.terms.at(s.terms.head(ty)) is .Const { name,.. } && find_const(mut s,name)? is .Some(id) &&
-            s.env.consts[id].kind is .Inductive { nindices,nparams,.. } && nindices>0 {
-            indices = s.terms.args(ty).slice(nparams,nparams+nindices)
-        }
-    }
-    let index_deps: Vec<u64>=[]
-    if generalize && ds.len()==1 && !refined_indices.is_empty() {
-        let deps=refined_indices.clone()
-        for id in s.locals(ctx) {
-            let v=s.terms.mk(.FVar { id })
-            let d=s.fvars[id]
-            if ds.contains(v) || deps.contains(v) || (s.terms_elab.rec_name is .Some(rec) && rec.1==v) || d.hidden || d.value.is_some() || d.info==.InstImplicit { continue }
-            if s.terms.abstract_over(d.ty,deps)!=d.ty { index_deps.push(v);deps.push(v) }
-        }
-    }
-    let order: Vec<u64> = []
-    let template = s.terms.abstract_over(expected, ds)
-    let alts: Vec<MatchAlt> = []
-    let rhss: Vec<u64> = []
-    for row in rows {
-        s.ctx = ctx
-        if row.pats.len() + extra.len() != ds.len() { fail .Message { text: "Incorrect number of patterns", pos: row.pos } }
-        let vars: Vec<u64> = []
-        let ps: Vec<u64> = []
-        let source_start=s.matching.source_patterns.len()
-        defer s.matching.source_patterns.truncate(source_start)
-        let source_ps: Vec<u64>=[]
-        let saved_holes=s.matching.pattern_holes.len()
-        defer s.matching.pattern_holes.truncate(saved_holes)
-        let holes: Vec<(u64,u64,u64)>=[]
-        let forced: Vec<u64>=[]
-        let constructors: Vec<u64>=[]
-        let used: Set<u64> = Set.new()
-        for i in 0..ds.len() {
-            let ty = s.terms.instantiate(s.terms.abstract_over(tys[i], ds.slice(0, i)), ps)
-            if i < row.pats.len() {
-                if s.stx_kind(row.pats[i])==s.name("Lean.Parser.Term.hole") && ds.len()>1 &&
-                    (for later in row.pats.slice(i+1,row.pats.len()) { if match_nested_pattern(mut s,later)? { break true } } else { false }) &&
-                    tys.slice(i+1,tys.len()).any({ d => s.terms.abstract_over(d,[ds[i]])!=d }) {
-                    let hole=mk_mvar(mut s,ty,.Natural,0)?
-                    ps.push(hole);source_ps.push(hole);holes.push((i,hole,vars.len()));s.matching.pattern_holes.push(hole);continue
-                }
-                let cols: Vec<u64>=[]
-                if i+1==row.pats.len() && i>0 && !hs.any({ h => h!=0 }) {
-                    let d=whnf(mut s,tys[i],.SemiReducible)?
-                    if s.terms.at(s.terms.head(d)) is .Const { name,.. } && find_const(mut s,name)? is .Some(ci) &&
-                        s.env.consts[ci].kind is .Inductive { nindices,nparams,.. } && nindices>0 {
-                        for arg in s.terms.args(d).slice(nparams,nparams+nindices) {
-                            cols.push(ds.find_index({ v => v==arg }) ?? ds.len())
-                        }
-                    }
-                }
-                let pat=match_pattern_aux(mut s,row.pats[i],ty,s.name("x"),mut vars,mut used,!indices.is_empty() || !cols.is_empty())?
-                let source=pat
-                for (node,normalized,original) in s.matching.source_patterns.slice(source_start,s.matching.source_patterns.len()) {
-                    if node==row.pats[i] && normalized==pat { source=original;break }
-                }
-                if !cols.is_empty() {
-                    let result_ty=whnf(mut s,infer_type(mut s,pat)?,.SemiReducible)?
-                    let result_args=s.terms.args(result_ty)
-                    let replacements: Vec<u64>=[]
-                    let values: Vec<u64>=[]
-                    for j in 0..cols.len() {
-                        let col=cols[j]
-                        let actual_args=s.terms.args(whnf(mut s,ty,.SemiReducible)?)
-                        let real=result_args[result_args.len()-cols.len()+j]
-                        let prior=if col<i { ps[col] } else { actual_args[actual_args.len()-cols.len()+j] }
-                        if !is_def_eq(mut s,prior,real,.SemiReducible)? {
-                            let hole=whnf(mut s,prior,.SemiReducible)?
-                            let value=whnf(mut s,real,.SemiReducible)?
-                            if col>=i && indices.contains(hole) && !ds.contains(hole) && s.terms.at(hole) is .FVar { .. } { continue }
-                            let .FVar { id }=s.terms.at(hole) else { fail .Unsupported("explicit index constructor refinement") }
-                            if !vars.contains(hole) || !s.fvars[id].hidden || s.terms.abstract_over(value,[hole])!=value { fail .Unsupported("inaccessible explicit index variable") }
-                            replacements.push(hole);values.push(value)
-                        }
-                    }
-                    if !replacements.is_empty() {
-                        let kept: Vec<u64>=[]
-                        for v in vars {
-                            if replacements.contains(v) { continue }
-                            let actual_ty=infer_type(mut s,v)?
-                            let new_ty=match_replace_vars(mut s,actual_ty,replacements,values)
-                            if new_ty!=actual_ty {
-                                let .FVar { id }=s.terms.at(v) else { fail .Unsupported("refined pattern local") }
-                                let d=s.fvars[id]
-                                let fresh=s.push_local(LocalDecl { name:d.name,info:d.info,ty:new_ty,hidden:d.hidden })
-                                replacements.push(v);values.push(fresh);kept.push(fresh)
-                            } else { kept.push(v) }
-                        }
-                        vars=move kept
-                        // A wildcard that the constructor result determines is inaccessible.
-                        for j in 0..ps.len() { if replacements.contains(ps[j]) && !(s.terms.at(match_replace_vars(mut s,ps[j],replacements,values)) is .FVar { .. }) { forced.push(j) } }
-                        for old in mut ps { old=match_replace_vars(mut s,old,replacements,values) }
-                        for old in mut source_ps { old=match_replace_vars(mut s,old,replacements,values) }
-                        source=match_replace_vars(mut s,source,replacements,values)
-                        pat=match_replace_vars(mut s,pat,replacements,values)
-                        result_ty=infer_type(mut s,pat)?
-                        if !is_def_eq(mut s,result_ty,match_replace_vars(mut s,ty,replacements,values),.SemiReducible)? {
-                            fail .Unsupported("explicit indices do not determine constructor result")
-                        }
-                    } else if indices.is_empty() && !is_def_eq(mut s,result_ty,ty,.SemiReducible)? { fail .Unsupported("constructor result index") }
-                }
-                if s.terms.at(s.terms.head(pat)) is .Const { name,.. } && find_const(mut s,name)? is .Some(ci) &&
-                    s.env.consts[ci].kind is .Constructor { .. } { constructors.push(i) }
-                ps.push(pat);source_ps.push(source)
-            } else {
-                let v = match_local(mut s, extra[i - row.pats.len()], ty)
-                vars.push(v)
-                ps.push(v);source_ps.push(v)
-            }
-        }
-        let inserted=0u64
-        for (j,hole,at) in holes {
-            let v=instantiate_mvars(mut s,hole)?
-            if v==hole {
-                let x=s.push_local(LocalDecl { name:s.name("x"),info:.Default,ty:instantiate_mvars(mut s,infer_type(mut s,hole)?)?,hidden:true })
-                let .MVar { id }=s.terms.at(hole) else { fail .Unsupported("dependent pattern hole") }
-                meta_set_expr(mut s,id,x)
-                let rest=vars.slice(at+inserted,vars.len())
-                vars.truncate(at+inserted);vars.push(x);vars.append_move(move rest)
-                inserted+=1
-            } else { forced.push(j) }
-        }
-        if !holes.is_empty() {
-            let from: Vec<u64>=[]
-            let to: Vec<u64>=[]
-            for v in mut vars {
-                let .FVar { id }=s.terms.at(v) else { fail .Unsupported("pattern hole context") }
-                let d=s.fvars[id]
-                let dom=match_replace_vars(mut s,instantiate_mvars(mut s,d.ty)?,from,to)
-                if dom!=d.ty {
-                    let x=s.push_local(LocalDecl { name:d.name,info:d.info,ty:dom,hidden:d.hidden })
-                    from.push(v);to.push(x);v=x
-                }
-            }
-            for p in mut ps { p=match_replace_vars(mut s,instantiate_mvars(mut s,p)?,from,to) }
-            for p in mut source_ps { p=match_replace_vars(mut s,instantiate_mvars(mut s,p)?,from,to) }
-        }
-        let plain = [match_unannotate(mut s, p) for p in ps]
-        let originals=[match_unannotate(mut s,p) for p in source_ps]
-        let eqs = match_eq_vars(mut s, actuals, tys, originals, hs)?
-        let target = s.terms.instantiate(template,originals)
-        let pattern_indices: Vec<u64> = []
-        if !indices.is_empty() {
-            let pty = whnf(mut s,infer_type(mut s,plain[plain.len()-1])?,.SemiReducible)?
-            let iargs = s.terms.args(pty)
-            if iargs.len()<indices.len() { fail .Unsupported("indexed pattern result") }
-            pattern_indices = iargs.slice(iargs.len()-indices.len(),iargs.len())
-            for j in 0..indices.len() {
-                if ds.contains(indices[j]) || s.terms.abstract_over(indices[j],ds)!=indices[j] { continue }
-                if indices[j] == pattern_indices[j] || is_def_eq(mut s,indices[j],pattern_indices[j],.SemiReducible)? { continue }
-                if !(s.terms.at(indices[j]) is .FVar { .. }) { fail .Unsupported("nonvariable index refinement") }
-                if !order.contains(j) { order.push(j) }
-            }
-            if generalize && ds.len()==1 && order.any({ j => !refined_indices.contains(indices[j]) }) {
-                let refined_now=refined_indices.clone()
-                for j in order { if !refined_now.contains(indices[j]) { refined_now.push(indices[j]) } }
-                s.ctx=ctx
-                return match_core(mut s,ds,actuals,ns,tys,hs,rows,extra,expected,pos,true,refined_now)?
-            }
-            let from=ds.clone()
-            let to=originals.clone()
-            for j in order { from.push(indices[j]); to.push(pattern_indices[j]) }
-            for x in index_deps {
-                let .FVar { id }=s.terms.at(x) else { fail .Unsupported("generalized index dependency") }
-                let d=s.fvars[id]
-                let v=match_local(mut s,d.name,match_replace_vars(mut s,d.ty,from,to))
-                from.push(x);to.push(v);vars.push(v);ps.push(v)
-            }
-            target = match_replace_vars(mut s,expected,from,to)
-        }
-        let pending = s.terms_elab.pending.len()
-        let rhs = match_checked_rhs(mut s,row.rhs,target)?
-        term_synthesis_loop(mut s,pending,true,false)?
-        for p in mut ps { p=match_pat_beta(mut s,p) }
-        for v in vars {
-            let .FVar { id }=s.terms.at(v) else { continue }
-            s.fvars[id].ty=match_head_beta(mut s.terms,instantiate_mvars(mut s,s.fvars[id].ty)?)
-        }
-        let binders = vars.clone()
-        binders.append_copy(eqs)
-        if rows.len() == 1 && ps.len() == 1 && binders.is_empty() && expected == template {
-            if s.terms.at(ps[0]) is .Const { name, .. } && name == s.name("PUnit.unit") { return rhs }
-        }
-        rhss.push(if binders.is_empty() { match_thunk(mut s, rhs, true) } else { mk_lambda(mut s, binders, rhs)? })
-        alts.push(MatchAlt { vars: move vars, pats: move ps, pos: row.pos, indices: move pattern_indices,forced:move forced,constructors:move constructors })
-    }
-    s.ctx = ctx
-    let bs = ds.clone()
-    let names = ns.clone()
-    let domains = tys.clone()
-    let eqs = hs.clone()
-    let applied = actuals.clone()
-    let refined = !order.is_empty()
-    if refined {
-        // Each newly discovered index is prepended. Dependencies must precede the
-        // index that needs them, even when it was the first mismatch.
-        order.reverse()
-        let sorted: Vec<u64> = []
-        for _ in order {
-            for j in order {
-                if sorted.contains(j) { continue }
-                let ty = infer_type(mut s,indices[j])?
-                let pending = for k in order {
-                    if k!=j && !sorted.contains(k) && s.terms.abstract_over(ty,[indices[k]]) != ty { break true }
-                } else { false }
-                if !pending { sorted.push(j); break }
-            }
-        }
-        if sorted.len()!=order.len() { fail .Unsupported("cyclic discriminant indices") }
-        for alt in mut alts {
-            let ps = [alt.indices[j] for j in sorted]
-            alt.constructors=[j+sorted.len() for j in alt.constructors]
-            alt.forced=[j+sorted.len() for j in alt.forced]
-            for j in 0..sorted.len() { alt.forced.push(j) }
-            ps.append_copy(alt.pats)
-            alt.pats = move ps
-        }
-        bs = [indices[j] for j in sorted]
-        names = []
-        domains = []
-        for x in bs {
-            let .FVar { id } = s.terms.at(x) else { fail .Unsupported("generalized index") }
-            names.push(s.fvars[id].name); domains.push(s.fvars[id].ty)
-        }
-        applied=bs.clone()
-        bs.append_copy(ds);applied.append_copy(actuals);names.append_copy(ns);domains.append_copy(tys)
-        eqs=[0u64 for _ in bs]
-    }
-    for x in index_deps {
-        let .FVar { id }=s.terms.at(x) else { fail .Unsupported("generalized index dependency") }
-        let d=s.fvars[id]
-        bs.push(x);applied.push(x);names.push(d.name);domains.push(d.ty);eqs.push(0)
-    }
-    let matcher = match_build(mut s,bs,names,domains,eqs,alts,match_sort_level(mut s,expected)?,pos)?
-    let motive = instantiate_mvars(mut s, expected)?
-    let i = bs.len()
-    while i > 0 {
-        i -= 1
-        let body = s.terms.abstract_over(motive, [bs[i]])
-        motive = s.terms.mk(.Lam { name: names[i], info: .Default, ty: domains[i], body })
-    }
-    let args: Vec<u64> = [motive]
-    args.append_copy(applied)
-    args.append_move(move rhss)
-    s.terms.apps(matcher, args)
 }
