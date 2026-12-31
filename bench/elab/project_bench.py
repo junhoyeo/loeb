@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Throughput of `loeb check -j N` on many files, against one `lean` per file with N at a time.
+"""Throughput of `loeb check -j N` on many files, against Lean with N processes.
 
     python3 bench/elab/project_bench.py --loeb .build/loeb --mathlib MATHLIB --out .build/project.json \\
-        [--sample 300] [--survey] [--jobs 1 8 24]
+        (--package batteries | --sample 300 | --survey) [--jobs 1 4 8 16 24]
 
-A first run of all files finds those that Loeb accepts. Only these are timed: a file that Loeb does not
-finish stops early, and that is no speed. Both programs start a file after the files of the list that it
-imports, also through other modules. The .olean files are those of Lean.
+Runs before the timed ones find the files that Loeb accepts. Only these are timed: a file that Loeb does
+not finish stops early, and that is no speed. The number of the others is part of the result.
+
+--package copies the sources of a package of Mathlib to .build/package and builds it with Lake. For each
+N, Lake then builds the accepted modules again, and nothing else. --sample and --survey take files of the
+libraries, which cannot be built in place: there one `lean` runs per file, after the files of the list
+that it imports. Lean also compiles, runs linters and writes the module files; Loeb does not.
 """
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -17,6 +21,7 @@ from pathlib import Path
 import random
 import re
 import resource
+import shutil
 import subprocess
 import sys
 import time
@@ -35,9 +40,67 @@ def timed(run):
 
 
 def loeb(args, files, jobs):
-    p = subprocess.run([args.loeb, "check", *map(str, files), "--old", "-j", str(jobs)], capture_output=True, text=True,
-                       cwd=HERE.parent.parent)
+    # The traces of a Mathlib from the cache do not have the hashes that Loeb compares.
+    old = [] if args.package else ["--old"]
+    env = {**os.environ, "LOEB_RUNTIME_DIR": str(HERE.parent.parent / "runtime/compiled")}
+    p = subprocess.run([args.loeb, "check", *map(str, files), *old, "-j", str(jobs)], capture_output=True, text=True, env=env)
     return p.returncode, p.stdout, p.stderr
+
+
+def accept(args, files):
+    """The files that Loeb accepts. A file blocked by another one of the list gets a run without it."""
+    left, first = files, None
+    while True:
+        (code, out, err), usage = timed(lambda: loeb(args, left, max(args.jobs)))
+        first = first or {**usage, "exit": code, "stderr": err}
+        good = [f for f in left if f"checked: {f}\n" in out]
+        blocked = [f for f in left if f"not checked: {f} depends on " in err]
+        print(f"{len(left)} files: {len(good)} accepted, {len(blocked)} blocked, {len(left)-len(good)-len(blocked)} not finished",
+              flush=True)
+        if not good and not blocked:
+            sys.exit(err[-2000:])
+        if len(good) == len(left):
+            return good, first
+        # When no file of the list failed, the cause is a module outside of it: a new run changes nothing.
+        keep = set(good) if len(good) + len(blocked) == len(left) else set(good) | set(blocked)
+        left = [f for f in left if f in keep]
+
+
+def package(args):
+    """A copy of the package, built by Lake, and its modules."""
+    source = args.mathlib / ".lake/packages" / args.package
+    copy = HERE.parent.parent / ".build/package" / args.package
+    shutil.rmtree(copy, ignore_errors=True)
+    shutil.copytree(source, copy, ignore=shutil.ignore_patterns(".lake", ".git"))
+    library = args.package.capitalize()
+    failed, usage = timed(lambda: lake(copy, [library], max(args.jobs)))
+    if failed:
+        sys.exit("lake build: " + failed)
+    print(f"lake build {library}, all of it, {max(args.jobs)} threads:", usage, flush=True)
+    return copy, sorted([copy / f"{library}.lean", *(copy / library).rglob("*.lean")]), usage
+
+
+def lake(copy, targets, jobs):
+    # Lake 4.35.0 has no option for the number of processes. It uses Lean's thread pool.
+    env = {k: v for k, v in os.environ.items() if k != "LEAN_PATH"} | {"LEAN_NUM_THREADS": str(jobs)}
+    p = subprocess.run(["lake", "build", *targets], cwd=copy, env=env, capture_output=True, text=True)
+    return (p.stdout + p.stderr)[-1500:] if p.returncode else ""
+
+
+def rebuild(copy, files, jobs):
+    """Remove what Lake has built for `files`, and build it again. Lake must build these and no others."""
+    modules = [".".join(f.relative_to(copy).with_suffix("").parts) for f in files]
+    lib = copy / ".lake/build/lib/lean"
+    for m in modules:
+        for old in lib.joinpath(*m.split(".")).parent.glob(m.split(".")[-1] + ".*"):
+            old.unlink()
+    before = {p: p.stat().st_mtime_ns for p in lib.rglob("*.olean")}
+    failed, usage = timed(lambda: lake(copy, ["+" + m for m in modules], jobs))
+    after = {p: p.stat().st_mtime_ns for p in lib.rglob("*.olean")}
+    built = sum(before.get(p) != t for p, t in after.items())
+    if failed or built != len(modules):
+        sys.exit(f"Lake built {built} modules in place of {len(modules)}: {failed}")
+    return [], usage
 
 
 def order(files, roots):
@@ -89,8 +152,9 @@ def main():
     ap.add_argument("--mathlib", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--sample", type=int, default=0, help="files of Mathlib, drawn with a fixed seed")
+    ap.add_argument("--package", default="", help="a package of Mathlib with a lakefile.toml, like batteries")
     ap.add_argument("--survey", action="store_true", help="the files of library-sample.json")
-    ap.add_argument("--jobs", type=int, nargs="+", default=[1, 8, 24])
+    ap.add_argument("--jobs", type=int, nargs="+", default=[1, 4, 8, 16, 24])
     args = ap.parse_args()
     mathlib = args.mathlib.resolve()
     source = Path(subprocess.check_output(["lean", "--print-prefix"], text=True).strip()).resolve() / "src/lean"
@@ -102,26 +166,23 @@ def main():
             files += [p for r in roots if (p := r.joinpath(*m.split(".")).with_suffix(".lean")).is_file()][:1]
     if args.sample:
         files += random.Random(270127).sample(sorted((mathlib / "Mathlib").rglob("*.lean")), args.sample)
+    copy = whole = None
+    if args.package:
+        copy, files, whole = package(args)
     files = list(dict.fromkeys(files))
-    (code, out, err), first = timed(lambda: loeb(args, files, max(args.jobs)))
-    accepted = [f for f in files if f"checked: {f}\n" in out]
-    blocked = err.count("not checked: ")
-    print(f"{len(files)} files: {len(accepted)} accepted, {blocked} blocked by an import, "
-          f"{len(files)-len(accepted)-blocked} not finished; exit {code}", first, flush=True)
-    if not accepted:
-        sys.exit(err[-2000:])
-    needs = order(accepted, roots)
+    accepted, first = accept(args, files)
+    needs = None if copy else order(accepted, roots)
     rows, outputs = [], []
     for jobs in args.jobs:
         (code, out, err), a = timed(lambda: loeb(args, accepted, jobs))
         outputs.append((code, out, err))
-        failed, b = timed(lambda: lean(accepted, needs, jobs, mathlib))
+        failed, b = rebuild(copy, accepted, jobs) if copy else timed(lambda: lean(accepted, needs, jobs, mathlib))
         rows.append({"jobs": jobs, "loeb": a, "lean": b, "loeb_exit": code, "lean_failed": failed})
         print(rows[-1], flush=True)
     same = all(o == outputs[0] for o in outputs)
     print("output of Loeb is the same for every -j:", same)
-    args.out.write_text(json.dumps({"files": [str(f) for f in files], "accepted": [str(f) for f in accepted], "first": first,
-                                    "rows": rows, "same_output": same, "stderr": err}, indent=1) + "\n")
+    args.out.write_text(json.dumps({"files": [str(f) for f in files], "accepted": [str(f) for f in accepted], "first": first, "whole_build": whole,
+                                    "rows": rows, "same_output": same}, indent=1) + "\n")
 
 
 if __name__ == "__main__":
