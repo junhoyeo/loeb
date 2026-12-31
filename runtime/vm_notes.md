@@ -79,6 +79,19 @@ These follow from the code, and are not tested:
 
 A linked step in `ir.linked` saves the map lookup of `ir_step` for straight-line code. On `Reject.lean` it took the user time from 8.8 and 8.5 s to 7.3 and 7.7 s, two runs each.
 
+### Native parts of the import
+
+`projects_native.blood` replaces four compiled functions: the two loops of `finalizeImport` that fill `const2ModIdx` and the constant map, the shift of `Array.insertIdx`, and `Name.quickCmp`. A function is replaced only when its declaration has the expected types. Known constants, maps that grow and shared objects go to Lean's own code. The two loops run only in an import and allocate less than Lean's code; the other two also run in tactics and keep the number of allocations, which Lean counts as heartbeats.
+
+`loeb.env_check.main ROOTS MODULE` imports a module with and without them and compares the sessions: constants, module indices, extension states and the global references. `IO.stdGenRef` is left out, because Lean seeds it from random bytes. A comparison holds two sessions; the one for `Mathlib.Order.Basic` needs 16 GB.
+
+| Module | Steps, Lean's code | Steps, native | Objects compared | Result |
+| --- | ---: | ---: | ---: | --- |
+| `Init` | 120,390,974 | 90,053,716 | 11,862,463 | equal |
+| `Mathlib.Order.Basic` | 250,956,532 | 146,303,349 | 36,799,382 | equal |
+
+The steps include the initializers.
+
 ## Where compiled tactics spend their steps, and a faster code format
 
 Measured on `/tmp/loeb-elab/Live2.lean`: one structure, one inductive type, two `omega` (one of them fails) and one `grind`, importing `Init`. An instrumented copy of the VM counted every executed IR step per function. Calls and returns are not steps here. One run.
