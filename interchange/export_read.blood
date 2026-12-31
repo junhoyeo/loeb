@@ -31,8 +31,8 @@ pub enum NdjsonLevel {
 }
 
 /// An expression of the file. A binder name is an index into `names`, the text of a literal
-/// one into `strings`, and the levels of a constant one into `lists`. `mdata` is transparent:
-/// such an expression is its inner expression.
+/// one into `strings`, and the levels of a constant one into `lists`. There is no `mdata`: the
+/// reader refuses a file with an `mdata` line (`Unsupported`).
 @derive(Copy, Eq)
 pub enum NdjsonExpr {
     /// The de Bruijn variable `index`.
@@ -97,7 +97,7 @@ pub enum NdjsonQuotKind {
 /// `ty` and `value` are indices into `NdjsonExport.exprs`, with `Param` levels naming the
 /// parameters. The `all` of definitions, theorems and opaque declarations is read and dropped:
 /// the kernel never looks at it.
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum NdjsonDecl {
     /// `axiom`: a constant `name : ty`. `unsafe` is Lean's `isUnsafe`.
     Axiom { name: u64, params: u64, ty: u64, unsafe: bool }
@@ -114,6 +114,7 @@ pub enum NdjsonDecl {
 }
 
 /// Lean's `InductiveVal`: one type of a mutual block, which `NdjsonExport.blocks` lists.
+@derive(Eq)
 pub struct NdjsonTypeVal {
     /// The name of the type.
     name: u64,
@@ -140,7 +141,7 @@ pub struct NdjsonTypeVal {
 }
 
 /// Lean's `ConstructorVal`: a constructor of one type of a mutual block.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct NdjsonCtorVal {
     /// The name of the constructor.
     name: u64,
@@ -161,7 +162,7 @@ pub struct NdjsonCtorVal {
 }
 
 /// Lean's `RecursorRule`: one case of a recursor.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct NdjsonRecRule {
     /// The constructor this case is for.
     ctor: u64,
@@ -172,6 +173,7 @@ pub struct NdjsonRecRule {
 }
 
 /// Lean's `RecursorVal`: a recursor of a mutual block.
+@derive(Eq)
 pub struct NdjsonRecVal {
     /// The name of the recursor.
     name: u64,
@@ -234,6 +236,60 @@ pub struct NdjsonExport {
 // missing key or a value of the wrong JSON type. Each object is read in one pass: a member that
 // comes twice fails as soon as it is seen again, and one that is missing at the end.
 
+// The limits. The loader and the kernel walk names, levels and terms by recursion, and lines that
+// share parts can write a large tree in a few bytes. So a file with anything beyond these limits
+// fails `OutOfFuel` while it is read. The names, levels and terms of Lean and Mathlib are far
+// below them: at most 178 bytes, 11 levels deep and 310 terms deep for all inductive types.
+
+/// The bytes of the dotted form of a name, without the marks of `name_to_string`.
+priv const MAX_NAME_BYTES: u64 = 4096
+/// The nodes of a level as a tree.
+priv const MAX_LEVEL_SIZE: u64 = 4096
+/// The nested parts of a term.
+priv const MAX_TERM_HEIGHT: u64 = 10000
+/// The digits of a numeral. Reading a numeral takes the square of this.
+priv const MAX_DIGITS: u64 = 65536
+
+/// What the limits count, for each line read so far.
+priv struct Sizes {
+    names: Vec<u64> = [0],
+    levels: Vec<u64> = [1],
+    terms: Vec<u64> = [],
+}
+
+/// `size`, unless it is beyond `limit`.
+priv fn within(size: u64, limit: u64) -> u64 fails { Error } {
+    if size > limit { fail .OutOfFuel }
+    size
+}
+
+priv fn name_size(z: Sizes, m: NdjsonExport, n: NdjsonName) -> u64 {
+    match n {
+        .Anonymous => 0
+        .Str { pre, text } => z.names[pre] + m.strings[text].len() + 1
+        // The longest numeral of 64 bits.
+        .Num { pre, .. } => z.names[pre] + 21
+    }
+}
+
+priv fn level_size(z: Sizes, l: NdjsonLevel) -> u64 {
+    match l {
+        .Zero | .Param { .. } => 1
+        .Succ { x } => z.levels[x] + 1
+        .Max { a, b } | .IMax { a, b } => z.levels[a] + z.levels[b] + 1
+    }
+}
+
+priv fn term_height(z: Sizes, e: NdjsonExpr) -> u64 {
+    match e {
+        .Var { .. } | .Sort { .. } | .Const { .. } | .Nat { .. } | .Str { .. } => 0
+        .App { fun: a, arg: b } | .Lam { domain: a, body: b, .. } | .Pi { domain: a, body: b, .. } =>
+            std.num.max(z.terms[a], z.terms[b]) + 1
+        .Let { ty, value, body, .. } => std.num.max(z.terms[ty], std.num.max(z.terms[value], z.terms[body])) + 1
+        .Proj { value, .. } => z.terms[value] + 1
+    }
+}
+
 /// The three tables a line adds to, named by the key that carries the index.
 @derive(Copy, Eq)
 priv enum Table { Names, Levels, Exprs }
@@ -286,6 +342,7 @@ priv fn push_index<T>(mut xs: Vec<T>, move x: T) -> u64 {
 priv fn read_digits(v: std.json.Cursor) -> str fails { Error, std.json.Bad } {
     let s = v.as_str()?
     if s.is_empty() { fail .BadFormat }
+    let _ = within(s.len(), MAX_DIGITS)?
     for i in 0..s.len() {
         let c = s.byte(i)
         if c < '0' || c > '9' { fail .BadFormat }
@@ -486,7 +543,10 @@ priv fn read_proj(v: std.json.Cursor, m: NdjsonExport) -> NdjsonExpr fails { Err
     .Proj { strukt, index, value }
 }
 
-/// The expression is its inner expression; `data` is an object that is skipped.
+/// Lean's kernel keeps an `mdata` apart from its inner expression in an inductive declaration:
+/// it rejects one around a constructor result, and `Box T` differs from `Box (mdata T)`. So a
+/// file written with `--export-mdata` could get another verdict from this checker, and the line
+/// fails `Unsupported`, after its shape is checked.
 priv fn read_mdata(v: std.json.Cursor, m: NdjsonExport) -> NdjsonExpr fails { Error, std.json.Bad } {
     let d = v
     let inner: Option<u64> = .None
@@ -498,9 +558,9 @@ priv fn read_mdata(v: std.json.Cursor, m: NdjsonExport) -> NdjsonExpr fails { Er
             _ => fail .BadFormat,
         }
     }
-    let .Some(inner) = inner else { fail .BadFormat }
+    let .Some(_) = inner else { fail .BadFormat }
     if data != 1 { fail .BadFormat }
-    m.exprs[inner]
+    fail .Unsupported
 }
 
 priv fn read_expr(v: std.json.Cursor, mut m: NdjsonExport, kind: str) -> NdjsonExpr fails { Error, std.json.Bad } {
@@ -868,7 +928,7 @@ priv fn read_decl(v: std.json.Cursor, mut m: NdjsonExport, kind: str) -> NdjsonD
 }
 
 /// One line. `first_line` tells whether it is the first one, which must be the `meta` object.
-priv fn read_line(mut m: NdjsonExport, first_line: bool, doc: std.json.Cursor) fails { Error, std.json.Bad } {
+priv fn read_line(mut m: NdjsonExport, mut z: Sizes, first_line: bool, doc: std.json.Cursor) fails { Error, std.json.Bad } {
     let d = doc
     let table: Option<Table> = .None
     let idx: Option<u64> = .None
@@ -894,23 +954,27 @@ priv fn read_line(mut m: NdjsonExport, first_line: bool, doc: std.json.Cursor) f
     }
     match kind {
         "str" => {
-            let n = read_name(value, m.names.len(), mut m, true)?
             let _ = take_index(.Names, table, idx, m.names.len())?
+            let n = read_name(value, m.names.len(), mut m, true)?
+            z.names.push(within(name_size(z, m, n), MAX_NAME_BYTES)?)
             m.names.push(n)
         },
         "num" => {
-            let n = read_name(value, m.names.len(), mut m, false)?
             let _ = take_index(.Names, table, idx, m.names.len())?
+            let n = read_name(value, m.names.len(), mut m, false)?
+            z.names.push(within(name_size(z, m, n), MAX_NAME_BYTES)?)
             m.names.push(n)
         },
         "succ" | "max" | "imax" | "param" => {
-            let l = read_level(value, m, kind)?
             let _ = take_index(.Levels, table, idx, m.levels.len())?
+            let l = read_level(value, m, kind)?
+            z.levels.push(within(level_size(z, l), MAX_LEVEL_SIZE)?)
             m.levels.push(l)
         },
         "bvar" | "sort" | "const" | "app" | "lam" | "forallE" | "letE" | "proj" | "natVal" | "strVal" | "mdata" => {
-            let e = read_expr(value, mut m, kind)?
             let _ = take_index(.Exprs, table, idx, m.exprs.len())?
+            let e = read_expr(value, mut m, kind)?
+            z.terms.push(within(term_height(z, e), MAX_TERM_HEIGHT)?)
             m.exprs.push(e)
         },
         _ => {
@@ -922,14 +986,16 @@ priv fn read_line(mut m: NdjsonExport, first_line: bool, doc: std.json.Cursor) f
 }
 
 /// Read a file of the NDJSON format 3.1.0 into its tables. Anything that is not what the
-/// writer of lean4export for Lean v4.35.0 writes fails `BadFormat`.
+/// writer of lean4export for Lean v4.35.0 writes fails `BadFormat`; an `mdata` line, which only
+/// `--export-mdata` writes, fails `Unsupported`.
 pub fn read_export(bytes: [u8]) -> NdjsonExport fails { Error } {
     let m = new_export()
+    let sizes = Sizes {}
     let c = std.json.Cursor.new(bytes)
     let first = true
     try {
         while c.next_doc()? is .Some(doc) {
-            read_line(mut m, first, doc)?
+            read_line(mut m, mut sizes, first, doc)?
             first = false
         }
         if first { fail .BadFormat }

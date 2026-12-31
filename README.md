@@ -320,7 +320,7 @@ Lean unfolds a theorem there ([#14](https://github.com/junhoyeo/loeb/issues/14))
 
 - Each kernel query has a step budget. `OutOfFuel` means the check is not
   complete. It does not mean the terms are different. The demo uses 10,000
-  steps and the CLI uses 100,000.
+  steps and the CLI uses 1,000,000.
 - The budget does not bound memory, recursion depth or substitution. Source
   files and single-term proofs are limited to 64 KiB and 1,024 tokens.
   Bundles have [their own limits](reference/Format.md). Use small inputs
