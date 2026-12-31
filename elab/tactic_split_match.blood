@@ -1,0 +1,279 @@
+namespace loeb.elab
+
+priv fn tactic_match_shape(s: State, n: u64) -> Option<(u64,u64,Vec<u64>,Option<u64>)> {
+    if s.matching.rec_info.get_view(n) is .Some(m) { return .Some((m.captures,m.discrs,m.alt_arity.clone(),m.uelim)) }
+    if s.modules.extensions.matchers.get_view(n) is .Some(m) {
+        let arities: Vec<u64> = []
+        for a in m.alternatives { arities.push(if a.2 { 1u64 } else { a.0+a.1 }) }
+        return .Some((m.params,m.discrs,move arities,m.elim_pos))
+    }
+    .None
+}
+
+priv fn tactic_find_match(mut s: State,t: u64,mut seen: Set<u64>) -> Option<u64> fails { ElabError } {
+    if !seen.insert(t) { return .None }
+    let h = s.terms.head(t)
+    if s.terms.at(h) is .Const { name, .. } {
+        if tactic_match_shape(s,name) is .Some(shape) && s.terms.args(t).len() >= shape.0+1+shape.1+shape.2.len() { return .Some(t) }
+        if name == s.name("ite") || name == s.name("dite") { fail .Unsupported("nested conditional before matcher") }
+    }
+    if s.terms.facts[t].loose == 0 && meta_is_proof(mut s,t)? { return .None }
+    match s.terms.at(t) {
+        .App { .. } => {
+            let ty = infer_type(mut s,h)?
+            for x in s.terms.args(t) {
+                let w = whnf(mut s,ty,.Reducible)?
+                let .Pi { info,body, .. } = s.terms.at(w) else { fail .Unsupported("split search telescope") }
+                if info == .Default && tactic_find_match(mut s,x,mut seen)? is .Some(found) { return .Some(found) }
+                ty = s.terms.instantiate(body,[x])
+            }
+        },
+        .Pi { ty,body, .. } => {
+            if tactic_find_match(mut s,ty,mut seen)? is .Some(found) { return .Some(found) }
+            if s.terms.facts[body].loose == 0 { return tactic_find_match(mut s,body,mut seen)? }
+            fail .Unsupported("split search beneath dependent binder")
+        },
+        .Lam { .. } | .Let { .. } | .Proj { .. } => fail .Unsupported("split search beneath binding or projection"),
+        _ => {},
+    }
+    .None
+}
+
+priv fn tactic_realize_splitter(mut s: State, name: u64, np: u64, nd: u64, arities: Vec<u64>) -> u64 fails { ElabError } {
+    let base = command_private_name(mut s,name)
+    let root = name
+    while s.names.parent(root) != 0 { root = s.names.parent(root) }
+    if root == s.name("_private") { base = name }
+    let splitter = s.names.str(base,"splitter")
+    if find_const(mut s,splitter)?.is_some() { return splitter }
+    let id = find_const(mut s,name)? ?? (fail .Unsupported("missing matcher"))
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = 0
+    let params = s.env.consts[id].params.clone()
+    let ls = s.terms.list([s.terms.level(.Param { name: p }) for p in params])
+    let m = s.terms.mk(.Const { name,levels: ls })
+    let ty = s.env.consts[id].ty
+    let xs: Vec<u64> = []
+    for _ in 0..(np+1+nd+arities.len()) {
+        let (x,b) = match_open_pi(mut s,ty)?
+        xs.push(x)
+        ty = b
+    }
+    let ctx = s.ctx
+    let staged: Vec<ConstInfo> = []
+    let heads: Vec<Vec<Option<u64>>> = []
+    let alts = xs.slice(np+nd+1,xs.len())
+    let motive = xs[np]
+    for i in 0..arities.len() {
+        s.ctx = ctx
+        let sig = infer_type(mut s,alts[i])?
+        let fs: Vec<u64> = []
+        for _ in 0..arities[i] {
+            let (v,b) = match_open_pi(mut s,sig)?
+            fs.push(v)
+            sig = b
+        }
+        if s.terms.head(sig) != motive { fail .Unsupported("matcher equation with discriminant equalities") }
+        let pats = s.terms.args(sig)
+        if pats.len() != nd { fail .Unsupported("matcher equation discriminants") }
+        let hs: Vec<Option<u64>> = []
+        for p in pats {
+            let h = s.terms.at(s.terms.head(p))
+            let n = if h is .Const { name: cn, .. } && find_const(mut s,cn)? is .Some(ci) && s.env.consts[ci].kind is .Constructor {
+                Option.Some(cn)
+            } else { Option.None<u64> }
+            hs.push(n)
+        }
+        for prev in heads {
+            let disjoint = for j in 0..nd {
+                if prev[j].is_some() && hs[j].is_some() && prev[j] != hs[j] { break true }
+            } else { false }
+            if !disjoint { fail .Unsupported("overlapping matcher needs a generated decision tree") }
+        }
+        heads.push(move hs)
+        let args = xs.slice(0,np+1)
+        args.append_copy(pats)
+        args.append_copy(alts)
+        let lhs = s.terms.apps(m,args)
+        let fields = fs.clone()
+        if fs.len() == 1 && infer_type(mut s,fs[0])? == term_builtin(mut s,"Unit",[])? && s.terms.abstract_over(sig,fs) == sig {
+            fields = [term_builtin(mut s,"Unit.unit",[])?]
+            fs.clear()
+        }
+        let rhs = s.terms.apps(alts[i],fields)
+        if !is_def_eq(mut s,lhs,rhs,.SemiReducible)? { fail .Unsupported("matcher equation not reflexive") }
+        let t = infer_type(mut s,lhs)?
+        let binders = xs.slice(0,np+1)
+        binders.append_copy(fs)
+        binders.append_copy(alts)
+        let eq = mk_pi(mut s,binders,match_eq(mut s,t,lhs,.Some(rhs))?)?
+        let proof = mk_lambda(mut s,binders,match_eq(mut s,t,lhs,.None)?)?
+        if s.terms.facts[eq].fvar || s.terms.facts[proof].fvar { fail .Unsupported("open splitter equation") }
+        staged.push(ConstInfo { name: s.names.str(base,"eq_${i+1}"),params: params.clone(),ty: eq,kind: .Theorem { value: proof } })
+    }
+    for info in move staged { if find_const(mut s,info.name)?.is_none() { let _ = s.add_const(move info) } }
+    let _ = s.add_const(ConstInfo { name: splitter,params,ty: s.env.consts[id].ty,kind: .Definition { value: m,height: 0,abbreviation: true } })
+    splitter
+}
+
+priv fn tactic_reduce_split(mut s: State,t: u64,name: u64,mut cache: Map<u64,u64>) -> u64 fails { ElabError } {
+    if cache.get_cloned(t) is .Some(v) { return v }
+    let head = s.terms.at(s.terms.head(t))
+    let result = if head is .Const { name: m,levels } && m == name {
+        let id = find_const(mut s,m)? ?? (fail .Unsupported("split matcher"))
+        let .Definition { value, .. } = s.env.consts[id].kind else { fail .Unsupported("unexposed split matcher") }
+        meta_matcher(mut s,id,value,levels,s.terms.args(t),.SemiReducible)? ?? (fail .Unsupported("split requires conditional matcher equation"))
+    } else if s.terms.at(t) is .App { fun,arg } {
+        let f = tactic_reduce_split(mut s,fun,name,mut cache)?
+        let a = tactic_reduce_split(mut s,arg,name,mut cache)?
+        s.terms.mk(.App { fun: f,arg: a })
+    } else if s.terms.at(t) is .Pi | .Let | .Lam | .Proj {
+        let uses = CommandUses {}
+        command_uses(s.terms,mut uses,t)?
+        if uses.consts.contains(name) { fail .Unsupported("simplifying split beneath binder") }
+        t
+    } else { t }
+    cache.insert(t,result)
+    result
+}
+
+priv fn tactic_split_match(mut s: State,mut f: TacticFrame,g: u64,d: MVarDecl,t: u64,stx: u64) fails { ElabError } {
+    let visited: Set<u64> = Set.new()
+    let .Some(candidate) = tactic_find_match(mut s,t,mut visited)? else { fail tactic_err(s,stx,"no match or conditional to split") }
+    let .Const { name,levels } = s.terms.at(s.terms.head(candidate)) else { fail .Unsupported("split match head") }
+    let .Some((np,nd,arities,elim)) = tactic_match_shape(s,name) else { fail .Unsupported("split matcher info") }
+    let args = s.terms.args(candidate)
+    let ds = args.slice(np+1,np+nd+1)
+    if ds.any({ x => !(s.terms.at(x) is .FVar) }) {
+        return tactic_generalize_match(mut s,mut f,g,d,t,candidate,name,np,ds,stx)?
+    }
+    let splitter = tactic_realize_splitter(mut s,name,np,nd,arities)?
+    let ls = s.terms.list_at(levels)
+    let u = term_type_level(mut s,d.ty)?
+    if elim is .Some(i) && i < ls.len() { ls[i] = u } else if u != 0 { fail .Unsupported("splitter elimination universe") }
+    let c = s.terms.mk(.Const { name: splitter,levels: s.terms.list(move ls) })
+    let app = s.terms.apps(c,args.slice(0,np))
+    let w = whnf(mut s,infer_type(mut s,app)?,.SemiReducible)?
+    let .Pi { ty: motive_ty, .. } = s.terms.at(w) else { fail .Unsupported("splitter motive") }
+    let (motive,refls) = tactic_cases_motive(mut s,motive_ty,ds,d.ty)?
+    app = s.terms.apps(app,[motive])
+    app = s.terms.apps(app,ds)
+    let gs: Vec<u64> = []
+    let saved = s.ctx
+    defer s.ctx = saved
+    for i in 0..arities.len() {
+        s.ctx = saved
+        let w = whnf(mut s,infer_type(mut s,app)?,.SemiReducible)?
+        let .Pi { name: n,ty: dom, .. } = s.terms.at(w) else { fail .Unsupported("splitter branch") }
+        let pair = tactic_minor(mut s,mut f,d.ctx,d.user,dom,arities[i],n,.None,[],stx)?
+        app = s.terms.apps(app,[pair.0])
+        let .Some(sub) = tactic_cases_unify(mut s,mut f,pair.1,nd,stx)? else { continue }
+        let decl = s.mvars[tactic_id(s,sub)?]
+        s.ctx = decl.ctx
+        let ty = instantiate_mvars(mut s,decl.ty)?
+        let cache: Map<u64,u64> = Map.new()
+        let dst = tactic_reduce_split(mut s,ty,name,mut cache)?
+        if dst == ty { fail .Unsupported("splitter did not reduce selected matcher") }
+        let next = mk_mvar(mut s,dst,.SyntheticOpaque,decl.user)?
+        let hint = tactic_constant_app(mut s,"id",[term_type_level(mut s,ty)?],[ty,next])?
+        tactic_assign(mut s,sub,hint,stx)?
+        gs.push(next)
+    }
+    s.ctx = saved
+    tactic_assign(mut s,g,s.terms.apps(app,refls),stx)?
+    tactic_replace(mut f,move gs)
+}
+
+// Generalize only occurrences in this matcher's discriminant slots. Other
+// occurrences of the same expression in the goal remain unchanged.
+priv fn tactic_replace_discrs(mut s: State,t: u64,matcher: u64,np: u64,ds: Vec<u64>,ys: Vec<u64>,mut memo: Map<u64,u64>) -> u64 fails { ElabError } {
+    if memo.get_cloned(t) is .Some(v) { return v }
+    let head = s.terms.head(t)
+    let v = if s.terms.at(head) is .Const { name, .. } && name == matcher {
+        let a = s.terms.args(t)
+        if a.len() > np+ds.len() && a.slice(np+1,np+1+ds.len()) == ds {
+            for j in 0..ds.len() { a[np+1+j] = ys[j] }
+            s.terms.apps(head,a)
+        } else { t }
+    } else {
+        match s.terms.at(t) {
+            .App { fun,arg } => {
+                let h = tactic_replace_discrs(mut s,fun,matcher,np,ds,ys,mut memo)?
+                let a = tactic_replace_discrs(mut s,arg,matcher,np,ds,ys,mut memo)?
+                s.terms.mk(.App { fun: h,arg: a })
+            },
+            .Pi { .. } | .Lam { .. } | .Let { .. } | .Proj { .. } => {
+                let uses = CommandUses {}
+                command_uses(s.terms,mut uses,t)?
+                if uses.consts.contains(matcher) { fail .Unsupported("generalized match inside binding") }
+                t
+            },
+            _ => t,
+        }
+    }
+    memo.insert(t,v)
+    v
+}
+
+priv fn tactic_generalize_match(mut s: State,mut f: TacticFrame,g: u64,d: MVarDecl,t: u64,candidate: u64,
+    name: u64,np: u64,ds: Vec<u64>,stx: u64) fails { ElabError } {
+    let saved = s.ctx
+    defer s.ctx = saved
+    let args = s.terms.args(candidate)
+    let mut_ty = infer_type(mut s,s.terms.apps(s.terms.head(candidate),args.slice(0,np)))?
+    let .Pi { ty: motive_ty, .. } = s.terms.at(whnf(mut s,mut_ty,.SemiReducible)?) else { fail .Unsupported("match motive") }
+    let next = motive_ty
+    let ys: Vec<u64> = []
+    let hyps: Vec<u64> = []
+    let inputs = ds.clone()
+    for x in ds {
+        if meta_is_proof(mut s,x)? && !(s.terms.at(x) is .FVar) { fail .Unsupported("generalizing a proof discriminant") }
+        let (y,b) = match_open_pi(mut s,next)?
+        ys.push(y)
+        next = b
+    }
+    for j in 0..ds.len() {
+        let a = infer_type(mut s,ds[j])?
+        if !is_def_eq(mut s,a,infer_type(mut s,ys[j])?,.SemiReducible)? { fail .Unsupported("dependent computed discriminants") }
+        let h = match_eq(mut s,a,ds[j],.Some(ys[j]))?
+        let x = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s,"heq"),info: .Default,ty: h })
+        hyps.push(x)
+        inputs.push(match_eq(mut s,a,ds[j],.None)?)
+    }
+    let memo: Map<u64,u64> = Map.new()
+    let ty = tactic_replace_discrs(mut s,t,name,np,ds,ys,mut memo)?
+    if ty == t { fail .Unsupported("generalized matcher not found") }
+    let xs = ys
+    xs.append_copy(hyps)
+    let pi = mk_pi(mut s,xs,ty)?
+    let sub = mk_mvar(mut s,ty,.SyntheticOpaque,d.user)?
+    s.ctx = saved
+    let aux = mk_mvar(mut s,pi,.SyntheticOpaque,d.user)?
+    tactic_assign(mut s,g,s.terms.apps(aux,inputs),stx)?
+    f.binders.push(TacticBinder { goal: aux,body: sub,locals: move xs })
+    tactic_replace(mut f,[sub])
+    let decl = s.mvars[tactic_id(s,sub)?]
+    s.ctx = decl.ctx
+    tactic_split_match(mut s,mut f,sub,decl,ty,stx)?
+    // The extra equality survives only when neither side can be substituted.
+    // Re-select it by its unique hygienic name after index unification.
+    let produced = f.goals.len()
+    for i in 0..produced {
+        let branch = f.goals[i]
+        if s.mvars[tactic_id(s,branch)?].ctx == saved { continue }
+        for h in hyps {
+            let .FVar(id) = s.terms.at(h) else { fail .Unsupported("split equation") }
+            let branch_ctx = s.mvars[tactic_id(s,branch)?].ctx
+            s.ctx = branch_ctx
+            let .Some(hyp) = term_local(mut s,s.fvars[id].name) else { continue }
+            let eq = tactic_eq_args(mut s,infer_type(mut s,hyp)?)?
+            if eq is .Some(a) {
+                let lhs = s.terms.at(a[1]) is .FVar
+                let rhs = s.terms.at(a[2]) is .FVar
+                if lhs || rhs { branch = tactic_subst_core(mut s,mut f,branch,hyp,stx,.Some(!lhs))? }
+            }
+        }
+        f.goals[i] = branch
+    }
+}

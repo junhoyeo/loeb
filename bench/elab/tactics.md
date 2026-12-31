@@ -64,3 +64,27 @@ Count each `node` whose kind occurs in the imported parser extension’s `tactic
 | `use` | 0 | 0 | 0 | 1 | 1 |
 
 The external tactic nodes are Mathlib’s `simp_rw` (8), `by_cases!`, `contrapose`, `convert`, `subsingleton` and `use` (1 each); Batteries’ `<;> […]` (3) and `exacts` (1); and Aesop’s `aesop` (1). Lean’s `grind` occurs 90 times. There are no source occurrences of `tauto`, `decide` or `omega`.
+
+## Runtime comparison of simp goal states
+
+Lean and Löb elaborated the four modules against the installed 4.35.0 library. The reference counts actual invocations of Lean's `evalSimp`, including internal invocations, so the counts differ from the source census above. Löb recorded every call reaching its `simp` handler, even if the enclosing proof later failed. The native parse with verified recovery boundaries and the Lean syntax-dump run gave identical observations. Trusted command recovery was enabled in both runs; recovered proofs count toward none of the results below.
+
+| Module | Lean calls | Löb reached | Same input and output | Same output, different input | Different full context | No result |
+|---|---:|---:|---:|---:|---:|---:|
+| Mathlib.Basic.Logic.Basic | 47 | 8 | 2 | 0 | 0 | 6 |
+| Mathlib.Logic.Function.Basic | 32 | 6 | 1 | 0 | 0 | 5 |
+| Mathlib.Data.List.Basic | 104 | 20 | 8 | 1 | 1 | 10 |
+| Mathlib.Logic.Relation | 9 | 1 | 0 | 0 | 0 | 1 |
+| **Total** | **192** | **35** | **11** | **1** | **1** | **22** |
+
+The comparator pairs source byte spans and compares the ordered goals, local hypothesis types and values, and targets. It ignores binder display names and consistently renames universe parameters across the before/after pair. It does not reduce expressions or use proof irrelevance. A temporary universe parameter in the diagnostic represents a still-unassigned universe; it is never assigned in the production elaboration.
+
+At byte 30,902 in Data.List.Basic both sides closed the goal from different input states. At byte 18,620, `simp only [length_tail] at h` entered with four locals on Löb and ten on Lean; the states still differed afterward. Comparing the target and the changed hypothesis using only their referenced locals gave equal expressions before and after. Neither row is counted as a full-state match. In the other 22 calls Löb returned `Unsupported`; nine named a simproc, eight stopped on simp-rule syntax, four had an open metavariable, and one stopped on local pattern indexing.
+
+[tactic_normal_forms.json](tactic_normal_forms.json) lists every observation and reason. To reproduce, put Mathlib and its dependency build directories on `LEAN_PATH`, select Blood 0.0.28, then run:
+
+```sh
+bench/elab/tactic_normal_forms.sh /path/to/mathlib /tmp/loeb-simp-report
+```
+
+The output directory contains the complete pre/post expression DAGs and per-command records, not just the totals.
