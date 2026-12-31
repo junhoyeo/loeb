@@ -40,7 +40,20 @@ def vmReplaceCase (n : Nat) : Nat := Id.run do
   let child := if n != 0 then mkConst `False else mkApp (mkBVar 0) (mkBVar 0)
   return if x == mkApp child child then 1 else 0
 
+def vmDelayedCase (n : Nat) : Nat := Id.run do
+  let m : MVarId := ⟨`m⟩
+  let p : MVarId := ⟨`pending⟩
+  let x := mkFVar ⟨`x⟩
+  let ctx : MetavarContext := {}
+  let ctx := { ctx with dAssignment := ctx.dAssignment.insert m ⟨#[x],p⟩ }
+  let ctx := if n == 0 then ctx else assignExp ctx p (mkApp x x)
+  let arg := mkConst `True
+  let original := mkApp (mkMVar m) arg
+  let (e, _) := instantiateMVarsCore ctx original
+  return if e == (if n == 0 then original else mkApp arg arg) then 1 else 0
+
 def main : IO Unit := do
   for n in [:2] do IO.println s!"vmLevelCase {n} {vmLevelCase n}"
   for n in [:2] do IO.println s!"vmExprCase {n} {vmExprCase n}"
   for n in [:2] do IO.println s!"vmReplaceCase {n} {vmReplaceCase n}"
+  for n in [:2] do IO.println s!"vmDelayedCase {n} {vmDelayedCase n}"

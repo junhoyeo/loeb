@@ -34,6 +34,15 @@ def vmGrindClosed (env : Environment) (target : Expr) (hidden : Array Bool) : IO
   ctx.runMetaM <| withNativeLocals target hidden hidden.size fun xs ty => do
     let hole ← mkFreshExprMVar ty .syntheticOpaque
     let proof ← vmRunGrind hole.mvarId! stx
+    -- Tactics may create auxiliary theorems in their private CoreM state.
+    -- Inline just those new declarations; callers do not inherit that state.
+    let after ← getEnv
+    let proof ← Core.transform proof (pre := fun e => do
+      let .const n us := e | return .continue
+      if env.contains n then return .done e
+      let some ci := after.find? n | throwError "unknown constant in tactic result: {n}"
+      let some value := ci.value? (allowOpaque := true) | throwError "tactic generated an axiom: {n}"
+      return .visit (value.instantiateLevelParams ci.levelParams us))
     let result ← mkLambdaFVars xs proof (usedLetOnly := false) (generalizeNondepLet := false)
     checkWithKernel result
     unless ← isDefEq target (← inferType result) do throwError "wrong closed grind proof"
