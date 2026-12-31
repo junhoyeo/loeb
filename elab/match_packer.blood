@@ -1,0 +1,209 @@
+namespace loeb.elab
+
+/// The domains of the alternatives, and their right-nested PSum type.
+priv struct MatchPacker { domains: Vec<u64>, arities: Vec<u64>, sum: u64 }
+
+priv fn match_pack_domain(mut s: State,xs: Vec<u64>) -> u64 fails { ElabError } {
+    if xs.is_empty() { return term_builtin(mut s,"Unit",[])? }
+    let i=xs.len()-1
+    let result=infer_type(mut s,xs[i])?
+    while i>0 {
+        i-=1
+        let a=infer_type(mut s,xs[i])?
+        let b=mk_lambda(mut s,[xs[i]],result)?
+        result=match_builtin_app(mut s,"PSigma",[match_sort_level(mut s,a)?,match_sort_level(mut s,result)?],[a,b])?
+    }
+    result
+}
+
+priv fn match_product(mut s: State,dom: u64,args: Vec<u64>,i: u64) -> u64 fails { ElabError } {
+    if args.is_empty() { return term_builtin(mut s,"Unit.unit",[])? }
+    if i+1==args.len() { return args[i] }
+    let p=s.terms.args(dom)
+    let .Const { name,levels }=s.terms.at(s.terms.head(dom)) else { fail .Unsupported("packed product type") }
+    if name!=s.name("PSigma") || p.len()!=2 { fail .Unsupported("packed product telescope") }
+    let tail=meta_beta_apps(mut s.terms,p[1],[args[i]])
+    let rest=match_product(mut s,tail,args,i+1)?
+    s.terms.apps(match_const(mut s,s.name("PSigma.mk"),levels),[p[0],p[1],args[i],rest])
+}
+
+priv fn match_pack_inj(mut s: State,p: MatchPacker,dom: u64,i: u64,k: u64,arg: u64) -> u64 fails { ElabError } {
+    if i+1==p.domains.len() { return arg }
+    let args=s.terms.args(dom)
+    let .Const { name,levels }=s.terms.at(s.terms.head(dom)) else { fail .Unsupported("packed sum type") }
+    if args.len()!=2 || name!=s.name("PSum") { fail .Unsupported("packed sum telescope") }
+    let next=if i==k { arg } else { match_pack_inj(mut s,p,args[1],i+1,k,arg)? }
+    s.terms.apps(match_const(mut s,s.name(if i==k { "PSum.inl" } else { "PSum.inr" }),levels),[args[0],args[1],next])
+}
+
+priv fn match_packed_arg(mut s: State,p: MatchPacker,k: u64,args: Vec<u64>) -> u64 fails { ElabError } {
+    if args.len()!=p.arities[k] { fail .Unsupported("partial packed recursive call") }
+    match_pack_inj(mut s,p,p.sum,0,k,match_product(mut s,p.domains[k],args,0)?)?
+}
+
+priv fn match_projections(mut s: State,arity: u64,x: u64) -> Vec<u64> {
+    let out: Vec<u64>=[]
+    if arity==0 { return out }
+    let v=x
+    for _ in 1..arity {
+        out.push(s.terms.mk(.Proj { strukt: s.name("PSigma"),index: 0,value: v }))
+        v=s.terms.mk(.Proj { strukt: s.name("PSigma"),index: 1,value: v })
+    }
+    out.push(v)
+    out
+}
+
+priv fn match_unpack_product(mut s: State,x: u64,cod: u64,alt: u64,arity: u64) -> u64 fails { ElabError } {
+    if arity==0 { return alt }
+    if arity==1 { return meta_beta_apps(mut s.terms,alt,[x]) }
+    let ctx=s.ctx
+    defer s.ctx=ctx
+    let ty=infer_type(mut s,x)?
+    let ps=s.terms.args(ty)
+    let .Const { name,levels }=s.terms.at(s.terms.head(ty)) else { fail .Unsupported("PSigma alternative") }
+    if name!=s.name("PSigma") || ps.len()!=2 { fail .Unsupported("PSigma alternative domain") }
+    let (a,body)=match_open_lambda(mut s,alt)?
+    let b=match_local(mut s,s.name("x"),meta_beta_apps(mut s.terms,ps[1],[a]))
+    let pair=s.terms.apps(match_const(mut s,s.name("PSigma.mk"),levels),[ps[0],ps[1],a,b])
+    let minor=match_unpack_product(mut s,b,match_replace_vars(mut s,cod,[x],[pair]),body,arity-1)?
+    let us: Vec<u64>=[match_sort_level(mut s,cod)?]
+    us.append_copy(s.terms.list_at(levels))
+    match_builtin_app(mut s,"PSigma.casesOn",us,[ps[0],ps[1],mk_lambda(mut s,[x],cod)?,x,mk_lambda(mut s,[a,b],minor)?])?
+}
+
+priv fn match_unpack_sum(mut s: State,alts: Vec<u64>,i: u64,x: u64,cod: u64) -> u64 fails { ElabError } {
+    if i+1==alts.len() { return meta_beta_apps(mut s.terms,alts[i],[x]) }
+    let ctx=s.ctx
+    defer s.ctx=ctx
+    let ty=infer_type(mut s,x)?
+    let ps=s.terms.args(ty)
+    let .Const { name,levels }=s.terms.at(s.terms.head(ty)) else { fail .Unsupported("PSum alternative") }
+    if name!=s.name("PSum") || ps.len()!=2 { fail .Unsupported("PSum alternative domain") }
+    let r=match_local(mut s,s.name("x"),ps[1])
+    let inr=s.terms.apps(match_const(mut s,s.name("PSum.inr"),levels),[ps[0],ps[1],r])
+    let bt=match_replace_vars(mut s,cod,[x],[inr])
+    let right=if i+2==alts.len() { alts[i+1] } else { mk_lambda(mut s,[r],match_unpack_sum(mut s,alts,i+1,r,bt)?)? }
+    let us: Vec<u64>=[match_sort_level(mut s,cod)?]
+    us.append_copy(s.terms.list_at(levels))
+    match_builtin_app(mut s,"PSum.casesOn",us,[ps[0],ps[1],mk_lambda(mut s,[x],cod)?,x,alts[i],right])?
+}
+
+/// Lower a clique after fixed-parameter analysis. Inputs contain only varying arguments.
+pub fn match_wf_group(mut s: State, ns: Vec<u64>,fs: Vec<u64>,types: Vec<u64>,vals: Vec<u64>,measures: Vec<u64>,tactics: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let orig=s.ctx
+    defer s.ctx=orig
+    let ds: Vec<u64>=[]
+    let arities: Vec<u64>=[]
+    let xss: Vec<Vec<u64>>=[]
+    let bodies: Vec<u64>=[]
+    let measures1: Vec<u64>=[]
+    let cods: Vec<u64>=[]
+    let unary_xs: Vec<u64>=[]
+    let ar: u64=0
+    let result_u: u64=0
+    for i in 0..ns.len() {
+        s.ctx=orig
+        let xs: Vec<u64>=[]
+        let t=types[i]
+        let v=vals[i]
+        while s.terms.at(v) is .Lam { .. } {
+            let (x,b)=match_open_lambda(mut s,v)?
+            let .Pi { body,.. }=s.terms.at(t) else { fail .Unsupported("packed value telescope") }
+            xs.push(x);v=b;t=s.terms.instantiate(body,[x])
+        }
+        if fs.len()==1 {
+            let fixed=[true for _ in xs]
+            let seen: Set<u64>=Set.new()
+            match_fixed(s.terms,v,fs[i],xs,mut fixed,mut seen)?
+            if fixed.any({ b => b }) { fail .Unsupported("fixed parameters in packed definition") }
+        }
+        let dom=match_pack_domain(mut s,xs)?
+        let x=match_local(mut s,s.name("_x"),dom)
+        let ret=match_replace_vars(mut s,t,xs,match_projections(mut s,xs.len(),x))
+        let ru=match_sort_level(mut s,ret)?
+        let mval=meta_beta_apps(mut s.terms,measures[i],xs)
+        let range=infer_type(mut s,mval)?
+        if s.terms.abstract_over(range,xs)!=range || (i>0 && (!is_def_eq(mut s,range,ar,.SemiReducible)? || ru!=result_u)) {
+            fail .Unsupported("incompatible packed codomains")
+        }
+        ar=range;result_u=ru
+        ds.push(dom); arities.push(xs.len()); xss.push(xs.clone());unary_xs.push(x);cods.push(ret)
+        bodies.push(mk_lambda(mut s,[x],match_unpack_product(mut s,x,ret,vals[i],xs.len())?)?)
+        measures1.push(mk_lambda(mut s,[x],match_unpack_product(mut s,x,range,measures[i],xs.len())?)?)
+    }
+    if ds.is_empty() { fail .Unsupported("empty well-founded group") }
+    s.ctx=orig
+    let sum=ds[ds.len()-1]
+    let j=ds.len()-1
+    while j>0 { j-=1;sum=match_builtin_app(mut s,"PSum",[match_sort_level(mut s,ds[j])?,match_sort_level(mut s,sum)?],[ds[j],sum])? }
+    let p=MatchPacker { domains: ds,arities,sum }
+    let x=match_local(mut s,s.name("_x"),sum)
+    let ret=if ns.len()==1 { match_replace_vars(mut s,cods[0],[unary_xs[0]],[x]) } else {
+        let arms: Vec<u64>=[]
+        for i in 0..ns.len() { arms.push(mk_lambda(mut s,[unary_xs[i]],cods[i])?) }
+        match_unpack_sum(mut s,arms,0,x,s.terms.mk(.Sort { level: result_u }))?
+    }
+    let packed_ty=mk_pi(mut s,[x],ret)?
+    let whole=mk_lambda(mut s,[x],match_unpack_sum(mut s,bodies,0,x,ret)?)?
+    let measure=mk_lambda(mut s,[x],match_unpack_sum(mut s,measures1,0,x,ar)?)?
+    let owner=s.names.str(ns[0],if ns.len()==1 { "_unary" } else { "_mutual" })
+    if (find_const(mut s,owner)?).is_some() { fail .Unsupported("packed definition name conflict") }
+    let recursive=match_local(mut s,owner,packed_ty)
+    let replaces: Vec<u64>=[]
+    for i in 0..ns.len() {
+        replaces.push(mk_lambda(mut s,xss[i],s.terms.apps(recursive,[match_packed_arg(mut s,p,i,xss[i])?]))?)
+    }
+    let beta: Map<u64,u64>=Map.new()
+    let val=match_beta(mut s,match_replace_vars(mut s,whole,fs,replaces),mut beta)
+    let packed_value=match_wf_unary(mut s,owner,recursive,packed_ty,val,measure,tactics)?
+    let height=command_height(mut s,packed_value)?
+    let _=s.add_const(ConstInfo { name: owner,params: [],ty: packed_ty,kind: .Definition { value: packed_value,height,abbreviation: false } })
+    let out: Vec<u64>=[]
+    for i in 0..ns.len() {
+        let call=s.terms.apps(match_const(mut s,owner,0),[match_packed_arg(mut s,p,i,xss[i])?])
+        out.push(mk_lambda(mut s,xss[i],call)?)
+        s.env.reducibility.insert(ns[i],.Irreducible)
+    }
+    out
+}
+
+/// Move the recursive hypothesis through the same sum and tuple eliminations as
+/// the argument packer, preserving the packed major in each decrease obligation.
+priv fn match_wf_cases(mut s: State,mut w: MatchWF,x: u64,t: u64,tactics: Vec<u64>,slot: u64) -> u64 fails { ElabError } {
+    let h=s.terms.head(t)
+    let ps=s.terms.args(t)
+    let .Const { name,levels }=s.terms.at(h) else { return match_wf_replace(mut s,mut w,t)? }
+    let pair=name==s.name("PSigma.casesOn") && ps.len()==5
+    let sum=name==s.name("PSum.casesOn") && ps.len()==6 && slot+1<tactics.len()
+    if (!pair && !sum) || ps[3]!=x { w.tactic=tactics[slot];return match_wf_replace(mut s,mut w,t)? }
+    let ctx=s.ctx
+    defer s.ctx=ctx
+    let rec=w.fn_arg
+    defer w.fn_arg=rec
+    let ft=infer_type(mut s,rec)?
+    let (y,cod)=match_open_lambda(mut s,ps[2])?
+    let arr=s.terms.mk(.Pi { name: s.name("a"),info: .Default,ty: match_replace_vars(mut s,ft,[x],[y]),body: cod })
+    let us=s.terms.list_at(levels)
+    us[0]=match_sort_level(mut s,arr)?
+    let args=ps.slice(0,2)
+    args.push(mk_lambda(mut s,[y],arr)?);args.push(x)
+    for j in 4..ps.len() {
+        s.ctx=ctx
+        let (a,body)=match_open_lambda(mut s,ps[j])?
+        let xs: Vec<u64>=[a]
+        let val=body
+        if pair { let (b,rest)=match_open_lambda(mut s,body)?;xs.push(b);val=rest }
+        let cname=if pair { "PSigma.mk" } else if j==4 { "PSum.inl" } else { "PSum.inr" }
+        let ctor_args=ps.slice(0,2)
+        ctor_args.append_copy(xs)
+        let ct=match_builtin_app(mut s,cname,s.terms.list_at(levels).slice(1,3),ctor_args)?
+        let rr=match_local(mut s,s.name("a"),match_replace_vars(mut s,ft,[x],[ct]))
+        w.fn_arg=rr
+        let idx=if sum && j==5 { slot+1 } else { slot }
+        w.tactic=tactics[idx]
+        let minor=match_wf_cases(mut s,mut w,xs[xs.len()-1],val,tactics,idx)?
+        xs.push(rr);args.push(mk_lambda(mut s,xs,minor)?)
+    }
+    args.push(rec)
+    match_builtin_app(mut s,s.names.show(name),us,args)?
+}
