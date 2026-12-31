@@ -73,12 +73,40 @@ def select(src, lib, mathlib, seed, exclude=()):
     return mods
 
 
-def run_measured(command, out, err):
-    """Run a command with its output in files; return its exit code and peak memory in MB."""
+class MemoryLimit(RuntimeError):
+    """The driver needed more memory than this run allows."""
+
+
+def resident_mb(pid):
+    try:
+        with open(f"/proc/{pid}/statm") as f:
+            return int(f.read().split()[1])*os.sysconf("SC_PAGE_SIZE")/2**20
+    except FileNotFoundError:
+        got = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], text=True, capture_output=True).stdout.strip()
+        return int(got)/1024 if got else 0
+
+
+def run_measured(command, out, err, limit_mb=None):
+    """Run a command with its output in files; return its exit code and peak memory in MB.
+
+    With a limit, a process that grows above it is killed and MemoryLimit is raised.
+    """
+    over = 0
     with out.open("wb") as o, err.open("wb") as e:
         p = subprocess.Popen(command, stdout=o, stderr=e)
-        _, status, used = os.wait4(p.pid, 0)
+        while True:
+            pid, status, used = os.wait4(p.pid, os.WNOHANG if limit_mb and not over else 0)
+            if pid:
+                break
+            now = resident_mb(p.pid)
+            if now > limit_mb:
+                over = now
+                p.kill()
+            else:
+                time.sleep(.2)
     p.returncode = os.waitstatus_to_exitcode(status)
+    if over:
+        raise MemoryLimit(f"stopped at {over:.0f} MB, limit {limit_mb:.0f} MB")
     unit = 2**20 if sys.platform == "darwin" else 2**10
     return p.returncode, round(used.ru_maxrss/unit)
 
@@ -145,7 +173,7 @@ def worker(task, stage):
     ref = [r for r in survey if not r.get("origin")]
     stage.write_text("strict frontend")
     evidence, errors = stage.with_suffix(".jsonl"), stage.with_suffix(".err")
-    code, peak = run_measured(frontend(exe, file, mathlib), evidence, errors)
+    code, peak = run_measured(frontend(exe, file, mathlib), evidence, errors, task.get("rss_mb"))
     stage.with_suffix(".peak").write_text(str(peak))
     if code == -signal.SIGKILL:
         raise Killed("strict frontend")
@@ -298,6 +326,8 @@ def main():
             row = worker(json.load(sys.stdin), Path(sys.argv[2]))
         except Killed as exc:
             row = dict(status="killed", diagnostic=str(exc))
+        except MemoryLimit as exc:
+            row = dict(status="memory limit", diagnostic=str(exc))
         except Exception as exc:
             row = dict(status="harness error", diagnostic=str(exc)[-750:])
         used = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -351,7 +381,7 @@ def main():
         ap.error("invalid sample allocation")
     tasks=[dict(module=m,source=str((args.mathlib if m.startswith("Mathlib.") else src)
                      .joinpath(*m.split(".")).with_suffix(".lean")),exe=str(args.loeb_elab),
-                mathlib=str(args.mathlib), limit=args.limit, cache=str(args.cache) if args.cache else None) for m in mods]
+                mathlib=str(args.mathlib), limit=args.limit, rss_mb=args.memory*1024, cache=str(args.cache) if args.cache else None) for m in mods]
     sig=dict(binary=digest(args.loeb_elab), modules=mods, sources=[digest(Path(t["source"])) for t in tasks],
              lean=task_lean(),
              mathlib=subprocess.check_output(["git","-C",args.mathlib,"rev-parse","HEAD"],text=True).strip(),
