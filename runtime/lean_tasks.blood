@@ -1,0 +1,73 @@
+namespace loeb.rt
+
+// Tasks run at once, on the only thread. A continuation of an unresolved promise waits in
+// `Vm.waiting`, because its effects are needed even when nothing reads its result: Lean commits
+// the checked environment of a theorem with such a task.
+
+priv fn task_ready(vm: Vm,t: Value) -> bool fails { RtError } {
+    let cur = t
+    while true {
+        match vm.heap[vm.object_id(cur)?].obj {
+            .Task { .. } => return true,
+            .TaskMap { source, .. } => cur = source,
+            .PendingTask => return false,
+            _ => fail .Panic,
+        }
+    }
+    false
+}
+
+/// The task of a map or bind over `source`. The function is Tagged(0) for the identity.
+priv fn lean_chain_task(mut vm: Vm,source: Value,fnv: Value,bind: bool) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let t = vm.alloc(.TaskMap {source,fnv,bind,io:true})
+    if task_ready(vm,source)? { let _ = settle_task(mut vm,t,0)? }
+    else { vm.inc(t,1)?; vm.waiting.push(t) }
+    t
+}
+
+/// Run a task as far as its promises allow. The result tells whether it is finished.
+priv fn settle_task(mut vm: Vm,t: Value,depth: u64) -> bool needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if depth > 512 || vm.fuel == 0 { fail .Timeout }
+    vm.fuel -= 1
+    let id = vm.object_id(t)?
+    let .TaskMap { source,fnv,bind,io } = vm.heap[id].obj else { return vm.heap[id].obj is .Task { .. } }
+    if !settle_task(mut vm,source,depth+1)? { return false }
+    // The source can have finished this task through its own continuations.
+    if !(vm.heap[id].obj is .TaskMap { .. }) { return true }
+    vm.inc(source,1)?
+    let v = extern_take_task(mut vm,source)?
+    let out = v
+    if fnv != .Tagged(0) {
+        vm.inc(fnv,1)?
+        let args: Vec<Value> = [v]
+        if io { args.push(.Tagged(0)) }
+        out = vm.apply_io(fnv,move args)?
+    }
+    let done = true
+    if bind {
+        vm.heap[id].obj = .TaskMap {source:out,fnv:.Tagged(0),bind:false,io:false}
+        done = settle_task(mut vm,t,depth+1)?
+    } else { vm.heap[id].obj = .Task {result:out} }
+    vm.dec(source,1)?
+    vm.dec(fnv,1)?
+    done
+}
+
+/// Run the continuations whose promise was resolved or dropped.
+priv fn wake_tasks(mut vm: Vm) needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    while vm.wake {
+        vm.wake = false
+        let todo = std.mem.take(mut vm.waiting)
+        for t in todo {
+            if task_ready(vm,t)? && settle_task(mut vm,t,0)? { vm.dec(t,1)? } else { vm.waiting.push(t) }
+        }
+    }
+}
+
+priv fn lean_take_task_io(mut vm: Vm,t: Value) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if !settle_task(mut vm,t,0)? {
+        wake_tasks(mut vm)?
+        if !settle_task(mut vm,t,0)? { fail .Missing {name:"waiting on unresolved promise"} }
+    }
+    extern_take_task(mut vm,t)?
+}
