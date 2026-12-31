@@ -1,7 +1,7 @@
 namespace loeb.elab
 
 /// The compiled translations of one module, and the line of each declaration.
-priv struct TranslateExpected { dual: bool, table: TranslateTable, lines: Map<u64,u64> = Map.new(), lemmas: Map<u64,Vec<u64>> = Map.new(), done: Set<u64> = Set.new() }
+priv struct TranslateExpected { dual: bool, table: TranslateTable, lines: Map<u64,u64> = Map.new(), lemmas: Map<u64,Vec<u64>> = Map.new(), done: Set<u64> = Set.new(), kernel: Option<Bridge> = .None }
 
 priv fn translate_expected(mut s: State, mut img: ModuleImage, dual: bool) -> TranslateExpected fails { ElabError } {
     let out = TranslateExpected { dual, table: TranslateTable { dual } }
@@ -12,10 +12,11 @@ priv fn translate_expected(mut s: State, mut img: ModuleImage, dual: bool) -> Tr
         translate_import(mut out.table,mut s.names,mut img,name,module_array(img,module_child(img,pair,1)?)?)?
     }
     out.lemmas = simps_expected(mut s,mut img)?.lemmas
-    // An auxiliary translation has no line of its own: it appears when a command makes it.
-    for (_,rule) in out.table.rules.entries() {
-        if translate_numbered(s.names,rule.target) { let _ = s.modules.recovery.restored.insert(rule.target) }
+    // An auxiliary translation or cast has no line of its own: it appears when a command makes it.
+    for (source,rule) in out.table.rules.entries() {
+        for n in [source,rule.target] { if translate_numbered(s.names,n) { let _ = s.modules.recovery.restored.insert(n) } }
     }
+    if dual { out.kernel = .Some(Bridge.new(1000000000)) }
     for (line,group) in s.modules.recovery.lines.entries() { for n in group { out.lines.insert(n,line) } }
     out
 }
@@ -64,6 +65,12 @@ priv fn translate_nested(s: State, stx: u64, label: str) -> bool {
     false
 }
 
+priv fn translate_has_word(s: State, stx: u64, word: str) -> bool {
+    if command_atom(s,stx) == word { return true }
+    for x in command_args(s,stx) { if translate_has_word(s,x,word) { return true } }
+    false
+}
+
 /// Whether the options of the attribute have `mk_iff` or `ext`.
 priv fn translate_makes_lemmas(s: State, stx: u64) -> bool {
     if term_kind(s,stx) == "Lean.Parser.Term.attrInstance" && (command_attr_name(s,stx) == "mk_iff" || command_attr_name(s,stx) == "ext") { return true }
@@ -98,10 +105,29 @@ priv fn translate_rule_verdict(mut s: State, got: Option<TranslateRule>, want: T
     "match"
 }
 
+/// The declarations of the command that `reassoc` gives a lemma.
+priv fn translate_reassoc_owners(mut s: State, want: TranslateExpected, cmd: u64, hidden: Set<u64>) -> Vec<u64> fails { ElabError } {
+    if term_kind(s,cmd) == "Lean.Parser.Command.attribute" { return translate_owners(mut s,want,cmd,[],hidden)? }
+    let out: Vec<u64> = []
+    for n in hidden.items_view() {
+        let last = s.names.last(n)
+        if !last.ends_with("_assoc") { continue }
+        let base = s.names.str(s.names.parent(n),last[0..last.len()-6].clone())
+        if s.modules.recovery.constants.contains(base) && !hidden.contains(base) { out.push(base) }
+    }
+    out
+}
+
 priv fn translate_corpus_command(mut s: State, mod: str, mut want: TranslateExpected, mut rows: Vec<str>, cmd: u64, blocked: str, first: u64, last: u64) needs { std.sys.Fs } fails { ElabError } {
     let label = translate_attr_name(want.dual)
     let attrs: Vec<u64> = []
     translate_find_attrs(s,cmd,label,mut attrs)
+    let related: Vec<u64> = []
+    if want.dual { translate_find_attrs(s,cmd,"reassoc",mut related) }
+    // `reassoc` without `to_dual` counts on its own.
+    let row = if attrs.is_empty() && !related.is_empty() { "reassoc" } else { "decl" }
+    attrs.append_copy(related)
+    attrs.sort_by { a,b => s.stx[a].start.cmp(s.stx[b].start) }
     if simps_scope_command(s,cmd) || simps_local_attribute(s,cmd) { let _ = try elab_command(mut s,cmd) }
     let mine: Vec<u64> = []
     let hidden: Set<u64> = Set.new()
@@ -112,10 +138,14 @@ priv fn translate_corpus_command(mut s: State, mod: str, mut want: TranslateExpe
     }
     let later = translate_derives(s,cmd) || translate_makes_lemmas(s,cmd)
     if !attrs.is_empty() || own {
+        let numbered = translate_has_word(s,cmd,"none") || translate_has_word(s,cmd,"reassoc")
         for (source,rule) in want.table.rules.entries() {
             if want.done.contains(source) { continue }
             let line = want.lines.get_cloned(source) ?? want.lines.get_cloned(rule.target) ?? 0
             if (line < first || line > last) && !named.contains(source) && (line > last || !translate_below(s.names,translate_user(mut s.names,source).1,named)) { continue }
+            // A cast, and a translation by `to_dual_for`, come from a later command.
+            if rule.unfold || s.names.show(source).contains("._to_dual_cast_") { continue }
+            if !numbered && (translate_numbered(s.names,source) || translate_numbered(s.names,rule.target)) { continue }
             mine.push(source)
             if s.modules.recovery.constants.contains(rule.target) && find_const(mut s,rule.target)?.is_none() && source != rule.target { let _ = hidden.insert(rule.target) }
         }
@@ -128,6 +158,11 @@ priv fn translate_corpus_command(mut s: State, mod: str, mut want: TranslateExpe
                     let source = translate_first(mut s,want,cmd,n,target)
                     let _ = hidden.remove(source)
                 }
+            }
+        }
+        if want.dual && translate_has_word(s,cmd,"reassoc") {
+            for line in first..last+1 {
+                for n in s.modules.recovery.lines.get_cloned(line) ?? [] { if s.names.last(n).ends_with("_assoc") && !want.done.contains(n) { let _ = hidden.insert(n) } }
             }
         }
         let nested: Vec<u64> = []
@@ -174,23 +209,41 @@ priv fn translate_corpus_command(mut s: State, mod: str, mut want: TranslateExpe
     let batch = CommandGeneratorBatch {}
     if own && blocked.is_empty() {
         s.fuel = 4000000
-        if (try translate_command(mut s,cmd)) is .Err(e) { failure = simps_reason(e) }
+        let bounds = s.modules.extensions.dual.boundaries.len()
+        if (try translate_command(mut s,cmd)) is .Err(e) {
+            failure = simps_reason(e)
+            for i in count..s.env.consts.len() { command_forget(mut s,i) }
+            s.modules.extensions.dual.boundaries.truncate(bounds)
+        }
+        // The commands name a declaration of any line.
+        if s.stx[s.stx_arg(cmd,1)].node is .Ident { .. } {
+            let source = command_resolve_unique(mut s,s.stx_arg(cmd,1))?
+            if failure != "" { for b in want.table.boundaries { if b.decl == source { s.modules.extensions.dual.boundaries.push(b) } } }
+            let casts = s.names.show(source)
+            for (n,_) in want.table.rules.entries() {
+                if !mine.contains(n) && !want.done.contains(n) && (n == source || s.names.show(n).starts_with("$casts._to_dual_cast_")) { mine.push(n) }
+            }
+        }
     }
+    batch.kernel = std.mem.replace(mut want.kernel,.None)
     for attr in attrs {
         if !blocked.is_empty() { continue }
-        let owners = translate_owners(mut s,want,cmd,mine,hidden)?
+        let again = command_attr_name(s,attr) == "reassoc"
+        let owners = if again { translate_reassoc_owners(mut s,want,cmd,hidden)? } else { translate_owners(mut s,want,cmd,mine,hidden)? }
         if owners.is_empty() { failure = "no declaration found for the attribute" }
         for owner in owners {
             s.fuel = 4000000
-            if (try translate_run(mut s,owner,label,attr,mut batch)) is .Err(e) { failure = simps_reason(e) }
+            let ran = if again { try { let _ = reassoc_run(mut s,owner,attr,mut batch)?; () } } else { try translate_run(mut s,owner,label,attr,mut batch) }
+            if ran is .Err(e) { failure = simps_reason(e) }
         }
     }
+    want.kernel = std.mem.replace(mut batch.kernel,.None)
     for i in mark..s.env.undo.len() {
         if s.env.undo[i] is .Translation { dual,name,.. } && dual == want.dual && !mine.contains(name) { mine.push(name) }
     }
     for source in mine {
         let got = translate_rule(s,want.dual,source)
-        if want.table.rules.get_view(source) is .Some(rule) && translate_numbered(s.names,rule.target) { let _ = hidden.insert(rule.target) }
+        if want.table.rules.get_view(source) is .Some(rule) { for n in [source,rule.target] { if translate_numbered(s.names,n) { let _ = hidden.insert(n) } } }
         let .Some(rule) = want.table.rules.get_cloned(source) else {
             rows.push("$mod\t$first\trule\t${s.names.show(source)}\textra\n")
             continue
@@ -207,20 +260,45 @@ priv fn translate_corpus_command(mut s: State, mod: str, mut want: TranslateExpe
     for n in hidden.items_view() {
         let .Some(at) = s.modules.recovery.constants.get_cloned(n) else { continue }
         let verdict = simps_verdict(mut s,n,at)?
-        if verdict == "missing" { verdict = "missing: $failure"; let _ = s.modules.recovery.restored.remove(n) }
-        if !s.names.last(n).starts_with("_simp_") { rows.push("$mod\t$first\tdecl\t${s.names.show(n)}\t$verdict\n") }
+        if verdict == "missing" {
+            verdict = "missing: $failure"
+            let _ = s.modules.recovery.restored.remove(n)
+            let line = want.lines.get_cloned(n) ?? first
+            if line < first { let _ = recover_declarations(mut s,s.scope.main_module,line,line)? }
+        }
+        if !s.names.last(n).starts_with("_simp_") { rows.push("$mod\t$first\t$row\t${s.names.show(n)}\t$verdict\n") }
     }
     for i in count..s.env.consts.len() {
         let n = s.env.consts[i].name
         if s.modules.constants.contains(n) || s.modules.recovery.constants.contains(n) || s.names.show(n).contains(".eq_") { continue }
-        rows.push("$mod\t$first\tdecl\t${s.names.show(n)}\textra\n")
+        rows.push("$mod\t$first\t$row\t${s.names.show(n)}\textra\n")
     }
     if failure != "" {
+        let owners: Set<u64> = Set.new()
+        for n in mine { let _ = owners.insert(n) }
         for (_,rule) in want.table.rules.entries() {
-            if translate_numbered(s.names,rule.target) && find_const(mut s,rule.target)?.is_none() { let _ = s.modules.recovery.restored.remove(rule.target) }
+            if translate_numbered(s.names,rule.target) && translate_below(s.names,rule.target,owners) && find_const(mut s,rule.target)?.is_none() { let _ = s.modules.recovery.restored.remove(rule.target) }
         }
     }
     for id in recover_declarations(mut s,s.scope.main_module,first,last)? { command_recover_matcher(mut s,id) }
+}
+
+priv fn translate_idents(s: State, stx: u64, mut out: Set<str>) {
+    if term_kind(s,stx) == "Lean.Parser.Term.attrInstance" { return }
+    if s.stx[stx].node is .Ident { name,.. } { let _ = out.insert(s.names.last(name)) }
+    for x in command_args(s,stx) { translate_idents(s,x,mut out) }
+}
+
+priv fn translate_score(mut s: State, name: u64, words: Set<str>) -> u64 {
+    if words.contains(s.names.last(name)) { return 1000 }
+    let .Some(at) = s.modules.recovery.constants.get_cloned(name) else { return 0 }
+    let got = try module_constant(mut s.modules.recovery.image,mut s.names,mut s.terms,at,name)
+    let .Ok(c) = got else { return 0 }
+    let use = CommandUses {}
+    let _ = try command_uses(s.terms,mut use,c.ty)
+    let n = 0u64
+    for k in use.consts.items_view() { if words.contains(s.names.last(k)) { n += 1 } }
+    n
 }
 
 /// Which of two dual names the command declares.
@@ -234,5 +312,10 @@ priv fn translate_first(mut s: State, want: TranslateExpected, cmd: u64, a: u64,
             while p != 0 { if s.names.last(p) == s.names.last(id) { return n }; p = s.names.parent(p) }
         }
     }
+    // An alias has its own name, and the type of an anonymous instance has the constants of the source.
+    let words: Set<str> = Set.new()
+    translate_idents(s,cmd,mut words)
+    let (x,y) = (translate_score(mut s,a,words),translate_score(mut s,b,words))
+    if x != y { return if x > y { a } else { b } }
     if (want.lines.get_cloned(a) ?? 0) > (want.lines.get_cloned(b) ?? 0) { a } else { b }
 }
