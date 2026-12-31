@@ -1,4 +1,4 @@
-"""Compare a frozen parser to Lean. Resume at completed files, with at most two active files.
+"""Compare a frozen parser to Lean. Resume at completed files, with at most eight active files.
 
 --compiled measures only modules whose direct imports have an .olean on LEAN_PATH; the
 others are written to OUT.left-out.json and count as not measured. --budget SECONDS starts
@@ -71,7 +71,7 @@ def main():
         ap.add_argument('--'+k, type=Path, required=True)
     ap.add_argument('--manifest', type=Path, help='JSON module list or a manifest containing --phase')
     ap.add_argument('--phase', default='final')
-    ap.add_argument('--jobs', type=int, choices=[1, 2], default=2)
+    ap.add_argument('--jobs', type=int, choices=range(1, 9), default=2)
     ap.add_argument('--cache', type=Path, help='reuse existing reference dumps; otherwise discard after each file')
     ap.add_argument('--compiled', action='store_true', help='leave out modules with an import that is not compiled')
     ap.add_argument('--budget', type=float, help='start no new file after this many seconds')
