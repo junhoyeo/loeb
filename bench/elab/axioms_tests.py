@@ -130,6 +130,49 @@ def mixed(folder, loeb, replay, lib):
     return failed
 
 
+def objects(data):
+    """The offset of each object of a part."""
+    at = 96
+    while at < len(data):
+        size, n, tag = struct.unpack_from("<HBB", data, at + 4)
+        yield at
+        if tag in (246, 248, 249):
+            count = struct.unpack_from("<Q", data, at + 8)[0]
+            size = {246: 24 + 8 * count, 248: 24 + n * count, 249: 32 + count}[tag]
+        at += (size + 7) & ~7
+
+
+def damaged(folder, loeb):
+    """The default mode does not look at an object that nothing needs. `--deep` looks at all of them."""
+    d = Path(folder, "damaged")
+    d.mkdir()
+    lean(d, "B", "module\nprelude\npublic inductive False : Prop\npublic inductive True : Prop | intro\n")
+    # No one sees `Hid` but `P`, and nothing here uses `hid`.
+    lean(d, "Hid", "module\nprelude\npublic import B\npublic theorem hid : True := True.intro\n")
+    lean(d, "P", "module\nprelude\npublic import B\nimport Hid\npublic theorem P.t : True := True.intro\npublic theorem P.u : True := hid\n")
+    (d / "U.lean").write_text("module\nprelude\nimport P\nimport B\ntheorem x : True := P.t\n")
+    command = [loeb, "check", "U.lean", "--search", "."]
+    failed = [f"undamaged {mode}" for mode in ([], ["--deep"]) if run([*command, *mode], d)[0] != 0]
+    for name in ("P", "Hid"):
+        unread = 0
+        for part in PARTS:
+            path = d / (name + part)
+            good = path.read_bytes()
+            for at in objects(good):
+                # 245 is no tag of an object in a file.
+                path.write_bytes(good[:at + 7] + b"\xf5" + good[at + 8:])
+                status, out = run(command, d)
+                deep, said = run([*command, "--deep"], d)
+                unread += status == 0
+                if deep != 1 or "checked:" in said or status not in (0, 1):
+                    failed.append(f"damaged {name}{part} at {at}")
+                    print(f"damaged {name}{part} at {at}: {status} {out} --deep {deep} {said}")
+            path.write_bytes(good)
+        if unread == 0:
+            failed.append(f"damaged {name}: every object is read, which makes this no test of --deep")
+    return failed
+
+
 def public_view(folder, replay, lib):
     """`--public` takes each import below a module as it is, and says which ones."""
     failed = []
@@ -167,10 +210,10 @@ def main():
                 if code not in expected or any(x not in out for x in want) or any(x in out for x in gone):
                     failed.append(name)
                     print(f"{name} {deep}: exit {code}\n{out}")
-        failed += public_view(folder, replay, lib) + mixed(folder, loeb, replay, lib)
+        failed += public_view(folder, replay, lib) + mixed(folder, loeb, replay, lib) + damaged(folder, loeb)
     if failed:
         sys.exit(f"failed: {failed}")
-    print(f"ok: {len(FILES)} files, each with and without --deep, {len(MIXED)} mixed modules and the public view")
+    print(f"ok: {len(FILES)} files, each with and without --deep, {len(MIXED)} mixed modules, damaged ones and the public view")
 
 
 if __name__ == "__main__":
