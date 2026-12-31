@@ -36,6 +36,7 @@ def samples(root):
         ("to_dual", r"to_dual"),
         ("reassoc", r"\breassoc\b(?!_of)"),
         ("elementwise", r"\belementwise\b(?!_of)"),
+        ("map", r"(?m)^(?!.*simps)(?:@\[|attribute \[)(?:.*[ (])?map(?: \(attr|\]|,)"),
     ):
         drawn = modules(root, pattern, "Mathlib.Tactic")
         random.Random(11).shuffle(drawn)
