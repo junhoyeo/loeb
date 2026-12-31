@@ -5,6 +5,11 @@ LEAN ?= $(TOOLCHAIN) lean
 LEAN4EXPORT := .build/lean4export/.lake/build/bin/lean4export
 # Declarations of Lean core whose lean4export closures are the fixtures in reference/export.
 EXPORTS := Nat.add_succ Eq.symm Prod.fst propext Quot.sound funext Acc.rec WellFounded.fix Decidable.decide
+# The constants that the kernel knows by name. kernel/pins_table.blood has the digests of
+# Lean's own declarations of them.
+PINS := Nat Nat.zero Nat.succ Nat.add Nat.sub Nat.mul Nat.pow Nat.gcd Nat.mod Nat.div Nat.beq Nat.ble \
+        Nat.land Nat.lor Nat.xor Nat.shiftLeft Nat.shiftRight Bool Bool.true Bool.false String String.ofList \
+        Char Char.ofNat List List.nil List.cons eagerReduce outParam semiOutParam optParam autoParam
 
 MATHLIB_REV := 56a005855ea17e0b0958f73ec801ae140b0a1679
 MATHLIB_PROOFS := reference/mathlib/Mathlib.Tactic.GCongr.imp_mono.proof \
@@ -39,15 +44,19 @@ check-fixtures: build
 	.build/loeb import reference/mathlib/BAll.imp_right.proof
 	for name in $(EXPORTS); do .build/loeb import reference/export/$$name.ndjson || exit 1; done
 
-# lean4export writes the fixtures again byte for byte, and Lean's kernel and Löb agree on
-# hand-written files, on generated inductive declarations and on the literal rules.
+# Lean writes the fixtures and the pinned digests again byte for byte, and Lean's kernel and
+# Löb agree on hand-written files, on generated inductive declarations and on the literal rules.
 verify-export: build
-	sh bench/export/setup.sh
-	mkdir -p .build/export
+	mkdir -p .build/export .build/pins
 	for name in $(EXPORTS); do \
-		$(TOOLCHAIN) $(LEAN4EXPORT) Init -- $$name > .build/export/$$name.ndjson && \
+		$(TOOLCHAIN) leanexport Init -- $$name > .build/export/$$name.ndjson && \
 		cmp reference/export/$$name.ndjson .build/export/$$name.ndjson || exit 1; \
 	done
+	$(TOOLCHAIN) leanexport Init -- $(PINS) > .build/pins/lean435.ndjson
+	elan run leanprover/lean4:v4.37.1 leanexport Init -- $(PINS) > .build/pins/lean437.ndjson
+	$(BLOOD) run loeb.pins.main -- .build/pins/lean435.ndjson .build/pins/lean437.ndjson > .build/pins/pins_table.blood
+	cmp kernel/pins_table.blood .build/pins/pins_table.blood
+	sh bench/export/setup.sh
 	python3 bench/export/benchmark.py --self-test --loeb .build/loeb
 	python3 bench/literals/replay.py $(LEAN4EXPORT) .build/loeb
 	python3 bench/inductive/oracle.py --out .build/inductive_oracle_tests.blood
