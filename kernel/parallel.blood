@@ -1,0 +1,154 @@
+namespace loeb
+
+// Checks on many threads: see parallel.md, which says why this gives the sequential verdict.
+
+/// A declaration that `admit` installed without its check.
+priv struct Job {
+    decl: u64,
+    /// The kernel at the start of the check.
+    start: Mark,
+    /// The fuel of the check.
+    budget: u64,
+}
+
+/// The most threads. `run_workers` gives each worker a thread of its own up to this number.
+pub const MAX_WORKERS: u64 = 64
+
+/// Whether `check_jobs` can check the declaration later. The others are checked in their place:
+/// what the kernel knows by name, and what later code could not even walk over.
+priv fn can_wait(k: Kernel, name: str, arity: Option<u64>, ty: u64, kind: DeclKind) -> bool {
+    if !k.defer_checks || arity.is_none() { return false }
+    let .Some(value) = declared_value(kind) else { return false }
+    if known_name(name).is_some() || lookup(k, name).is_some() { return false }
+    !has_fvars(k, ty) && !has_fvars(k, value) && loose_range(k, ty) == 0 && loose_range(k, value) == 0
+}
+
+/// A kernel over the rows of `k`, which shows none of them yet.
+priv fn new_worker(k: view Kernel) -> Kernel from { k } {
+    Kernel {
+        shared: .Some(k),
+        nodes: Rows.over(k.nodes), facts: Rows.over(k.facts), levels: Rows.over(k.levels), level_facts: Rows.over(k.level_facts),
+        env: Rows.over(k.env), instances: Rows.over(k.instances),
+        inductives: Rows.over(k.inductives), constructors: Rows.over(k.constructors), recursors: Rows.over(k.recursors),
+        nats: Rows.over(k.nats), strings: Rows.over(k.strings), fvars: Rows.over(k.fvars),
+        term_index: index_over(k.term_index), level_index: index_over(k.level_index), instance_index: index_over(k.instance_index),
+        ..Kernel.new(k.budget)
+    }
+}
+
+/// Makes the worker `w`, which has no rows of its own, the kernel that the mark describes.
+priv fn show_mark(mut w: Kernel, m: Mark) {
+    w.nodes.show(m.nodes)
+    w.facts.show(m.facts)
+    w.levels.show(m.levels)
+    w.level_facts.show(m.level_facts)
+    w.env.show(m.env)
+    w.instances.show(m.instances)
+    w.inductives.show(m.inductives)
+    w.constructors.show(m.constructors)
+    w.recursors.show(m.recursors)
+    w.nats.show(m.nats)
+    w.strings.show(m.strings)
+    w.fvars.show(m.fvars)
+    // Only a term or a level with a fact is in its index.
+    w.term_index.split = m.facts
+    w.level_index.split = m.level_facts
+    w.instance_index.split = m.instances
+}
+
+/// The check of `job` by the worker `w` of the kernel `k`, or `.None` when it needs more fuel than
+/// `budget`. With fuel left at the end the budget had no influence.
+priv fn check_job(k: Kernel, mut w: Kernel, job: Job, budget: u64) -> Option<Result<(), Error>> {
+    show_mark(mut w, job.start)
+    w.remaining = std.num.min(budget, job.budget)
+    let d = k.env.at(job.decl)
+    let checked = run_check(mut w, d.name, .Some(d.arity), d.ty, d.kind, job.start)
+    if w.remaining == 0 && budget < job.budget { .None } else { .Some(checked) }
+}
+
+/// The answers of one worker: the job and its result.
+priv struct Answers { rows: Vec<(u64, Result<(), Error>)> }
+
+/// Checks the jobs `order`, each with at most `budget`. A job after one that failed can stay
+/// without an answer.
+priv fn check_round(k: Kernel, order: Vec<u64>, workers: u64, budget: u64) -> Vec<Answers> needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new(0u64)
+    let failed = std.sync.Atomic.new(std.u64.MAX)
+    std.tasks.run_workers(workers) { _ =>
+        let w = new_worker(k)
+        let out = Answers { rows: [] }
+        while true {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= order.len() { break }
+            let j = order[i]
+            if j > failed.load(.Relaxed) { continue }
+            let .Some(r) = check_job(k, mut w, k.jobs[j], budget) else { continue }
+            if r.is_err() { lower_to(failed, j) }
+            out.rows.push((j, r))
+        }
+        out
+    }
+}
+
+priv fn lower_to(a: std.sync.Atomic<u64>, j: u64) {
+    let seen = a.load(.Relaxed)
+    while j < seen {
+        let (now, done) = a.compare_exchange(seen, j, .Relaxed, .Relaxed)
+        if done { return }
+        seen = now
+    }
+}
+
+/// Checks every declaration that waits, on up to `workers` threads. The result is the first one in
+/// the order of the file that is wrong, by its name, with its error. The kernel is then as it was
+/// before that declaration. The budgets of all threads together are at most one budget.
+priv fn check_jobs(mut k: Kernel, workers: u64) -> Option<(str, Error)> needs { std.tasks.Tasks } {
+    k.defer_checks = false
+    let failure = first_failure(k, workers)
+    let jobs = std.mem.take(mut k.jobs)
+    let .Some(first) = failure else { return .None }
+    let job = jobs[first.0]
+    let name = k.env.at(job.decl).name.clone()
+    rollback(mut k, job.start)
+    .Some((move name, first.1))
+}
+
+/// The first job that fails.
+priv fn first_failure(k: Kernel, workers: u64) -> Option<(u64, Error)> needs { std.tasks.Tasks } {
+    let answers = Vec.filled<Option<Result<(), Error>>>(k.jobs.len(), .None)
+    let count = std.num.min(workers, MAX_WORKERS)
+    while count > 1 {
+        let order = open_jobs(k, answers)
+        if order.is_empty() { break }
+        for a in check_round(k, order, std.num.min(count, order.len()), k.budget / count) {
+            for (j, r) in a.rows { answers[j] = .Some(r) }
+        }
+        count /= 4
+    }
+    let last = new_worker(k)
+    for j in 0..k.jobs.len() {
+        let job = k.jobs[j]
+        let answer = if answers[j].is_some() { answers[j] } else { check_job(k, mut last, job, job.budget) }
+        match answer {
+            .Some(.Ok(_)) => (),
+            .Some(.Err(e)) => return .Some((j, e)),
+            .None => return .Some((j, .OutOfFuel)),
+        }
+    }
+    .None
+}
+
+/// The jobs without an answer before the first failure, those with the most terms first: a long
+/// check at the end would keep all other threads waiting.
+priv fn open_jobs(k: Kernel, answers: Vec<Option<Result<(), Error>>>) -> Vec<u64> {
+    let sized: Vec<(u64, u64)> = []
+    let before: u64 = 0
+    for j in 0..k.jobs.len() {
+        if answers[j] is .Some(.Err(_)) { break }
+        let nodes = k.jobs[j].start.nodes
+        if answers[j].is_none() { sized.push((nodes - before, j)) }
+        before = nodes
+    }
+    sized.sort_by() { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    [s.1 for s in sized]
+}

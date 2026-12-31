@@ -166,7 +166,7 @@ HEADER = '''namespace loeb
 
 /// `V L1 L2`: `V` is Lean's `is_equivalent(L1, L2)`.
 priv fn oracle_pair(line: str) needs {{ std.test.Asserts }} {{
-    let ls: Vec<Level> = []
+    let ls: Rows<Level> = Rows.new()
     let own = text_params(mut ls)
     let at: u64 = 2
     let a = level_from_text(mut ls, line, mut at, own)
@@ -178,7 +178,7 @@ priv fn oracle_pair(line: str) needs {{ std.test.Asserts }} {{
 /// `V L A0 A1 A2 A3`: `V` is Lean's `is_equivalent(succ (instantiate L A), succ M)`, where `M`
 /// is `L` with the arguments in place of the parameters, as written.
 priv fn oracle_inst(line: str) needs {{ std.test.Asserts }} {{
-    let ls: Vec<Level> = []
+    let ls: Rows<Level> = Rows.new()
     let own = text_params(mut ls)
     let at: u64 = 2
     let l = level_from_text(mut ls, line, mut at, own)

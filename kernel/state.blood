@@ -1,36 +1,39 @@
 namespace loeb
 
 pub struct Kernel {
+    /// The kernel whose rows a worker sees below its own (see parallel.blood).
+    priv shared: Option<view Kernel>,
+    /// Put checks off for `check_jobs`, and the declarations that have no check yet.
+    priv defer_checks: bool,
+    priv jobs: Vec<Job>,
     /// The terms. `Kernel.facts` can be behind (see `sync_terms`).
-    priv nodes: Vec<Expr>,
-    priv facts: Vec<Fact>,
+    priv nodes: Rows<Expr>,
+    priv facts: Rows<Fact>,
     priv term_index: Index,
-    priv levels: Vec<Level>,
-    priv level_facts: Vec<LevelFact>,
+    priv levels: Rows<Level>,
+    priv level_facts: Rows<LevelFact>,
     priv level_index: Index,
-    priv env: Vec<Declaration>,
-    priv instances: Vec<Instance>,
+    priv env: Rows<Declaration>,
+    priv instances: Rows<Instance>,
     priv instance_index: Index,
-    /// The instances that got a type or a value, in that order.
-    priv unfolded: Vec<u64>,
     /// The declaration of each name.
     priv names: Map<str, u64>,
     priv known: Map<Known, u64>,
     /// `register` takes a known name for Lean's declaration without its digest. Only the generator of
     /// the digests, `generate_primitive_pins`, sets this, on a private kernel with Lean's own `Init`.
     priv trust_names: bool,
-    priv inductives: Vec<InductiveInfo>,
-    priv constructors: Vec<ConstructorInfo>,
-    priv recursors: Vec<RecursorInfo>,
+    priv inductives: Rows<InductiveInfo>,
+    priv constructors: Rows<ConstructorInfo>,
+    priv recursors: Rows<RecursorInfo>,
     /// The declarations that `Kernel.builtin` made.
     priv builtins: Vec<u64>,
     priv pending: Option<Pending>,
     /// The values of the literals, and the term of each value.
-    priv nats: Vec<BigNat>,
-    priv strings: Vec<str>,
+    priv nats: Rows<BigNat>,
+    priv strings: Rows<str>,
     priv nat_terms: Map<BigNat, u64>,
     priv str_terms: Map<str, u64>,
-    priv fvars: Vec<FreeVar>,
+    priv fvars: Rows<FreeVar>,
     /// The context of the de Bruijn terms in open.blood, and its free variables.
     priv locals: Vec<Local>,
     priv opened: Vec<Opened>,
@@ -52,6 +55,9 @@ pub struct Kernel {
     priv unequal: Cache,
     /// The right sides of recursor rules at the levels of an instance.
     priv rule_cache: Cache,
+    /// The type and the value of each instance that needed them. They stay until a rollback.
+    priv type_cache: Cache,
+    priv value_cache: Cache,
     // The walks of `replace` in progress: their number, their stacks, one on top of the other, and
     // the results that each one remembers.
     priv walks: u64,
@@ -62,16 +68,17 @@ pub struct Kernel {
 
 /// The initial universe (level 0) is zero. IDs belong to this kernel only.
 pub fn Kernel.new(budget: u64) -> Kernel {
-    let levels: Vec<Level> = []
+    let levels: Rows<Level> = Rows.new()
     let _ = zero(mut levels)
     Kernel {
-        nodes: [], facts: [], term_index: new_index(), levels: move levels, level_facts: [], level_index: new_index(),
-        env: [], instances: [], instance_index: new_index(), unfolded: [], names: Map.new(), known: Map.new(), trust_names: false,
-        inductives: [], constructors: [], recursors: [], builtins: [], pending: .None,
-        nats: [], strings: [], nat_terms: Map.new(), str_terms: Map.new(), fvars: [], locals: [], opened: [],
+        shared: .None, defer_checks: false, jobs: [],
+        nodes: Rows.new(), facts: Rows.new(), term_index: new_index(), levels: move levels, level_facts: Rows.new(), level_index: new_index(),
+        env: Rows.new(), instances: Rows.new(), instance_index: new_index(), names: Map.new(), known: Map.new(), trust_names: false,
+        inductives: Rows.new(), constructors: Rows.new(), recursors: Rows.new(), builtins: [], pending: .None,
+        nats: Rows.new(), strings: Rows.new(), nat_terms: Map.new(), str_terms: Map.new(), fvars: Rows.new(), locals: [], opened: [],
         arity: .None, eager: false, budget, remaining: budget, depth: 0,
         inferred: new_cache(), checked: new_cache(), whnf_core_cache: new_cache(), whnf_cache: new_cache(),
-        equal: new_cache(), unequal: new_cache(), rule_cache: new_cache(),
+        equal: new_cache(), unequal: new_cache(), rule_cache: new_cache(), type_cache: new_cache(), value_cache: new_cache(),
         walks: 0, visits: [], results: [], memos: [],
     }
 }
@@ -97,7 +104,7 @@ pub fn Kernel.imaximum(mut k: Kernel, a: u64, b: u64) -> u64 fails { Error } {
 
 pub fn Kernel.expr(k: Kernel, id: u64) -> Expr fails { Error } {
     if id >= k.nodes.len() { fail .BadTerm }
-    k.nodes[id]
+    k.nodes.get(id)
 }
 
 /// A new term. Only backward references are allowed. Scope is checked during inference.
@@ -107,8 +114,8 @@ pub fn Kernel.term(mut k: Kernel, e: Expr) -> u64 fails { Error } {
         .Sort(level) => if level >= k.levels.len() { fail .BadLevel },
         .Const { id, levels } => {
             if id >= k.env.len() { fail .UnknownConstant }
-            if levels >= k.instances.len() || k.instances[levels].decl != id { fail .BadLevel }
-            return k.instances[levels].term
+            if levels >= k.instances.len() || k.instances.at(levels).decl != id { fail .BadLevel }
+            return k.instances.at(levels).term
         },
         .Var(_) => (),
         .App { fun, arg } => if fun >= n || arg >= n { fail .BadTerm },
@@ -155,7 +162,8 @@ priv fn begin_query(mut k: Kernel, term: u64) fails { Error } {
 /// Fails for an id that is no term and for a term with a free variable.
 priv fn own_term(mut k: Kernel, term: u64) fails { Error } {
     let _ = k.expr(term)?
-    if has_fvars(k, canon(mut k, term)) { fail .BadTerm }
+    let own = canon(mut k, term)
+    if has_fvars(k, own) { fail .BadTerm }
 }
 
 priv fn clear_caches(mut k: Kernel) {
@@ -178,7 +186,7 @@ priv fn tick(mut k: Kernel) fails { Error } {
 
 /// The sizes of a kernel, to go back to.
 priv struct Mark {
-    nodes: u64, facts: u64, levels: u64, level_facts: u64, env: u64, instances: u64, unfolded: u64,
+    nodes: u64, facts: u64, levels: u64, level_facts: u64, env: u64, instances: u64,
     builtins: u64, fvars: u64, nats: u64, strings: u64,
     inductives: u64, constructors: u64, recursors: u64,
 }
@@ -186,7 +194,7 @@ priv struct Mark {
 priv fn mark(k: Kernel) -> Mark {
     Mark {
         nodes: k.nodes.len(), facts: k.facts.len(), levels: k.levels.len(), level_facts: k.level_facts.len(),
-        env: k.env.len(), instances: k.instances.len(), unfolded: k.unfolded.len(),
+        env: k.env.len(), instances: k.instances.len(),
         builtins: k.builtins.len(), fvars: k.fvars.len(),
         nats: k.nats.len(), strings: k.strings.len(), inductives: k.inductives.len(),
         constructors: k.constructors.len(), recursors: k.recursors.len(),
@@ -196,35 +204,41 @@ priv fn mark(k: Kernel) -> Mark {
 /// Removes everything that is newer than the mark. The time depends only on how much that is.
 priv fn rollback(mut k: Kernel, m: Mark) {
     clear_caches(mut k)
+    // These live longer than one query. An older instance can have a newer type.
+    cache_clear(mut k.type_cache)
+    cache_clear(mut k.value_cache)
     k.opened.clear()
+    while k.jobs.len() > 0 && k.jobs[k.jobs.len() - 1].decl >= m.env { k.jobs.truncate(k.jobs.len() - 1) }
     for i in m.env..k.env.len() {
-        let name = k.env[i].name.clone()
+        let name = k.env.at(i).name.clone()
         if name != "" {
             let _ = k.names.remove(name)
-            if k.env[i].known is .Some(c) { let _ = k.known.remove(c) }
+            if k.env.at(i).known is .Some(c) { let _ = k.known.remove(c) }
         }
     }
-    for i in m.nats..k.nats.len() { let _ = k.nat_terms.remove(k.nats[i]) }
-    for i in m.strings..k.strings.len() { let _ = k.str_terms.remove(k.strings[i]) }
+    for i in m.nats..k.nats.len() {
+        let n = k.nats.at(i).to_owned()
+        let _ = k.nat_terms.remove(n)
+    }
+    for i in m.strings..k.strings.len() {
+        let s = k.strings.at(i).to_owned()
+        let _ = k.str_terms.remove(s)
+    }
     for i in m.facts..k.facts.len() {
-        if k.facts[i].canon.to_u64() == i { index_remove(mut k.term_index, expr_hash(k.nodes[i]), i) }
+        if k.facts.get(i).canon.to_u64() == i {
+            let hash = expr_hash(k.nodes.get(i))
+            index_remove(mut k.term_index, hash, i)
+        }
     }
     for i in m.level_facts..k.level_facts.len() {
-        if k.level_facts[i].canon.to_u64() == i {
-            index_remove(mut k.level_index, level_hash(canonical_level(k, k.levels[i])), i)
+        if k.level_facts.get(i).canon.to_u64() == i {
+            let own = canonical_level(k, k.levels.get(i))
+            index_remove(mut k.level_index, level_hash(own), i)
         }
     }
     for i in m.instances..k.instances.len() {
-        index_remove(mut k.instance_index, instance_hash(k.instances[i].decl, k.instances[i].us), i)
-    }
-    // An older instance can have got its type or value since. Even when that is an older term,
-    // it goes: the log forgets the instance, and an older mark must not find it later.
-    for j in m.unfolded..k.unfolded.len() {
-        let i = k.unfolded[j]
-        if i < m.instances {
-            k.instances[i].ty = .None
-            k.instances[i].value = .None
-        }
+        let hash = instance_hash(k.instances.at(i).decl, k.instances.at(i).us)
+        index_remove(mut k.instance_index, hash, i)
     }
     k.nodes.truncate(m.nodes)
     k.facts.truncate(m.facts)
@@ -232,7 +246,6 @@ priv fn rollback(mut k: Kernel, m: Mark) {
     k.level_facts.truncate(m.level_facts)
     k.env.truncate(m.env)
     k.instances.truncate(m.instances)
-    k.unfolded.truncate(m.unfolded)
     k.builtins.truncate(m.builtins)
     k.fvars.truncate(m.fvars)
     k.nats.truncate(m.nats)

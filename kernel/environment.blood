@@ -77,20 +77,18 @@ priv struct Instance {
     term: u64,
     /// A level has a parameter.
     params: bool,
-    /// The type and the value at `us`, once a query needed them.
-    ty: Option<u64> = .None,
-    value: Option<u64> = .None,
 }
 
 /// The declaration called `name`.
 priv fn lookup(k: Kernel, name: str) -> Option<u64> {
+    if k.shared is .Some(b) { return below(k.env, b.names.lookup(name)) }
     k.names.lookup(name)
 }
 
 /// The term of the declaration `decl` at the levels `us`, the level of parameter 0 first.
 pub fn Kernel.constant(mut k: Kernel, decl: u64, us: Vec<u64>) -> u64 fails { Error } {
     if decl >= k.env.len() { fail .UnknownConstant }
-    if us.len() != k.env[decl].arity { fail .BadLevel }
+    if us.len() != k.env.at(decl).arity { fail .BadLevel }
     for u in us { if u >= k.levels.len() { fail .BadLevel } }
     intern(mut k, decl, us.clone())
 }
@@ -100,17 +98,17 @@ priv fn intern(mut k: Kernel, decl: u64, move us: Vec<u64>) -> u64 {
     let params = false
     for u in mut us {
         u = canon_level(mut k, u)
-        if k.level_facts[u].bound > 0 { params = true }
+        if k.level_facts.get(u).bound > 0 { params = true }
     }
     let hash = instance_hash(decl, us)
-    let found = index_find(k.instance_index, hash, { i => k.instances[i].decl == decl && k.instances[i].us == us })
-    if found is .Some(i) { return k.instances[i].term }
+    let found = index_find(k.instance_index, hash, { i => k.instances.at(i).decl == decl && k.instances.at(i).us == us })
+    if found is .Some(i) { return k.instances.at(i).term }
     let levels = k.instances.len()
     // The term reads `params` of its instance, so the instance comes first.
     k.instances.push(Instance { decl, us: move us, term: 0, params })
     index_insert(mut k.instance_index, hash, levels)
     let term = mk(mut k, .Const { id: decl, levels })
-    k.instances[levels].term = term
+    k.instances.own[k.instances.slot(levels)].term = term
     term
 }
 
@@ -138,31 +136,29 @@ priv fn install(mut k: Kernel, move d: Declaration) -> u64 {
 
 /// Lean's `instantiate_type_lparams`.
 priv fn type_at(mut k: Kernel, instance: u64) -> u64 {
-    if k.instances[instance].ty is .Some(ty) { return ty }
-    let us = k.instances[instance].us.clone()
-    let general = canon(mut k, k.env[k.instances[instance].decl].ty)
+    if cache_get(k.type_cache, instance) is .Some(ty) { return ty }
+    let us = k.instances.at(instance).us.clone()
+    let general = canon(mut k, k.env.at(k.instances.at(instance).decl).ty)
     let ty = instantiate_params(mut k, general, us)
     // A wrong type (see `fuel_left`) must not stay.
     if k.remaining == 0 { return ty }
-    k.instances[instance].ty = .Some(ty)
-    k.unfolded.push(instance)
+    cache_put(mut k.type_cache, instance, ty)
     ty
 }
 
 /// Lean's `instantiate_value_lparams`, or `.None` when the declaration does not unfold. A
 /// theorem does, as for Lean's `has_value`.
 priv fn value_at(mut k: Kernel, instance: u64) -> Option<u64> {
-    if k.instances[instance].value.is_some() { return k.instances[instance].value }
-    let body = match k.env[k.instances[instance].decl].kind {
+    if cache_get(k.value_cache, instance) is .Some(value) { return .Some(value) }
+    let body = match k.env.at(k.instances.at(instance).decl).kind {
         .Definition { value, .. } | .Theorem(value) => value,
         _ => return .None,
     }
-    let us = k.instances[instance].us.clone()
+    let us = k.instances.at(instance).us.clone()
     let general = canon(mut k, body)
     let value = instantiate_params(mut k, general, us)
     if k.remaining == 0 { return .Some(value) }
-    k.instances[instance].value = .Some(value)
-    k.unfolded.push(instance)
+    cache_put(mut k.value_cache, instance, value)
     .Some(value)
 }
 
@@ -199,7 +195,7 @@ pub fn Kernel.declare(mut k: Kernel, arity: u64, ty: u64, value: u64, opaque: bo
 /// declaration with parameters of its own cannot use this one: they would be confused.
 pub fn Kernel.define(mut k: Kernel, ty: u64, value: u64, opaque: bool) -> u64 fails { Error } {
     let id = admit(mut k, "", .None, ty, unnamed_kind(value, opaque))?
-    k.env[id].open = has_params(k, ty) || has_params(k, value)
+    k.env.own[k.env.slot(id)].open = has_params(k, ty) || has_params(k, value)
     intern(mut k, id, [])
 }
 
@@ -223,17 +219,27 @@ priv fn admit(mut k: Kernel, name: str, arity: Option<u64>, ty: u64, kind: DeclK
         _ => kind,
     }
     let start = mark(k)
+    if can_wait(k, name, arity, own_ty, own_kind) {
+        k.jobs.push(Job { decl: k.env.len(), start, budget: k.remaining })
+    } else {
+        let checked = run_check(mut k, name, arity, own_ty, own_kind, start)
+        if checked.is_err() { rollback(mut k, before) }
+        checked?
+    }
+    let id = install(mut k, Declaration { name: name.clone(), arity: arity ?? 0, ty: own_ty, kind: own_kind })
+    register(mut k, id)
+    id
+}
+
+/// Checks a declaration in the kernel `start`, and goes back to it.
+priv fn run_check(mut k: Kernel, name: str, arity: Option<u64>, ty: u64, kind: DeclKind, start: Mark) -> Result<(), Error> {
     k.arity = arity
-    let outcome = try check_declaration(mut k, name, own_ty, own_kind)
+    let outcome = try check_declaration(mut k, name, ty, kind)
     let checked = try within_fuel(k, move outcome)
     clear_arity(mut k)
     // The terms that the check made are of no use to the next one.
     rollback(mut k, start)
-    if checked.is_err() { rollback(mut k, before) }
-    checked?
-    let id = install(mut k, Declaration { name: name.clone(), arity: arity ?? 0, ty: own_ty, kind: own_kind })
-    register(mut k, id)
-    id
+    checked
 }
 
 /// Lean's `check_constant_val` and the checks of the value, in the order of environment.cpp.

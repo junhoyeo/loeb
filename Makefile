@@ -25,7 +25,7 @@ build:
 test: check-fixtures
 	$(BLOOD) check
 	$(BLOOD) lint
-	$(BLOOD) test --engine vm
+	$(BLOOD) test --engine vm --skip-tag threads
 	$(BLOOD) test --engine native
 	$(BLOOD) run loeb.demo.main
 	.build/loeb check examples/Term.lean
