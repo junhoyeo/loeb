@@ -122,12 +122,18 @@ def cacheLemma (n : Name) (levelParams : List Name) (type : Expr) : CoreM Unit :
   let isPrivate := !(← getEnv).header.isModule || isPrivateName n
   modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert {type, isPrivate, defeq := false} (n, levelParams)⟩)
 
+/-- Remove the notes that the kernel ignores and that the native side does not keep. -/
+partial def eraseMData (e : Expr) : Expr :=
+  e.replace fun
+    | .mdata _ b => some (eraseMData b)
+    | _ => none
+
 /-- Whether Lean has made the constant that the native side has. -/
 def AuxTheorem.checkMade (d : AuxTheorem) : CoreM Unit := do
   let some c := (← getEnv).find? d.name | throwError "Lean gives it another name"
   unless c.levelParams == d.levelParams do throwError "Lean gives it other universes"
-  unless c.type == d.type do throwError "Lean gives it another type"
-  unless c.value? == some d.value do throwError "Lean gives it another value"
+  unless eraseMData c.type == d.type do throwError "Lean gives it another type"
+  unless c.value?.map eraseMData == some d.value do throwError "Lean gives it another value"
 
 /-- Let Lean make the eliminator of a sparse `match` again, under the same name. -/
 def addSparseCasesOn (d : AuxTheorem) : MetaM Unit := do
