@@ -1,0 +1,124 @@
+namespace loeb.elab
+
+pub fn is_def_eq(mut s: State, a: u64, b: u64, t: Reducibility) -> bool fails { ElabError } {
+    let pt = save(mut s)?
+    errdefer { meta_rollback(mut s, pt) }
+    let ok = meta_eq(mut s, a, b, t)?
+    if !ok { restore(mut s, pt)? }
+    ok
+}
+
+priv fn meta_eq_binder(mut s: State, name: u64, info: BinderInfo, dom: u64, body: u64, other: u64, eta: bool, t: Reducibility) -> bool fails { ElabError } {
+    let old = s.ctx
+    defer { s.ctx = old }
+    let x = s.push_local(LocalDecl { name, info, ty: dom })
+    let a = s.terms.instantiate(body, [x])
+    let b = if eta { s.terms.mk(.App { fun: other, arg: x }) } else { s.terms.instantiate(other, [x]) }
+    meta_eq(mut s, a, b, t)?
+}
+
+priv fn meta_is_proof(mut s: State, e: u64) -> bool fails { ElabError } {
+    let ty = infer_type(mut s, e)?
+    if s.terms.at(ty) is .Sort { return false }
+    let sort = infer_type(mut s, ty)?
+    let w = whnf(mut s, sort, .SemiReducible)?
+    s.terms.at(w) is .Sort { level } && level == 0
+}
+
+priv fn meta_eq_struct(mut s: State, ctor: u64, v: u64, t: Reducibility) -> bool fails { ElabError } {
+    let .Const { name, .. } = s.terms.at(s.terms.head(ctor)) else { return false }
+    let .Some(ci) = find_const(mut s, name)? else { return false }
+    let .Constructor { induct, nparams, nfields, .. } = s.env.consts[ci].kind else { return false }
+    let .Some(ii) = find_const(mut s, induct)? else { return false }
+    let .Inductive { recursive, nindices, ctors, .. } = s.env.consts[ii].kind else { return false }
+    if recursive || nindices != 0 || ctors.len() != 1 { return false }
+    let args = s.terms.args(ctor)
+    if args.len() != nparams + nfields { return false }
+    let ty = infer_type(mut s, ctor)?
+    let vty = infer_type(mut s, v)?
+    if !meta_eq(mut s, ty, vty, t)? { return false }
+    for j in 0..nfields {
+        let proj = s.terms.mk(.Proj { strukt: induct, index: j, value: v })
+        if !meta_eq(mut s, args[nparams + j], proj, t)? { return false }
+    }
+    true
+}
+
+priv fn meta_congr(mut s: State, a: u64, b: u64, t: Reducibility) -> bool fails { ElabError } {
+    let h = s.terms.head(a)
+    let g = s.terms.head(b)
+    match (s.terms.at(h), s.terms.at(g)) {
+        (.Const { name: x, levels: ls }, .Const { name: y, levels: rs }) => {
+            if x != y { return false }
+            let l = s.terms.list_at(ls)
+            let r = s.terms.list_at(rs)
+            if l.len() != r.len() { return false }
+            for i in 0..l.len() { if !meta_eq_level(mut s, l[i], r[i])? { return false } }
+        },
+        (.Proj { strukt: x, index: i, value: v }, .Proj { strukt: y, index: j, value: w }) => {
+            if x != y || i != j || !meta_eq(mut s, v, w, t)? { return false }
+        },
+        _ => { if h != g { return false } },
+    }
+    let xs = s.terms.args(a)
+    let ys = s.terms.args(b)
+    if xs.len() != ys.len() { return false }
+    for j in 0..xs.len() { if !meta_eq(mut s, xs[j], ys[j], t)? { return false } }
+    true
+}
+
+priv fn meta_eq(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails { ElabError } {
+    if lhs == rhs { return true }
+    s.tick()?
+    let a = instantiate_mvars(mut s, lhs)?
+    let b = instantiate_mvars(mut s, rhs)?
+    if a == b { return true }
+    let x = s.terms.at(a)
+    let y = s.terms.at(b)
+    match (x, y) {
+        (.Sort { level: l }, .Sort { level: r }) => return meta_eq_level(mut s, l, r)?,
+        (.NatLit { id: l }, .NatLit { id: r }) | (.StrLit { id: l }, .StrLit { id: r }) => return l == r,
+        (.Pi { name, info, ty, body }, .Pi { ty: d, body: e, .. }) |
+        (.Lam { name, info, ty, body }, .Lam { ty: d, body: e, .. }) =>
+            return meta_eq(mut s, ty, d, t)? && meta_eq_binder(mut s, name, info, ty, body, e, false, t)?,
+        _ => {},
+    }
+    let alternatives = [(a, b), (b, a)]
+    if y is .MVar && x is .App { alternatives = [(b, a), (a, b)] }
+    for (l, r) in alternatives {
+        if s.terms.at(s.terms.head(l)) is .MVar {
+            let pt = save(mut s)?
+            if meta_pattern(mut s, l, r, t)? { return true }
+            restore(mut s, pt)?
+        }
+    }
+    if s.terms.head(a) == s.terms.head(b) || (x is .Const && y is .Const) {
+        let pt = save(mut s)?
+        if meta_congr(mut s, a, b, t)? { return true }
+        restore(mut s, pt)?
+    }
+    let wa = whnf(mut s, a, t)?
+    let wb = whnf(mut s, b, t)?
+    if wa != a || wb != b { return meta_eq(mut s, wa, wb, t)? }
+    for (l, r) in alternatives {
+        if s.terms.at(l) is .Lam { name, info, ty, body } {
+            return meta_eq_binder(mut s, name, info, ty, body, r, true, t)?
+        }
+    }
+    // A sort has a sort for its type and a lambda has a forall. Neither can be a proof of a different sort.
+    if x is .Sort || y is .Sort {
+        if !(x is .MVar || y is .MVar) { return false }
+    }
+    if meta_is_proof(mut s, a)? {
+        let l = infer_type(mut s, a)?
+        let r = infer_type(mut s, b)?
+        return meta_eq(mut s, l, r, t)?
+    }
+    if x is .Proj && y is .Proj && meta_congr(mut s, a, b, t)? { return true }
+    for (l, r) in alternatives {
+        let pt = save(mut s)?
+        if meta_eq_struct(mut s, l, r, t)? { return true }
+        restore(mut s, pt)?
+    }
+    false
+}
