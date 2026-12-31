@@ -1,0 +1,91 @@
+namespace loeb.elab
+
+/// Reduce only the declarations tagged coe_decl, including tags in subexpressions.
+/// A full whnf here would also unfold the user's coercion function.
+priv fn term_expand_coe(mut s: State, t: u64, attr: u64, mut seen: Map<u64,u64>) -> u64 fails { ElabError } {
+    if seen.get_cloned(t) is .Some(v) { return v }
+    let h = s.terms.head(t)
+    if s.terms.at(h) is .Const { name, levels } && s.env.attributes.get_view(attr) is .Some(tagged) && tagged.contains(name) {
+        s.tick()?
+        let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("missing coe_decl") }
+        let .Definition { value, .. } = s.env.consts[id].kind else { fail .Unsupported("opaque coe_decl") }
+        let args = s.terms.args(t)
+        let v = s.terms.instantiate_params(value, s.env.consts[id].params, s.terms.list_at(levels))
+        for a in args {
+            if s.terms.at(v) is .Lam { body, .. } { v = s.terms.instantiate(body, [a]) }
+            else { v = s.terms.mk(.App { fun: v, arg: a }) }
+        }
+        if v == t { fail .Unsupported("cyclic coe_decl") }
+        let expanded = term_expand_coe(mut s, v, attr, mut seen)?
+        seen.insert(t, expanded)
+        return expanded
+    }
+    let result = match s.terms.at(t) {
+        .App { fun, arg } => {
+            let f = term_expand_coe(mut s, fun, attr, mut seen)?
+            let a = term_expand_coe(mut s, arg, attr, mut seen)?
+            s.terms.mk(.App { fun: f, arg: a })
+        },
+        .Proj { value, .. } => {
+            // Lean unfolds a tagged projection through its instance. Stop if the
+            // kernel-level projection cannot be exposed without extra unfolding.
+            let proj = whnf(mut s, value, .Instances)?
+            let .Const { name, .. } = s.terms.at(s.terms.head(proj)) else { fail .Unsupported("stuck coercion projection") }
+            let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("unknown coercion instance") }
+            let .Constructor { induct, nparams, nfields, .. } = s.env.consts[id].kind else { fail .Unsupported("coercion projection reduction") }
+            let .Proj { strukt, index, .. } = s.terms.at(t) else { fail .Unsupported("coercion projection") }
+            let args = s.terms.args(proj)
+            if induct != strukt || index >= nfields || args.len() != nparams + nfields { fail .Unsupported("coercion projection arity") }
+            term_expand_coe(mut s, args[nparams + index], attr, mut seen)?
+        },
+        .Lam { .. } | .Pi { .. } | .Let { .. } => fail .Unsupported("coercion expansion under a binder"),
+        _ => t,
+    }
+    seen.insert(t, result)
+    result
+}
+
+@derive(Copy)
+
+priv enum TermCoe { To { ty: u64 }, Function, Sort }
+
+priv fn term_coerce(mut s: State, t: u64, how: TermCoe, stx: u64) -> u64 fails { ElabError } {
+    let src = infer_type(mut s, t)?
+    let u = term_type_level(mut s, src)?
+    let v = if how is .To { ty } { term_type_level(mut s, ty)? } else { mk_level_mvar(mut s)? }
+    let cls = if how is .To { .. } { "CoeT" } else if how is .Function { "CoeFun" } else { "CoeSort" }
+    let base = term_builtin(mut s, cls, [u, v])?
+    let args: Vec<u64> = [src]
+    if how is .To { ty } { args.push(t); args.push(ty) }
+    else {
+        let sort = s.terms.mk(.Sort { level: v })
+        let family = if how is .Function { s.terms.mk(.Pi { name: 0, info: .Default, ty: src, body: sort }) } else { sort }
+        args.push(mk_mvar(mut s, family, .Natural, 0)?)
+    }
+    let goal = s.terms.apps(base, args)
+    let .Some(inst) = synth_instance(mut s, goal)? else {
+        if s.terms.facts[goal].mvar { fail .Postpone }
+        if how is .To { .. } { fail .Unsupported("monad lift or missing coercion") }
+        fail .Message { text: "no coercion to function or sort", pos: s.stx[stx].start }
+    }
+    args.push(inst)
+    if !(how is .To { .. }) { args.push(t) }
+    let fn_name = "${cls}.coe"
+    let ctor = term_builtin(mut s, fn_name, [u, v])?
+    let expr = instantiate_mvars(mut s, s.terms.apps(ctor, args))?
+    let attr = s.name("coe_decl")
+    if s.env.attributes.get_view(attr) is .Some(names) && names.contains(s.name(fn_name)) {
+        let seen: Map<u64,u64> = Map.new()
+        let expanded = term_expand_coe(mut s, expr, attr, mut seen)?
+        let inferred = infer_type(mut s, expanded)?
+        if how is .To { ty } {
+            if is_def_eq(mut s, ty, inferred, .SemiReducible)? { return expanded }
+        } else {
+            let w = s.terms.at(whnf(mut s, inferred, .SemiReducible)?)
+            if (how is .Function && w is .Pi { .. }) || (how is .Sort && w is .Sort { .. }) { return expanded }
+        }
+        fail .Message { text: "coercion produced the wrong type", pos: s.stx[stx].start }
+    }
+    fail .Unsupported("missing coe_decl attributes")
+}
+

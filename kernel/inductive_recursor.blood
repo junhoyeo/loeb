@@ -1,0 +1,241 @@
+namespace loeb
+
+// The second half of Lean's `add_inductive_fn`: the recursors of a checked block.
+
+/// Lean's `rec_info`: the free variables of the recursor of one type.
+priv struct RecVars {
+    motive: u64,
+    minors: Vec<u64>,
+    indices: Vec<u64>,
+    major: u64,
+}
+
+/// A constructor type with free variables for its fields.
+priv struct OpenCtor {
+    fields: Vec<u64>,
+    /// The fields that are recursive arguments.
+    recursive: Vec<u64>,
+    result: u64,
+}
+
+/// The type `(xs) -> I params indices` of a recursive field, where `I` is type `idx` of the
+/// block.
+priv struct RecursiveArg { xs: Vec<u64>, idx: u64, indices: Vec<u64> }
+
+/// Lean's `mk_rec_infos`, `declare_recursors` and `check_recursors`. With `elim_rank` the motive
+/// maps into the universe parameter of that number among those of the recursor, and the
+/// parameters of the block from there on get the next number. The result is the recursor of each
+/// type.
+priv fn declare_recursors(mut k: Kernel, block: Block, elim_rank: Option<u64>, k_target: bool, named: bool) -> Vec<u64> fails { Error } {
+    let b = recursor_block(mut k, block, elim_rank)?
+    let arity = b.levels.len() + if elim_rank.is_some() { 1u64 } else { 0u64 }
+    k.arity = .Some(arity)
+    let elim_level: u64 = if elim_rank is .Some(rank) { k.parameter(rank) } else { zero(mut k.levels) }
+    let vars = recursor_vars(mut k, b, elim_level)?
+    let motives = [v.motive for v in vars]
+    let minors: Vec<u64> = []
+    for v in vars { for m in v.minors { minors.push(m) } }
+    let all = [t.decl for t in b.types]
+    // Lean's `get_rec_levels`, in the order of the numbers.
+    let levels = parameters(mut k, arity)
+    // The parameters, motives and minor premises, which every rule of every recursor binds.
+    let common = [x for x in b.params]
+    for m in motives { common.push(m) }
+    for m in minors { common.push(m) }
+
+    let recs: Vec<u64> = []
+    for i in 0..b.types.len() {
+        let over = common.clone()
+        for x in vars[i].indices { over.push(x) }
+        over.push(vars[i].major)
+        let applied = mk_app(mut k, mk_app(mut k, vars[i].motive, vars[i].indices), [vars[i].major])
+        let ty = pi_over(mut k, over, applied)
+        recs.push(declare_recursor(mut k, if named { recursor_name(b.types[i].name) } else { "" }, arity, ty, RecursorInfo {
+            all: all.clone(), nparams: b.nparams, nindices: b.nindices[i], nmotives: motives.len(),
+            nminors: minors.len(), rules: [], k: k_target,
+        }))
+    }
+    // The rules of one recursor call the others, so all are declared by now.
+    let prefixes: Vec<u64> = []
+    for r in recs {
+        let head = intern(mut k, r, levels.clone())
+        prefixes.push(mk_app(mut k, head, common))
+    }
+    let minor: u64 = 0
+    for i in 0..b.types.len() {
+        let rules: Vec<RecRule> = []
+        for c in b.types[i].ctors {
+            rules.push(recursor_rule(mut k, b, c, common, prefixes, minors[minor])?)
+            minor += 1
+        }
+        set_rules(mut k, recs[i], move rules)
+    }
+    for i in 0..b.types.len() { check_recursor(mut k, b, recs[i], b.types[i].ctors, prefixes[i])? }
+    recs
+}
+
+/// `block` with the numbers that its universe parameters have in the recursor, and with new free
+/// variables for the parameters.
+priv fn recursor_block(mut k: Kernel, block: Block, elim_rank: Option<u64>) -> Block fails { Error } {
+    let ranks = recursor_ranks(block.levels.len(), elim_rank)
+    let levels = [k.parameter(r) for r in ranks]
+    let b = Block {
+        nparams: block.nparams, levels, types: [], consts: [], nindices: block.nindices.clone(), result_level: block.result_level,
+    }
+    for t in block.types {
+        let ctors: Vec<BlockCtor> = []
+        for c in t.ctors { ctors.push(BlockCtor { name: c.name.clone(), ty: renumber(mut k, c.ty, ranks), decl: c.decl }) }
+        let ty = renumber(mut k, t.ty, ranks)
+        add_block_type(mut k, mut b, t.name, ty, t.decl, move ctors)
+    }
+    let t = tc_whnf(mut k, b.types[0].ty)?
+    for _ in 0..b.nparams {
+        let .Pi { domain, body } = k.nodes[t] else { fail .BadInductive }
+        let param = local_for(mut k, domain)
+        b.params.push(param)
+        t = tc_whnf(mut k, inst1(mut k, body, param))?
+    }
+    b
+}
+
+/// The number in the recursor of each of the `arity` universe parameters of the declaration.
+priv fn recursor_ranks(arity: u64, elim_rank: Option<u64>) -> Vec<u64> {
+    let first_moved = elim_rank ?? arity
+    [if i < first_moved { i } else { i + 1 } for i in 0..arity]
+}
+
+/// Lean's `mk_rec_infos`.
+priv fn recursor_vars(mut k: Kernel, b: Block, elim_level: u64) -> Vec<RecVars> fails { Error } {
+    let vars: Vec<RecVars> = []
+    for i in 0..b.types.len() {
+        let indices: Vec<u64> = []
+        let n: u64 = 0
+        let t = tc_whnf(mut k, b.types[i].ty)?
+        while k.nodes[t] is .Pi { domain, body } {
+            let arg = if n < b.nparams { b.params[n] } else {
+                let x = local_for(mut k, domain)
+                indices.push(x)
+                x
+            }
+            t = tc_whnf(mut k, inst1(mut k, body, arg))?
+            n += 1
+        }
+        let applied = mk_app(mut k, mk_app(mut k, b.consts[i], b.params), indices)
+        let major = fresh_fvar(mut k, applied)
+        let over = indices.clone()
+        over.push(major)
+        let sort = mk(mut k, .Sort(elim_level))
+        let motive_ty = pi_over(mut k, over, sort)
+        let motive = fresh_fvar(mut k, motive_ty)
+        vars.push(RecVars { motive, minors: [], indices: move indices, major })
+    }
+    for i in 0..b.types.len() {
+        for c in b.types[i].ctors {
+            let ty = minor_type(mut k, b, c, vars)?
+            vars[i].minors.push(fresh_fvar(mut k, ty))
+        }
+    }
+    vars
+}
+
+/// The type of the minor premise of the constructor `c`: `(fields) -> (hypotheses) -> C`.
+priv fn minor_type(mut k: Kernel, b: Block, c: BlockCtor, vars: Vec<RecVars>) -> u64 fails { Error } {
+    let open = open_ctor(mut k, b, c.ty)?
+    let (idx, indices) = ind_indices(k, b, open.result)?
+    let ctor = intern(mut k, c.decl, b.levels.clone())
+    let value = mk_app(mut k, mk_app(mut k, ctor, b.params), open.fields)
+    let result = mk_app(mut k, mk_app(mut k, vars[idx].motive, indices), [value])
+    let over = open.fields.clone()
+    for u in open.recursive {
+        let arg = open_recursive(mut k, b, u)?
+        let call = mk_app(mut k, u, arg.xs)
+        let goal = mk_app(mut k, mk_app(mut k, vars[arg.idx].motive, arg.indices), [call])
+        let hypothesis = pi_over(mut k, arg.xs, goal)
+        over.push(fresh_fvar(mut k, hypothesis))
+    }
+    pi_over(mut k, over, result)
+}
+
+/// The walk over the constructor type `ty` that `mk_rec_infos` and `mk_rec_rules` share.
+priv fn open_ctor(mut k: Kernel, b: Block, ty: u64) -> OpenCtor fails { Error } {
+    let fields: Vec<u64> = []
+    let recursive: Vec<u64> = []
+    let t = ty
+    let i: u64 = 0
+    while k.nodes[t] is .Pi { domain, body } {
+        let arg = if i < b.nparams { b.params[i] } else {
+            let field = local_for(mut k, domain)
+            fields.push(field)
+            if is_rec_argument(mut k, b, domain)? { recursive.push(field) }
+            field
+        }
+        t = inst1(mut k, body, arg)
+        i += 1
+    }
+    OpenCtor { fields: move fields, recursive: move recursive, result: t }
+}
+
+priv fn open_recursive(mut k: Kernel, b: Block, field: u64) -> RecursiveArg fails { Error } {
+    let xs: Vec<u64> = []
+    let t = tc_whnf(mut k, tc_infer(mut k, field)?)?
+    while k.nodes[t] is .Pi { domain, body } {
+        let x = local_for(mut k, domain)
+        xs.push(x)
+        t = tc_whnf(mut k, inst1(mut k, body, x))?
+    }
+    let (idx, indices) = ind_indices(k, b, t)?
+    RecursiveArg { xs: move xs, idx, indices: move indices }
+}
+
+/// Lean's `get_I_indices`: for `I params indices`, which type of the block `I` is, and the
+/// indices.
+priv fn ind_indices(k: Kernel, b: Block, t: u64) -> (u64, Vec<u64>) fails { Error } {
+    let .Some(idx) = valid_ind_app(k, b, t) else { fail .BadInductive }
+    (idx, spine_args(k, t, b.nindices[idx]))
+}
+
+/// The body of the loop in Lean's `mk_rec_rules`: the rule for the constructor `c` with the
+/// minor premise `minor`. `prefixes[i]` is the recursor of type `i` applied to `common`.
+priv fn recursor_rule(mut k: Kernel, b: Block, c: BlockCtor, common: Vec<u64>, prefixes: Vec<u64>, minor: u64) -> RecRule fails { Error } {
+    let open = open_ctor(mut k, b, c.ty)?
+    let calls: Vec<u64> = []
+    for u in open.recursive {
+        let arg = open_recursive(mut k, b, u)?
+        let major = mk_app(mut k, u, arg.xs)
+        let call = mk_app(mut k, mk_app(mut k, prefixes[arg.idx], arg.indices), [major])
+        calls.push(lam_over(mut k, arg.xs, call))
+    }
+    let value = mk_app(mut k, mk_app(mut k, minor, open.fields), calls)
+    let over = common.clone()
+    for x in open.fields { over.push(x) }
+    RecRule { ctor: c.decl, nfields: open.fields.len(), rhs: lam_over(mut k, over, value) }
+}
+
+/// Lean's `check_recursors` for one recursor: its type is well typed, and the reduct of the
+/// recursor on each constructor has the type that the recursor gives. `prefix` is the recursor
+/// applied to the parameters, motives and minor premises.
+priv fn check_recursor(mut k: Kernel, b: Block, recursor: u64, ctors: Vec<BlockCtor>, prefix: u64) fails { Error } {
+    let _ = tc_check(mut k, k.env[recursor].ty)?
+    for c in ctors {
+        let fields: Vec<u64> = []
+        let t = c.ty
+        let i: u64 = 0
+        while k.nodes[t] is .Pi { domain, body } {
+            let arg = if i < b.nparams { b.params[i] } else {
+                let field = local_for(mut k, domain)
+                fields.push(field)
+                field
+            }
+            t = inst1(mut k, body, arg)
+            i += 1
+        }
+        let (_, indices) = ind_indices(k, b, t)?
+        let ctor = intern(mut k, c.decl, b.levels.clone())
+        let value = mk_app(mut k, mk_app(mut k, ctor, b.params), fields)
+        let call = mk_app(mut k, mk_app(mut k, prefix, indices), [value])
+        let expected = tc_infer(mut k, call)?
+        let reduct = tc_whnf(mut k, call)?
+        let actual = tc_infer(mut k, reduct)?
+        if !tc_defeq(mut k, actual, expected)? { fail .BadInductive }
+    }
+}

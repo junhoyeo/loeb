@@ -1,17 +1,74 @@
 namespace loeb
 
+/// Lean's `ReducibilityHints`.
+@derive(Copy, Eq)
+priv enum Hint { Opaque, Abbrev, Regular { height: u64 } }
+
+@derive(Copy, Eq)
+priv enum QuotKind { Type, Mk, Lift, Ind }
+
+/// Lean's `ConstantInfo`. The `info` of the last three is an index into the table of the
+/// kernel for that kind.
+@derive(Copy)
+priv enum DeclKind {
+    Axiom,
+    Definition { value: u64, hint: Hint },
+    Theorem { value: u64 },
+    Opaque { value: u64 },
+    Quot { kind: QuotKind },
+    Inductive { info: u64 },
+    Constructor { info: u64 },
+    Recursor { info: u64 },
+}
+
 /// A constant of the environment. The type and the value are stored once, with the levels
 /// `Param 0 .. Param (arity - 1)`, and each use instantiates them.
 priv struct Declaration {
+    /// Lean's dotted name, or `""` for a declaration without one.
+    name: str = "",
     arity: u64,
     ty: u64,
-    unfolding: Option<u64> = .None,
+    kind: DeclKind = .Axiom,
     rec_rule: Option<u64> = .None,
     builtin_id: Option<u64> = .None,
     /// It depends on a parameter that `arity` does not count (see `Kernel.define`).
     open: bool = false,
-    /// Its instances in `Kernel.instances`.
-    uses: Vec<u64> = [],
+    /// Lean's kernel knows its name.
+    known: Option<Known> = .None,
+}
+
+// The ids in these tables are declaration ids.
+
+/// Lean's `InductiveVal`.
+priv struct InductiveInfo {
+    nparams: u64,
+    nindices: u64,
+    /// The types of the mutual declaration, this one included.
+    all: Vec<u64>,
+    ctors: Vec<u64>,
+    nnested: u64,
+    is_rec: bool,
+    is_reflexive: bool,
+}
+
+/// Lean's `ConstructorVal`.
+@derive(Copy)
+priv struct ConstructorInfo { induct: u64, cidx: u64, nparams: u64, nfields: u64 }
+
+/// Lean's `RecursorRule`. `rhs` has the levels of the recursor.
+@derive(Copy)
+priv struct RecRule { ctor: u64, nfields: u64, rhs: u64 }
+
+/// Lean's `RecursorVal`.
+priv struct RecursorInfo {
+    all: Vec<u64>,
+    nparams: u64,
+    nindices: u64,
+    nmotives: u64,
+    nminors: u64,
+    rules: Vec<RecRule>,
+    /// It supports K-like reduction.
+    k: bool,
 }
 
 /// A declaration at one tuple of levels. There is one instance and one term for structurally
@@ -20,13 +77,17 @@ priv struct Instance {
     decl: u64,
     us: Vec<u64>,
     term: u64,
+    /// A level has a parameter.
+    params: bool,
     /// The type and the value at `us`, once a query needed them.
     ty: Option<u64> = .None,
     value: Option<u64> = .None,
 }
 
-@derive(Copy)
-priv enum Kind { Definition, Opaque, Theorem }
+/// The declaration called `name`.
+priv fn lookup(k: Kernel, name: str) -> Option<u64> {
+    k.names.lookup(name)
+}
 
 /// The term of the declaration `decl` at the levels `us`, the level of parameter 0 first.
 pub fn Kernel.constant(mut k: Kernel, decl: u64, us: Vec<u64>) -> u64 fails { Error } {
@@ -36,23 +97,29 @@ pub fn Kernel.constant(mut k: Kernel, decl: u64, us: Vec<u64>) -> u64 fails { Er
     intern(mut k, decl, us.clone())
 }
 
+/// The constant `decl` at the levels `us`, which are as many as its arity.
 priv fn intern(mut k: Kernel, decl: u64, move us: Vec<u64>) -> u64 {
-    for i in k.env[decl].uses {
-        if same_levels(k.levels, k.instances[i].us, us) { return k.instances[i].term }
+    let params = false
+    for u in mut us {
+        u = canon_level(mut k, u)
+        if k.level_facts[u].params { params = true }
     }
+    let hash = instance_hash(decl, us)
+    let found = index_find(k.instance_index, hash, { i => k.instances[i].decl == decl && k.instances[i].us == us })
+    if found is .Some(i) { return k.instances[i].term }
     let levels = k.instances.len()
-    let term = add(mut k.nodes, .Const { id: decl, levels })
-    k.instances.push(Instance { decl, us: move us, term })
-    k.env[decl].uses.push(levels)
+    // The term reads `params` of its instance, so the instance comes first.
+    k.instances.push(Instance { decl, us: move us, term: 0, params })
+    index_insert(mut k.instance_index, hash, levels)
+    let term = mk(mut k, .Const { id: decl, levels })
+    k.instances[levels].term = term
     term
 }
 
-priv fn same_levels(ls: Vec<Level>, a: Vec<u64>, b: Vec<u64>) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if !level_same(ls, a[i], b[i]) { return false }
-    }
-    true
+priv fn instance_hash(decl: u64, us: Vec<u64>) -> u64 {
+    let hash = decl
+    for u in us { hash = hash3(hash, u, 1) }
+    hash & LOW
 }
 
 /// `Param 0 .. Param (arity - 1)`.
@@ -64,6 +131,11 @@ priv fn parameters(mut k: Kernel, arity: u64) -> Vec<u64> {
 
 priv fn install(mut k: Kernel, move d: Declaration) -> u64 {
     let id = k.env.len()
+    if d.name != "" {
+        k.names.insert(d.name.clone(), id)
+        d.known = known_name(d.name)
+        if d.known is .Some(c) { k.known.insert(c, id) }
+    }
     k.env.push(move d)
     id
 }
@@ -72,83 +144,114 @@ priv fn install(mut k: Kernel, move d: Declaration) -> u64 {
 priv fn type_at(mut k: Kernel, instance: u64) -> u64 {
     if k.instances[instance].ty is .Some(ty) { return ty }
     let us = k.instances[instance].us.clone()
-    let ty = instantiate_params(mut k, k.env[k.instances[instance].decl].ty, us)
+    let general = canon(mut k, k.env[k.instances[instance].decl].ty)
+    let ty = instantiate_params(mut k, general, us)
     k.instances[instance].ty = .Some(ty)
+    k.unfolded.push(instance)
     ty
 }
 
-/// Lean's `instantiate_value_lparams`, or `.None` when the declaration does not unfold.
+/// Lean's `instantiate_value_lparams`, or `.None` when the declaration does not unfold. A
+/// theorem does, as for Lean's `has_value`.
 priv fn value_at(mut k: Kernel, instance: u64) -> Option<u64> {
     if k.instances[instance].value.is_some() { return k.instances[instance].value }
-    let .Some(body) = k.env[k.instances[instance].decl].unfolding else { return .None }
+    let body = match k.env[k.instances[instance].decl].kind {
+        .Definition { value, .. } | .Theorem(value) => value,
+        _ => return .None,
+    }
     let us = k.instances[instance].us.clone()
-    let value = instantiate_params(mut k, body, us)
+    let general = canon(mut k, body)
+    let value = instantiate_params(mut k, general, us)
     k.instances[instance].value = .Some(value)
+    k.unfolded.push(instance)
     .Some(value)
 }
 
-/// Check a declaration with `arity` universe parameters for all their values and add it, as
-/// `add_definition` does in Lean's environment.cpp. Its levels may mention only `Param { id }`
-/// with `id < arity`. An opaque declaration never unfolds. The result is a declaration id for
-/// `Kernel.constant`.
-pub fn Kernel.declare(mut k: Kernel, arity: u64, ty: u64, value: u64, opaque: bool) -> u64 fails { Error } {
-    declare_as(mut k, arity, ty, value, if opaque { .Opaque } else { .Definition })?
+/// Lean's `add_axiom`. Each admission function checks a declaration with `arity` universe
+/// parameters for all their values. Its levels may mention only `Param { id }` with
+/// `id < arity`. The result is a declaration id for `Kernel.constant`. A declaration that
+/// fails leaves the kernel as it was.
+pub fn Kernel.add_axiom(mut k: Kernel, name: str, arity: u64, ty: u64) -> u64 fails { Error } {
+    admit(mut k, name, .Some(arity), ty, .Axiom)?
 }
 
-priv fn declare_as(mut k: Kernel, arity: u64, ty: u64, value: u64, kind: Kind) -> u64 fails { Error } {
-    k.arity = .Some(arity)
-    defer clear_arity(mut k)
-    check_declaration(mut k, ty, value, kind)?
-    let unfolding: Option<u64> = if kind is .Definition { .Some(value) } else { .None }
-    install(mut k, Declaration { arity, ty, unfolding })
+/// Lean's `add_definition`, for a safe definition.
+pub fn Kernel.add_definition(mut k: Kernel, name: str, arity: u64, ty: u64, value: u64, hint: Hint) -> u64 fails { Error } {
+    admit(mut k, name, .Some(arity), ty, .Definition { value, hint })?
+}
+
+/// Lean's `add_theorem`.
+pub fn Kernel.add_theorem(mut k: Kernel, name: str, arity: u64, ty: u64, value: u64) -> u64 fails { Error } {
+    admit(mut k, name, .Some(arity), ty, .Theorem(value))?
+}
+
+/// Lean's `add_opaque`.
+pub fn Kernel.add_opaque(mut k: Kernel, name: str, arity: u64, ty: u64, value: u64) -> u64 fails { Error } {
+    admit(mut k, name, .Some(arity), ty, .Opaque(value))?
+}
+
+/// `add_opaque`, or `add_definition` without a height, for a declaration without a name.
+pub fn Kernel.declare(mut k: Kernel, arity: u64, ty: u64, value: u64, opaque: bool) -> u64 fails { Error } {
+    admit(mut k, "", .Some(arity), ty, unnamed_kind(value, opaque))?
 }
 
 /// Check and add a declaration without universe parameters and return its constant. A `Param`
 /// in it is a fixed unknown level, as for Lean's type checker without `m_lparams`. So a
 /// declaration with parameters of its own cannot use this one: they would be confused.
 pub fn Kernel.define(mut k: Kernel, ty: u64, value: u64, opaque: bool) -> u64 fails { Error } {
-    check_declaration(mut k, ty, value, if opaque { .Opaque } else { .Definition })?
-    let unfolding: Option<u64> = if opaque { .None } else { .Some(value) }
-    let open = has_params(k, ty) || has_params(k, value)
-    let id = install(mut k, Declaration { arity: 0, ty, unfolding, open })
+    let id = admit(mut k, "", .None, ty, unnamed_kind(value, opaque))?
+    k.env[id].open = has_params(k, ty) || has_params(k, value)
     intern(mut k, id, [])
 }
 
-priv fn check_declaration(mut k: Kernel, ty: u64, value: u64, kind: Kind) fails { Error } {
-    begin_query(mut k, value)?
-    if ty >= k.nodes.len() { fail .BadTerm }
-    let _ = sort_of(mut k, ty, false)?
-    if kind is .Theorem && !is_prop(mut k, ty)? { fail .TypeMismatch }
-    check_core(mut k, value, ty)?
+priv fn unnamed_kind(value: u64, opaque: bool) -> DeclKind {
+    if opaque { .Opaque(value) } else { .Definition { value, hint: .Abbrev } }
 }
 
-priv fn clear_arity(mut k: Kernel) { k.arity = .None }
-
-/// The sizes of a kernel, to go back to.
-@derive(Copy)
-priv struct Mark {
-    nodes: u64, levels: u64, env: u64, rules: u64, builtins: u64, library: u64, instances: u64,
-}
-
-priv fn mark(k: Kernel) -> Mark {
-    Mark {
-        nodes: k.nodes.len(), levels: k.levels.len(), env: k.env.len(), rules: k.rules.len(),
-        builtins: k.builtins.len(), library: k.library.len(), instances: k.instances.len(),
+/// The parts that `add_axiom`, `add_definition`, `add_theorem` and `add_opaque` of
+/// environment.cpp share. Without an arity every `Param` is allowed.
+priv fn admit(mut k: Kernel, name: str, arity: Option<u64>, ty: u64, kind: DeclKind) -> u64 fails { Error } {
+    abort_pending(mut k)
+    begin_query(mut k, ty)?
+    let before = mark(k)
+    let own_ty = canon(mut k, ty)
+    let own_kind = match kind {
+        .Definition { value, hint } => DeclKind.Definition { value: own_value(mut k, value)?, hint },
+        .Theorem(value) => DeclKind.Theorem(own_value(mut k, value)?),
+        .Opaque(value) => DeclKind.Opaque(own_value(mut k, value)?),
+        _ => kind,
     }
+    let start = mark(k)
+    k.arity = arity
+    let checked = try check_declaration(mut k, name, own_ty, own_kind)
+    clear_arity(mut k)
+    // The terms that the check made are of no use to the next one.
+    rollback(mut k, start)
+    if checked.is_err() { rollback(mut k, before) }
+    checked?
+    install(mut k, Declaration { name: name.clone(), arity: arity ?? 0, ty: own_ty, kind: own_kind })
 }
 
-priv fn rollback(mut k: Kernel, m: Mark) {
-    k.nodes.truncate(m.nodes)
-    k.levels.truncate(m.levels)
-    k.env.truncate(m.env)
-    k.rules.truncate(m.rules)
-    k.builtins.truncate(m.builtins)
-    k.library.truncate(m.library)
-    k.instances.truncate(m.instances)
-    // An older declaration can have newer instances, and an older instance newer terms.
-    for d in mut k.env { d.uses.retain { i => i < m.instances } }
-    for x in mut k.instances {
-        if x.ty is .Some(t) && t >= m.nodes { x.ty = .None }
-        if x.value is .Some(t) && t >= m.nodes { x.value = .None }
+priv fn own_value(mut k: Kernel, value: u64) -> u64 fails { Error } {
+    let _ = k.expr(value)?
+    canon(mut k, value)
+}
+
+/// Lean's `check_constant_val` and the checks of the value, in the order of environment.cpp.
+priv fn check_declaration(mut k: Kernel, name: str, ty: u64, kind: DeclKind) fails { Error } {
+    if lookup(k, name).is_some() || has_fvars(k, ty) { fail .BadDeclaration }
+    let sort = tc_check(mut k, ty)?
+    let _ = tc_ensure_sort(mut k, sort)?
+    if kind is .Theorem(_) && !tc_is_prop(mut k, ty)? { fail .TypeMismatch }
+    let .Some(value) = declared_value(kind) else { return }
+    if has_fvars(k, value) { fail .BadDeclaration }
+    let actual = tc_check(mut k, value)?
+    if !tc_defeq(mut k, actual, ty)? { fail .TypeMismatch }
+}
+
+priv fn declared_value(kind: DeclKind) -> Option<u64> {
+    match kind {
+        .Definition { value, .. } | .Theorem(value) | .Opaque(value) => .Some(value),
+        .Axiom | .Quot(_) | .Inductive(_) | .Constructor(_) | .Recursor(_) => .None,
     }
 }

@@ -1,0 +1,142 @@
+namespace loeb
+
+// Reduction: the port of type_checker.cpp continues.
+
+/// Lean's `whnf_core` without `cheap_proj`.
+priv fn tc_whnf_core(mut k: Kernel, t: u64) -> u64 fails { Error } {
+    let e = canon(mut k, t)
+    whnf_core_with(mut k, e, false)?
+}
+
+/// Lean's `whnf_core`: every reduction at the head except δ. With `cheap_proj` the structure of
+/// a projection is reduced without δ too. Lean's `cheap_rec` is left out: no caller in the
+/// kernel sets it.
+priv fn whnf_core_with(mut k: Kernel, e: u64, cheap_proj: bool) -> u64 fails { Error } {
+    match k.nodes[e] {
+        .Sort(_) | .Var(_) | .Const { .. } | .Lam { .. } | .Pi { .. } | .NatLit(_) | .StrLit(_) => return e,
+        .FVar(id) => {
+            let .Some(value) = k.fvars[id].value else { return e }
+            let own = canon(mut k, value)
+            return whnf_core_with(mut k, own, cheap_proj)?
+        },
+        .App { .. } | .Let { .. } | .Proj { .. } => (),
+    }
+    if cache_get(k.whnf_core_cache, e) is .Some(r) { return r }
+    tick(mut k)?
+    enter(mut k)?
+    defer leave(mut k)
+    let r = match k.nodes[e] {
+        .Proj { strukt, index, value } => {
+            match reduce_proj(mut k, strukt, index, value, cheap_proj)? {
+                .Some(field) => whnf_core_with(mut k, field, cheap_proj)?,
+                .None => e,
+            }
+        },
+        .App { .. } => {
+            let (head, n) = spine(k, e)
+            let args = spine_args(k, e, n)
+            let f = whnf_core_with(mut k, head, cheap_proj)?
+            if k.nodes[f] is .Lam { body: first, .. } {
+                let body = first
+                let m: u64 = 1
+                while m < n && k.nodes[body] is .Lam { body: next, .. } {
+                    body = next
+                    m += 1
+                }
+                let inner = inst_rev(mut k, body, args[0..m].to_vec())
+                let next = mk_app(mut k, inner, args[m..n].to_vec())
+                whnf_core_with(mut k, next, cheap_proj)?
+            } else if f == head {
+                // As in Lean, the result of a recursor is not cached.
+                let .Some(next) = reduce_recursor(mut k, e)? else { return e }
+                return whnf_core_with(mut k, next, cheap_proj)?
+            } else {
+                let next = mk_app(mut k, f, args)
+                whnf_core_with(mut k, next, cheap_proj)?
+            }
+        },
+        .Let { value, body, .. } => {
+            let next = inst1(mut k, body, value)
+            whnf_core_with(mut k, next, cheap_proj)?
+        },
+        _ => e,
+    }
+    if !cheap_proj { cache_put(mut k.whnf_core_cache, e, r) }
+    r
+}
+
+/// Lean's `reduce_recursor`.
+priv fn reduce_recursor(mut k: Kernel, e: u64) -> Option<u64> fails { Error } {
+    if quot_reduce(mut k, e)? is .Some(r) { return .Some(r) }
+    if primitive_reduce(mut k, e)? is .Some(r) { return .Some(r) }
+    inductive_reduce_rec(mut k, e)?
+}
+
+/// The rules of the recursors that `Kernel.builtin` and `Kernel.inductive` make, which have no
+/// `RecursorInfo`. They take the arguments up to the major premise.
+priv fn primitive_reduce(mut k: Kernel, e: u64) -> Option<u64> fails { Error } {
+    let (head, n) = spine(k, e)
+    let .Const { id, .. } = k.nodes[head] else { return .None }
+    if k.env[id].builtin_id.is_none() && k.env[id].rec_rule.is_none() { return .None }
+    let args = spine_args(k, e, n)
+    let prefix = head
+    for i in 0..n {
+        let r = if builtin_iota(mut k, prefix, args[i])? is .Some(r) { Option.Some(r) } else { iota(mut k, prefix, args[i])? }
+        if r is .Some(result) { return .Some(mk_app(mut k, result, args[i + 1..n].to_vec())) }
+        prefix = mk(mut k, .App { fun: prefix, arg: args[i] })
+    }
+    .None
+}
+
+/// Lean's `reduce_proj`.
+priv fn reduce_proj(mut k: Kernel, strukt: u64, index: u64, value: u64, cheap_proj: bool) -> Option<u64> fails { Error } {
+    if !is_proj_index(index) { return .None }
+    let c = if cheap_proj { whnf_core_with(mut k, value, true)? } else { tc_whnf(mut k, value)? }
+    reduce_proj_core(mut k, c, strukt, index)?
+}
+
+/// Lean's `reduce_proj_core`.
+priv fn reduce_proj_core(mut k: Kernel, value: u64, strukt: u64, index: u64) -> Option<u64> fails { Error } {
+    let c = value
+    if k.nodes[c] is .StrLit(_) && str_lit_to_constructor(mut k, c) is .Some(t) { c = tc_whnf(mut k, t)? }
+    let (head, n) = spine(k, c)
+    let .Const { id, .. } = k.nodes[head] else { return .None }
+    let .Constructor(info) = k.env[id].kind else { return .None }
+    if k.constructors[info].induct != strukt { return .None }
+    let at = k.constructors[info].nparams + index
+    if at < n { .Some(spine_args(k, c, n - at)[0]) } else { .None }
+}
+
+/// Lean's `is_delta`: the declaration that `unfold_definition` unfolds in `t`.
+priv fn is_delta(k: Kernel, t: u64) -> Option<u64> {
+    let .Const { id, .. } = k.nodes[spine(k, t).0] else { return .None }
+    if k.env[id].kind is .Definition { .. } | .Theorem(_) { .Some(id) } else { .None }
+}
+
+/// Lean's `unfold_definition`: δ on the constant at the head of an application.
+priv fn unfold_definition(mut k: Kernel, t: u64) -> Option<u64> {
+    let (head, n) = spine(k, t)
+    let .Const { levels, .. } = k.nodes[head] else { return .None }
+    let .Some(value) = value_at(mut k, levels) else { return .None }
+    .Some(mk_app(mut k, value, spine_args(k, t, n)))
+}
+
+/// Lean's `whnf`.
+priv fn tc_whnf(mut k: Kernel, term: u64) -> u64 fails { Error } {
+    let e = canon(mut k, term)
+    match k.nodes[e] {
+        .Sort(_) | .Var(_) | .Pi { .. } | .NatLit(_) | .StrLit(_) => return e,
+        .FVar(id) => if k.fvars[id].value.is_none() { return e },
+        .Lam { .. } | .App { .. } | .Const { .. } | .Let { .. } | .Proj { .. } => (),
+    }
+    if cache_get(k.whnf_cache, e) is .Some(r) { return r }
+    let r = loop (t = e) {
+        tick(mut k)?
+        let head = whnf_core_with(mut k, t, false)?
+        if nat_reduce(mut k, head)? is .Some(value) { break value }
+        let .Some(next) = unfold_definition(mut k, head) else { break head }
+        continue(next)
+    }
+    cache_put(mut k.whnf_cache, e, r)
+    r
+}
