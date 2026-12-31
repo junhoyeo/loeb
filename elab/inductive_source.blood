@@ -1,0 +1,320 @@
+namespace loeb.elab
+
+priv fn induct_modifiers(s: State, stx: u64) fails { ElabError } {
+    let mods = term_children(s, stx)
+    // A docstring has no bearing on the declaration's term.
+    for i in 1..mods.len() {
+        if s.stx_arg(mods[i], 0) != 0 { fail .Unsupported("inductive declaration modifier") }
+    }
+}
+
+priv fn induct_unwrap(s: State, stx: u64) -> u64 fails { ElabError } {
+    if term_kind(s, stx) == "Lean.Parser.Command.declaration" {
+        let mods = s.stx_arg(stx, 0)
+        for i in [1u64, 4, 5, 6] {
+            if command_present(s, s.stx_arg(mods, i)) { fail .Unsupported("inductive attribute or modifier") }
+        }
+        return s.stx_arg(stx, 1)
+    }
+    stx
+}
+
+priv fn induct_sig_type(s: State, sig: u64) -> u64 {
+    s.stx_arg(s.stx_arg(s.stx_arg(sig, 1), 0), 1)
+}
+
+priv fn induct_sig_binders(mut s: State, sig: u64) -> Vec<u64> fails { ElabError } {
+    elab_binders(mut s, term_children(s, s.stx_arg(sig, 0)))?
+}
+
+priv fn induct_universes(s: State, ty: u64, cs: Vec<InductCtor>, fixed: Vec<u64>, explicit: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let uses = CommandUses {}
+    command_uses(s.terms, mut uses, ty)?
+    for c in cs { command_uses(s.terms, mut uses, c.ty)? }
+    let us: Vec<u64> = []
+    for n in fixed { if uses.params.remove(n) { us.push(n) } }
+    for n in explicit {
+        if !uses.params.remove(n) { fail .Message { text: "unused or duplicate universe parameter", pos: 0 } }
+        us.push(n)
+    }
+    let rest = uses.params.items_view().to_vec()
+    rest.sort_by { a, b => command_name_cmp(s.names, a, b) }
+    us.append_copy(rest)
+    us
+}
+
+priv fn induct_bind_ctor(mut s: State, params: Vec<u64>, t: u64) -> u64 fails { ElabError } {
+    let ty = mk_pi(mut s, params, t)?
+    induct_ctor_infos(mut s.terms, ty, params.len())
+}
+
+priv fn induct_ctor_infos(mut ts: Terms, t: u64, count: u64) -> u64 {
+    if count == 0 { return t }
+    let .Pi { name, info, ty, body } = ts.at(t) else { return t }
+    let b = induct_ctor_infos(mut ts, body, count-1)
+    ts.mk(.Pi { name, info: if info == .Default { .Implicit } else { info }, ty, body: b })
+}
+
+priv fn induct_lbound(mut s: State, specs: Vec<InductCtor>, ps: Vec<u64>, family: u64, infer: bool,
+                      explicit_level: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let one = s.terms.level(.Succ(0))
+    let upper: u64 = 0
+    let proof_candidate = specs.len() == 1
+    let any = false
+    for c in specs {
+        let ty = induct_apply_pi(mut s.terms, c.ty, ps)?
+        let xs: Vec<u64> = []
+        let _ = induct_open(mut s, ty, mut xs, std.u64.MAX)
+        for x in xs {
+            any = true
+            let d = induct_decl(s, x)?
+            if s.terms.head(d.ty) == family {
+                proof_candidate = false
+                continue
+            }
+            let sort = term_type_level(mut s, d.ty)?
+            if s.terms.level_has(sort).0 { fail .Unsupported("recursive universe constraint") }
+            if sort != 0 { proof_candidate = false }
+            if !infer && explicit_level != 0 && !term_level_subsumes(s.terms, explicit_level, sort) {
+                fail .Unsupported("inductive constructor universe constraint")
+            }
+            upper = term_level_max(mut s.terms, upper, sort, false)
+        }
+    }
+    if !infer { return explicit_level }
+    if any && proof_candidate { return 0 }
+    term_level_max(mut s.terms, one, upper, false)
+}
+
+priv fn induct_promote(mut s: State, spec: InductSpec, np: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let ps: Vec<u64> = []
+    let body = induct_open(mut s, spec.ty, mut ps, np)
+    let js: Vec<u64> = []
+    let _ = induct_open(mut s, body, mut js, std.u64.MAX)
+    let n = js.len()
+    if n == 0 { return np }
+    let domains: Vec<u64> = []
+    for c in spec.ctors {
+        let t = induct_apply_pi(mut s.terms, c.ty, ps)?
+        domains.push(t)
+        let xs: Vec<u64> = []
+        let result = induct_open(mut s, t, mut xs, std.u64.MAX)
+        let args = s.terms.args(result)
+        if args.len() != np + js.len() { fail .Unsupported("constructor result arity") }
+        n = std.num.min(n, xs.len())
+        for i in 0..n { if args[np+i] != xs[i] { n = i; break } }
+        if n == 0 { return np }
+        let seen: Map<u64, bool> = Map.new()
+        for x in xs {
+            let d = induct_decl(s, x)?
+            if induct_contains(s.terms, d.ty, [spec.name], mut seen) {
+                let ys: Vec<u64> = []
+                let target = induct_open(mut s, d.ty, mut ys, std.u64.MAX)
+                let .Const { name, .. } = s.terms.at(s.terms.head(target)) else { fail .Unsupported("nested inductive index promotion") }
+                if name != spec.name { fail .Unsupported("nested inductive index promotion") }
+                let rec_args = s.terms.args(target)
+                for i in 0..n {
+                    if np+i >= rec_args.len() || rec_args[np+i] != args[np+i] { n = i; break }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        let x = js[i]
+        let d = induct_decl(s, x)?
+        for j in 0..domains.len() {
+            let .Pi { ty, body, .. } = s.terms.at(domains[j]) else { return np+i }
+            if ty != d.ty && !is_def_eq(mut s, ty, d.ty, .SemiReducible)? { return np+i }
+            domains[j] = s.terms.instantiate(body, [x])
+        }
+    }
+    np+n
+}
+
+priv fn induct_restore_env(mut s: State, start: u64, added: Set<u64>) {
+    let keep: Vec<ConstInfo> = []
+    for i in start..s.env.consts.len() {
+        let n = s.env.consts[i].name
+        if !added.contains(n) { keep.push(s.env.consts[i].clone()); continue }
+        let _ = s.env.by_name.remove(n)
+        let _ = s.env.reducibility.remove(n)
+        let _ = s.env.protected.remove(n)
+        let _ = s.env.projections.remove(n)
+    }
+    s.env.consts.truncate(start)
+    for info in move keep { let _ = s.add_const(move info) }
+}
+
+priv fn induct_outparams(mut s: State, ty: u64) -> Vec<u64> fails { ElabError } {
+    let out: Vec<u64> = []
+    let arity: u64 = 0
+    let marker = s.name("outParam")
+    let t = ty
+    while s.terms.at(t) is .Pi { ty: d, info, body, .. } {
+        let explicit_out = s.terms.at(s.terms.head(d)) is .Const { name, .. } && name == marker && s.terms.args(d).len() == 1
+        let used = Vec.filled(arity, false)
+        let seen: Set<(u64, u64)> = Set.new()
+        induct_mark_vars(s.terms, d, 0, mut seen, mut used)
+        let dep = for i in out { if used[i] { break true } } else { false }
+        if explicit_out || (dep && info == .InstImplicit) { out.push(arity) }
+        else if dep { fail .Message { text: "parameter depends on an outParam", pos: 0 } }
+        arity += 1
+        t = body
+    }
+    out
+}
+
+priv fn induct_single(mut s: State, stx: u64, structure: bool) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let old_levels = s.terms_elab.level_names.clone()
+    let fixed = s.scope.universes.clone()
+    let auto = s.terms_elab.auto_bound_levels
+    defer s.terms_elab.level_names = old_levels
+    defer s.terms_elab.auto_bound_levels = auto
+    let pending = s.terms_elab.pending.len()
+    defer s.terms_elab.pending.truncate(pending)
+    let start = s.env.consts.len()
+    let added: Set<u64> = Set.new()
+    errdefer induct_restore_env(mut s, start, added)
+    let decl = induct_unwrap(s, stx)?
+    let kind = term_kind(s, decl)
+    let class = kind == "Lean.Parser.Command.classInductive" || term_kind(s, s.stx_arg(decl, 0)) == "Lean.Parser.Command.classTk"
+    if structure {
+        if kind != "Lean.Parser.Command.structure" { fail .Unsupported(kind) }
+        if s.stx_arg(s.stx_arg(decl, 3), 0) != 0 { fail .Unsupported("structure extends") }
+    } else if kind != "Lean.Parser.Command.inductive" && kind != "Lean.Parser.Command.classInductive" { fail .Unsupported(kind) }
+    let deriving = if structure || class { 5 } else { 6 }
+    if s.stx_arg(s.stx_arg(s.stx_arg(decl, deriving), 0), 0) != 0 { fail .Unsupported("deriving handler") }
+    if !structure && !class && (s.stx_arg(s.stx_arg(decl, 5), 0) != 0 || s.stx_arg(s.stx_arg(decl, 7), 0) != 0) {
+        fail .Unsupported("computed fields or monotonicity")
+    }
+    let decl_id = s.stx_arg(decl, 1)
+    let short = term_id(s, s.stx_arg(decl_id, 0))?
+    let outer_ns = s.scope.curr_namespace
+    defer s.scope.curr_namespace = outer_ns
+    let root = s.name("_root_")
+    let public_name = command_replace_prefix(mut s.names, short, root, 0) ?? s.names.append(outer_ns, short)
+    let mods = if decl == stx { 0 } else { s.stx_arg(stx, 0) }
+    let vis = term_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 2), 0), 0))
+    let protected_decl = command_present(s, s.stx_arg(mods, 3))
+    s.scope.curr_namespace = s.names.parent(public_name)
+    if protected_decl && s.scope.curr_namespace == 0 { fail command_fail(s, decl_id, "protected declaration outside a namespace") }
+    if command_lookup(mut s, public_name)?.is_some() { fail command_fail(s, decl_id, "inductive already declared") }
+    let name = if vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public") {
+        command_private_name(mut s, public_name)
+    } else { public_name }
+    let explicit: Vec<u64> = []
+    let ls = term_children(s, s.stx_arg(s.stx_arg(decl_id, 1), 1))
+    let i: u64 = 0
+    while i < ls.len() { explicit.push(term_id(s, ls[i])?); i += 2 }
+    s.terms_elab.level_names = fixed.clone()
+    s.terms_elab.level_names.append_copy(explicit)
+    s.terms_elab.auto_bound_levels = (s.scope.options.get_cloned(s.name("autoImplicit")) ?? "true") == "true"
+    let sig = s.stx_arg(decl, 2)
+    let ps = induct_sig_binders(mut s, sig)?
+    let annotation = induct_sig_type(s, sig)
+    let inferred = annotation == 0
+    let result = if inferred {
+        let l = mk_level_mvar(mut s)?
+        s.terms.mk(.Sort(l))
+    } else { elab_type(mut s, annotation)? }
+    let header = mk_pi(mut s, ps, result)?
+    let family = induct_local(mut s, short, header, .Default)
+    let params_ctx = s.ctx
+    let cs: Vec<InductCtor> = []
+    let fields: Vec<u64> = []
+    let value_type = s.terms.apps(family, ps)
+    if structure {
+        let where_ = s.stx_arg(decl, 4)
+        let ctor_node = s.stx_arg(s.stx_arg(where_, 1), 0)
+        let ctor_name = if ctor_node == 0 { s.names.str(name, "mk") } else {
+            induct_modifiers(s, s.stx_arg(ctor_node, 0))?
+            if s.stx_arg(s.stx_arg(ctor_node, 2), 0) != 0 { fail .Unsupported("structure constructor parameter overrides") }
+            let id = term_id(s, s.stx_arg(ctor_node, 1))?
+            s.names.append(name, id)
+        }
+        let xs = induct_fields(mut s, s.stx_arg(s.stx_arg(where_, 2), 0), mut fields)?
+        let t = mk_pi(mut s, xs, value_type)?
+        cs.push(InductCtor { name: ctor_name, ty: induct_bind_ctor(mut s, ps, t)? })
+    } else {
+        for c in term_children(s, s.stx_arg(decl, 4)) {
+            s.ctx = params_ctx
+            induct_modifiers(s, s.stx_arg(c, 2))?
+            let ctor_id = term_id(s, s.stx_arg(c, 3))?
+            let csig = s.stx_arg(c, 4)
+            let xs = induct_sig_binders(mut s, csig)?
+            let ann = induct_sig_type(s, csig)
+            if ann == 0 && s.terms.at(result) is .Pi { .. } { fail .Message { text: "indexed constructor needs a result type", pos: s.stx[c].start } }
+            let res = if ann == 0 { value_type } else { elab_type(mut s, ann)? }
+            let t = mk_pi(mut s, xs, res)?
+            cs.push(InductCtor { name: s.names.append(name, ctor_id), ty: induct_bind_ctor(mut s, ps, t)? })
+        }
+    }
+    term_synthesize(mut s, pending)?
+    let .Sort(l) = s.terms.at(induct_pi_end(s.terms, result)) else { fail .Unsupported("inductive result is not a sort") }
+    let lev = induct_lbound(mut s, cs, ps, family, inferred, l)?
+    if inferred {
+        let .MVar(id) = s.terms.level_at(l) else { fail .Unsupported("inductive universe inference") }
+        meta_set_level(mut s, id, lev)
+    }
+    let ty = instantiate_mvars(mut s, header)?
+    if !inferred && !meta_nonzero(s.terms, lev) && lev != 0 &&
+        (structure || (s.scope.options.get_cloned(s.name("bootstrap.inductiveCheckResultingUniverse")) ?? "true") != "false") {
+        fail .Unsupported("sort-polymorphic inductive option")
+    }
+    for i in 0..cs.len() { cs[i].ty = instantiate_mvars(mut s, cs[i].ty)? }
+    let selected: Vec<u64> = []
+    if ctx != 0 {
+        let used: Set<u64> = Set.new()
+        for v in command_section_vars(mut s, ctx, ty, .None, false)? { let _ = used.insert(v) }
+        for c in cs {
+            for v in command_section_vars(mut s, ctx, c.ty, .None, false)? { let _ = used.insert(v) }
+        }
+        for id in s.locals(ctx) {
+            let x = s.terms.mk(.FVar(id))
+            if used.contains(x) { selected.push(x) }
+        }
+        ty = mk_pi(mut s, selected, ty)?
+    }
+    let us = induct_universes(s, ty, cs, fixed, explicit)?
+    let levels = induct_levels(mut s.terms, us)
+    let ind = s.terms.mk(.Const { name, levels })
+    let applied = s.terms.apps(ind, selected)
+    for i in 0..cs.len() {
+        let abs = s.terms.abstract_over(cs[i].ty, [family])
+        let t = s.terms.instantiate(abs, [applied])
+        cs[i].ty = induct_bind_ctor(mut s, selected, t)?
+    }
+    let spec = InductSpec { name, ty, ctors: move cs }
+    let nargs = ps.len() + selected.len()
+    let np = if (s.scope.options.get_cloned(s.name("inductive.autoPromoteIndices")) ?? "true") == "false" { nargs } else { induct_promote(mut s, spec, nargs)? }
+    let out = induct_recursors(mut s, [spec], us, np)?
+    let last = out.len() - 1
+    for ci in out { induct_add(mut s, ci.clone())?; let _ = added.insert(ci.name) }
+    let unit = s.name("PUnit")
+    let has_unit = (find_const(mut s, unit)?).is_some()
+    let aux_names = [s.names.str(name, "casesOn"), s.names.str(name, "recOn")]
+    for n in aux_names {
+        if (find_const(mut s, n)?).is_none() { let _ = added.insert(n) }
+    }
+    induct_aux_rec(mut s, out[last], out[0], has_unit)?
+    let outs = if class { induct_outparams(mut s, ty)? } else { [] }
+    if structure {
+        for field in fields {
+            let n = s.names.append(name, field)
+            if (find_const(mut s, n)?).is_none() { let _ = added.insert(n) }
+        }
+        induct_projections(mut s, out[0], out[1], fields, class)?
+        induct_flat_ctor(mut s, out[0], out[1])?
+        s.env.structures.insert(name, StructInfo { fields: move fields, parents: [], class })
+    }
+    if class { s.env.classes.insert(name, move outs) }
+    if protected_decl { let _ = s.env.protected.insert(name) }
+    let ns = public_name
+    while ns != 0 { let _ = s.env.namespaces.insert(ns); ns = s.names.parent(ns) }
+}

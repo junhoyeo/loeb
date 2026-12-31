@@ -1,0 +1,164 @@
+namespace loeb.elab
+
+priv fn induct_fields(mut s: State, stx: u64, mut names: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let xs: Vec<u64> = []
+    for f in term_children(s, stx) {
+        let kind = term_kind(s, f)
+        let simple = kind == "Lean.Parser.Command.structSimpleBinder"
+        let implicit = kind == "Lean.Parser.Command.structImplicitBinder"
+        let inst = kind == "Lean.Parser.Command.structInstBinder"
+        if !simple && !implicit && !inst && kind != "Lean.Parser.Command.structExplicitBinder" { fail .Unsupported(kind) }
+        induct_modifiers(s, s.stx_arg(f, 0))?
+        let ids: Vec<u64> = if simple { [s.stx_arg(f, 1)] } else { term_children(s, s.stx_arg(f, 2)) }
+        let at: u64 = if simple { 2 } else { 3 }
+        let sig = s.stx_arg(f, at)
+        if !implicit && !inst && s.stx_arg(s.stx_arg(f, at+1), 0) != 0 { fail .Unsupported("structure field default") }
+        let saved = s.ctx
+        let bs = induct_sig_binders(mut s, sig)?
+        let ann = if implicit || inst { s.stx_arg(s.stx_arg(sig, 1), 1) } else { induct_sig_type(s, sig) }
+        if ann == 0 { fail .Unsupported("structure field type inference") }
+        let t = elab_type(mut s, ann)?
+        let ty = mk_pi(mut s, bs, t)?
+        s.ctx = saved
+        let bi = if implicit { BinderInfo.Implicit } else if inst { BinderInfo.InstImplicit } else { BinderInfo.Default }
+        for id in ids {
+            let name = term_id(s, id)?
+            if s.names.parent(name) != 0 || names.contains(name) { fail .Message { text: "invalid or repeated field name", pos: s.stx[id].start } }
+            names.push(name)
+            xs.push(induct_local(mut s, name, ty, bi))
+        }
+    }
+    xs
+}
+
+/// Lean.Meta.mkProjections. The type of each later field sees the projection
+/// function for an earlier field, whereas the projection's body is a kernel Proj.
+priv fn induct_projections(mut s: State, ind: ConstInfo, ctor: ConstInfo, fields: Vec<u64>, class: bool) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let .Constructor { nparams, nfields, .. } = ctor.kind else { fail .Unsupported("expected structure constructor") }
+    if fields.len() != nfields { fail .Unsupported("structure field telescope") }
+    let ps: Vec<u64> = []
+    let t = induct_open(mut s, ctor.ty, mut ps, nparams)
+    let us = induct_levels(mut s.terms, ind.params)
+    let hd = s.terms.mk(.Const { name: ind.name, levels: us })
+    let self_ty = s.terms.apps(hd, ps)
+    let self_name = s.name("self")
+    let major = induct_local(mut s, self_name, self_ty, if class { .InstImplicit } else { .Default })
+    let marker = s.name("outParam")
+    for p in ps {
+        let .FVar(id) = s.terms.at(p) else { fail .Unsupported("structure parameter") }
+        let d = s.fvars[id]
+        let is_out = s.terms.at(s.terms.head(d.ty)) is .Const { name, .. } && name == marker && s.terms.args(d.ty).len() == 1
+        if d.info == .InstImplicit {
+            if class { s.fvars[id].info = .Implicit }
+        } else if !is_out { s.fvars[id].info = .Default }
+    }
+    let args = ps.clone()
+    args.push(major)
+    let is_predicate = s.terms.at(induct_pi_end(s.terms, ind.ty)) is .Sort(0)
+    for i in 0..fields.len() {
+        let .Pi { ty: domain, body, .. } = s.terms.at(t) else { fail .Unsupported("structure projection type") }
+        let is_proof = term_type_level(mut s, domain)? == 0
+        if is_predicate && !is_proof { fail .Message { text: "field of a Prop-valued structure must be a proof", pos: 0 } }
+        let original = mk_pi(mut s, args, domain)?
+        let ty = induct_infer_implicit(mut s.terms, original, nparams, false)
+        let proj = s.terms.mk(.Proj { strukt: ind.name, index: i, value: major })
+        let value = mk_lambda(mut s, args, proj)?
+        let name = s.names.append(ind.name, fields[i])
+        let kind = if is_proof { ConstKind.Theorem { value } } else { ConstKind.Definition { value, height: 0, abbreviation: true } }
+        induct_add(mut s, ConstInfo { name, params: ind.params.clone(), ty, kind: move kind })?
+        s.env.projections.insert(name, ProjInfo { strukt: ind.name, index: i, nparams, from_class: class })
+        if !is_proof && !class { s.env.reducibility.insert(name, .Reducible) }
+        let f = s.terms.mk(.Const { name, levels: us })
+        let dep = s.terms.apps(f, args)
+        t = s.terms.instantiate(body, [dep])
+    }
+}
+
+priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let ann = s.stx_arg(s.stx_arg(stx, 4), 1)
+    let target: Option<u64> = if ann == 0 { expected } else { .Some(elab_type(mut s, ann)?) }
+    let sources = term_children(s, s.stx_arg(s.stx_arg(stx, 1), 0))
+    if sources.len() > 1 { fail .Unsupported("multiple structure sources") }
+    let src: Option<u64> = if sources.is_empty() { .None } else { .Some(elab_term(mut s, sources[0], .None)?) }
+    let ty = if target is .Some(t) { t } else if src is .Some(x) { infer_type(mut s, x)? }
+        else { fail .Unsupported("structure instance needs an expected type") }
+    let w = whnf(mut s, ty, .SemiReducible)?
+    let .Const { name, levels } = s.terms.at(s.terms.head(w)) else { fail .Postpone }
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("unknown structure") }
+    let .Some(si) = s.env.structures.get_cloned(name) else { fail .Unsupported("structure metadata") }
+    if !si.parents.is_empty() { fail .Unsupported("inherited structure instance fields") }
+    if src is .Some(x) {
+        let base_ty = infer_type(mut s, x)?
+        if base_ty != w && !is_def_eq(mut s, base_ty, w, .SemiReducible)? { fail .Unsupported("distinct structure source type") }
+    }
+    let .Inductive { ctors, nparams, .. } = s.env.consts[id].kind else { fail .Unsupported("structure is not inductive") }
+    let ps = s.terms.args(w)
+    if ps.len() != nparams || ctors.len() != 1 { fail .Unsupported("structure instance parameters") }
+    let ctor = s.terms.mk(.Const { name: ctors[0], levels })
+    let applied = s.terms.apps(ctor, ps)
+    let ctor_ty = infer_type(mut s, applied)?
+    let vals: Map<u64, u64> = Map.new()
+    let fs = term_children(s, s.stx_arg(s.stx_arg(stx, 2), 0))
+    let i: u64 = 0
+    while i < fs.len() {
+        let field = fs[i]
+        i += 2
+        let lhs = s.stx_arg(field, 0)
+        if s.stx_arg(s.stx_arg(lhs, 1), 0) != 0 { fail .Unsupported("nested structure field") }
+        let ident = s.stx_arg(lhs, 0)
+        let key = term_id(s, ident)?
+        if s.names.parent(key) != 0 { fail .Unsupported("qualified structure field") }
+        if !si.fields.contains(key) || vals.contains(key) { fail .Message { text: "unknown or repeated structure field", pos: s.stx[field].start } }
+        let defn = s.stx_arg(field, 1)
+        let rhs = s.stx_arg(defn, 2)
+        let v = if rhs == 0 { ident } else {
+            if s.stx_arg(s.stx_arg(defn, 0), 0) != 0 || s.stx_arg(s.stx_arg(defn, 1), 0) != 0 ||
+                term_kind(s, rhs) != "Lean.Parser.Term.structInstFieldDef" { fail .Unsupported("structure field definition") }
+            s.stx_arg(rhs, 2)
+        }
+        vals.insert(key, v)
+    }
+    let t = applied
+    let ellipsis = s.stx_arg(s.stx_arg(s.stx_arg(stx, 3), 0), 0) != 0
+    for f in si.fields {
+        let .Pi { ty: d, body, .. } = s.terms.at(ctor_ty) else { fail .Unsupported("structure constructor field") }
+        let v = if vals.get_cloned(f) is .Some(rhs) { term_checked(mut s, rhs, .Some(d))? }
+            else if src is .Some(x) {
+                let proj_name = s.names.append(name, f)
+                let proj = s.terms.mk(.Const { name: proj_name, levels })
+                let pre = s.terms.apps(proj, ps)
+                let p = s.terms.apps(pre, [x])
+                let pty = infer_type(mut s, p)?
+                if pty != d && !is_def_eq(mut s, d, pty, .SemiReducible)? { fail .Unsupported("dependent structure update") }
+                p
+            } else if ellipsis { mk_mvar(mut s, d, .Natural, 0)? }
+            else { fail .Unsupported("missing structure field or default") }
+        t = s.terms.apps(t, [v])
+        ctor_ty = s.terms.instantiate(body, [v])
+    }
+    t
+}
+
+/// Lean.Elab.Structure.mkFlatCtor for structures without parents.
+priv fn induct_flat_ctor(mut s: State, ind: ConstInfo, ctor: ConstInfo) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let .Constructor { nparams, .. } = ctor.kind else { fail .Unsupported("expected structure constructor") }
+    let xs: Vec<u64> = []
+    let _ = induct_open(mut s, ind.ty, mut xs, nparams)
+    let rest = induct_apply_pi(mut s.terms, ctor.ty, xs)?
+    let fields: Vec<u64> = []
+    let result = induct_open(mut s, rest, mut fields, std.u64.MAX)
+    xs.append_copy(fields)
+    let us = induct_levels(mut s.terms, ind.params)
+    let c = s.terms.mk(.Const { name: ctor.name, levels: us })
+    let body = s.terms.apps(c, xs)
+    let value = mk_lambda(mut s, xs, body)?
+    let t = mk_pi(mut s, xs, result)?
+    let ty = induct_infer_implicit(mut s.terms, t, nparams, false)
+    let name = s.names.str(ctor.name, "_flat_ctor")
+    induct_add(mut s, ConstInfo { name, params: ind.params.clone(), ty,
+        kind: .Definition { value, height: 0, abbreviation: true } })?
+}
