@@ -1,18 +1,19 @@
 import Lean
+open Lean
 
-private theorem expectedAnswer : 1 = 1 := rfl
+/-- Return the actual frontend declaration, including the proof. Do not reload
+    this module or trust a name-only success marker. -/
+unsafe def vmFrontendProbe (_ : Unit) : IO (Expr × Expr) := do
+  enableInitializersExecution
+  let env? ← Elab.runFrontend "theorem Tiny.answer : 1 = 1 := rfl\n" {} "Tiny.lean" `Tiny
+  let some env := env? | throw (IO.userError "frontend rejected Tiny.lean")
+  let some (.thmInfo c) := env.find? `Tiny.answer | throw (IO.userError "missing Tiny.answer theorem")
+  unless c.levelParams.isEmpty do throw (IO.userError "unexpected universe parameters")
+  return (c.type,c.value)
 
-/-- Run Lean's own frontend and compare the theorem's type, universes and proof
-    with the independently compiled reference above. -/
-unsafe def vmFrontendProbe (_ : Unit) : IO Nat := do
-  Lean.enableInitializersExecution
-  let env? ← Lean.Elab.runFrontend "theorem Tiny.answer : 1 = 1 := rfl\n" {} "Tiny.lean" `Tiny
-  let some env := env? | return 0
-  let some (.thmInfo c) := env.find? `Tiny.answer | return 0
-  let reference ← Lean.importModules #[{module := `VmFrontend}] {} (level := .private)
-  let some (.thmInfo e) := reference.find? ``expectedAnswer | return 0
-  return if c.type == e.type && c.value == e.value && c.levelParams == e.levelParams then 1 else 0
-
-unsafe def main : IO Unit := do
-  Lean.initSearchPath (← Lean.findSysroot)
-  IO.println (← vmFrontendProbe ())
+unsafe def main (args : List String) : IO Unit := do
+  initSearchPath (← findSysroot)
+  let result ← vmFrontendProbe ()
+  if let [path] := args then
+    let _ ← CompactedRegion.save path `VmFrontendOracle result #[] none
+  IO.println "Tiny.answer: theorem, type and proof available"

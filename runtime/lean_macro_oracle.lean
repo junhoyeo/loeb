@@ -8,7 +8,8 @@ unsafe def main (args : List String) : IO Unit := do
   initSearchPath (← findSysroot)
   let env ← importModules #[{module := name mod}] {} (trustLevel := 0)
   let f ← IO.ofExcept <| env.evalConst Macro {} (name decl) (checkMeta := false)
-  let input := Syntax.node .none (name kind) #[.atom .none token, .missing]
+  let operand := Syntax.ident .none "f".toRawSubstring' (Name.mkSimple "f") []
+  let input := Syntax.node .none (name kind) #[.atom .none token, operand]
   let ctx : Macro.Context := { methods := default, quotContext := .anonymous, currMacroScope := 1024, currRecDepth := 0, maxRecDepth := 1024, ref := input }
   match f input ctx default with
   | .ok result _ =>
