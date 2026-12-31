@@ -126,6 +126,7 @@ def main():
     catalog=json.loads(args.catalog.read_text())
     groups=defaultdict(list)
     accepted=[]
+    lost=[]
     seen=set()
     with tempfile.TemporaryDirectory() as tmp:
         file=Path(tmp)/'Check.lean'
@@ -136,8 +137,13 @@ def main():
             (a,am),(b,bm)=run(parent.file(parent.declaration))
             if a!=b or a!='accept':
                 if args.select_parents and a in ('accept','reject') and b in ('accept','unsupported','reject'):continue
-                raise RuntimeError(f'baseline {parent.label}: {a} {am} / {b} {bm}')
-            accepted.append(row)
+                if (a,b)!=('accept','unsupported'):
+                    raise RuntimeError(f'baseline {parent.label}: {a} {am} / {b} {bm}')
+                # Keep its mutations: the corpus stays the same on every revision.
+                lost.append(dict(parent=parent.label,reason=bm))
+                print('PARENT NO LONGER ACCEPTED',parent.label,bm,flush=True)
+            else:
+                accepted.append(row)
             if args.select_parents:continue
             for kind,src in edits(parent):
                 digest=hashlib.sha256(src.encode()).hexdigest()
@@ -163,7 +169,7 @@ def main():
         manifest = dict(seed=args.seed, count=args.count, lean=ver.strip(),
                         loeb_sha256=hashlib.sha256(args.loeb.read_bytes()).hexdigest(),
                         catalog_sha256=hashlib.sha256(args.catalog.read_bytes()).hexdigest(),
-                        parents=len(accepted))
+                        parents=len(catalog), accepted_parents=len(accepted), lost_parents=lost)
         (args.output/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
         with (args.output/'cases.jsonl').open('w') as log:
             for i,(kind,label,src,digest) in enumerate(selected):
@@ -177,7 +183,8 @@ def main():
         for k in KINDS:
             c=counts[k];cells=[c[a,b] for a,b in [('accept','accept'),('accept','reject'),('accept','unsupported'),('reject','reject'),('reject','unsupported'),('reject','accept')]]
             print(k,*cells,sum(c.values())-sum(cells),sep=' | ')
-        return int(any(c['reject','accept'] or any(a in ('timeout','tool failure') or b in ('timeout','tool failure') for a,b in c) for c in counts.values()))
+        bad=any(c['reject','accept'] or any(a in ('timeout','tool failure') or b in ('timeout','tool failure') for a,b in c) for c in counts.values())
+        return 1 if bad else 2 if lost else 0
 
 
 if __name__=='__main__':

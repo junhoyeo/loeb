@@ -14,7 +14,7 @@ import time
 
 from blockers import rank_blockers
 
-from compare import HERE, LEAN, SAME_TERMS, absolute, evidence_id, frontend, lean as dump_reference, lines, report, split_stream
+from compare import HERE, LEAN, MATHLIB_OPTIONS, SAME_TERMS, absolute, evidence_id, frontend, lean as dump_reference, lines, report, split_stream
 
 MODULES = ("Init.Prelude", "Init.Core", "Mathlib.Basic.Logic.Basic",
            "Mathlib.Logic.Function.Basic", "Mathlib.Data.List.Basic", "Mathlib.Logic.Relation")
@@ -69,7 +69,7 @@ def capture(root, mod, mathlib, exe, repeats):
         del result["declarations"]
     r["recovery"] = diagnostic
     r["load_before"] = os.getloadavg()
-    lean = [*LEAN, "-R", str(root), str(file)]
+    lean = [*LEAN, "-R", str(root), *(MATHLIB_OPTIONS if math else []), str(file)]
     loeb = frontend(exe, file, math)
     programs = {"lean": lean, "loeb": loeb, "recovery": [*loeb, "--trust-olean"]}
     samples = {k: [] for k in programs}
