@@ -2,8 +2,8 @@
 """Run compiled Lean tactics inside real file runs.
 
 usage: python3 runtime/live/check.py LOEB_ELAB [failed], from the root of the repository, with Lean's
-library in LEAN_PATH. Accept.lean and Module.lean must pass as a whole; the false goal must
-stay unproved.
+library in LEAN_PATH. Accept.lean, Module.lean and Clash.lean must pass as a whole; the false goal
+must stay unproved.
 SetTerms.lean needs Mathlib: compare it with bench/elab/compare.py --strict.
 """
 import json
@@ -45,10 +45,13 @@ def main():
     module = [(c["name"], c["status"]) for c in run(sys.argv[1], "Module.lean")]
     if len(module) != 3 or any(status != "ok" for _, status in module):
         sys.exit(f"Module.lean: {module}")
+    clash = [(c["name"], c["status"]) for c in run(sys.argv[1], "Clash.lean")]
+    if len(clash) != 4 or any(status != "ok" for _, status in clash):
+        sys.exit(f"Clash.lean: {clash}")
     simprocs = [(c["name"], c["status"]) for c in run(sys.argv[1], "Simprocs.lean") if c["status"] != "ok"]
     if simprocs:
         sys.exit(f"Simprocs.lean: {simprocs}")
-    print("ok: five declarations accepted, the false goal refused, a module and simprocs accepted")
+    print("ok: five declarations accepted, the false goal refused, modules and simprocs accepted")
 
 
 if __name__ == "__main__":
