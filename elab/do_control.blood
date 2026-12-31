@@ -1,0 +1,114 @@
+namespace loeb.elab
+
+// Lean.Elab.Do.InferControlInfo.
+
+priv struct DoInfo {
+    breaks: bool = false, continues: bool = false, returns: bool = false,
+    /// How often the element uses the continuation; above 1 the branches share a join point.
+    exits: u64 = 1,
+    /// Names of the reassigned variables.
+    reassigns: Vec<u64> = [],
+}
+
+/// `ControlInfo.empty`.
+priv fn do_info_empty() -> DoInfo { DoInfo { exits: 0 } }
+
+priv fn do_info_merge(a: DoInfo, b: DoInfo, exits: u64) -> DoInfo {
+    let names = a.reassigns.clone()
+    for n in b.reassigns { if !names.contains(n) { names.push(n) } }
+    DoInfo {
+        breaks: a.breaks || b.breaks, continues: a.continues || b.continues, returns: a.returns || b.returns,
+        exits, reassigns: move names,
+    }
+}
+
+/// `ControlInfo.sequence`.
+priv fn do_info_then(a: DoInfo, b: DoInfo) -> DoInfo { do_info_merge(a, b, b.exits) }
+
+/// `ControlInfo.alternative`.
+priv fn do_info_or(a: DoInfo, b: DoInfo) -> DoInfo { do_info_merge(a, b, a.exits + b.exits) }
+
+/// `inferControlInfoSeq`. `seq` can be 0.
+priv fn do_info_seq(mut s: State, seq: u64) -> DoInfo fails { ElabError } {
+    let info = DoInfo {}
+    for elem in do_seq_elems(s, seq) { info = do_info_then(info, do_info(mut s, elem)?) }
+    info
+}
+
+/// `ofLetOrReassign`.
+priv fn do_info_bind(mut s: State, reassigned: Vec<u64>, rhs: u64, otherwise: u64, body: u64) -> DoInfo fails { ElabError } {
+    let first = if rhs == 0 { DoInfo {} } else { do_info(mut s, rhs)? }
+    let other = do_info_seq(mut s, otherwise)?
+    let info = do_info_then(first, do_info_or(do_info_seq(mut s, body)?, other))
+    for id in reassigned { let n = do_name(s, id); if !info.reassigns.contains(n) { info.reassigns.push(n) } }
+    info
+}
+
+/// The branches of `matchAlts`; alternatives with several patterns count once.
+priv fn do_info_alts(mut s: State, alts: u64, move info: DoInfo) -> DoInfo fails { ElabError } {
+    for alt in term_children(s, s.stx_arg(alts, 0)) { info = do_info_or(info, do_info_seq(mut s, s.stx_arg(alt, 3))?) }
+    info
+}
+
+/// `inferControlInfoElem`.
+priv fn do_info(mut s: State, elem: u64) -> DoInfo fails { ElabError } {
+    s.tick()?
+    if do_expand(mut s, elem)? is .Some(next) { return do_info(mut s, next)? }
+    let a = term_children(s, elem)
+    let kind = term_kind(s, elem)
+    match kind {
+        "Lean.Parser.Term.doBreak" => DoInfo { breaks: true, exits: 0 },
+        "Lean.Parser.Term.doContinue" => DoInfo { continues: true, exits: 0 },
+        "Lean.Parser.Term.doReturn" => DoInfo { returns: true, exits: 0 },
+        "Lean.Parser.Term.doExpr" => {
+            if do_forwards(s, a[0]) { fail .Unsupported("Lean.Parser.Term.doForward") }
+            DoInfo {}
+        },
+        "Lean.Parser.Term.doNested" => do_info_seq(mut s, a[1])?,
+        "Lean.Parser.Term.doLet" | "Lean.Parser.Term.doHave" | "Lean.Parser.Term.doLetRec" | "Lean.Parser.Term.doErased" |
+        "Lean.Parser.Term.InternalSyntax.doSkip" | "Lean.Parser.Term.doDbgTrace" | "Lean.Parser.Term.doAssert" |
+        "Lean.Parser.Term.doDebugAssert" | "Lean.Parser.Term.doAssertion" => DoInfo {},
+        "Lean.Parser.Term.doLetElse" => do_info_bind(mut s, [], 0, a[7], s.stx_arg(a[8], 0))?,
+        "Lean.Parser.Term.doLetArrow" => do_info_arrow(mut s, a[3], false)?,
+        "Lean.Parser.Term.doReassignArrow" => do_info_arrow(mut s, a[0], true)?,
+        "Lean.Parser.Term.doReassign" => do_info_bind(mut s, do_decl_vars(mut s, a[0])?, 0, 0, 0)?,
+        "Lean.Parser.Term.doMatch" => do_info_alts(mut s, a[6], do_info_empty())?,
+        "Lean.Parser.Term.doIf" => {
+            let info = do_info_seq(mut s, s.stx_arg(a[5], 1))?
+            let groups = term_children(s, a[4])
+            groups.reverse()
+            for g in groups { info = do_info_or(do_info_seq(mut s, s.stx_arg(g, 3))?, info) }
+            do_info_or(do_info_seq(mut s, a[3])?, info)
+        },
+        "Lean.Parser.Term.doUnless" => do_info_or(DoInfo {}, do_info_seq(mut s, a[3])?),
+        "Lean.Parser.Term.doFor" => DoInfo { exits: 1, continues: false, breaks: false, ..do_info_seq(mut s, a[5])? },
+        "Lean.Parser.Term.doRepeat" => {
+            let info = do_info_seq(mut s, a[3])?
+            DoInfo { exits: if info.breaks { 1 } else { 0 }, continues: false, breaks: false, ..info }
+        },
+        "Lean.Parser.Term.doTry" => {
+            let info = do_info_seq(mut s, a[1])?
+            for c in term_children(s, a[2]) {
+                info = if term_kind(s, c) == "Lean.Parser.Term.doCatchMatch" { do_info_alts(mut s, s.stx_arg(c, 1), move info)? }
+                    else { do_info_or(do_info_seq(mut s, s.stx_arg(c, 4))?, info) }
+            }
+            do_info_then(info, do_info_seq(mut s, s.stx_arg(s.stx_arg(a[3], 0), 1))?)
+        },
+        "Lean.Parser.Term.doMatchExpr" => {
+            let info = do_info_seq(mut s, s.stx_arg(s.stx_arg(a[4], 1), 3))?
+            do_info_alts(mut s, a[4], move info)?
+        },
+        "Lean.Parser.Term.doLetExpr" | "Lean.Parser.Term.doLetMetaExpr" =>
+            do_info_or(do_info_seq(mut s, a[5])?, do_info_seq(mut s, s.stx_arg(a[6], 0))?),
+        _ => fail .Unsupported(kind.clone()),
+    }
+}
+
+/// `ofLetOrReassignArrow`.
+priv fn do_info_arrow(mut s: State, decl: u64, reassign: bool) -> DoInfo fails { ElabError } {
+    let vars: Vec<u64> = if !reassign { [] }
+        else if term_kind(s, decl) == "Lean.Parser.Term.doIdDecl" { [s.stx_arg(decl, 0)] }
+        else { do_pattern_vars(mut s, [s.stx_arg(decl, 0)])? }
+    let otherwise = s.stx_arg(decl, 4)
+    do_info_bind(mut s, vars, s.stx_arg(decl, 3), s.stx_arg(otherwise, 1), s.stx_arg(s.stx_arg(otherwise, 2), 0))?
+}
