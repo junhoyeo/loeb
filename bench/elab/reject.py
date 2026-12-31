@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare strict source verdicts against Lean 4.35.0 on single-edit mutations."""
+"""Compare strict source verdicts against Lean 4.35.0 on reject_files.txt and on single-edit mutations."""
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -90,6 +90,12 @@ def edits(p):
         yield 'wrong end',p.file(d,end)
 
 
+def files():
+    """The sources that Löb once accepted and Lean refuses."""
+    parts=re.split(r'^-- case: (.*)\n',(HERE/'reject_files.txt').read_text(),flags=re.M)[1:]
+    return list(zip(parts[::2],parts[1::2],strict=True))
+
+
 def verdict(argv, path, lean, timeout):
     try:
         p = subprocess.run([*argv,str(path)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=timeout)
@@ -114,6 +120,7 @@ def main():
     ap.add_argument('--count',type=int,default=1000)
     ap.add_argument('--timeout',type=int,default=60)
     ap.add_argument('--output',type=Path,required=True,help='new directory for verdicts and false accepts')
+    ap.add_argument('--files',action='store_true',help='only check reject_files.txt')
     ap.add_argument('--select-parents',type=Path,help='write only the baseline-validated source spans and stop')
     args=ap.parse_args()
     if args.count<1:ap.error('positive count required')
@@ -133,6 +140,16 @@ def main():
         def run(src):
             file.write_text(src)
             return verdict(lean,file,True,args.timeout), verdict(loeb,file,False,args.timeout)
+        wrong=0
+        for name,src in [] if args.select_parents else files():
+            (a,_),(b,bm)=run(src)
+            if a!='reject':raise ValueError(f'Lean does not reject: {name}: {a}')
+            if b not in ('reject','unsupported'):
+                wrong+=1
+                print('FALSE ACCEPT' if b=='accept' else 'TOOL FAILURE',name,bm,flush=True)
+            elif b=='unsupported':print('unsupported:',name,bm,flush=True)
+        if args.files:
+            print(f'files: {len(files())}, wrong verdicts: {wrong}');return int(wrong>0)
         for row,parent in zip(catalog,fixtures(catalog,std,args.mathlib),strict=True):
             (a,am),(b,bm)=run(parent.file(parent.declaration))
             if a!=b or a!='accept':
@@ -183,7 +200,7 @@ def main():
         for k in KINDS:
             c=counts[k];cells=[c[a,b] for a,b in [('accept','accept'),('accept','reject'),('accept','unsupported'),('reject','reject'),('reject','unsupported'),('reject','accept')]]
             print(k,*cells,sum(c.values())-sum(cells),sep=' | ')
-        bad=any(c['reject','accept'] or any(a in ('timeout','tool failure') or b in ('timeout','tool failure') for a,b in c) for c in counts.values())
+        bad=wrong>0 or any(c['reject','accept'] or any(a in ('timeout','tool failure') or b in ('timeout','tool failure') for a,b in c) for c in counts.values())
         return 1 if bad else 2 if lost else 0
 
 
