@@ -1,7 +1,7 @@
 namespace loeb.elab
 
 @derive(Copy)
-pub enum TermProblem { Instance, Tactic { stx: u64 }, Postponed { stx: u64 } }
+pub enum TermProblem { Instance, Coercion { value: u64, stx: u64 }, Tactic { stx: u64 }, Postponed { stx: u64 } }
 
 @derive(Copy)
 pub struct PendingTerm { goal: u64, ctx: u64, ty: u64, problem: TermProblem }
@@ -9,8 +9,20 @@ pub struct PendingTerm { goal: u64, ctx: u64, ty: u64, problem: TermProblem }
 pub struct TermElabState {
     level_names: Vec<u64> = [],
     auto_bound_levels: bool = false,
+    auto_header: bool = false,
+    auto_request: u64 = 0,
+    // The command elaborator may supply its withInitQuotContext name and next scope.
+    quotation_context: u64 = 0,
+    next_macro_scope: u64 = 2,
     max_universe_offset: u64 = 32,
     check_binder_annotations: bool = true,
+    aux_owner: u64 = 0,
+    pattern_binders: Set<u64> = Set.new(),
+    auto_decls: Set<u64> = Set.new(),
+    auto_syntax: Map<(u64,u64),u64> = Map.new(),
+    preresolved: Map<u64, u64> = Map.new(),
+    references: Map<u64, u64> = Map.new(),
+    active_synthesis: u64 = 0,
     pending: Vec<PendingTerm> = [],
     named_holes: Vec<(u64, u64)> = [],
 }
@@ -57,18 +69,34 @@ priv fn term_checked(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails
 
 /// Lean's elabTerm. The expected type guides elaboration; the caller may still need a coercion.
 pub fn elab_term(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    if s.terms_elab.references.get_cloned(stx) is .Some(e) { return e }
+    if expected is .Some(e) && !term_block_implicit(s, stx) && term_implicit_lambda(mut s, stx, e)? is .Some(body) {
+        return body
+    }
     let kind = term_kind(s, stx)
     if s.stx[stx].node is .Ident { .. } || kind == "Lean.Parser.Term.app" ||
-        kind == "Lean.Parser.Term.explicit" || kind == "Lean.Parser.Term.explicitUniv" {
+        kind == "Lean.Parser.Term.proj" || kind == "Lean.Parser.Term.dotIdent" || kind == "Lean.Parser.Term.explicit" || kind == "Lean.Parser.Term.explicitUniv" {
         return term_application(mut s, stx, expected)?
     }
     if kind == "Lean.Parser.Term.prop" || kind == "Lean.Parser.Term.type" || kind == "Lean.Parser.Term.sort" {
         return term_sort(mut s, stx, kind)?
     }
+    // The shared arena and the Lean exporter both erase Expr.mdata, including borrowed.
+    if kind == "Lean.Parser.Term.borrowed" { return elab_term(mut s, s.stx_arg(stx, 1), expected)? }
+    if kind == "Lean.Parser.Term.quotedName" || kind == "Lean.Parser.Term.doubleQuotedName" {
+        return term_quote_name(mut s, stx, kind)?
+    }
     if kind == "num" || kind == "str" || kind == "char" || kind == "Lean.Parser.Term.rawNatLit" {
         return term_literal(mut s, stx, kind, expected)?
     }
-    if kind == "Lean.Parser.Term.paren" { return elab_term(mut s, s.stx_arg(stx, 1), expected)? }
+    if kind == "Lean.Parser.Term.tuple" { return term_tuple(mut s,stx,expected)? }
+    if kind == "Lean.Parser.Term.paren" {
+        if term_section(mut s, stx, expected)? is .Some(e) { return e }
+        return elab_term(mut s, s.stx_arg(stx, 1), expected)?
+    }
+    if kind == "Lean.Parser.Term.binop" || kind == "Lean.Parser.Term.leftact" || kind == "Lean.Parser.Term.rightact" || kind == "Lean.Parser.Term.binrel" || kind == "Lean.Parser.Term.binrel_no_prop" {
+        return term_operator(mut s, stx, expected, kind)?
+    }
     if kind == "Lean.Parser.Term.hole" { return term_hole(mut s, expected, false, 0)? }
     if kind == "Lean.Parser.Term.syntheticHole" {
         let id = s.stx_arg(stx, 1)
@@ -89,11 +117,38 @@ pub fn elab_term(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { E
         kind == "Lean.Parser.Term.forall" || kind == "Lean.Parser.Term.arrow" {
         return term_abstraction(mut s, stx, kind, expected)?
     }
-    if kind == "Lean.Parser.Term.let" { return term_let(mut s, stx, expected)? }
-    if kind == "Lean.Parser.Term.match" { return elab_match(mut s, stx, expected)? }
+    if kind == "Lean.Parser.Term.anonymousCtor" { return term_ctor(mut s, stx, expected)? }
+    if kind == "Lean.Parser.Term.open" {
+        let opens = s.scope.opens.len()
+        let scopes = s.scope.scoped.len()
+        defer s.scope.opens.truncate(opens)
+        defer s.scope.scoped.truncate(scopes)
+        command_open(mut s,stx)?
+        return elab_term_and_synthesize(mut s,s.stx_arg(stx,3),expected)?
+    }
+    if kind == "Lean.Parser.Term.subst" { return term_subst(mut s, stx, expected)? }
+    if kind == "termIfThenElse" || kind == "termDepIfThenElse" { return term_if(mut s, stx, expected)? }
+    if kind == "coeNotation" || kind == "coeFunNotation" || kind == "coeSortNotation" {
+        let arg = s.stx_arg(stx, 1)
+        if kind == "coeNotation" {
+            let .Some(ty) = expected else { fail .Postpone }
+            if s.terms.at(instantiate_mvars(mut s, ty)?) is .MVar { .. } { fail .Postpone }
+            let t = elab_term(mut s, arg, .None)?
+            return ensure_has_type(mut s, ty, t, stx)?
+        }
+        let t = elab_term(mut s, arg, .None)?
+        return term_coerce(mut s, t, if kind == "coeFunNotation" { TermCoe.Function } else { TermCoe.Sort }, stx)?
+    }
+    if kind == "Lean.Parser.Term.let" || kind == "Lean.Parser.Term.have" { return term_let(mut s, stx, expected)? }
+    if kind == "Lean.Parser.Term.match" || kind == "Lean.Parser.Term.nomatch" { return elab_match(mut s, stx, expected)? }
     if kind == "Lean.Parser.Term.structInst" { return elab_struct_instance(mut s, stx, expected)? }
-    if kind == "Lean.Parser.Term.have" || kind == "Lean.Parser.Term.show" {
-        fail .Unsupported("nondependent let expression")
+    if kind == "Lean.Parser.Term.show" {
+        let ty = elab_type(mut s, s.stx_arg(stx, 1))?
+        if expected is .Some(e) { let _ = is_def_eq(mut s, ty, e, .SemiReducible)? }
+        let from = s.stx_arg(stx, 2)
+        if term_kind(s, from) != "Lean.Parser.Term.fromTerm" { fail .Unsupported("show without from") }
+        let value = term_checked(mut s, s.stx_arg(from, 1), .Some(ty))?
+        return s.terms.mk(.Let { name: s.name("this"), ty, value, body: s.terms.mk(.BVar { index: 0 }) })
     }
     if expand_macro(mut s, stx)? is .Some(next) {
         s.tick()?
@@ -107,8 +162,15 @@ pub fn elab_term_and_synthesize(mut s: State, stx: u64, expected: Option<u64>) -
     let holes = s.terms_elab.named_holes.len()
     defer s.terms_elab.pending.truncate(start)
     defer s.terms_elab.named_holes.truncate(holes)
-    let t = term_checked(mut s, stx, expected)?
+    let t = try { term_checked(mut s, stx, expected)? } catch {
+        ElabError.Postpone => {
+            let ty = if expected is .Some(e) { e } else { term_fresh_type(mut s)? }
+            term_pending(mut s, ty, .Postponed { stx })?
+        },
+        _ => ?,
+    }
     term_synthesize(mut s, start)?
+    if !meta_process_postponed(mut s, true)? { fail .Unsupported("unsolved universe constraints") }
     let result = instantiate_mvars(mut s, t)?
     if s.terms.facts[result].mvar { fail .Message { text: "unsolved metavariable", pos: s.stx[stx].start } }
     result
@@ -121,16 +183,26 @@ pub fn elab_type(mut s: State, stx: u64) -> u64 fails { ElabError } {
     let actual = infer_type(mut s, t)?
     let reduced = whnf(mut s, actual, .SemiReducible)?
     if s.terms.at(reduced) is .Sort { .. } || is_def_eq(mut s, actual, sort, .SemiReducible)? { return t }
-    fail .Unsupported("coercion to sort")
+    term_coerce(mut s, t, .Sort, stx)?
 }
 
 pub fn ensure_has_type(mut s: State, expected: u64, t: u64, stx: u64) -> u64 fails { ElabError } {
     let actual = infer_type(mut s, t)?
     if actual == expected || is_def_eq(mut s, expected, actual, .SemiReducible)? { return t }
-    fail .Unsupported("coercion to expected type")
+    if find_const(mut s, s.name("CoeT"))?.is_none() && find_const(mut s, s.name("MonadLiftT"))?.is_none() {
+        fail .Message { text: "type mismatch", pos: s.stx[stx].start }
+    }
+    try { term_coerce(mut s, t, .To { ty: expected }, stx)? }
+    catch { ElabError.Postpone => term_pending(mut s, expected, .Coercion { value: t, stx })?, _ => ? }
 }
 
 priv fn term_synthesize(mut s: State, start: u64) fails { ElabError } {
+    term_synthesis_loop(mut s,start,true,true)?
+}
+
+priv fn term_synthesis_loop(mut s: State, start: u64, defaults: bool, finish: bool) fails { ElabError } {
+    s.terms_elab.active_synthesis += 1
+    defer s.terms_elab.active_synthesis -= 1
     let old_ctx = s.ctx
     defer s.ctx = old_ctx
     let run_tactics = false
@@ -147,12 +219,33 @@ priv fn term_synthesize(mut s: State, start: u64) fails { ElabError } {
                 .Tactic { stx } => if run_tactics { run_tactic(mut s, p.goal, stx)?; true } else { false },
                 .Instance => {
                     let ty = instantiate_mvars(mut s, p.ty)?
-                    if synth_instance(mut s, ty)? is .Some(v) { assign(mut s, p.goal, v)? } else { false }
+                    if term_attempt_instance(mut s, ty)? is .Some(v) { assign(mut s, p.goal, v)? } else { false }
+                },
+                .Coercion { value, stx } => {
+                    let checkpoint = save(mut s)?
+                    let ty = instantiate_mvars(mut s, p.ty)?
+                    let ok = try {
+                        let actual = infer_type(mut s, value)?
+                        let coerced = if is_def_eq(mut s, actual, ty, .SemiReducible)? { value }
+                            else { term_coerce(mut s, value, .To { ty }, stx)? }
+                        assign(mut s, p.goal, coerced)?
+                    } catch { ElabError.Postpone => false, _ => ? }
+                    if !ok { restore(mut s, checkpoint)? }
+                    ok
                 },
                 .Postponed { stx } => {
+                    let mark = save(mut s)?
+                    let size = s.terms_elab.pending.len()
+                    let holes = s.terms_elab.named_holes.len()
                     let ty = instantiate_mvars(mut s, p.ty)?
-                    try { let v = term_checked(mut s, stx, .Some(ty))?; assign(mut s, p.goal, v)? }
+                    let ok = try { let v = term_checked(mut s, stx, .Some(ty))?; assign(mut s, p.goal, v)? }
                     catch { ElabError.Postpone => false, _ => ? }
+                    if !ok {
+                        restore(mut s, mark)?
+                        s.terms_elab.pending.truncate(size)
+                        s.terms_elab.named_holes.truncate(holes)
+                    }
+                    ok
                 },
             }
             if done { progress = true } else { kept.push(p) }
@@ -160,7 +253,16 @@ priv fn term_synthesize(mut s: State, start: u64) fails { ElabError } {
         for i in last..s.terms_elab.pending.len() { kept.push(s.terms_elab.pending[i]) }
         s.terms_elab.pending.truncate(start)
         for p in kept { s.terms_elab.pending.push(p) }
-        if !progress && run_tactics { fail .Unsupported("stuck synthetic metavariable or default instance") }
+        if !progress && defaults && !run_tactics && term_default_step(mut s, start)? { continue }
+        if !progress && !finish { return }
+        if !progress && run_tactics {
+            let p = s.terms_elab.pending[start]
+            let ty = instantiate_mvars(mut s, p.ty)?
+            let node = s.terms.at(s.terms.head(ty))
+            let label = if node is .Const { name, .. } { s.names.show(name) } else { "nonconstant" }
+            let problem = if p.problem is .Instance { "instance" } else if p.problem is .Postponed { stx } { "term ${term_kind(s, stx)} at ${s.stx[stx].start}" } else { "coercion" }
+            fail .Unsupported("stuck $problem: $label")
+        }
         run_tactics = !progress
     }
 }

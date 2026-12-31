@@ -1,0 +1,106 @@
+namespace loeb.elab
+
+/// Lean's normLitValue uses mkNatLit even if the original term used a different OfNat instance.
+priv fn match_nat_lit(mut s: State, digits: str) -> u64 {
+    let n = s.terms.nat(digits)
+    let type = match_const(mut s, s.name("Nat"), 0)
+    let inst = s.terms.apps(match_const(mut s, s.name("instOfNatNat"), 0), [n])
+    let f = match_const(mut s, s.name("OfNat.ofNat"), s.terms.list([0]))
+    s.terms.apps(f, [type, n, inst])
+}
+
+priv fn match_nat_digits(mut s: State, p: u64) -> Option<str> {
+    if s.terms.at(s.terms.head(p)) is .Const { name, .. } && name == s.name("OfNat.ofNat") {
+        let args = s.terms.args(p)
+        if args.len() == 3 && s.terms.at(args[0]) is .Const { name: ty, .. } && ty == s.name("Nat") &&
+            s.terms.at(args[1]) is .NatLit { id } { return .Some(s.terms.nats.keys_view()[id].clone()) }
+    }
+    .None
+}
+
+/// expandNatValuePattern is selected only in a column that also contains a constructor.
+priv fn match_expand_nats(mut s: State, rows: Vec<MatchRow>, col: u64) -> Vec<MatchRow> fails { ElabError } {
+    let out: Vec<MatchRow> = []
+    let has_ctor = false
+    for row in rows {
+        let nrow = row.clone()
+        let p = row.pats[col]
+        if match_nat_digits(mut s, p) is .Some(digits) {
+            nrow.pats[col] = if digits == "0" { match_const(mut s, s.name("Nat.zero"), 0) } else {
+                let n = std.bigint.BigInt.parse(digits) ?? fail ElabError.Unsupported("invalid Nat pattern")
+                let pred = match_nat_lit(mut s, n.sub(std.bigint.BigInt.one()).to_str())
+                s.terms.apps(match_const(mut s, s.name("Nat.succ"), 0), [pred])
+            }
+        } else if !(s.terms.at(p) is .FVar { .. }) { has_ctor = true }
+        out.push(move nrow)
+    }
+    if !has_ctor { fail .Unsupported("match on literal values without a constructor") }
+    out
+}
+
+/// caseValues with introSubstEq: each successful branch transports the answer from the
+/// literal to the discriminant, and a failed comparison continues with the remaining values.
+priv fn match_value_cases(mut s: State, vars: Vec<u64>, goal: u64, rows: Vec<MatchRow>, col: u64, u: u64, mut used: Set<u64>, pos: u64) -> u64 fails { ElabError } {
+    let x = vars[col]
+    let ty = infer_type(mut s, x)?
+    let others = match_remove_at(vars, col)
+    for y in others {
+        let dom = infer_type(mut s, y)?
+        if s.terms.abstract_over(dom, [x]) != dom { fail .Unsupported("value pattern with dependent columns") }
+    }
+    let values: Vec<u64> = []
+    let fallback: Vec<MatchRow> = []
+    for row in rows {
+        let pat = row.pats[col]
+        if s.terms.at(pat) is .FVar { .. } {
+            fallback.push(MatchRow { index: row.index, pats: match_remove_at(row.pats, col),
+                rhs: s.terms.instantiate(s.terms.abstract_over(row.rhs, [pat]), [x]) })
+        } else if !values.contains(pat) { values.push(pat) }
+    }
+    if fallback.is_empty() { fail .Unsupported("unreachable literal default branch") }
+    let result = match_decide(mut s, others, goal, fallback, u, mut used, pos)?
+    let v = match_sort_level(mut s, ty)?
+    let ndrec = match_const(mut s, s.name("Eq.ndrec_symm"), s.terms.list([u,v]))
+    let dite = match_const(mut s, s.name("dite"), s.terms.list([u]))
+    let dec = match_const(mut s, s.name("Decidable"), 0)
+    let not_c = match_const(mut s, s.name("Not"), 0)
+    let motive = mk_lambda(mut s, [x], goal)?
+    let i = values.len()
+    while i > 0 {
+        i -= 1
+        let value = values[i]
+        let selected: Vec<MatchRow> = []
+        for row in rows {
+            let pat = row.pats[col]
+            let rhs = s.terms.instantiate(s.terms.abstract_over(row.rhs, [x]), [value])
+            if pat == value || s.terms.at(pat) is .FVar { .. } {
+                if pat != value { rhs = s.terms.instantiate(s.terms.abstract_over(rhs, [pat]), [value]) }
+                selected.push(MatchRow { index: row.index, pats: match_remove_at(row.pats, col), rhs })
+            }
+        }
+        let target = s.terms.instantiate(s.terms.abstract_over(goal, [x]), [value])
+        let yes = match_decide(mut s, others, target, selected, u, mut used, pos)?
+        let then_fn = s.terms.apps(ndrec, [ty, value, motive, yes, x])
+        let eq = match_eq(mut s, ty, x, .Some(value))?
+        let .Some(inst) = synth_instance(mut s, s.terms.apps(dec, [eq]))? else { fail .Unsupported("decidable literal equality") }
+        let no = s.terms.mk(.Lam { name: s.name("h_${i+1}"), info: .Default, ty: s.terms.apps(not_c, [eq]), body: result })
+        result = s.terms.apps(dite, [goal, eq, inst, then_fn, no])
+    }
+    result
+}
+
+/// For the canonical homogeneous Nat instance the offset is independent of the
+/// expected-type propagation order of the two operands. Still resolve and check
+/// the instance: a local addition is not a successor pattern.
+priv fn match_nat_binop(mut s: State, ci: u64, stx: u64, ty: u64, mut vars: Vec<u64>, mut names: Set<u64>) -> Option<u64> fails { ElabError } {
+    let nat = match_const(mut s,s.name("Nat"),0)
+    if ty != nat || s.env.consts[ci].name != s.name("HAdd.hAdd") || s.stx_kind(s.stx_arg(stx,3)) != s.name("num") { return .None }
+    let u0 = s.terms.list([0,0,0])
+    let cls = s.terms.apps(match_const(mut s,s.name("HAdd"),u0),[nat,nat,nat])
+    let .Some(inst) = synth_instance(mut s,cls)? else { fail .Unsupported("Nat addition pattern instance") }
+    let v = match_pattern(mut s,s.stx_arg(stx,2),nat,s.name("a"),mut vars,mut names)?
+    let n = elab_term_and_synthesize(mut s,s.stx_arg(stx,3),.Some(nat))?
+    let app = s.terms.apps(match_const(mut s,s.env.consts[ci].name,u0),[nat,nat,nat,inst,v,n])
+    let .Some(result) = match_offset(mut s,app)? else { fail .Unsupported("noncanonical Nat addition pattern") }
+    .Some(result)
+}

@@ -1,0 +1,223 @@
+namespace loeb.elab
+
+@derive(Copy)
+priv struct InductCopied { field: u64, ty: u64, value: u64, from_class: bool }
+priv struct InductParents {
+    names: Vec<u64> = [], labels: Vec<u64> = [], fields: Set<u64> = Set.new(), binders: Vec<u64> = [],
+    subobjects: Set<u64> = Set.new(), copied: Vec<InductCopied> = [], values: Map<u64,u64> = Map.new(),
+    parent_types: Vec<u64> = [],
+}
+
+/// Visit the parent constructor telescope. An already seen subobject is reused
+/// whole, before considering its individual fields (the shared tip of a diamond).
+priv fn induct_parent_visit(mut s: State, ty: u64, obj: Option<u64>, mut parents: InductParents,
+                            mut fields: Vec<u64>, mut ovs: Vec<Map<u64,BinderInfo>>,
+                            mut defaults: Vec<Option<u64>>) -> u64 fails { ElabError } {
+    let .Const { name, levels } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("parent type through a definition") }
+    let .Some(si) = s.env.structures.get_cloned(name) else { fail .Unsupported("missing ancestor structure") }
+    let .Some(ii) = find_const(mut s,name)? else { fail .Unsupported("missing parent header") }
+    let .Inductive { ctors, .. } = s.env.consts[ii].kind else { fail .Unsupported("invalid ancestor type") }
+    if ctors.len() != 1 { fail .Unsupported("parent constructor") }
+    let ctor = s.terms.mk(.Const { name: ctors[0], levels })
+    let ps = s.terms.args(ty)
+    let out = s.terms.apps(ctor,ps)
+    let t = infer_type(mut s,out)?
+    for field in si.fields {
+        let .Pi { ty: dom, info, body, .. } = s.terms.at(t) else { fail .Unsupported("parent fields and telescope disagree") }
+        let prior = parents.values.get_cloned(field)
+        let value = if prior is .Some(old) {
+            let actual = infer_type(mut s,old)?
+            if !is_def_eq(mut s,actual,dom,.SemiReducible)? { fail .Message { text: "inherited field type mismatch", pos: 0 } }
+            old
+        } else if obj is .Some(base) {
+            let n = s.names.append(name,field)
+            let f = s.terms.mk(.Const { name: n, levels })
+            let v = s.terms.apps(s.terms.apps(f,ps),[base])
+            if s.terms.at(s.terms.head(dom)) is .Const { name: ancestor, .. } && si.parents.contains(ancestor) {
+                let _ = induct_parent_visit(mut s,dom,.Some(v),mut parents,mut fields,mut ovs,mut defaults)?
+            }
+            v
+        } else {
+            if fields.contains(field) { fail .Unsupported("conflicting copied parent field") }
+            let x = induct_local(mut s,field,dom,info)
+            fields.push(field)
+            ovs.push(Map.new())
+            defaults.push(.None)
+            parents.binders.push(x)
+            if s.terms.at(s.terms.head(dom)) is .Const { name: ancestor, .. } && si.parents.contains(ancestor) {
+                let _ = parents.subobjects.insert(field)
+                let _ = induct_parent_visit(mut s,dom,.Some(x),mut parents,mut fields,mut ovs,mut defaults)?
+            }
+            x
+        }
+        parents.values.insert(field,value)
+        let _ = parents.fields.insert(field)
+        out = s.terms.apps(out,[value])
+        t = s.terms.instantiate(body,[value])
+    }
+    out
+}
+
+priv fn induct_parents(mut s: State, opt: u64, class: bool, mut fields: Vec<u64>,
+        mut ovs: Vec<Map<u64,BinderInfo>>, mut defaults: Vec<Option<u64>>) -> InductParents fails { ElabError } {
+    let parents = InductParents {}
+    let ext = s.stx_arg(opt,0)
+    if ext == 0 { return parents }
+    if command_present(s,s.stx_arg(ext,2)) { fail .Unsupported("deprecated extends result annotation") }
+    let ds = term_children(s,s.stx_arg(ext,1))
+    let i: u64 = 0
+    while i < ds.len() {
+        let d = ds[i]
+        i += 2
+        let ty = instantiate_mvars(mut s,elab_type(mut s,s.stx_arg(d,1))?)?
+        let .Const { name, .. } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("structure parent through an alias") }
+        let .Some(si) = s.env.structures.get_cloned(name) else { fail .Unsupported("structure parent metadata") }
+        if parents.names.contains(name) { continue }
+        let label = s.stx_arg(s.stx_arg(d,0),0)
+        let field = if label != 0 { term_id(s,label)? } else { s.names.str(0,"to${s.names.last(name)}") }
+        if parents.values.contains(field) { fail .Unsupported("parent projection already inherited") }
+        let snapshot = s.ctx
+        let (_, vals) = induct_parent_flat(mut s,ty)?
+        s.ctx = snapshot
+        let overlap = for v in vals { if parents.fields.contains(induct_decl(s,v)?.name) { break true } } else { false }
+        let from_class = class && si.class
+        if overlap || (vals.is_empty() && !parents.binders.is_empty()) {
+            let value = induct_parent_visit(mut s,ty,.None,mut parents,mut fields,mut ovs,mut defaults)?
+            parents.copied.push(InductCopied { field, ty, value, from_class })
+            parents.values.insert(field,value)
+        } else {
+            let v = induct_local(mut s,field,ty,if from_class { .InstImplicit } else { .Default })
+            parents.binders.push(v)
+            fields.push(field)
+            ovs.push(Map.new())
+            defaults.push(.None)
+            let _ = parents.subobjects.insert(field)
+            parents.values.insert(field,v)
+            let _ = induct_parent_visit(mut s,ty,.Some(v),mut parents,mut fields,mut ovs,mut defaults)?
+        }
+        parents.names.push(name)
+        parents.labels.push(field)
+        parents.parent_types.push(ty)
+    }
+    parents
+}
+
+priv fn induct_copied_projs(mut s: State, ind: ConstInfo, ps: Vec<u64>, fields: Vec<u64>, vars: Vec<u64>,
+                             parents: InductParents, mut added: Set<u64>) fails { ElabError } {
+    if parents.copied.is_empty() { return }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let us = induct_levels(mut s.terms,ind.params)
+    let c = s.terms.mk(.Const { name: ind.name, levels: us })
+    let obj = induct_local(mut s,s.name("self"),s.terms.apps(c,ps),.Default)
+    let vs = ps.clone()
+    vs.push(obj)
+    let projected: Vec<u64> = []
+    for f in fields {
+        let p = s.names.append(ind.name,f)
+        let term = s.terms.mk(.Const { name:p, levels:us })
+        projected.push(s.terms.apps(term,vs))
+    }
+    for cp in parents.copied {
+        let repl = s.terms.abstract_over(cp.value,vars)
+        let value = mk_lambda(mut s,vs,s.terms.instantiate(repl,projected))?
+        let t = s.terms.abstract_over(cp.ty,vars)
+        let codomain = s.terms.instantiate(t,projected)
+        let .FVar(oi) = s.terms.at(obj) else { fail .Unsupported("parent projection binder") }
+        if cp.from_class { s.fvars[oi].info = .InstImplicit }
+        let raw = mk_pi(mut s,vs,codomain)?
+        s.fvars[oi].info = .Default
+        let ty = induct_infer_implicit(mut s.terms,raw,ps.len(),false)
+        let n = s.names.append(ind.name,cp.field)
+        let proof = term_type_level(mut s,codomain)? == 0
+        let kind = if proof { ConstKind.Theorem(value) } else { ConstKind.Definition { value, height:0, abbreviation:true } }
+        induct_add(mut s,ConstInfo { name:n, params:ind.params.clone(), ty, kind:move kind })?
+        let _ = added.insert(n)
+        if !cp.from_class && !proof { s.env.reducibility.insert(n,.Reducible) }
+    }
+}
+
+priv fn induct_parent_flat(mut s: State, ty: u64) -> (u64,Vec<u64>) fails { ElabError } {
+    let .Const { name, levels } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("parent application") }
+    let .Some(i) = find_const(mut s,name)? else { fail .Unsupported("parent declaration") }
+    let .Inductive { ctors, .. } = s.env.consts[i].kind else { fail .Unsupported("parent type") }
+    if ctors.len() != 1 { fail .Unsupported("parent constructor") }
+    let n = s.names.str(ctors[0],"_flat_ctor")
+    let .Some(id) = find_const(mut s,n)? else { fail .Unsupported("parent flat constructor") }
+    let ci = s.env.consts[id]
+    let .Definition { value, .. } = ci.kind else { fail .Unsupported("opaque parent flat constructor") }
+    let v = s.terms.instantiate_params(value,ci.params,s.terms.list_at(levels))
+    for p in s.terms.args(ty) {
+        let .Lam { body, .. } = s.terms.at(v) else { fail .Unsupported("parent flat parameters") }
+        v = s.terms.instantiate(body,[p])
+    }
+    let xs: Vec<u64> = []
+    while s.terms.at(v) is .Lam { name, ty: domain, info, body } {
+        let f = induct_local(mut s,name,domain,info)
+        xs.push(f)
+        v = s.terms.instantiate(body,[f])
+    }
+    (v, move xs)
+}
+
+/// Specialize the selected parent's default function at its parameters.
+priv fn induct_inherited_defaults(mut s: State, ind: ConstInfo, ps: Vec<u64>, parents: InductParents,
+                                  mut added: Set<u64>) fails { ElabError } {
+    let used: Set<u64> = Set.new()
+    for i in 0..parents.names.len() {
+        let pt = instantiate_mvars(mut s,parents.parent_types[i])?
+        let .Const { levels, .. } = s.terms.at(s.terms.head(pt)) else { fail .Unsupported("parent default type") }
+        for field in parents.fields.items_view() {
+            if used.contains(field) { continue }
+            let n = s.names.append(parents.names[i],field)
+            let id = find_const(mut s,s.names.str(n,"_default"))?
+            if id.is_none() { id = find_const(mut s,s.names.str(n,"_inherited_default"))? }
+            let .Some(di) = id else { continue }
+            let _ = used.insert(field)
+            let ci = s.env.consts[di]
+            let .Definition { value, .. } = ci.kind else { fail .Unsupported("opaque inherited default") }
+            let body = s.terms.instantiate_params(value,ci.params,s.terms.list_at(levels))
+            for p in s.terms.args(pt) {
+                let .Lam { body: b, .. } = s.terms.at(body) else { fail .Unsupported("inherited default parameters") }
+                body = s.terms.instantiate(b,[p])
+            }
+            let val = induct_set_bi(mut s.terms,mk_lambda(mut s,ps,body)?,ps.len(),false,.Implicit)
+            let ty = infer_type(mut s,val)?
+            let proj = s.names.append(ind.name,field)
+            let target = s.names.str(proj,"_inherited_default")
+            induct_add(mut s,ConstInfo { name:target, params:ind.params.clone(),ty,
+                kind:.Definition { value:val,height:0,abbreviation:true } })?
+            let _ = added.insert(target)
+        }
+    }
+}
+
+priv fn induct_update_object(mut s: State, ty: u64, base: u64, mut vals: Map<u64,u64>) -> u64 fails { ElabError } {
+    let .Const { name,levels } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("source is not a structure") }
+    let .Some(si) = s.env.structures.get_cloned(name) else { fail .Unsupported("structure update metadata") }
+    let .Some(ii) = find_const(mut s,name)? else { fail .Unsupported("structure update header") }
+    let .Inductive { ctors,.. } = s.env.consts[ii].kind else { fail .Unsupported("structure update target") }
+    if ctors.len() != 1 { fail .Unsupported("structure update constructor") }
+    let c = s.terms.mk(.Const { name:ctors[0],levels })
+    let ps = s.terms.args(ty)
+    let v = s.terms.apps(c,ps)
+    let rest = infer_type(mut s,v)?
+    let changed = false
+    for field in si.fields {
+        let .Pi { ty:dom,body,.. } = s.terms.at(rest) else { fail .Unsupported("structure update telescope") }
+        let proj = s.terms.mk(.Const { name:s.names.append(name,field),levels })
+        let old = s.terms.apps(s.terms.apps(proj,ps),[base])
+        let x = old
+        if vals.remove(field) is .Some(rhs) { x = term_checked(mut s,rhs,.Some(dom))?; changed = true }
+        else if !vals.is_empty() && s.terms.at(s.terms.head(dom)) is .Const { name:parent, .. } && si.parents.contains(parent) {
+            let before = vals.len()
+            x = induct_update_object(mut s,dom,old,mut vals)?
+            changed = changed || before != vals.len()
+        }
+        let actual = infer_type(mut s,x)?
+        if !is_def_eq(mut s,dom,actual,.SemiReducible)? { fail .Unsupported("dependent inherited update") }
+        rest = s.terms.instantiate(body,[x])
+        v = s.terms.apps(v,[x])
+    }
+    if changed { v } else { base }
+}

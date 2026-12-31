@@ -1,0 +1,121 @@
+namespace loeb.elab
+
+/// Normalize a tagged function application before compiling it. Variables must occur
+/// linearly and accessibly; repeated or forced occurrences need index constraints.
+priv fn match_normal_form(mut s: State, t: u64, allowed: Set<u64>, mut seen: Set<u64>, mut order: Vec<u64>) -> u64 fails { ElabError } {
+    s.tick()?
+    if match_nat_digits(mut s, t) is .Some(d) { return match_nat_lit(mut s, d) }
+    if match_offset(mut s,t)? is .Some(v) {
+        return match_normal_form(mut s,v,allowed,mut seen,mut order)?
+    }
+    let w = whnf(mut s, t, .SemiReducible)?
+    if s.terms.at(w) is .NatLit { id } { return match_nat_lit(mut s, s.terms.nats.keys_view()[id].clone()) }
+    if s.terms.at(w) is .FVar { .. } {
+        if !allowed.contains(w) || !seen.insert(w) { fail .Unsupported("forced variable in match_pattern expansion") }
+        order.push(w)
+        return w
+    }
+    let h = s.terms.head(w)
+    let .Const { name, .. } = s.terms.at(h) else { fail .Unsupported("stuck match_pattern reduction") }
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("unknown match_pattern head") }
+    let .Constructor { nparams, nfields, .. } = s.env.consts[id].kind else { fail .Unsupported("irreducible match_pattern application") }
+    let xs = s.terms.args(w)
+    if xs.len() != nparams + nfields { fail .Unsupported("partial match_pattern constructor") }
+    let ps = xs.slice(0, nparams)
+    for i in nparams..xs.len() { ps.push(match_normal_form(mut s, xs[i], allowed, mut seen, mut order)?) }
+    s.terms.apps(h, ps)
+}
+
+priv fn match_tagged(mut s: State, id: u64, stx: u64, args: Vec<u64>, ty: u64, explicit: bool, mut vars: Vec<u64>, mut names: Set<u64>) -> u64 fails { ElabError } {
+    let start = vars.len()
+    let f = term_const(mut s, s.env.consts[id].name, [], stx)?
+    let tel = infer_type(mut s, f)?
+    let formal: Vec<u64> = []
+    let domains: Vec<u64> = []
+    let info: Vec<BinderInfo> = []
+    let hints: Vec<u64> = []
+    while s.terms.at(tel) is .Pi { name, info: bi, ty: dom, body } {
+        let hole = mk_mvar(mut s, dom, .Natural, 0)?
+        domains.push(dom)
+        hints.push(name)
+        formal.push(hole)
+        info.push(bi)
+        tel = s.terms.instantiate(body, [hole])
+    }
+    if !is_def_eq(mut s, tel, ty, .SemiReducible)? { fail .Unsupported("match_pattern result type") }
+    let ps: Vec<u64> = []
+    let pending: Vec<(u64,u64)> = []
+    let j: u64 = 0
+    for i in 0..formal.len() {
+        let dom = instantiate_mvars(mut s, domains[i])?
+        let p = if info[i] == .Default {
+            if j >= args.len() { fail .Unsupported("missing match_pattern argument") }
+            let arg = args[j]
+            let v = if s.stx_kind(arg) == s.name("num") && s.terms.facts[dom].mvar {
+                let literal = elab_term_and_synthesize(mut s,arg,.None)?
+                if !is_def_eq(mut s,dom,infer_type(mut s,literal)?,.SemiReducible)? { fail .Unsupported("overloaded numeric pattern") }
+                literal
+            } else { match_pattern(mut s, arg, dom, hints[i], mut vars, mut names)? }
+            j += 1
+            v
+        } else {
+            let m = instantiate_mvars(mut s, formal[i])?
+            if explicit {
+                if j >= args.len() { fail .Unsupported("missing implicit match_pattern argument") }
+                let a = args[j]
+                j += 1
+                if s.stx_kind(a) == s.name("Lean.Parser.Term.hole") { m }
+                else { match_checked_rhs(mut s, a, dom)? }
+            } else if info[i] == .InstImplicit && s.terms.at(m) is .MVar { .. } {
+                pending.push((i,dom))
+                m
+            } else { m }
+        }
+        // A hole created before the pattern variables cannot be assigned their fvars.
+        // Substitute the syntax argument through later domains directly instead.
+        ps.push(p)
+        for k in i+1..domains.len() {
+            let d = s.terms.abstract_over(domains[k], [formal[i]])
+            domains[k] = s.terms.instantiate(d, [p])
+        }
+    }
+    if j != args.len() { fail .Unsupported("too many match_pattern arguments") }
+    for (i,dom) in pending {
+        let .Some(inst) = synth_instance(mut s,instantiate_mvars(mut s,dom)?)? else { fail .Unsupported("instance in match_pattern") }
+        if !is_def_eq(mut s,formal[i],inst,.SemiReducible)? { fail .Unsupported("incompatible match_pattern instance") }
+        ps[i] = inst
+    }
+    let app = instantiate_mvars(mut s, s.terms.apps(f, ps))?
+    if s.terms.facts[app].mvar || s.terms.facts[app].level_mvar { fail .Unsupported("undetermined match_pattern arguments") }
+    if !is_def_eq(mut s, infer_type(mut s, app)?, ty, .SemiReducible)? { fail .Unsupported("ill-typed match_pattern application") }
+    let allowed: Set<u64> = Set.new()
+    for i in start..vars.len() { allowed.insert(vars[i]) }
+    vars.truncate(start)
+    let seen: Set<u64> = Set.new()
+    let p = match_normal_form(mut s, app, allowed, mut seen, mut vars)?
+    if seen.len() != allowed.len() { fail .Unsupported("unused variable in match_pattern expansion") }
+    p
+}
+
+/// The canonical Nat instances required by Lean.Meta.isOffset?. In particular, do
+/// not rewrite an arbitrary user instance of addition to successor patterns.
+priv fn match_offset(mut s: State, t: u64) -> Option<u64> fails { ElabError } {
+    let .Const { name,.. } = s.terms.at(s.terms.head(t)) else { return .None }
+    let xs = s.terms.args(t)
+    if name == s.name("Nat.add") && xs.len() == 2 {
+        // No instance argument.
+    } else if name == s.name("Add.add") && xs.len() == 4 {
+        let inst = match_const(mut s,s.name("instAddNat"),0)
+        if !is_def_eq(mut s,xs[1],inst,.Instances)? { return .None }
+    } else if name == s.name("HAdd.hAdd") && xs.len() == 6 {
+        let inst = s.terms.apps(match_const(mut s,s.name("instHAdd"),s.terms.list([0])),[match_const(mut s,s.name("Nat"),0),match_const(mut s,s.name("instAddNat"),0)])
+        if !is_def_eq(mut s,xs[3],inst,.Instances)? { return .None }
+    } else { return .None }
+    let .Some(digits) = match_nat_digits(mut s,xs[xs.len()-1]) else { return .None }
+    let n = std.num.parse_u64(digits) ?? fail ElabError.Timeout
+    if n > s.fuel { fail .Timeout }
+    let v = xs[xs.len()-2]
+    let succ = match_const(mut s,s.name("Nat.succ"),0)
+    for _ in 0..n { s.tick()?; v = s.terms.apps(succ,[v]) }
+    .Some(v)
+}

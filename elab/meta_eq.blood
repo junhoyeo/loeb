@@ -1,9 +1,11 @@
 namespace loeb.elab
 
 pub fn is_def_eq(mut s: State, a: u64, b: u64, t: Reducibility) -> bool fails { ElabError } {
+    meta_begin(mut s)
+    defer { meta_end(mut s) }
     let pt = save(mut s)?
     errdefer { meta_rollback(mut s, pt) }
-    let ok = meta_eq(mut s, a, b, t)?
+    let ok = meta_eq(mut s, a, b, t)? && meta_process_postponed(mut s, false)?
     if !ok { restore(mut s, pt)? }
     ok
 }
@@ -19,7 +21,9 @@ priv fn meta_eq_binder(mut s: State, name: u64, info: BinderInfo, dom: u64, body
 
 priv fn meta_is_proof(mut s: State, e: u64) -> bool fails { ElabError } {
     let ty = infer_type(mut s, e)?
-    if s.terms.at(ty) is .Sort { return false }
+    let end = ty
+    while s.terms.at(end) is .Pi { body, .. } { end = body }
+    if s.terms.at(end) is .Sort { return false }
     let sort = infer_type(mut s, ty)?
     let w = whnf(mut s, sort, .SemiReducible)?
     s.terms.at(w) is .Sort { level } && level == 0
@@ -84,6 +88,11 @@ priv fn meta_eq(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails
         _ => {},
     }
     let alternatives = [(a, b), (b, a)]
+    for (l, r) in alternatives {
+        if s.terms.at(l) is .NatLit { id } && s.terms.at(r) is .Const { name, .. } && name == s.name("Nat.zero") {
+            return s.terms.nats.keys_view()[id] == "0"
+        }
+    }
     if y is .MVar && x is .App { alternatives = [(b, a), (a, b)] }
     for (l, r) in alternatives {
         if s.terms.at(s.terms.head(l)) is .MVar {
@@ -92,33 +101,128 @@ priv fn meta_eq(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails
             restore(mut s, pt)?
         }
     }
-    if s.terms.head(a) == s.terms.head(b) || (x is .Const && y is .Const) {
+    let ha = s.terms.at(s.terms.head(a))
+    let hb = s.terms.at(s.terms.head(b))
+    if s.terms.head(a) == s.terms.head(b) || (ha is .Const { name, .. } && hb is .Const { name: right, .. } && name == right) {
         let pt = save(mut s)?
         if meta_congr(mut s, a, b, t)? { return true }
         restore(mut s, pt)?
     }
-    let wa = whnf(mut s, a, t)?
-    let wb = whnf(mut s, b, t)?
+    if !(x is .Lam | .Pi | .Sort | .NatLit | .StrLit) && !(y is .Sort) && meta_is_proof(mut s, a)? {
+        let l = infer_type(mut s, a)?
+        let r = infer_type(mut s, b)?
+        return meta_eq(mut s, l, r, t)?
+    }
+    let wa = meta_whnf_core(mut s, a, t, false)?
+    let wb = meta_whnf_core(mut s, b, t, false)?
     if wa != a || wb != b { return meta_eq(mut s, wa, wb, t)? }
+    if s.meta.hints_enabled && s.meta.hints.len() != 0 && (meta_try_hint(mut s, a, b, t)? || meta_try_hint(mut s, b, a, t)?) { return true }
+    let ca = meta_delta_candidate(mut s, a, t)?
+    let cb = meta_delta_candidate(mut s, b, t)?
+    if ca is .Some(c) {
+        if cb is .Some(d) {
+            if !s.terms.facts[a].mvar && !s.terms.facts[b].mvar {
+                if c.2 > d.2 { return meta_eq(mut s, meta_delta_step(mut s, a, c)?, b, t)? }
+                if d.2 > c.2 { return meta_eq(mut s, a, meta_delta_step(mut s, b, d)?, t)? }
+            }
+            let l = meta_delta_step(mut s, a, c)?
+            let r = meta_delta_step(mut s, b, d)?
+            return meta_eq(mut s, l, r, t)?
+        }
+        let l = meta_delta_step(mut s, a, c)?
+        return meta_eq(mut s, l, b, t)?
+    }
+    if cb is .Some(d) {
+        let r = meta_delta_step(mut s, b, d)?
+        return meta_eq(mut s, a, r, t)?
+    }
     for (l, r) in alternatives {
         if s.terms.at(l) is .Lam { name, info, ty, body } {
             return meta_eq_binder(mut s, name, info, ty, body, r, true, t)?
         }
     }
-    // A sort has a sort for its type and a lambda has a forall. Neither can be a proof of a different sort.
-    if x is .Sort || y is .Sort {
-        if !(x is .MVar || y is .MVar) { return false }
+    if x is .Proj && y is .Proj {
+        let pt = save(mut s)?
+        if meta_congr(mut s, a, b, t)? { return true }
+        meta_rollback(mut s, pt)
     }
-    if meta_is_proof(mut s, a)? {
-        let l = infer_type(mut s, a)?
-        let r = infer_type(mut s, b)?
-        return meta_eq(mut s, l, r, t)?
-    }
-    if x is .Proj && y is .Proj && meta_congr(mut s, a, b, t)? { return true }
     for (l, r) in alternatives {
         let pt = save(mut s)?
         if meta_eq_struct(mut s, l, r, t)? { return true }
         restore(mut s, pt)?
     }
+    if !(x is .Sort | .Pi | .Lam) && !(y is .Sort | .Pi | .Lam) && meta_unit_like(mut s, a, b, t)? { return true }
+    if meta_try_pending(mut s, a, t)? || meta_try_pending(mut s, b, t)? { return meta_eq(mut s, a, b, t)? }
     false
+}
+
+priv fn meta_try_pending(mut s: State, term: u64, t: Reducibility) -> bool fails { ElabError } {
+    if !s.terms.facts[term].mvar { return false }
+    let e = term
+    while true {
+        let h = s.terms.head(e)
+        match s.terms.at(h) {
+            .MVar { id } => {
+                let d = s.mvars[id]
+                if d.kind == .SyntheticOpaque || d.depth != s.depth || s.meta.synth_active.contains(id) { return false }
+                let old = s.ctx
+                s.ctx = d.ctx
+                defer { s.ctx = old }
+                if s.env.classes.len() == 0 || class_of(mut s, d.ty)?.is_none() { return false }
+                let _ = s.meta.synth_active.insert(id)
+                defer { let _ = s.meta.synth_active.remove(id) }
+                let .Some(v) = synth_instance(mut s, d.ty)? else { return false }
+                if s.mvars[id].value.is_some() { return false }
+                return meta_assign_core(mut s, h, v, t, false)?
+            },
+            .Proj { value, .. } => { e = whnf(mut s, value, t)? },
+            .Const { name, .. } => {
+                let args = s.terms.args(e)
+                let idx = if s.env.projections.get_cloned(name) is .Some(p) && p.from_class { p.nparams }
+                    else if find_const(mut s, name)? is .Some(i) && s.env.consts[i].kind is .Recursor { nparams, nindices, nmotives, nminors, .. } {
+                        nparams + nindices + nmotives + nminors
+                    } else { return false }
+                if idx >= args.len() { return false }
+                e = whnf(mut s, args[idx], t)?
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+priv fn meta_delta_candidate(mut s: State, e: u64, t: Reducibility) -> Option<(u64, u64, u64)> fails { ElabError } {
+    let .Const { name, levels } = s.terms.at(s.terms.head(e)) else { return .None }
+    let .Some(i) = find_const(mut s, name)? else { return .None }
+    let .Definition { height, abbreviation, .. } = s.env.consts[i].kind else { return .None }
+    if e != s.terms.head(e) && (s.modules.extensions.matchers.contains(name) || s.matching.rec_info.contains(name)) { return .None }
+    let status = s.env.reducibility.get_cloned(name) ?? Reducibility.SemiReducible
+    if meta_rank(status) > meta_rank(t) { return .None }
+    let smart = s.names.str(name, "_sunfold")
+    if find_const(mut s, smart)?.is_some() {
+        if s.terms.head(e) == e { return .None }
+        fail .Unsupported("smart unfolding annotations")
+    }
+    let priority = if abbreviation { std.u64.MAX } else { height }
+    .Some((i, levels, priority))
+}
+
+priv fn meta_delta_step(mut s: State, e: u64, c: (u64, u64, u64)) -> u64 fails { ElabError } {
+    let .Definition { value, .. } = s.env.consts[c.0].kind else { return e }
+    let v = meta_const_inst(mut s, c.0, value, c.1)?
+    let args = s.terms.args(e)
+    meta_beta_apps(mut s.terms, v, args)
+}
+
+priv fn meta_unit_like(mut s: State, a: u64, b: u64, t: Reducibility) -> bool fails { ElabError } {
+    let ty = infer_type(mut s, a)?
+    let w = whnf(mut s, ty, t)?
+    let .Const { name, .. } = s.terms.at(s.terms.head(w)) else { return false }
+    let .Some(ii) = find_const(mut s, name)? else { return false }
+    let .Inductive { recursive, nindices, ctors, .. } = s.env.consts[ii].kind else { return false }
+    if recursive || nindices != 0 || ctors.len() != 1 { return false }
+    let .Some(ci) = find_const(mut s, ctors[0])? else { return false }
+    if !(s.env.consts[ci].kind is .Constructor { nfields, .. } && nfields == 0) { return false }
+    let bt = infer_type(mut s, b)?
+    meta_eq(mut s, w, bt, t)?
 }

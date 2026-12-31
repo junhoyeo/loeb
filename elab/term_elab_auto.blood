@@ -1,0 +1,114 @@
+namespace loeb.elab
+
+/// Decode quoteAutoTactic constructor data. Never evaluate a user definition as a tactic.
+priv fn term_decode_tactic(mut s: State, expr: u64, pos: u64, depth: u64) -> u64 fails { ElabError } {
+    s.tick()?
+    if depth > 512 { fail .Unsupported("deep auto parameter syntax") }
+    let h = module_descr_head(s, expr)?
+    let args = s.terms.args(expr)
+    if h == s.name("Lean.Syntax.node") && args.len() == 3 {
+        let k = module_descr_name(mut s, args[1], 0)?
+        let arr = args[2]
+        let rev: Vec<u64> = []
+        while module_descr_head(s, arr)? == s.name("Array.push") {
+            let a = s.terms.args(arr)
+            if a.len() != 3 { fail .Unsupported("invalid syntax array") }
+            rev.push(a[2])
+            arr = a[1]
+        }
+        if module_descr_head(s, arr)? != s.name("Array.empty") { fail .Unsupported("computed tactic syntax array") }
+        rev.reverse()
+        let children: Vec<u64> = []
+        for x in rev { children.push(term_decode_tactic(mut s, x, pos, depth+1)?) }
+        return s.stx_node(k, move children, pos, pos)
+    }
+    if h == s.name("Lean.mkAtom") && args.len() == 1 || h == s.name("Lean.Syntax.atom") && args.len() == 2 {
+        let raw = module_descr_string(s.terms,args[args.len()-1])?
+        s.stx.push(SyntaxNode { node: .Atom { text: move raw }, start: pos, end: pos })
+        return s.stx.len()-1
+    }
+    if h == s.name("Lean.Syntax.ident") && args.len() == 4 {
+        if module_descr_head(s,args[3])? != s.name("List.nil") { fail .Unsupported("preresolved auto parameter identifier") }
+        let name = module_descr_name(mut s,args[2],0)?
+        let raw = s.names.show(name)
+        s.stx.push(SyntaxNode { node: .Ident { name, raw: move raw, scopes: [] }, start: pos, end: pos })
+        return s.stx.len()-1
+    }
+    fail .Unsupported("computed auto parameter tactic")
+}
+
+priv fn term_auto_arg(mut s: State, dom: u64, quoted: u64) -> u64 fails { ElabError } {
+    let .Const { name, .. } = s.terms.at(quoted) else { fail .Unsupported("auto parameter is not a syntax constant") }
+    let .Some(ci) = find_const(mut s, name)? else { fail .Unsupported("auto parameter syntax not available") }
+    let .Definition { value, .. } = s.env.consts[ci].kind else { fail .Unsupported("auto parameter syntax body not exported") }
+    let stx = term_decode_tactic(mut s, value, 0, 0)?
+    term_pending(mut s, dom, .Tactic { stx })?
+}
+
+priv fn term_quote_tactic(mut s: State, stx: u64, depth: u64) -> u64 fails { ElabError } {
+    if depth > 512 { fail .Unsupported("deep auto parameter syntax") }
+    let info = term_builtin(mut s,"Lean.SourceInfo.none",[])?
+    let syntax = term_builtin(mut s,"Lean.Syntax",[])?
+    match s.stx[stx].node.clone() {
+        .Missing => fail .Unsupported("missing auto parameter tactic"),
+        .Atom(text) => {
+            let f = term_builtin(mut s,"Lean.mkAtom",[])?
+            s.terms.apps(f,[s.terms.string(text)])
+        },
+        .Ident { name, scopes, .. } => {
+            if !scopes.is_empty() || s.terms_elab.preresolved.contains(stx) { fail .Unsupported("scoped auto parameter syntax") }
+            let f = term_builtin(mut s,"Lean.Syntax.ident",[])?
+            let raw = term_builtin(mut s,"String.toRawSubstring",[])?
+            let text = s.terms.apps(raw,[s.terms.string(s.names.show(name))])
+            let pre = term_builtin(mut s,"Lean.Syntax.Preresolved",[])?
+            let nil = s.terms.apps(term_builtin(mut s,"List.nil",[0])?,[pre])
+            s.terms.apps(f,[info,text,term_name_expr(mut s,name)?,nil])
+        },
+        .Node { kind,args } => {
+            let last = s.names.last(kind)
+            if last.starts_with("antiquot") { fail .Unsupported("antiquotation in auto parameter") }
+            let array = s.terms.apps(term_builtin(mut s,"Array.empty",[0])?,[syntax])
+            let push = term_builtin(mut s,"Array.push",[0])?
+            for a in args { array = s.terms.apps(push,[syntax,array,term_quote_tactic(mut s,a,depth+1)?]) }
+            let f = term_builtin(mut s,"Lean.Syntax.node",[])?
+            s.terms.apps(f,[info,term_name_expr(mut s,kind)?,array])
+        },
+    }
+}
+
+priv fn term_declare_auto(mut s: State, stx: u64) -> u64 fails { ElabError } {
+    let owner = s.terms_elab.aux_owner
+    if owner == 0 { fail .Unsupported("auto parameter without declaration context") }
+    if s.terms_elab.auto_syntax.get_cloned((owner,stx)) is .Some(name) && find_const(mut s,name)?.is_some() {
+        return s.terms.mk(.Const { name, levels:0 })
+    }
+    let value = term_quote_tactic(mut s,stx,0)?
+    let ty = term_builtin(mut s,"Lean.Syntax",[])?
+    let i = 1u64
+    let name = s.names.str(owner,"_auto_$i")
+    while find_const(mut s,name)?.is_some() { i += 1; name = s.names.str(owner,"_auto_$i") }
+    let _ = s.add_const(ConstInfo { name, params: [], ty, kind: .Definition { value,height:0,abbreviation:false } })
+    let _ = s.terms_elab.auto_decls.insert(name)
+    s.terms_elab.auto_syntax.insert((owner,stx),name)
+    s.terms.mk(.Const { name,levels:0 })
+}
+
+/// Body elaboration sees annotation-free declarations; the signature retains the wrappers.
+priv fn term_clean_locals(mut s: State) -> Vec<(u64,u64)> {
+    let changed: Vec<(u64,u64)> = []
+    let ctx = s.ctx
+    while ctx != 0 {
+        let c = s.contexts[ctx]
+        let ty = s.fvars[c.fvar].ty
+        if s.terms.at(ty) is .App {
+            let clean = term_arg_domain(mut s,ty)
+            if clean != ty { changed.push((c.fvar,ty)); s.fvars[c.fvar].ty = clean }
+        }
+        ctx = c.parent
+    }
+    changed
+}
+
+priv fn term_restore_locals(mut s: State, changed: Vec<(u64,u64)>) {
+    for pair in changed { s.fvars[pair.0].ty = pair.1 }
+}

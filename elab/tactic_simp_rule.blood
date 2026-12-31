@@ -1,0 +1,196 @@
+namespace loeb.elab
+
+priv fn tactic_discharge(mut s: State, ty: u64, mut set: TacticSimpSet) -> Option<u64> fails { ElabError } {
+    if set.depth >= 2 { return .None }
+    if set.discharger != 0 {
+        let goal = mk_mvar(mut s,ty,.SyntheticOpaque,0)?
+        let outcome = try run_tactic(mut s,goal,set.discharger)
+        match move outcome {
+            .Ok(_) => return .Some(instantiate_mvars(mut s,goal)?),
+            .Err(err) => { if err is .Message { .. } { return .None }; fail move err },
+        }
+    }
+    let saved = std.mem.replace(mut set.cache,Map.new())
+    defer set.cache = move saved
+    set.depth += 1
+    defer set.depth -= 1
+    let r = tactic_simp_expr(mut s,ty,mut set)?
+    let p = Option.None<u64>
+    if s.terms.at(r.expr) is .Const { name, .. } && name == s.name("True") {
+        p = .Some(term_builtin(mut s,"True.intro",[])?)
+    } else if s.terms.at(s.terms.head(r.expr)) is .Const { name, levels } && name == s.name("Eq") {
+        let args = s.terms.args(r.expr)
+        if args.len() == 3 && is_def_eq(mut s,args[1],args[2],.Reducible)? {
+            let refl = s.terms.mk(.Const { name: s.name("Eq.refl"),levels })
+            p = .Some(s.terms.apps(refl,[args[0],args[1]]))
+        }
+    }
+    if p is .Some(v) && r.proof is .Some(h) { return .Some(tactic_constant_app(mut s,"Eq.mpr",[0],[ty,r.expr,h,v])?) }
+    p
+}
+
+priv fn tactic_try_simp_lemma(mut s: State, e: u64, val: u64, inv: bool, perm: bool, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    let xs: Vec<u64> = []
+    let ty = infer_type(mut s,val)?
+    while s.terms.at(ty) is .Pi { ty: dom, body, .. } {
+        let m = mk_mvar(mut s,dom,.Natural,0)?
+        xs.push(m)
+        ty = s.terms.instantiate(body,[m])
+    }
+    let rel = s.terms.at(s.terms.head(ty))
+    let args = s.terms.args(ty)
+    let eq = rel is .Const { name, .. } && name == s.name("Eq") && args.len() == 3
+    let iff = rel is .Const { name, .. } && name == s.name("Iff") && args.len() == 2
+    let neg = rel is .Const { name, .. } && name == s.name("Not") && args.len() == 1
+    if !eq && !iff && inv { fail .Unsupported("reverse simp proposition") }
+    let lhs = if eq || iff { args[args.len()-if inv {1u64} else {2u64}] } else if neg { args[0] } else { ty }
+    if !is_def_eq(mut s,lhs,e,.Reducible)? { return .None }
+    for x in xs {
+        if s.mvars[tactic_id(s,x)?].value.is_some() { continue }
+        let dom = instantiate_mvars(mut s,infer_type(mut s,x)?)?
+        if class_of(mut s,dom)?.is_some() && synth_instance(mut s,dom)? is .Some(v) {
+            if is_def_eq(mut s,x,v,.Instances)? { continue }
+        }
+        if term_type_level(mut s,dom)? != 0 { return .None }
+        let .Some(p) = tactic_discharge(mut s,dom,mut set)? else { return .None }
+        if !is_def_eq(mut s,x,p,.Reducible)? { return .None }
+    }
+    let proof = instantiate_mvars(mut s,s.terms.apps(val,xs))?
+    if s.terms.facts[proof].mvar { return .None }
+    let rhs = if eq || iff { instantiate_mvars(mut s,args[args.len()-if inv {2u64} else {1u64}])? }
+        else { term_builtin(mut s,if neg { "False" } else { "True" },[])? }
+    if rhs == e { return .None }
+    if perm { fail .Unsupported("ordered permutative simp rewrite") }
+    if iff {
+        let a = instantiate_mvars(mut s,args[0])?
+        let b = instantiate_mvars(mut s,args[1])?
+        proof = tactic_constant_app(mut s,"propext",[],[a,b,proof])?
+    } else if !eq {
+        proof = tactic_constant_app(mut s,if neg { "eq_false" } else { "eq_true" },[],[e,proof])?
+    }
+    if inv {
+        let alpha = infer_type(mut s,e)?
+        proof = tactic_constant_app(mut s,"Eq.symm",[term_type_level(mut s,alpha)?],[alpha,rhs,e,proof])?
+    }
+    .Some(TacticSimpStep { expr: rhs, proof: .Some(proof) })
+}
+
+priv fn tactic_match_lemma(mut s: State, e: u64, idx: u64, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    let entry = s.modules.extensions.simp[idx].1
+    let .Theorem { proof, levels, perm, rfl, .. } = entry else { fail .Unsupported("simp theorem entry") }
+    if set.defeq && !rfl { return .None }
+    let val = if s.terms.at(proof) is .Const { name, .. } && levels.is_empty() { term_const(mut s,name,[],0)? }
+        else {
+            let us: Vec<u64> = []
+            for _ in levels { us.push(mk_level_mvar(mut s)?) }
+            s.terms.instantiate_params(proof,levels,us)
+        }
+    tactic_try_simp_lemma(mut s,e,val,false,perm,mut set)?
+}
+
+priv fn tactic_dispatch_simp(mut s: State, e: u64, mut set: TacticSimpSet, post: bool) -> Option<TacticSimpStep> fails { ElabError } {
+    if post && !set.defeq {
+        let i = set.explicit.len()
+        while i > 0 {
+            i -= 1
+            let (v, inv) = set.explicit[i]
+            let point = save(mut s)?
+            let ctx = s.depth
+            defer s.depth = ctx
+            s.depth += 1
+            if tactic_try_simp_lemma(mut s,e,v,inv,false,mut set)? is .Some(r) { return .Some(r) }
+            restore(mut s,point)?
+        }
+    }
+    if !set.env { return .None }
+    let candidates: Vec<(TacticIndexedRule,u64)> = []
+    let t = e
+    let extra = 0u64
+    while true {
+        let path = instance_path(mut s,t,0,false)?
+        let hits: Vec<TacticIndexedRule> = []
+        if post { tactic_index_hits(s.tactics.simp.post,path,instance_ends(path),0,0,mut hits) }
+        else { tactic_index_hits(s.tactics.simp.pre,path,instance_ends(path),0,0,mut hits) }
+        for hit in hits {
+            if hit.scope == 0 || s.scope.scoped.contains(hit.scope) { candidates.push((hit,extra)) }
+        }
+        let .App { fun, .. } = s.terms.at(t) else { break }
+        t = fun
+        extra += 1
+    }
+    // Lean's insertionSort is stable: preserve discrimination-tree order on ties.
+    for i in 1..candidates.len() {
+        let hit = candidates[i]
+        let j = i
+        while j > 0 && (candidates[j-1].0.proc && !hit.0.proc || candidates[j-1].0.priority < hit.0.priority) {
+            candidates[j] = candidates[j-1]
+            j -= 1
+        }
+        candidates[j] = hit
+    }
+    for pair in candidates {
+        let rule = pair.0
+        if rule.proc { fail .Unsupported("simproc: ${s.names.show(rule.index)}") }
+        let point = save(mut s)?
+        let ctx = s.depth
+        defer s.depth = ctx
+        s.depth += 1
+        if pair.1 != 0 {
+            let args = s.terms.args(e)
+            let prefix = s.terms.apps(s.terms.head(e),args.slice(0,args.len()-pair.1))
+            if tactic_match_lemma(mut s,prefix,rule.index,mut set)? is .Some(step) {
+                let current = step
+                let old = prefix
+                for i in (args.len()-pair.1)..args.len() {
+                    let arg = args[i]
+                    let result = s.terms.apps(current.expr,[arg])
+                    if current.proof is .Some(h) {
+                        let fty = infer_type(mut s,old)?
+                        let w = whnf(mut s,fty,.Reducible)?
+                        let .Pi { name,info,ty: dom,body } = s.terms.at(w) else { fail .Unsupported("simp extra argument type") }
+                        let family = s.terms.mk(.Lam { name,info,ty: dom,body })
+                        let u = term_type_level(mut s,dom)?
+                        let v = term_type_level(mut s,s.terms.instantiate(body,[arg]))?
+                        let pr = tactic_constant_app(mut s,"congrFun",[u,v],[dom,family,old,current.expr,h,arg])?
+                        current = TacticSimpStep { expr: result,proof: .Some(pr) }
+                    } else { current = TacticSimpStep { expr: result } }
+                    old = s.terms.apps(old,[arg])
+                }
+                return .Some(current)
+            }
+            restore(mut s,point)?
+            continue
+        }
+        if tactic_match_lemma(mut s,e,rule.index,mut set)? is .Some(r) { return .Some(r) }
+        restore(mut s,point)?
+    }
+    .None
+}
+
+priv fn tactic_simp_unfold(mut s: State, e: u64, set: TacticSimpSet) -> Option<u64> fails { ElabError } {
+    let .Const { name,levels } = s.terms.at(s.terms.head(e)) else { return .None }
+    let enabled = set.unfold.contains(name)
+    if set.env && s.tactics.simp.unfolds.get_view(name) is .Some(ids) {
+        for id in ids {
+            let (scope,entry) = s.modules.extensions.simp[id]
+            if scope != 0 && !s.scope.scoped.contains(scope) { continue }
+            if entry is .Unfold { .. } { enabled = true }
+        }
+    }
+    if !enabled { return .None }
+    if s.env.reducibility.get_cloned(name) is .Some(.Irreducible) { return .None }
+    let .Some(id) = find_const(mut s,name)? else { fail .Unsupported("simp definition body") }
+    let .Definition { value, .. } = s.env.consts[id].kind else { fail .Unsupported("simp unavailable definition body") }
+    let eqs = s.tactics.simp.unfolds.get_cloned(name) ?? []
+    if set.unfold.contains(name) {
+        for idx in eqs { if s.modules.extensions.simp[idx].1 is .UnfoldThms { .. } { fail .Unsupported("explicit simp equation selection") } }
+        if find_const(mut s,s.names.str(name,"_sunfold"))?.is_some() { fail .Unsupported("smart simp unfolding") }
+    }
+    let args = s.terms.args(e)
+    let body = value
+    let n = 0u64
+    while s.terms.at(body) is .Lam { body: b, .. } { n += 1; body = b }
+    if n > args.len() { return .None }
+    let v = meta_const_inst(mut s,id,value,levels)?
+    .Some(meta_beta_apps(mut s.terms,v,args))
+}
