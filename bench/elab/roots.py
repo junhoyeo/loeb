@@ -17,9 +17,8 @@ DECL = re.compile(r"\b(?:theorem|lemma|def|abbrev|inductive|structure|class|inst
 TOKEN = re.compile(r"[A-Za-z_][\w'.!?₁₂₃]*")
 
 
-def main():
-    source = open(sys.argv[1], "rb").read()
-    rows = [json.loads(line) for line in open(sys.argv[2])]
+def failures(source, rows):
+    """Failed strict rows, extracted names and root ancestor indices (source-name heuristic)."""
     failed, first = [], {}
     for row in rows:
         if "status" not in row or row["status"] == "ok":
@@ -39,12 +38,24 @@ def main():
     above = []
     for used in parents:
         above.append(used.union(*(above[at] for at in used)))
-    blocked = [sum(i in ancestors for ancestors in above) for i in range(len(failed))]
-    roots = sorted((i for i, used in enumerate(parents) if not used), key=lambda i: -blocked[i])
+    root_ids = {i for i, used in enumerate(parents) if not used}
+    return [(row, name, (ancestors & root_ids) or {i})
+            for i, ((row, name, _), ancestors) in enumerate(zip(failed, above))]
+
+
+def main():
+    source = open(sys.argv[1], "rb").read()
+    with open(sys.argv[2]) as f:
+        failed = failures(source, [json.loads(line) for line in f])
+    roots = {i: 0 for i, (_, _, r) in enumerate(failed) if r == {i}}
+    for i, (_, _, r) in enumerate(failed):
+        for root in r - {i}:
+            roots[root] += 1
     print(f"{len(failed)} failed commands, {len(roots)} roots")
-    for i in roots[:int(sys.argv[3]) if len(sys.argv) > 3 else None]:
+    order = sorted(roots, key=lambda i: -roots[i])
+    for i in order[:int(sys.argv[3]) if len(sys.argv)>3 else None]:
         row, name, _ = failed[i]
-        print(f"{blocked[i]:4}  line {source[:row['start']].count(10) + 1:5}  {name or '-'}  {row['status'][:120]}")
+        print(f"{roots[i]:4}  line {source[:row['start']].count(10) + 1:5}  {name or '-'}  {row['status'][:120]}")
 
 
 if __name__ == "__main__":

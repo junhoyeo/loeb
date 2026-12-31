@@ -20,6 +20,7 @@ import time
 
 from compare import CLASSES, DUMP, HERE, LEAN, SAME_TERMS, absolute, frontend, lean, report
 from measure import MODULES
+from library_roots import analyze
 from parser_holdout_sample import stratified
 
 SEED = 270031
@@ -74,17 +75,39 @@ def worker(task, stage):
     file, exe, mod = Path(task["source"]), task["exe"], task["module"]
     mathlib = Path(task["mathlib"]) if mod.startswith("Mathlib.") else None
     stage.write_text("Lean source oracle")
-    ref = lean([file, mod])
+    oracle_error = None
+    try:
+        survey = lean(["--survey", file, mod])
+    except (OSError, ValueError) as exc:
+        # Still run the strict driver. Its first failed command is observable
+        # without Lean; no declaration count or dependency weight is inferred.
+        oracle_error = str(exc)
+        survey = []
+    origins = [r for r in survey if r.get("origin")]
+    ref = [r for r in survey if not r.get("origin")]
     stage.write_text("strict frontend")
     p = subprocess.run(frontend(exe, file, mathlib), text=True, capture_output=True)
+    if oracle_error:
+        from roots import failures
+        from compare import lines, split_stream
+        raw = file.read_bytes()
+        _, cmds = split_stream(list(lines(p.stdout)), file)
+        events = [dict(line=raw[:c["start"]].count(b"\n")+1, start=c["start"],
+                       name=n or c["name"] or "(unnamed command)", status=c["status"],
+                       command=0, dependent=0, unvisited_suffix=0, blocked=0)
+                  for i,(c,n,ancestors) in enumerate(failures(raw,cmds)) if ancestors=={i}]
+        return dict(status="harness error", diagnostic=oracle_error[-750:], exit=p.returncode,
+                    roots=dict(events=events,unattributed=0))
     stage.write_text("independent comparison")
     evidence = stage.with_suffix(".jsonl")
     evidence.write_text(p.stdout)
-    r = report(file, exe, mathlib, evidence=evidence, reference=ref)
+    commands = []
+    r = report(file, exe, mathlib, evidence=evidence, reference=ref, command_log=commands)
+    root_analysis=analyze(file.read_bytes(),origins,ref,commands,r["declarations"],p.returncode)
     crash = p.returncode not in (0, 1) or (p.returncode != 0 and (
         not p.stdout.strip() or "trap" in p.stderr.lower() or "panic" in p.stderr.lower()))
     status = "crash" if crash else ("protocol error" if r["driver_error"] else "ok")
-    return dict(status=status, exit=p.returncode, diagnostic=(r["driver_error"] or p.stderr)[-750:],
+    return dict(roots=root_analysis, status=status, exit=p.returncode, diagnostic=(r["driver_error"] or p.stderr)[-750:],
                 total=r["total"], counts=r["counts"], causes=r["declaration_causes"],
                 wrong_types=[x["name"] for x in r["declarations"] if x["result"]=="different type"],
                 complete=r["all_same"] and p.returncode==0, unnamed=r["unmatched_commands"][:1])
@@ -194,7 +217,8 @@ def main():
     sig=dict(binary=digest(args.loeb_elab), modules=mods, sources=[digest(Path(t["source"])) for t in tasks],
              lean=subprocess.check_output([*LEAN,"--version"],text=True).strip(),
              mathlib=subprocess.check_output(["git","-C",args.mathlib,"rev-parse","HEAD"],text=True).strip(),
-             search=os.environ.get("LEAN_PATH",""), protocol=1,
+             search=os.environ.get("LEAN_PATH",""), protocol=2,
+             roots=[digest(HERE/name) for name in ("roots.py","library_roots.py","blockers.py")],
              oracle=digest(HERE/"DumpEnv.lean"), comparator=digest(HERE/"compare.py"), limit_s=LIMIT)
     directory=args.out
     directory.mkdir(parents=True,exist_ok=True)
