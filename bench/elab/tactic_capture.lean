@@ -178,6 +178,10 @@ private def checkedRejection (ci : ContextInfo) (t : TacticInfo) : IO (Option St
       let msg ← err.toMessageData.toString
       if msg.contains "Did not find an occurrence of the pattern" then return some "rewrite-no-match"
       if msg.contains "simp` made no progress" then return some "simp-unchanged"
+      if msg.contains "is not a reflexive relation" || msg.contains "is not a binary relation" ||
+         msg.contains "Not a reflexive relation" || msg.contains "is not definitionally equal" ||
+         msg.contains "failed to apply reflexivity" then return some "reflexivity"
+      if msg.contains "assumption` failed" then return some "assumption"
       return none
 
 private unsafe def record (selection : Selection) (out : IO.FS.Stream) (dir : System.FilePath) (ref : IO.Ref Cache) (ci : ContextInfo) (i : Info) : IO Unit := do

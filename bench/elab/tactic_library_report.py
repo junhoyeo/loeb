@@ -5,7 +5,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from tactic_library import dump
+from tactic_library import dump, LEAN
 
 
 def summarize(manifest, rows, root):
@@ -28,7 +28,7 @@ def summarize(manifest, rows, root):
     names = root/"builtin-names"
     names.write_text("\n".join(missing)+"\n")
     if missing:
-        data = subprocess.check_output(["nice","elan","run","leanprover/lean4:v4.35.0","lean","--run",
+        data = subprocess.check_output(["nice",*LEAN,"--run",
             str(Path(__file__).with_name("tactic_library_owners.lean")),str(names)],text=True)
         owners.update(dict(map(json.loads,data.splitlines())))
     for m,r in census:

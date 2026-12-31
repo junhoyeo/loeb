@@ -28,7 +28,10 @@ def compare(ref, result):
             return "unavailable", "restored input differs"
         if ref.get("rejected"):
             expected = {"rewrite-no-match": ("rewrite pattern not found", "rewrite found no occurrence"),
-                        "simp-unchanged": ("simp made no progress",)}[ref["rejected"]]
+                        "simp-unchanged": ("simp made no progress",),
+                        "reflexivity": ("sides are not definitionally equal", "relation endpoints differ",
+                                        "reflexivity needs a binary relation", "no reflexivity theorem"),
+                        "assumption": ("assumption failed",)}[ref["rejected"]]
             status = result["status"]
             if status.startswith("error:") and any(status.endswith(s) for s in expected):
                 return "equal", "same rejection: " + ref["rejected"]
