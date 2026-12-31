@@ -3,6 +3,11 @@ namespace loeb
 /// Fuel for checking one declaration from a Lean export.
 pub const EXPORT_BUDGET: u64 = 1000000
 
+/// The bytes of all names of declarations: many of them can share a long prefix in the file.
+priv const MAX_DECLARED_BYTES: u64 = 256 * 1024 * 1024
+/// The terms that the loader remembers over all scopes.
+priv const MAX_CACHED_TERMS: u64 = 4000000
+
 pub struct ExportFailure { name: str, error: Error }
 pub struct ExportOutcome { axioms: Vec<str>, failed: Option<ExportFailure> }
 
@@ -23,6 +28,8 @@ priv struct ExportLoader {
     root_names: Map<str, u64>,
     current: u64 = 0,
     axioms: Vec<str> = [],
+    declared_bytes: u64 = 0,
+    cached_terms: u64 = 0,
 }
 
 /// Admit declarations in order and stop at the first error. A failed declaration, including
@@ -51,6 +58,14 @@ pub fn load_export(mut k: Kernel, file: NdjsonExport) -> ExportOutcome {
     ExportOutcome { axioms: move state.axioms, failed: .None }
 }
 
+/// `name_to_string` of a name that the file declares.
+priv fn declared_name(file: NdjsonExport, mut state: ExportLoader, name: u64) -> str fails { Error } {
+    let text = name_to_string(file, name)
+    state.declared_bytes += text.len()
+    if state.declared_bytes > MAX_DECLARED_BYTES { fail .OutOfFuel }
+    text
+}
+
 /// Bindings use the file's declaration IDs, not the kernel's possibly preexisting names.
 priv fn export_decl_id(state: ExportLoader, name: u64) -> u64 fails { Error } {
     let .Some(d) = state.declared.get_view(name) else { fail .UnknownConstant }
@@ -63,6 +78,10 @@ priv fn export_decl_scope(file: NdjsonExport, mut state: ExportLoader, params: u
     let ordered = Vec.filled(names.len(), 0u64)
     for i in 0..names.len() { ordered[ranks[i]] = names[i] }
     if state.scope_ids.lookup(ordered) is .Some(i) { return (i, move ranks) }
+    if state.cached_terms > MAX_CACHED_TERMS {
+        state.cached_terms = 0
+        for s in mut state.scopes { s.terms = Map.new() }
+    }
     let i = state.scopes.len()
     state.scope_ids.insert(ordered.clone(), i)
     state.scopes.push(ExportScope { names: move ordered, terms: Map.new(), levels: Map.new() })
@@ -100,12 +119,15 @@ priv fn load_export_level(mut k: Kernel, file: NdjsonExport, mut s: ExportScope,
             .Max { a, b } => k.maximum(cached_export_node(s.levels, a)?, cached_export_node(s.levels, b)?)?,
             .IMax { a, b } => k.imaximum(cached_export_node(s.levels, a)?, cached_export_node(s.levels, b)?)?,
             .Param(name) => {
-                let rank = s.names.len()
-                for j in 0..s.names.len() {
-                    if name_cmp(file, s.names[j], name) is .Equal { rank = j; break }
+                // The names are in their order.
+                let low = 0u64
+                let high = s.names.len()
+                while low < high {
+                    let middle = (low + high) / 2
+                    if name_cmp(file, s.names[middle], name) is .Less { low = middle + 1 } else { high = middle }
                 }
-                if rank == s.names.len() { fail .BadLevel }
-                k.parameter(rank)
+                if low == s.names.len() || !(name_cmp(file, s.names[low], name) is .Equal) { fail .BadLevel }
+                k.parameter(low)
             },
         }
         s.levels.insert(i, result)
@@ -144,6 +166,7 @@ priv fn load_export_term(mut k: Kernel, file: NdjsonExport, mut state: ExportLoa
         }
         let t = load_export_node(mut k, file, state.declared, mut state.scopes[scope], e)?
         state.scopes[scope].terms.insert(i, t)
+        state.cached_terms += 1
         work.truncate(work.len() - 1)
     }
     cached_export_node(state.scopes[scope].terms, id)?
@@ -191,7 +214,7 @@ priv fn load_export_decl(mut k: Kernel, file: NdjsonExport, mut state: ExportLoa
         },
     }
     state.current = name
-    let text = name_to_string(file, name)
+    let text = declared_name(file, mut state, name)?
     match file.decls[index] {
         .Axiom { unsafe: true, .. } | .Opaque { unsafe: true, .. } => fail .Unsupported,
         .Def { safety, .. } if safety != .Safe => fail .Unsupported,
@@ -273,9 +296,11 @@ priv fn same_export_names(state: ExportLoader, names: Vec<u64>, ids: Vec<u64>) -
 
 /// `init_elim_level` chooses the first unused single-component `u`, `u_1`, etc.
 priv fn export_elim_name(file: NdjsonExport, state: ExportLoader, params: Vec<u64>) -> (Option<u64>, u64) {
+    let taken = Set.new<u64>()
+    for p in params { let _ = taken.insert(p) }
     let text = "u"
     let n = 0u64
-    while state.root_names.lookup(text) is .Some(id) && params.contains(id) {
+    while state.root_names.lookup(text) is .Some(id) && taken.contains(id) {
         n += 1
         text = "u_$n"
     }
@@ -335,7 +360,7 @@ priv fn load_inductive_group(mut k: Kernel, file: NdjsonExport, mut state: Expor
         state.current = t.name
         if file.lists[t.params] != params || t.nparams != nparams { fail .BadInductive }
         let ty = load_export_term(mut k, file, mut state, scope, t.ty)?
-        specs.push(TypeSpec { name: name_to_string(file, t.name), ty })
+        specs.push(TypeSpec { name: declared_name(file, mut state, t.name)?, ty })
     }
     state.current = first
     let types = k.begin_inductive(ranks.len(), nparams, specs)?
@@ -352,7 +377,7 @@ priv fn load_inductive_group(mut k: Kernel, file: NdjsonExport, mut state: Expor
             let c = b.ctors[at]
             if c.name != name || c.induct != t.name || file.lists[c.params] != params { fail .BadInductive }
             let ty = load_export_term(mut k, file, mut state, scope, c.ty)?
-            group.push(CtorSpec { name: name_to_string(file, name), ty })
+            group.push(CtorSpec { name: declared_name(file, mut state, name)?, ty })
             at += 1
         }
         ctor_specs.push(move group)
