@@ -1,0 +1,21 @@
+# Parser: second development round
+
+The original development and validation sets now form a single 400-file development set. The next 200 files were selected in commit `45ca4dd`, seed `2027010101`, before tuning. Both lists retain their original files.
+
+| Complete run with all Lean references available | Whole files exact | Commands exact |
+|---|---:|---:|
+| Original development set at the earlier freeze | 227/300 | 13,288/13,676 |
+| Same 300, second-round checkpoint | 288/300 | 13,584/13,676 |
+| Former holdout at the earlier freeze | 72/100 | 5,753/5,856 |
+| Same 100, after moving them into development | 97/100 | 5,843/5,856 |
+| Combined second-round checkpoint | 385/400 | 19,427/19,532 |
+
+[Per-file parse records](parser_holdout_data/round2_checkpoint.jsonl). The checkpoint parser executable had SHA-256 `1a461e7c7338c499f2c8b27a1af6fdd140feccda98b35390ace6d44058165aa9`. On its 385 contiguous exact parses, Löb took 14.298 seconds and Lean took 6.195 seconds, excluding imports. The checkout and temporary release overlay used identical search paths for both tools.
+
+[Per-file macro replay](parser_holdout_data/round2_macros.jsonl) improved from 12,414 to **12,576 of 12,655** exact single steps in all 50 selected files. Of the 46 files with recorded calls, 29 matched every output. The largest remaining groups at this checkpoint were `aesop_cat` (32), dependent product and sum notation (22), and `expandDoIf` and `tfaeHave` (five each). The runner compares syntax shape, spelling and scoped occurrence names; this is not a comparison of the entire runtime object graph. Later code added native dependent sum handlers and updated the VM primitives. Before the temporary import overlay was removed, that build matched 5,745/5,756 in the first 32 files. This partial rerun is not a replacement for the 50-file result.
+
+All 15 former validation failures whose first difference was an unparsed declaration subsequently passed as whole files on focused runs. Later fixes also cleared all 1,598 commands of `Init.Data.UInt.Lemmas`, 108/108 in `Init.Data.Range.Polymorphic.Iterators`, and the quotation-heavy `Mathlib.Util.Delaborators` (20/20) and `Mathlib.Tactic.ToFun` (8/8). These measurements span builds and are not added together to claim full coverage.
+
+The parser frozen for the next measurement is `7225091`, binary SHA-256 `4a395c15458667b32863727077801ce39d4c79f70a27b335655b358ff76360c2`. The shared Mathlib build has 3,085 compiled Mathlib modules. Following the disk-budget change, comparisons use this build directly; the temporary downloaded artifacts are gone. Every selected module gets a row. A missing oracle, parser setup failure, or timeout is not a pass. When the Lean reference fails, a separate Löb traversal reports any unverified parsed commands. Only continuous, matching parses through EOF count as whole-file passes.
+
+`parser_corpus.py` accepts either an explicit module manifest or the complete Init/Std/Mathlib source tree, limits concurrency to two files, and rejects a resume if the binary or module list has changed. Its JSONL files record the first differing child and the parser time; their adjacent `.run.json` files record provenance.
