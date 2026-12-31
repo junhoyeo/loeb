@@ -51,16 +51,22 @@ priv fn simps_difference(s: State, a: u64, b: u64) -> str {
         (.App { .. },.App { .. }) => {
             let xs = s.terms.args(a)
             let ys = s.terms.args(b)
-            if s.terms.head(a) == s.terms.head(b) && xs.len() == ys.len() {
-                for i in 0..xs.len() { if xs[i] != ys[i] { return simps_difference(s,xs[i],ys[i]) } }
+            let (f,g) = (s.terms.head(a),s.terms.head(b))
+            if xs.len() == ys.len() {
+                if f == g { for i in 0..xs.len() { if xs[i] != ys[i] { return "${simps_show(s,f,1)}:$i ${simps_difference(s,xs[i],ys[i])}" } } }
+                else if s.terms.at(f) is .Lam { .. } { return simps_difference(s,f,g) }
             }
         },
         (.Lam { ty: d, body: x, .. },.Lam { ty: e, body: y, .. }) | (.Pi { ty: d, body: x, .. },.Pi { ty: e, body: y, .. }) =>
-            return if d != e { simps_difference(s,d,e) } else { simps_difference(s,x,y) },
+            return if d != e { simps_difference(s,d,e) } else if x != y { simps_difference(s,x,y) } else { "binder ${simps_info(s,a)} ${simps_info(s,b)} of ${simps_show(s,a,4)}" },
+        (.Let { ty: d, value: v, body: x, .. },.Let { ty: e, value: w, body: y, .. }) =>
+            return if d != e { simps_difference(s,d,e) } else if v != w { simps_difference(s,v,w) } else { simps_difference(s,x,y) },
         _ => (),
     }
     "${simps_show(s,a,4)}  LEAN  ${simps_show(s,b,4)}"
 }
+
+priv fn simps_info(s: State, a: u64) -> str { let i = match s.terms.at(a) { .Lam { info,.. } | .Pi { info,.. } => info, _ => BinderInfo.Default }; if i == .Default { "default" } else if i == .StrictImplicit { "strict" } else { "other" } }
 
 priv fn simps_verdict(mut s: State, name: u64, compiled: u64) -> str fails { ElabError } {
     let .Some(id) = find_const(mut s,name)? else { return "missing" }
@@ -69,7 +75,7 @@ priv fn simps_verdict(mut s: State, name: u64, compiled: u64) -> str fails { Ela
     let cache: Map<u64,u64> = Map.new()
     let (x,y) = (induct_alpha(mut s.terms,got.ty,mut cache),induct_alpha(mut s.terms,want.ty,mut cache))
     if got.params != want.params || x != y { return "type: ${simps_difference(s,x,y)}" }
-    let (.Some(a),.Some(b)) = (additive_value(got),additive_value(want)) else { return "kind" }
+    let (.Some(a),.Some(b)) = (translate_value(got),translate_value(want)) else { return "kind" }
     let (x,y) = (induct_alpha(mut s.terms,a,mut cache),induct_alpha(mut s.terms,b,mut cache))
     if x != y { return "value: ${simps_difference(s,x,y)}" }
     "match"
@@ -196,9 +202,10 @@ priv fn simps_corpus_command(mut s: State, mod: str, expected: SimpsExpected, mu
     }
 }
 
-/// Run every `simps` and `initialize_simps_projections` of a source file. All other declarations
-/// come from the compiled module, one command at a time, so that this measures `simps` alone.
-pub fn simps_corpus(root: str, search: Vec<str>, mod: str) needs { std.sys.Fs, std.sys.Stdio } fails { ElabError, std.sys.IoError, std.Malformed } {
+/// Run every `simps` and `initialize_simps_projections` of a source file, or every `to_dual` or
+/// `to_additive`, as `kind` says. All other declarations come from the compiled module, one
+/// command at a time, so that this measures the attribute alone.
+pub fn simps_corpus(root: str, search: Vec<str>, mod: str, kind: str) needs { std.sys.Fs, std.sys.Stdio } fails { ElabError, std.sys.IoError, std.Malformed } {
     let source = std.sys.Fs.read_text("$root/${mod.replace(".","/")}.lean")?
     let s = State.new()
     s.fuel = 1000000
@@ -213,6 +220,7 @@ pub fn simps_corpus(root: str, search: Vec<str>, mod: str) needs { std.sys.Fs, s
     module_prepare_recovery(mut s,main)?
     let img = std.mem.replace(mut s.modules.recovery.image,ModuleImage {})
     let expected = simps_expected(mut s,mut img)?
+    let translations = translate_expected(mut s,mut img,kind == "to_dual")?
     s.modules.recovery.image = move img
     let lines: Vec<u64> = [0]
     for i in 0..source.len() { if source.byte(i) == 10 { lines.push(i+1) } }
@@ -242,11 +250,20 @@ pub fn simps_corpus(root: str, search: Vec<str>, mod: str) needs { std.sys.Fs, s
         let outer = s.scope.clone()
         let blocked = ""
         let inner = simps_enter(mut s,cmd,mut blocked)
-        let ran = try simps_corpus_command(mut s,mod,expected,mut done,mut rows,inner,blocked,first,last)
+        let structures = kind != "simps" && term_kind(s,inner).contains("nitialize_simps_projections")
+        let ran = if kind == "simps" || structures { try simps_corpus_command(mut s,mod,expected,mut done,mut rows,inner,blocked,first,last) }
+            else { try translate_corpus_command(mut s,mod,mut translations,mut rows,inner,blocked,first,last) }
         if inner != cmd { s.scope = outer; end_local_instances(mut s) }
         if ran is .Err(e) { std.sys.Stdio.eprintln("$mod:$first: ${simps_reason(e)}") }
+        if structures { rows.clear() }
         for row in rows { std.sys.Stdio.write_out(row)? }
         offset = next
+    }
+    if kind != "simps" {
+        for name in translations.table.rules.keys_view() {
+            if !translations.done.contains(name) { std.sys.Stdio.write_out("$mod\t0\trule\t${s.names.show(name)}\tnot reached\n")? }
+        }
+        return
     }
     for (owner,names) in expected.lemmas.entries() {
         if names.is_empty() || done.contains(owner) { continue }
@@ -254,13 +271,14 @@ pub fn simps_corpus(root: str, search: Vec<str>, mod: str) needs { std.sys.Fs, s
     }
 }
 
-namespace loeb.simps_corpus
+namespace loeb.attribute_corpus
 
-/// blood build loeb.simps_corpus.main --release -o OUT; OUT MATHLIB_SOURCE_ROOT SEARCH_PATH MODULE...
+/// blood build loeb.attribute_corpus.main --release -o OUT
+/// OUT simps|to_additive|to_dual MATHLIB_SOURCE_ROOT SEARCH_PATH MODULE...
 pub fn main() fails { loeb.elab.ElabError, std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() < 3 { fail .Message { text: "expected SOURCE_ROOT SEARCH_PATH MODULE...", pos: 0 } }
-        for i in 2..args.len() { loeb.elab.simps_corpus(args[0],args[1].split(":"),args[i])? }
+        if args.len() < 4 { fail .Message { text: "expected ATTRIBUTE SOURCE_ROOT SEARCH_PATH MODULE...", pos: 0 } }
+        for i in 3..args.len() { loeb.elab.simps_corpus(args[1],args[2].split(":"),args[i],args[0])? }
     }
 }
