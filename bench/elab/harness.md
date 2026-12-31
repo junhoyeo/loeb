@@ -104,6 +104,11 @@ or another oracle are refused.
 The report states the limit. A file with a timeout at one limit and a result at
 another is not a change of the elaborator.
 
+The driver loads compiled tactics from `LOEB_RUNTIME_DIR`, by default
+`runtime/compiled` of the working directory. Run the scripts from the checkout
+that the driver was built from. The survey records the digests of these files
+and refuses to start without them.
+
 ## End-to-end time
 
 `end_to_end.py` times `loeb check` against `lean` on modules that match

@@ -1,96 +1,128 @@
 namespace loeb.elab
 
-priv fn tactic_congr_close(mut s: State, g: u64, mode: Reducibility, stx: u64) -> bool fails { ElabError } {
-    let ty = s.mvars[tactic_id(s,g)?].ty
+/// observing? applied to MVarId.apply: nothing if the constant does not apply.
+priv fn tactic_try_const(mut s: State, g: u64, name: str, stx: u64, mode: Reducibility) -> Option<Vec<u64>> fails { ElabError } {
+    let point = save(mut s)?
+    let e = term_const(mut s,s.name(name),[],stx)?
+    try { return .Some(tactic_apply_config(mut s,g,e,stx,false,false,mode)?) }
+    catch { ElabError.Message { .. } => restore(mut s,point)?, _ => ? }
+    .None
+}
+
+/// MVarId.congrPre: the goal that is left, if it does not close.
+priv fn tactic_congr_pre(mut s: State, goal: u64, mode: Reducibility, stx: u64) -> Option<u64> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = s.mvars[tactic_id(s,goal)?].ctx
+    let g = goal
+    if tactic_try_const(mut s,g,"heq_of_eq",stx,mode)? is .Some(gs) {
+        if gs.len() != 1 { fail .Unsupported("congr goals of heq_of_eq") }
+        g = gs[0]
+    }
+    let ty = instantiate_mvars(mut s,s.mvars[tactic_id(s,g)?].ty)?
     let w = whnf(mut s,ty,mode)?
     let a = s.terms.args(w)
-    if s.terms.at(s.terms.head(w)) is .Const {name,levels} && name == s.name("Eq") && a.len() == 3 &&
+    if s.terms.at(s.terms.head(w)) is .Const { name,levels } && name == s.name("Eq") && a.len() == 3 &&
         is_def_eq(mut s,a[1],a[2],mode)? {
         tactic_assign(mut s,g,tactic_constant_app(mut s,"Eq.refl",s.terms.list_at(levels),[a[0],a[1]])?,stx)?
-        return true
+        return .None
+    }
+    let point = save(mut s)?
+    if tactic_try_const(mut s,g,"HEq.refl",stx,mode)? is .Some(gs) {
+        if gs.is_empty() { return .None }
+        restore(mut s,point)?
     }
     let cx = s.ctx
     while cx != 0 {
         let local = s.contexts[cx]
         let d = s.fvars[local.fvar]
         if !d.hidden && is_def_eq(mut s,ty,d.ty,mode)? {
-            tactic_assign(mut s,g,s.terms.mk(.FVar {id: local.fvar}),stx)?
-            return true
+            tactic_assign(mut s,g,s.terms.mk(.FVar { id: local.fvar }),stx)?
+            return .None
         }
         cx = local.parent
     }
-    false
+    .Some(g)
 }
 
-priv fn tactic_congr_go(mut s: State, mut f: TacticFrame, g: u64, depth: u64, stx: u64) -> Vec<u64> fails { ElabError } {
+/// MVarId.congrN
+priv fn tactic_congr_go(mut s: State, mut f: TacticFrame, goal: u64, depth: u64, stx: u64) -> Vec<u64> fails { ElabError } {
+    s.tick()?
+    let .Some(g) = tactic_congr_pre(mut s,goal,.Reducible,stx)? else { return [] }
+    if depth != 0 && tactic_congr_core(mut s,g,stx)? is .Some(goals) {
+        let out: Vec<u64> = []
+        for sub in goals { out.append_move(tactic_congr_go(mut s,mut f,sub,depth-1,stx)?) }
+        return out
+    }
+    if f.transparency == .Reducible { return [g] }
+    if tactic_congr_pre(mut s,g,f.transparency,stx)? is .Some(rest) { [rest] } else { [] }
+}
+
+/// MVarId.congrCore
+priv fn tactic_congr_core(mut s: State, g: u64, stx: u64) -> Option<Vec<u64>> fails { ElabError } {
     let old = s.ctx
     defer s.ctx = old
     let d = s.mvars[tactic_id(s,g)?]
     s.ctx = d.ctx
-    s.tick()?
-    if tactic_congr_close(mut s,g,.Reducible,stx)? { return [] }
-    if depth == 0 {
-        if tactic_congr_close(mut s,g,f.transparency,stx)? { return [] }
-        return [g]
-    }
-    let .Some(args) = tactic_eq_args(mut s,d.ty)? else { fail .Unsupported("congr heterogeneous equality or implication") }
-    let lhs = args[1]
-    let head = s.terms.head(lhs)
-    let xs = s.terms.args(lhs)
-    if !xs.is_empty() && tactic_congr_for(mut s,head,xs.len())? is .Some(TacticCongr { proof,ty: signature, .. }) {
-        let ctx = s.ctx
-        let n = term_fresh_binder_name(mut s,"h_congr_thm")
-        let x = s.push_local(LocalDecl {name: n,info: .Default,ty: signature})
-        let inner = mk_mvar(mut s,d.ty,.SyntheticOpaque,d.user)?
-        let inner_ctx = s.ctx
-        let mark = save(mut s)?
-        let applied = try tactic_apply_config(mut s,inner,x,stx,false,true)
-        if applied is .Ok(gs) {
-            let result: Vec<u64> = []
-            for sub in gs {
-                let ds = s.mvars[tactic_id(s,sub)?]
-                let t = instantiate_mvars(mut s,ds.ty)?
-                if s.terms.abstract_over(t,[x]) != t { fail .Unsupported("congr goal depends on congruence theorem") }
-                s.ctx = ctx
-                let fresh = mk_mvar(mut s,t,.SyntheticOpaque,ds.user)?
-                s.ctx = inner_ctx
-                tactic_assign(mut s,sub,fresh,stx)?
-                result.append_move(tactic_congr_go(mut s,mut f,fresh,depth-1,stx)?)
-            }
-            let value = instantiate_mvars(mut s,inner)?
-            let lam = mk_lambda(mut s,[x],value)?
-            s.ctx = ctx
-            tactic_assign(mut s,g,s.terms.apps(lam,[proof]),stx)?
-            return result
+    let target = whnf(mut s,instantiate_mvars(mut s,d.ty)?,.SemiReducible)?
+    if tactic_app_of(mut s,target,"Eq",3) is .Some(a) {
+        let count = s.terms.args(a[1]).len()
+        if count != 0 && tactic_congr_for(mut s,s.terms.head(a[1]),count)? is .Some(thm) {
+            if tactic_congr_apply(mut s,g,thm.proof,thm.ty,stx)? is .Some(goals) { return .Some(move goals) }
         }
-        restore(mut s,mark)?
-        s.ctx = ctx
-        if applied is .Err(err) && !(err is .Message) { fail err.clone() }
-        if !s.terms.facts[d.ty].mvar && !(s.terms.at(whnf(mut s,lhs,.SemiReducible)?) is .Pi) &&
-            !tactic_hcongr_matches(mut s,head,args[2],xs.len())? {
-            if tactic_congr_close(mut s,g,f.transparency,stx)? { return [] }
-            return [g]
-        }
-        fail .Unsupported("congr heterogeneous application")
     }
-    if tactic_congr_close(mut s,g,f.transparency,stx)? { return [] }
-    fail .Unsupported("congr heterogeneous equality or implication")
+    let point = save(mut s)?
+    let h = g
+    if tactic_try_const(mut s,g,"eq_of_heq",stx,.SemiReducible)? is .Some(gs) {
+        if gs.len() != 1 { fail .Unsupported("congr goals of eq_of_heq") }
+        h = gs[0]
+    }
+    let hty = whnf(mut s,instantiate_mvars(mut s,s.mvars[tactic_id(s,h)?].ty)?,.SemiReducible)?
+    if tactic_app_of(mut s,hty,"HEq",4) is .Some(a) {
+        let count = s.terms.args(a[1]).len()
+        if count != 0 && tactic_hcongr(mut s,s.terms.head(a[1]),count)? is .Some((proof,signature)) {
+            if tactic_congr_apply(mut s,h,proof,signature,stx)? is .Some(goals) { return .Some(move goals) }
+        }
+    }
+    restore(mut s,point)?
+    if tactic_try_const(mut s,g,"implies_congr",stx,.SemiReducible)? is .Some(goals) {
+        if goals.len() > 1 { return .Some([goals[0],goals[1]]) }
+        restore(mut s,point)?
+    }
+    .None
 }
 
-// Before leaving a subgoal, check that heterogeneous congruence cannot
-// apply even with every operand of the right-hand side left unconstrained.
-priv fn tactic_hcongr_matches(mut s: State, head: u64, rhs: u64, count: u64) -> bool fails { ElabError } {
-    let point = save(mut s)?
-    defer meta_rollback(mut s,point)
-    let ty = infer_type(mut s,head)?
-    let app = head
-    for _ in 0..count {
-        let .Pi {ty: dom,body,..} = s.terms.at(whnf(mut s,ty,.SemiReducible)?) else { return false }
-        let x = mk_mvar(mut s,dom,.Natural,0)?
-        app = s.terms.apps(app,[x])
-        ty = s.terms.instantiate(body,[x])
+/// applyCongrThm?: the theorem is a hypothesis while it is applied, and is cleared from the goals.
+priv fn tactic_congr_apply(mut s: State, g: u64, proof: u64, signature: u64, stx: u64) -> Option<Vec<u64>> fails { ElabError } {
+    let mark = save(mut s)?
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let d = s.mvars[tactic_id(s,g)?]
+    let name = term_fresh_binder_name(mut s,"h_congr_thm")
+    let asserted = mk_mvar(mut s,s.terms.mk(.Pi { name,info: .Default,ty: signature,body: d.ty }),.SyntheticOpaque,d.user)?
+    let x = s.push_local(LocalDecl { name,info: .Default,ty: signature })
+    let inner = mk_mvar(mut s,d.ty,.SyntheticOpaque,d.user)?
+    let inner_ctx = s.ctx
+    let applied = try { tactic_apply_config(mut s,inner,x,stx,false,true)? } catch {
+        ElabError.Message { .. } => { restore(mut s,mark)?; return .None },
+        _ => ?,
     }
-    tactic_approx_eq(mut s,app,rhs)?
+    let out: Vec<u64> = []
+    for sub in applied {
+        let ds = s.mvars[tactic_id(s,sub)?]
+        let t = instantiate_mvars(mut s,ds.ty)?
+        if s.terms.abstract_over(t,[x]) != t { fail .Unsupported("congr goal depends on congruence theorem") }
+        s.ctx = ctx
+        let fresh = mk_mvar(mut s,t,.SyntheticOpaque,ds.user)?
+        s.ctx = inner_ctx
+        tactic_assign(mut s,sub,fresh,stx)?
+        out.push(fresh)
+    }
+    let lam = mk_lambda(mut s,[x],instantiate_mvars(mut s,inner)?)?
+    s.ctx = ctx
+    tactic_assign(mut s,asserted,lam,stx)?
+    tactic_assign(mut s,g,s.terms.apps(asserted,[proof]),stx)?
+    .Some(move out)
 }
 
 /// mkCongrSimp? with `subsingletonInstImplicitRhs := false`.
@@ -99,4 +131,68 @@ priv fn tactic_congr_for(mut s: State, fun: u64, count: u64) -> Option<TacticCon
     if infos.len() != count { return .None }
     let kinds = tactic_congr_kinds(mut s,fun,infos)?
     tactic_congr_build(mut s,fun,infos,kinds,false)?
+}
+
+/// mkHCongrWithArity: a proof and its type.
+priv fn tactic_hcongr(mut s: State, fun: u64, count: u64) -> Option<(u64,u64)> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let fun_ty = infer_type(mut s,fun)?
+    let sides: Vec<Vec<u64>> = []
+    for right in [false,true] {
+        let ty = fun_ty
+        let xs: Vec<u64> = []
+        for _ in 0..count {
+            if !(s.terms.at(ty) is .Pi) { ty = whnf(mut s,ty,.SemiReducible)? }
+            let .Pi { name,ty: dom,body, .. } = s.terms.at(ty) else { return .None }
+            let n = if right { s.names.str(0,"${s.names.last(tactic_case_name(s.names,name))}'") } else { name }
+            let x = s.push_local(LocalDecl { name: n,info: .Default,ty: term_arg_domain(mut s,dom) })
+            xs.push(x)
+            ty = s.terms.instantiate(body,[x])
+        }
+        sides.push(move xs)
+    }
+    let hyps: Vec<u64> = []
+    for i in 0..count {
+        let x = sides[0][i]
+        let y = sides[1][i]
+        let a = infer_type(mut s,x)?
+        let b = infer_type(mut s,y)?
+        let ty = if a == b { match_eq(mut s,a,x,.Some(y))? } else { tactic_heq(mut s,x,y)? }
+        let e = s.push_local(LocalDecl { name: s.names.str(0,"e_${i+1}"),info: .Default,ty })
+        hyps.push(x)
+        hyps.push(y)
+        hyps.push(e)
+    }
+    let signature = mk_pi(mut s,hyps,tactic_heq(mut s,s.terms.apps(fun,sides[0]),s.terms.apps(fun,sides[1]))?)?
+    s.ctx = old
+    .Some((tactic_hcongr_prove(mut s,signature,count)?,signature))
+}
+
+priv fn tactic_heq(mut s: State, a: u64, b: u64) -> u64 fails { ElabError } {
+    let ta = infer_type(mut s,a)?
+    let tb = infer_type(mut s,b)?
+    tactic_constant_app(mut s,"HEq",[term_type_level(mut s,ta)?],[ta,a,tb,b])?
+}
+
+priv fn tactic_hcongr_prove(mut s: State, ty: u64, count: u64) -> u64 fails { ElabError } {
+    if count == 0 {
+        let .Some(a) = tactic_app_of(mut s,ty,"HEq",4) else { fail .Unsupported("heterogeneous congruence result") }
+        return tactic_constant_app(mut s,"HEq.refl",[term_type_level(mut s,a[0])?],[a[0],a[1]])?
+    }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let (x,after_x) = match_open_pi(mut s,ty)?
+    let (y,after_y) = match_open_pi(mut s,after_x)?
+    let (h,rest) = match_open_pi(mut s,after_y)?
+    let same = s.terms.instantiate(s.terms.abstract_over(rest,[y]),[x])
+    let minor = tactic_hcongr_prove(mut s,same,count-1)?
+    let dom = infer_type(mut s,x)?
+    let u = term_type_level(mut s,dom)?
+    let eq = if tactic_app_of(mut s,infer_type(mut s,h)?,"HEq",4).is_some() {
+        tactic_constant_app(mut s,"eq_of_heq",[u],[dom,x,y,h])?
+    } else { h }
+    let motive = mk_lambda(mut s,[y],rest)?
+    let proof = tactic_constant_app(mut s,"Eq.ndrec",[term_type_level(mut s,rest)?,u],[dom,x,motive,minor,y,eq])?
+    mk_lambda(mut s,[x,y,h],proof)?
 }

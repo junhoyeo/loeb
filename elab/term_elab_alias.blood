@@ -1,0 +1,96 @@
+namespace loeb.elab
+
+/// Lean.wasOriginallyTheorem. A public import shows a theorem as an axiom; its module records the
+/// kind that the declaration had.
+priv fn alias_of_theorem(mut s: State, name: u64, id: u64) -> bool fails { ElabError } {
+    if s.env.consts[id].kind is .Theorem { return true }
+    if !(s.env.consts[id].kind is .Axiom) { return false }
+    let .Some(loc) = s.modules.constants.get_cloned(name) else { return false }
+    let img = std.mem.replace(mut s.modules.images[loc.0],ModuleImage {})
+    defer { s.modules.images[loc.0] = move img }
+    alias_recorded_kind(mut img,mut s.names,name)? == .Some(1)
+}
+
+/// The entry of Lean's privateConstKindsExt, an index of ConstantKind.
+priv fn alias_recorded_kind(mut img: ModuleImage, mut ns: Names, name: u64) -> Option<u64> fails { ElabError } {
+    let ext = ns.of("Lean.privateConstKindsExt")
+    let hidden = ns.append(ns.num(ns.of("_private.Lean.OriginalConstKind"),0),ext)
+    let exts = module_array(img,module_child(img,module_root(img)?,4)?)?
+    for i in 0..module_count(img,exts) {
+        let pair = module_obj(img,module_item(img,exts,i)?)?
+        let n = module_named(mut img,mut ns,pair,0)?
+        if n != ext && n != hidden { continue }
+        let rows = module_array(img,module_child(img,pair,1)?)?
+        for j in 0..module_count(img,rows) {
+            let row = module_obj(img,module_item(img,rows,j)?)?
+            if module_named(mut img,mut ns,row,0)? == name { return .Some(module_field_nat(img,row,1)?) }
+        }
+    }
+    .None
+}
+
+/// The commands `alias a := b` and `alias ⟨a, b⟩ := c` of Batteries.Tactic.Alias.
+priv fn alias_command(mut s: State, stx: u64) fails { ElabError } {
+    let sides = term_kind(s,stx) == "Batteries.Tactic.Alias.aliasLR"
+    let mods = s.stx_arg(stx,0)
+    let source = command_resolve_unique(mut s,s.stx_arg(stx,if sides { 8 } else { 4 }))?
+    let .Some(id) = find_const(mut s,source)? else { fail .Unsupported("unavailable alias target") }
+    let params = s.env.consts[id].params.clone()
+    let ty = s.env.consts[id].ty
+    let us = s.terms.list([s.terms.level(.Param(n)) for n in params])
+    let value = s.terms.mk(.Const {name:source,levels:us})
+    if !sides {
+        let kind = if alias_of_theorem(mut s,source,id)? { ConstKind.Theorem(value) } else { ConstKind.Definition {value,height:0,abbreviation:false} }
+        let safety = if command_present(s,s.stx_arg(mods,5)) || s.env.consts[id].safety is .Unsafe { DeclSafety.Unsafe } else { DeclSafety.Safe }
+        alias_add(mut s,mods,s.stx_arg(stx,2),ConstInfo {name:0,params:move params,ty,kind:move kind,safety})?
+        return
+    }
+    for forward in [true,false] {
+        let ident = s.stx_arg(s.stx_arg(stx,if forward { 3 } else { 5 }),0)
+        if !(s.stx[ident].node is .Ident) { continue }
+        let v = alias_side(mut s,ty,value,forward,stx)?
+        alias_add(mut s,mods,ident,ConstInfo {name:0,params:params.clone(),ty:infer_type(mut s,v)?,kind:.Theorem(v)})?
+    }
+}
+
+/// Batteries' mkIffMpApp: one direction of `∀ x y z, a ↔ b`.
+priv fn alias_side(mut s: State, ty: u64, proof: u64, forward: bool, stx: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let xs: Vec<u64> = []
+    let t = ty
+    while s.terms.at(t) is .Pi {name,info,ty:dom,body} {
+        let x = s.push_local(LocalDecl {name,info,ty:dom})
+        xs.push(x)
+        t = s.terms.instantiate(body,[x])
+    }
+    let args = s.terms.args(t)
+    if !(s.terms.at(s.terms.head(t)) is .Const {name,..} && name == s.name("Iff") && args.len() == 2) {
+        fail .Message {text:"the alias target is not an equivalence",pos:s.stx[stx].start}
+    }
+    args.push(s.terms.apps(proof,xs))
+    let f = term_builtin(mut s,if forward { "Iff.mp" } else { "Iff.mpr" },[])?
+    mk_lambda(mut s,xs,s.terms.apps(f,args))?
+}
+
+/// Lean's mkDeclName and addDecl, then the attributes.
+priv fn alias_add(mut s: State, mods: u64, ident: u64, move info: ConstInfo) fails { ElabError } {
+    let id = command_ident(s,ident)?
+    let root = s.name("_root_")
+    let full = command_replace_prefix(mut s.names,id,root,0) ?? s.names.append(s.scope.curr_namespace,id)
+    let vis = command_atom(s,s.stx_arg(s.stx_arg(s.stx_arg(mods,2),0),0))
+    let protected_decl = command_present(s,s.stx_arg(mods,3))
+    if protected_decl && s.names.parent(full) == 0 { fail command_fail(s,ident,"protected declaration outside a namespace") }
+    if command_lookup(mut s,full)?.is_some() { fail command_fail(s,ident,"already declared: ${s.names.show(full)}") }
+    let attrs = command_attrs(mut s,s.stx_arg(s.stx_arg(s.stx_arg(mods,1),0),1))?
+    let hidden = vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public")
+    let name = if hidden { command_private_name(mut s,full) } else { full }
+    let decl = ConstInfo {name,..info}
+    let index = s.add_const(move decl)
+    errdefer command_forget(mut s,index)
+    command_apply_attrs(mut s,name,attrs)?
+    command_collect_raw(mut s,name,s.stx_arg(s.stx_arg(s.stx_arg(mods,1),0),1))?
+    if protected_decl { let _ = s.env.protected.insert(name) }
+    let ns = s.names.parent(full)
+    while ns != 0 { let _ = s.env.namespaces.insert(ns); ns = s.names.parent(ns) }
+}

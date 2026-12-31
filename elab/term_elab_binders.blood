@@ -49,12 +49,7 @@ priv fn term_bind(mut s: State, binders: Vec<u64>, common: u64, expected: Option
                 let base = if id == 0 { "inst" } else { "x" }
                 term_fresh_binder_name(mut s, base)
             } else if s.stx[id].node is .Ident { name:n,.. } { n } else { fail .Unsupported("expected binder identifier") }
-            let source_name = name
-            if s.stx[id].node is .Ident { scopes,.. } && !scopes.is_empty() {
-                let p = name
-                while p != 0 && s.names.last(p) != "_@" { p = s.names.parent(p) }
-                if p != 0 { source_name = s.names.parent(p) }
-            }
+            let source_name = derive_erase_scopes(s.names,name)
             if !hidden && s.names.parent(source_name) != 0 && !s.terms_elab.pattern_binders.contains(id) {
                 fail .Message { text: "atomic binder name expected", pos: s.stx[id].start }
             }
@@ -137,7 +132,7 @@ priv fn term_abstraction(mut s: State, stx: u64, kind: str, expected: Option<u64
 }
 
 @derive(Copy)
-priv struct TermLetConfig { nondep: bool, zeta: bool, used_only: bool = false, eq: u64 = 0 }
+priv struct TermLetConfig { nondep: bool, zeta: bool, used_only: bool = false, eq: u64 = 0, delayed: bool = false }
 
 /// Lean's mkLetConfig.
 priv fn term_let_config(mut s: State, stx: u64) -> TermLetConfig fails { ElabError } {
@@ -152,7 +147,7 @@ priv fn term_let_config(mut s: State, stx: u64) -> TermLetConfig fails { ElabErr
             let id = s.stx_arg(item,3)
             if term_kind(s,id) == "Lean.binderIdent" { id = s.stx_arg(id,0) }
             if !(s.stx[id].node is .Ident) { fail .Unsupported("let configuration") }
-            cfg.eq = term_id(s,id)?
+            cfg.eq = term_binder_id(s,id)?
             continue
         }
         let on = k == "Lean.Parser.Term.letPosOpt"
@@ -168,10 +163,12 @@ priv fn term_let_config(mut s: State, stx: u64) -> TermLetConfig fails { ElabErr
 }
 
 priv fn term_let(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
-    let cfg = term_let_config(mut s,stx)?
-    let decl = s.stx_arg(s.stx_arg(stx, 2), 0)
+    // let_delayed has no configuration node.
+    let delayed = term_kind(s,stx) == "Lean.Parser.Term.let_delayed"
+    let cfg = if delayed { TermLetConfig { nondep: false, zeta: false, delayed } } else { term_let_config(mut s,stx)? }
+    let decl = s.stx_arg(s.stx_arg(stx, if delayed { 1 } else { 2 }), 0)
     let kind = term_kind(s,decl)
-    let body = s.stx_arg(stx,4)
+    let body = s.stx_arg(stx,if delayed { 3 } else { 4 })
     if kind == "Lean.Parser.Term.letPatDecl" {
         let pat = s.stx_arg(decl,0)
         let rhs = s.stx_arg(decl,4)
@@ -189,20 +186,24 @@ priv fn term_let(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { E
     }
     let rhs = s.stx_arg(decl,4)
     if kind == "Lean.Parser.Term.letEqnsDecl" {
-        // expandLetEqnsDecl disables implicit lambdas for the alternatives.
-        let alts = s.stx_arg(decl,3)
-        let fun = s.stx_node(s.name("Lean.Parser.Term.fun"),[alts,alts],s.stx[alts].start,s.stx[alts].end)
-        rhs = s.stx_node(s.name("Lean.Parser.Term.noImplicitLambda"),[alts,fun],s.stx[alts].start,s.stx[alts].end)
+        rhs = term_let_equations(mut s,decl)
     } else if kind != "Lean.Parser.Term.letIdDecl" { fail .Unsupported("let declaration: $kind") }
     let ident = s.stx_arg(s.stx_arg(decl, 0), 0)
     let name = if term_kind(s, ident) == "hygieneInfo" { s.name("this") }
         else if term_kind(s, ident) == "Lean.Parser.Term.hole" { term_fresh_binder_name(mut s, "x") }
-        else { term_id(s, ident)? }
+        else { term_binder_id(s,ident)? }
     let ann = s.stx_arg(s.stx_arg(s.stx_arg(decl, 2), 0), 1)
     term_let_decl(mut s,name,term_children(s,s.stx_arg(decl,1)),ann,rhs,body,expected,cfg)?
 }
 
-/// Lean's elabLetDeclAux without `postponeValue` and `generalize`.
+/// The value of expandLetEqnsDecl, which disables implicit lambdas for the alternatives.
+priv fn term_let_equations(mut s: State, decl: u64) -> u64 {
+    let alts = s.stx_arg(decl,3)
+    let fun = s.stx_node(s.name("Lean.Parser.Term.fun"),[alts,alts],s.stx[alts].start,s.stx[alts].end)
+    s.stx_node(s.name("Lean.Parser.Term.noImplicitLambda"),[alts,fun],s.stx[alts].start,s.stx[alts].end)
+}
+
+/// Lean's elabLetDeclAux without `generalize`; `delayed` is `postponeValue`.
 priv fn term_let_decl(mut s: State, name: u64, binders: Vec<u64>, ann: u64, rhs: u64, body_stx: u64, expected: Option<u64>, cfg: TermLetConfig)
     -> u64 fails { ElabError } {
     let original = s.ctx
@@ -211,6 +212,7 @@ priv fn term_let_decl(mut s: State, name: u64, binders: Vec<u64>, ann: u64, rhs:
     let start = s.terms_elab.pending.len()
     let ty = if ann == 0 { term_fresh_type(mut s)? } else { elab_type(mut s,ann)? }
     term_synth(mut s,start,.Partial)?
+    if cfg.delayed { return term_let_delayed(mut s,name,xs,mk_pi(mut s,xs,ty)?,rhs,body_stx,expected,original)? }
     let val = {
         let clean = term_clean_locals(mut s)
         defer term_restore_locals(mut s,clean)
@@ -237,6 +239,26 @@ priv fn term_let_decl(mut s: State, name: u64, binders: Vec<u64>, ann: u64, rhs:
         closed = s.terms.instantiate(b,[v])
     }
     closed
+}
+
+/// The value of let_delayed is elaborated after the body, which can fix its type.
+priv fn term_let_delayed(mut s: State, name: u64, xs: Vec<u64>, ty: u64, rhs: u64, body_stx: u64, expected: Option<u64>, outer: u64) -> u64 fails { ElabError } {
+    s.ctx = outer
+    let val = mk_mvar(mut s,ty,.Natural,0)?
+    let x = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(val) })
+    let result = term_bind_lets(mut s,[x],instantiate_mvars(mut s,term_checked(mut s,body_stx,expected)?)?)?
+    s.ctx = outer
+    let ys: Vec<u64> = []
+    let dom = instantiate_mvars(mut s,ty)?
+    for _ in xs {
+        let .Pi {name:n,info,ty:d,body} = s.terms.at(dom) else { fail .Unsupported("let_delayed type") }
+        let y = s.push_local(LocalDecl { name:n,info,ty:term_arg_domain(mut s,d) })
+        ys.push(y)
+        dom = s.terms.instantiate(body,[y])
+    }
+    let v = mk_lambda(mut s,ys,term_checked(mut s,rhs,.Some(dom))?)?
+    if !is_def_eq(mut s,val,v,.SemiReducible)? { fail .Unsupported("let_delayed value") }
+    result
 }
 
 /// Lean's mkLetFVars with `usedLetOnly := false`.

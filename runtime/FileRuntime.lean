@@ -10,14 +10,22 @@ structure Session where
   input : Parser.InputContext
   cmd : Command.State
 
-unsafe def beginFile (src path : String) (moduleName : Name) : IO Session := do
+/-- `files` has the parts of the modules that the caller has already found: `.olean` and the
+    parts beside it, then the IR parts. Lean searches for a module that is not in it. -/
+unsafe def beginFile (src path : String) (moduleName : Name)
+    (files : Array (Name × Array (Array System.FilePath))) : IO Session := do
   enableInitializersExecution
   let input := Parser.mkInputContext src path
   let (header, _, messages) ← Parser.parseHeader input
   -- Lean's frontend elaborates asynchronously, and the names of auxiliary theorems show it.
   let opts := Elab.async.set {} true
-  let (env, messages) ← processHeader (mainModule := moduleName) header opts messages input
-  if messages.hasErrors then throw (IO.userError "compiled import header rejected")
+  let arts := files.foldl (init := {}) fun (m : NameMap ImportArtifacts) (n, parts) => m.insert n ⟨parts⟩
+  let (env, messages) ← processHeaderCore (HeaderSyntax.startPos header) (HeaderSyntax.imports header)
+    (HeaderSyntax.isModule header) opts
+    messages input (mainModule := moduleName) (arts := arts) (headerStx? := header)
+  for msg in messages.toList do
+    if msg.severity matches .error then
+      throw (IO.userError s!"compiled import header rejected: {← msg.data.toString}")
   return ⟨input, Command.mkState env messages opts⟩
 
 def environment (s : Session) : Environment := s.cmd.env
