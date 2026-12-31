@@ -10,7 +10,7 @@ namespace loeb
 pub fn lift(mut nodes: Vec<Expr>, term: u64, amount: u64, cutoff: u64) -> u64 {
     if amount == 0 { return term }
     match nodes[term] {
-        .Sort { .. } | .Const { .. } => term,
+        .Sort(_) | .FVar(_) | .Const { .. } | .NatLit(_) | .StrLit(_) => term,
         .Var { index } =>
             if index < cutoff { term }
             else { add(mut nodes, .Var { index: index + amount }) },
@@ -39,6 +39,10 @@ pub fn lift(mut nodes: Vec<Expr>, term: u64, amount: u64, cutoff: u64) -> u64 {
             if new_ty == ty && new_value == value && new_body == body { term }
             else { add(mut nodes, .Let { ty: new_ty, value: new_value, body: new_body }) }
         },
+        .Proj { strukt, index, value } => {
+            let new_value = lift(mut nodes, value, amount, cutoff)
+            if new_value == value { term } else { add(mut nodes, .Proj { strukt, index, value: new_value }) }
+        },
     }
 }
 
@@ -56,7 +60,7 @@ pub fn instantiate(mut nodes: Vec<Expr>, body: u64, value: u64) -> u64 {
 /// `instantiate` at binder depth `depth`, where index `depth` is the slot.
 priv fn instantiate_at(mut nodes: Vec<Expr>, term: u64, replacement: u64, depth: u64) -> u64 {
     match nodes[term] {
-        .Sort { .. } | .Const { .. } => term,
+        .Sort(_) | .FVar(_) | .Const { .. } | .NatLit(_) | .StrLit(_) => term,
         .Var { index } =>
             if index < depth { term }
             else if index == depth { lift(mut nodes, replacement, depth, 0) }
@@ -86,19 +90,108 @@ priv fn instantiate_at(mut nodes: Vec<Expr>, term: u64, replacement: u64, depth:
             if new_ty == ty && new_value == value && new_body == body { term }
             else { add(mut nodes, .Let { ty: new_ty, value: new_value, body: new_body }) }
         },
+        .Proj { strukt, index, value } => {
+            let new_value = instantiate_at(mut nodes, value, replacement, depth)
+            if new_value == value { term } else { add(mut nodes, .Proj { strukt, index, value: new_value }) }
+        },
+    }
+}
+
+/// Lean's `lift_loose_bvars`: raises by `amount` every variable of `t` from `cutoff` up.
+priv fn lift_vars(mut k: Kernel, t: u64, amount: u64, cutoff: u64) -> u64 {
+    if amount == 0 || loose_range(k, t) <= cutoff { return t }
+    if k.nodes[t] is .Var(index) { return mk(mut k, .Var(index + amount)) }
+    rebuild(mut k, t, cutoff) { k, x, depth => lift_vars(mut k, x, amount, depth) }
+}
+
+/// Lean's `instantiate`: `value` for the variable 0 of `body`.
+priv fn inst1(mut k: Kernel, body: u64, value: u64) -> u64 {
+    inst_rev(mut k, body, [value])
+}
+
+/// Lean's `instantiate_rev`: the last of the `n` values for the variable 0 of `body`, the
+/// first for the variable `n - 1`. The variables above them drop by `n`.
+priv fn inst_rev(mut k: Kernel, body: u64, values: Vec<u64>) -> u64 {
+    inst_rev_at(mut k, body, values, 0)
+}
+
+priv fn inst_rev_at(mut k: Kernel, t: u64, values: Vec<u64>, depth: u64) -> u64 {
+    if loose_range(k, t) <= depth { return t }
+    let n = values.len()
+    if k.nodes[t] is .Var(index) {
+        if index >= depth + n { return mk(mut k, .Var(index - n)) }
+        return lift_vars(mut k, values[n - 1 - (index - depth)], depth, 0)
+    }
+    rebuild(mut k, t, depth) { k, x, d => inst_rev_at(mut k, x, values, d) }
+}
+
+/// Lean's `abstract`: the last of `fvars` becomes the variable 0, the one before it 1.
+priv fn abstract_fvars(mut k: Kernel, t: u64, fvars: Vec<u64>) -> u64 {
+    abstract_at(mut k, t, fvars, 0)
+}
+
+priv fn abstract_at(mut k: Kernel, t: u64, fvars: Vec<u64>, depth: u64) -> u64 {
+    if !has_fvars(k, t) { return t }
+    if k.nodes[t] is .FVar(id) {
+        let i = fvars.len()
+        while i > 0 {
+            i -= 1
+            if k.nodes[fvars[i]] is .FVar(other) && other == id {
+                return mk(mut k, .Var(depth + fvars.len() - 1 - i))
+            }
+        }
+        return t
+    }
+    rebuild(mut k, t, depth) { k, x, d => abstract_at(mut k, x, fvars, d) }
+}
+
+/// Lean's `replace_rec_fn` on the children of `t`: `f` gives the new child and gets the number
+/// of binders above it, counted from `depth` for `t`. An unchanged term is reused.
+priv fn rebuild(mut k: Kernel, t: u64, depth: u64, f: (mut Kernel, u64, u64) -> u64) -> u64 {
+    match k.nodes[t] {
+        .Sort(_) | .Var(_) | .FVar(_) | .Const { .. } | .NatLit(_) | .StrLit(_) => t,
+        .App { fun, arg } => {
+            let new_fun = f(mut k, fun, depth)
+            let new_arg = f(mut k, arg, depth)
+            if new_fun == fun && new_arg == arg { t } else { mk(mut k, .App { fun: new_fun, arg: new_arg }) }
+        },
+        .Lam { domain, body } => {
+            let new_domain = f(mut k, domain, depth)
+            let new_body = f(mut k, body, depth + 1)
+            if new_domain == domain && new_body == body { t }
+            else { mk(mut k, .Lam { domain: new_domain, body: new_body }) }
+        },
+        .Pi { domain, body } => {
+            let new_domain = f(mut k, domain, depth)
+            let new_body = f(mut k, body, depth + 1)
+            if new_domain == domain && new_body == body { t }
+            else { mk(mut k, .Pi { domain: new_domain, body: new_body }) }
+        },
+        .Let { ty, value, body } => {
+            let new_ty = f(mut k, ty, depth)
+            let new_value = f(mut k, value, depth)
+            let new_body = f(mut k, body, depth + 1)
+            if new_ty == ty && new_value == value && new_body == body { t }
+            else { mk(mut k, .Let { ty: new_ty, value: new_value, body: new_body }) }
+        },
+        .Proj { strukt, index, value } => {
+            let new_value = f(mut k, value, depth)
+            if new_value == value { t } else { mk(mut k, .Proj { strukt, index, value: new_value }) }
+        },
     }
 }
 
 /// Whether the variable `index` is free in `term`.
 priv fn mentions(nodes: Vec<Expr>, term: u64, index: u64) -> bool {
     match nodes[term] {
-        .Sort { .. } | .Const { .. } => false,
+        .Sort(_) | .FVar(_) | .Const { .. } | .NatLit(_) | .StrLit(_) => false,
         .Var { index: i } => i == index,
         .App { fun, arg } => mentions(nodes, fun, index) || mentions(nodes, arg, index),
         .Lam { domain, body } | .Pi { domain, body } =>
             mentions(nodes, domain, index) || mentions(nodes, body, index + 1),
         .Let { ty, value, body } =>
             mentions(nodes, ty, index) || mentions(nodes, value, index) || mentions(nodes, body, index + 1),
+        .Proj { value, .. } => mentions(nodes, value, index),
     }
 }
 
@@ -107,11 +200,11 @@ priv fn mentions(nodes: Vec<Expr>, term: u64, index: u64) -> bool {
 priv fn instantiate_params(mut k: Kernel, term: u64, us: Vec<u64>) -> u64 {
     if us.is_empty() { return term }
     match k.nodes[term] {
-        .Var { .. } => term,
+        .Var(_) | .FVar(_) | .NatLit(_) | .StrLit(_) => term,
         .Sort { level } => {
             if !level_has_param(k.levels, level) { return term }
             let new_level = level_instantiate(mut k.levels, level, us)
-            add(mut k.nodes, .Sort { level: new_level })
+            mk(mut k, .Sort { level: new_level })
         },
         .Const { id, levels } => {
             let old = k.instances[levels].us.clone()
@@ -123,26 +216,30 @@ priv fn instantiate_params(mut k: Kernel, term: u64, us: Vec<u64>) -> u64 {
             let new_fun = instantiate_params(mut k, fun, us)
             let new_arg = instantiate_params(mut k, arg, us)
             if new_fun == fun && new_arg == arg { term }
-            else { add(mut k.nodes, .App { fun: new_fun, arg: new_arg }) }
+            else { mk(mut k, .App { fun: new_fun, arg: new_arg }) }
         },
         .Lam { domain, body } => {
             let new_domain = instantiate_params(mut k, domain, us)
             let new_body = instantiate_params(mut k, body, us)
             if new_domain == domain && new_body == body { term }
-            else { add(mut k.nodes, .Lam { domain: new_domain, body: new_body }) }
+            else { mk(mut k, .Lam { domain: new_domain, body: new_body }) }
         },
         .Pi { domain, body } => {
             let new_domain = instantiate_params(mut k, domain, us)
             let new_body = instantiate_params(mut k, body, us)
             if new_domain == domain && new_body == body { term }
-            else { add(mut k.nodes, .Pi { domain: new_domain, body: new_body }) }
+            else { mk(mut k, .Pi { domain: new_domain, body: new_body }) }
         },
         .Let { ty, value, body } => {
             let new_ty = instantiate_params(mut k, ty, us)
             let new_value = instantiate_params(mut k, value, us)
             let new_body = instantiate_params(mut k, body, us)
             if new_ty == ty && new_value == value && new_body == body { term }
-            else { add(mut k.nodes, .Let { ty: new_ty, value: new_value, body: new_body }) }
+            else { mk(mut k, .Let { ty: new_ty, value: new_value, body: new_body }) }
+        },
+        .Proj { strukt, index, value } => {
+            let new_value = instantiate_params(mut k, value, us)
+            if new_value == value { term } else { mk(mut k, .Proj { strukt, index, value: new_value }) }
         },
     }
 }
@@ -151,7 +248,7 @@ priv fn instantiate_params(mut k: Kernel, term: u64, us: Vec<u64>) -> u64 {
 /// bound by a declaration.
 priv fn has_params(k: Kernel, term: u64) -> bool {
     match k.nodes[term] {
-        .Var { .. } => false,
+        .Var(_) | .FVar(_) | .NatLit(_) | .StrLit(_) => false,
         .Sort { level } => level_has_param(k.levels, level),
         .Const { id, levels } => {
             if k.env[id].open { return true }
@@ -161,5 +258,6 @@ priv fn has_params(k: Kernel, term: u64) -> bool {
         .App { fun, arg } => has_params(k, fun) || has_params(k, arg),
         .Lam { domain, body } | .Pi { domain, body } => has_params(k, domain) || has_params(k, body),
         .Let { ty, value, body } => has_params(k, ty) || has_params(k, value) || has_params(k, body),
+        .Proj { value, .. } => has_params(k, value),
     }
 }
