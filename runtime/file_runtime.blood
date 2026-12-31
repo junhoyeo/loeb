@@ -1,0 +1,190 @@
+namespace loeb.elab
+
+pub struct FileRuntime {
+    vm:loeb.rt.Vm = loeb.rt.Vm {}, env:loeb.rt.Value = .Tagged(0),
+    session:Option<loeb.rt.Value> = .None, source_value:loeb.rt.Value = .Tagged(0),
+    source:str, file:str, search:Vec<str>, imports:Vec<u64>, main_module:u64,
+    journal:Vec<(u64,Vec<u64>)> = [], applied:u64 = 0, blocked:Option<str> = .None,
+    initialized_ns:u64 = 0, synchronized_ns:u64 = 0,
+}
+
+pub fn file_runtime_new(s:State,source:str,file:str,search:Vec<str>,imports:Vec<u64>) -> FileRuntime {
+    FileRuntime {source:source.clone(),file:file.clone(),search:search.clone(),imports:imports.clone(),main_module:s.scope.main_module}
+}
+
+pub fn file_runtime_accept(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>) {
+    if rt.blocked.is_some() { return }
+    if cmd >= s.stx.len() || s.scope.main_module != rt.main_module { file_runtime_unavailable(mut rt,"foreign command journal"); return }
+    rt.journal.push((cmd,ids.clone()))
+}
+
+pub fn file_runtime_unavailable(mut rt:FileRuntime,reason:str) {
+    if rt.blocked.is_none() { rt.blocked = .Some(reason.clone()) }
+}
+
+priv fn fr_owned(mut vm:loeb.rt.Vm,v:loeb.rt.Value) -> loeb.rt.Value fails {loeb.rt.RtError} {
+    vm.inc(v,1)?
+    v
+}
+
+priv fn fr_io(mut vm:loeb.rt.Vm,fun:str,move xs:Vec<loeb.rt.Value>) -> loeb.rt.Value
+    needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
+    xs.push(.Tagged(0))
+    let r = vm.call_boxed_io(vm.ir.names.of(fun),move xs)?
+    let v = fr_owned(mut vm,vm.field(r,0)?)?
+    let tag = vm.tag(r)?
+    vm.dec(r,1)?
+    if tag == 1 { fail .Lean(v) }
+    if tag != 0 { fail .Panic }
+    v
+}
+
+priv fn fr_start(mut rt:FileRuntime,s:State)
+    needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
+    // Bundled code is loaded from a separate search root. The module under
+    // elaboration is never added to the interpreted environment.
+    let bundle = std.sys.Env.var("LOEB_RUNTIME_DIR") ?? "runtime/compiled"
+    let roots:Vec<str> = [bundle.clone()]
+    roots.append_cloned(rt.search)
+    rt.vm.fuel = 1000000000
+    rt.vm.import_ir(roots,"FileRuntime")?
+    for mod in rt.imports {
+        let name = loeb.rt.vm_module_name(mut rt.vm.ir.names,s.names,mod)?
+        let visiting:Set<u64> = Set.new()
+        try { rt_import(mut rt.vm.ir,rt.search,name,mut visiting)? } catch {
+            ElabError.Message {text,..} => fail loeb.rt.RtError.Missing(text.clone()), _ => fail loeb.rt.RtError.Panic,
+        }
+    }
+    rt.vm.initialize()?
+    loeb.rt_probe.setup_roots(mut rt.vm,std.text.join(rt.search,":"))?
+    rt.source_value = rt.vm.alloc(.String {text:rt.source.clone()})
+    let path = rt.vm.alloc(.String {text:rt.file.clone()})
+    let name = rt.vm.lean_name(s.names,rt.main_module)?
+    let src = fr_owned(mut rt.vm,rt.source_value)?
+    let sess = fr_io(mut rt.vm,"Loeb.FileRuntime.beginFile",[src,path,name])?
+    rt.env = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.environment"),[fr_owned(mut rt.vm,sess)?])?
+    rt.session = .Some(sess)
+}
+
+priv fn fr_names(mut vm:loeb.rt.Vm,s:State,ns:Vec<u64>) -> loeb.rt.Value fails {loeb.rt.RtError} {
+    let out:loeb.rt.Value = .Tagged(0)
+    let i = ns.len()
+    while i != 0 { i -= 1; let n = vm.lean_name(s.names,ns[i])?; out = vm.ctor(1,[n,out],0)? }
+    out
+}
+
+priv fn fr_fields(mut vm:loeb.rt.Vm,s:State,id:u64) -> Vec<loeb.rt.Value> fails {loeb.rt.RtError} {
+    let c = s.env.consts[id]
+    let n = vm.lean_name(s.names,c.name)?
+    let us = fr_names(mut vm,s,c.params)?
+    let ty = loeb.rt.expr_to_vm(mut vm,s,c.ty)?
+    let k = match c.kind { .Axiom=>0u64,.Definition {..}=>1,.Theorem {..}=>2,.Opaque {..}=>3,.Quot=>4,.Inductive {..}=>5,.Constructor {..}=>6,.Recursor {..}=>7 }
+    let sf = match c.safety { .Safe=>0u64,.Unsafe=>1,.Partial=>2 }
+    let v:loeb.rt.Value = .Tagged(0)
+    if c.kind is .Definition {value,..} | .Theorem {value} | .Opaque {value} {
+        let e = loeb.rt.expr_to_vm(mut vm,s,value)?
+        v = vm.ctor(1,[e],0)?
+    }
+    [n,us,ty,.Tagged(k),.Tagged(sf),v]
+}
+
+priv fn fr_matches(mut vm:loeb.rt.Vm,s:State,session:loeb.rt.Value,id:u64) -> bool fails {loeb.rt.RtError} {
+    let xs:Vec<loeb.rt.Value> = [fr_owned(mut vm,session)?]
+    xs.append_move(fr_fields(mut vm,s,id)?)
+    vm.call_boxed(vm.ir.names.of("Loeb.FileRuntime.matchesDecl"),move xs)? == .Tagged(1)
+}
+
+priv fn fr_direct_decl(mut vm:loeb.rt.Vm,s:State,id:u64) -> loeb.rt.Value fails {loeb.rt.RtError} {
+    let c = s.env.consts[id]
+    if c.safety != .Safe { fail .Missing("unsafe source declaration synchronization") }
+    let xs = fr_fields(mut vm,s,id)?
+    let height:u64 = 0
+    let hint:u64 = 0
+    if c.kind is .Definition {height:h,abbreviation,..} { height=h; hint=if abbreviation {1u64} else if c.opaque_hint {2u64} else {0u64} }
+    let maybe = vm.call_boxed(vm.ir.names.of("Loeb.FileRuntime.makeDecl"),[xs[0],xs[1],xs[2],xs[3],xs[5],.Tagged(height),.Tagged(hint)])?
+    if maybe == .Tagged(0) { fail .Missing("unsupported direct declaration kind") }
+    let decl = fr_owned(mut vm,vm.field(maybe,0)?)?
+    vm.dec(maybe,1)?
+    decl
+}
+
+priv fn fr_commit(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>,direct:bool)
+    needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
+    let .Some(old) = rt.session else {fail .Panic}
+    let saved = fr_owned(mut rt.vm,old)?
+    let pos:loeb.rt.Value = .Tagged(s.stx[cmd].start)
+    let candidate = if direct {
+        let ds:Vec<loeb.rt.Value> = []
+        for id in ids { ds.push(fr_direct_decl(mut rt.vm,s,id)?) }
+        let arr = rt.vm.alloc(.Array {items:move ds})
+        fr_io(mut rt.vm,"Loeb.FileRuntime.add",[saved,pos,arr])?
+    } else {
+        let known:Map<u64,u64> = Map.new()
+        let input = rt_macro_input(mut rt.vm,s,cmd,rt.source_value,mut known,0)?
+        for k in known.keys_view() {rt.vm.dec(.Ref(k),1)?}
+        fr_io(mut rt.vm,"Loeb.FileRuntime.replay",[saved,pos,input])?
+    }
+    let ns:Vec<loeb.rt.Value> = []
+    for id in ids {
+        if !fr_matches(mut rt.vm,s,candidate,id)? {fail .Missing("declaration mismatch: ${s.names.show(s.env.consts[id].name)}")}
+        ns.push(rt.vm.lean_name(s.names,s.env.consts[id].name)?)
+    }
+    if !direct {
+        let arr = rt.vm.alloc(.Array {items:move ns})
+        let valid = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.hasExactly"),[fr_owned(mut rt.vm,old)?,fr_owned(mut rt.vm,candidate)?,arr])?
+        if valid != .Tagged(1) {fail .Missing("compiled command added a different declaration set")}
+    } else { for n in ns {rt.vm.dec(n,1)?} }
+    let env = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.environment"),[fr_owned(mut rt.vm,candidate)?])?
+    rt.vm.dec(rt.env,1)?
+    rt.vm.dec(old,1)?
+    rt.env = env
+    rt.session = .Some(candidate)
+}
+
+// Lean.addDecl is sufficient for an undecorated axiom outside the module
+// system. Definitions need compiled IR and commands with attributes need handlers.
+priv fn fr_can_add(s:State,cmd:u64,ids:Vec<u64>) -> bool {
+    if s.scope.module_mode || ids.len() != 1 {return false}
+    let info = s.env.consts[ids[0]]
+    if info.safety != .Safe || !(info.kind is .Axiom) {return false}
+    if s.names.show(s.stx_kind(cmd)) != "Lean.Parser.Command.declaration" {return false}
+    if s.names.show(s.stx_kind(s.stx_arg(cmd,1))) != "Lean.Parser.Command.axiom" {return false}
+    let mods = s.stx_arg(cmd,0)
+    for i in 0..7 {if command_present(s,s.stx_arg(mods,i)) {return false}}
+    true
+}
+
+priv fn fr_update(mut rt:FileRuntime,s:State)
+    needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
+    if rt.session.is_none() {
+        let start = std.time.Timer.start()
+        fr_start(mut rt,s)?
+        rt.initialized_ns = start.elapsed_ns()
+    }
+    while rt.applied < rt.journal.len() {
+        let row = rt.journal[rt.applied]
+        let start = std.time.Timer.start()
+        fr_commit(mut rt,s,row.0,row.1,fr_can_add(s,row.0,row.1))?
+        rt.synchronized_ns += start.elapsed_ns()
+        rt.applied += 1
+    }
+}
+
+pub fn file_runtime_prepare(mut rt:FileRuntime,s:State)
+    needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {ElabError} {
+    if rt.blocked is .Some(reason) {fail .Unsupported(reason.clone())}
+    rt.vm.fuel = 1000000000
+    let result = try fr_update(mut rt,s)
+    if result is .Err(e) {
+        let reason = match e {
+            .Missing {name} => "file runtime: $name", .Timeout => "file runtime timeout",
+            .Lean {value} => {
+                if (try rt.vm.field(value,0)) is .Ok(msg) && (try rt_macro_text(rt.vm,msg)) is .Ok(t) { "file runtime: $t" }
+                else { "file runtime Lean exception" }
+            },
+            .Panic => "file runtime VM panic: ${rt.vm.ir.names.show(rt.vm.last_function)}",
+        }
+        file_runtime_unavailable(mut rt,reason)
+        fail .Unsupported(move reason)
+    }
+}
