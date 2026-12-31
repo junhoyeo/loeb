@@ -161,6 +161,7 @@ pub fn elab_match(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { 
 }
 
 priv struct MatchAlt {
+    idx: u64 = 0,
     vars: Vec<u64>,
     pats: Vec<u64>,
     pos: u64,
@@ -202,7 +203,7 @@ priv fn match_thunk(mut s: State, t: u64, lambda: bool) -> u64 {
     else { s.terms.mk(.Pi { name, info: .Default, ty: unit, body: t }) }
 }
 
-priv fn match_build(mut s: State, ds: Vec<u64>, ns: Vec<u64>, tys: Vec<u64>, hs: Vec<u64>, alts: Vec<MatchAlt>, uelim: u64, pos: u64) -> u64 fails { ElabError } {
+priv fn match_build(mut s: State, ds: Vec<u64>, ns: Vec<u64>, tys: Vec<u64>, hs: Vec<u64>, alts: Vec<MatchAlt>, refined: bool, uelim: u64, pos: u64) -> u64 fails { ElabError } {
     let ctx = s.ctx
     defer s.ctx = ctx
     // A numeric name cannot collide with a universe parameter from source syntax.
@@ -247,6 +248,9 @@ priv fn match_build(mut s: State, ds: Vec<u64>, ns: Vec<u64>, tys: Vec<u64>, hs:
         let tree = match_decide(mut s, ys, target, rows, u, mut used, pos)?
         let applied = s.terms.apps(mk_lambda(mut s, ys, tree)?, xs)
         s.terms.apps(applied, refls)
+    } else if refined {
+        let fam = match_family(mut s,infer_type(mut s,xs[1])?)?
+        match_index_cases(mut s,fam,xs[1],result,rows,u,mut used,pos)?
     } else { match_decide(mut s, xs, result, rows, u, mut used, pos)? }
     for i in 0..alts.len() {
         if !used.contains(i) && (s.scope.options.get_cloned(s.name("match.ignoreUnusedAlts")) ?? "false") != "true" { fail .Message { text: "Redundant alternative", pos: alts[i].pos } }
@@ -276,6 +280,17 @@ priv fn match_core(mut s: State, ds: Vec<u64>, actuals: Vec<u64>, ns: Vec<u64>, 
             if s.terms.abstract_over(tys[i], ds.slice(0, i)) != tys[i] { fail .Unsupported("heterogeneous match discriminant equalities") }
         }
     }
+    let refine = false
+    let owner_idx: u64 = 0
+    if ds.len() == 1 && extra.is_empty() && hs[0] == 0 {
+        let ty = whnf(mut s,tys[0],.SemiReducible)?
+        if s.terms.at(s.terms.head(ty)) is .Const { name,.. } && find_const(mut s,name)? is .Some(id) &&
+            s.env.consts[id].kind is .Inductive { nindices: 1,nparams,.. } {
+            let args = s.terms.args(ty)
+            if args.len() == nparams+1 && s.terms.at(args[nparams]) is .FVar { .. } { refine = true; owner_idx = args[nparams] }
+        }
+    }
+    let refined = false
     let template = s.terms.abstract_over(expected, ds)
     let alts: Vec<MatchAlt> = []
     let rhss: Vec<u64> = []
@@ -288,7 +303,7 @@ priv fn match_core(mut s: State, ds: Vec<u64>, actuals: Vec<u64>, ns: Vec<u64>, 
         for i in 0..ds.len() {
             let ty = s.terms.instantiate(s.terms.abstract_over(tys[i], ds.slice(0, i)), ps)
             if i < row.pats.len() {
-                ps.push(match_pattern(mut s, row.pats[i], ty, s.name("x"), mut vars, mut used)?)
+                ps.push(match_pattern_aux(mut s, row.pats[i], ty, s.name("x"), mut vars, mut used,refine)?)
             } else {
                 let v = match_local(mut s, extra[i - row.pats.len()], ty)
                 vars.push(v)
@@ -297,26 +312,52 @@ priv fn match_core(mut s: State, ds: Vec<u64>, actuals: Vec<u64>, ns: Vec<u64>, 
         }
         let plain = [match_unannotate(mut s, p) for p in ps]
         let eqs = match_eq_vars(mut s, actuals, tys, plain, hs)?
-        let rhs = match_checked_rhs(mut s, row.rhs, s.terms.instantiate(template, plain))?
+        let target = s.terms.instantiate(template,plain)
+        let idx: u64 = 0
+        if refine {
+            let pty = whnf(mut s,infer_type(mut s,plain[0])?,.SemiReducible)?
+            let iargs = s.terms.args(pty)
+            if iargs.is_empty() { fail .Unsupported("indexed pattern result") }
+            idx = iargs[iargs.len()-1]
+            if idx != owner_idx && !is_def_eq(mut s,idx,owner_idx,.SemiReducible)? { refined = true }
+            target = s.terms.instantiate(s.terms.abstract_over(expected,[owner_idx,ds[0]]),[idx,plain[0]])
+        }
+        let rhs = match_checked_rhs(mut s,row.rhs,target)?
         let binders = vars.clone()
         binders.append_copy(eqs)
         if rows.len() == 1 && ps.len() == 1 && binders.is_empty() && expected == template {
             if s.terms.at(ps[0]) is .Const { name, .. } && name == s.name("PUnit.unit") { return rhs }
         }
         rhss.push(if binders.is_empty() { match_thunk(mut s, rhs, true) } else { mk_lambda(mut s, binders, rhs)? })
-        alts.push(MatchAlt { vars: move vars, pats: move ps, pos: row.pos })
+        alts.push(MatchAlt { vars: move vars, pats: move ps, pos: row.pos, idx })
     }
     s.ctx = ctx
-    let matcher = match_build(mut s, ds, ns, tys, hs, alts, match_sort_level(mut s, expected)?, pos)?
+    let bs = ds.clone()
+    let names = ns.clone()
+    let domains = tys.clone()
+    let eqs = hs.clone()
+    let applied = actuals.clone()
+    if refined {
+        for alt in mut alts {
+            alt.pats = [alt.idx,alt.pats[0]]
+        }
+        let .FVar { id } = s.terms.at(owner_idx) else { fail .Unsupported("generalized index") }
+        bs = [owner_idx,ds[0]]
+        applied = [owner_idx,actuals[0]]
+        names = [s.fvars[id].name,ns[0]]
+        domains = [s.fvars[id].ty,tys[0]]
+        eqs = [0,0]
+    }
+    let matcher = match_build(mut s,bs,names,domains,eqs,alts,refined,match_sort_level(mut s,expected)?,pos)?
     let motive = instantiate_mvars(mut s, expected)?
-    let i = ds.len()
+    let i = bs.len()
     while i > 0 {
         i -= 1
-        let body = s.terms.abstract_over(motive, [ds[i]])
-        motive = s.terms.mk(.Lam { name: ns[i], info: .Default, ty: tys[i], body })
+        let body = s.terms.abstract_over(motive, [bs[i]])
+        motive = s.terms.mk(.Lam { name: names[i], info: .Default, ty: domains[i], body })
     }
     let args: Vec<u64> = [motive]
-    args.append_copy(actuals)
+    args.append_copy(applied)
     args.append_move(move rhss)
     s.terms.apps(matcher, args)
 }
