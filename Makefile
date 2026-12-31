@@ -25,8 +25,8 @@ build:
 test: check-fixtures
 	$(BLOOD) check
 	$(BLOOD) lint
-	$(BLOOD) test --engine vm
-	$(BLOOD) test --engine native
+	python3 tools/test_engines_tests.py
+	python3 tools/test_engines.py --blood $(BLOOD)
 	$(BLOOD) run loeb.demo.main
 	.build/loeb check examples/Term.lean
 	.build/loeb check examples/Tactic.lean
