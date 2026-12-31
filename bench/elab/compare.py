@@ -269,10 +269,11 @@ def frontend(exe, file, mathlib=None):
         ["--mathlib", str(mathlib)] if mathlib else [])
 
 
-def report(file, exe, mathlib=None, evidence=None, trust_olean=False):
+def report(file, exe, mathlib=None, evidence=None, trust_olean=False, *, reference=None, command_log=None):
     file = file.resolve()
     mod = module_name(file, mathlib)
-    reference = lean([file, mod])
+    if reference is None:
+        reference = lean([file, mod])
     command = frontend(exe, file, mathlib) if evidence is None else []
     if trust_olean:
         command.append("--trust-olean")
@@ -308,13 +309,20 @@ def report(file, exe, mathlib=None, evidence=None, trust_olean=False):
             path.write_text("".join(json_key(c) + "\n" for c in candidates))
             return lean(["--check", file, mod, path])
 
+    if command_log is not None:
+        command_log.extend(cmds)
     rows, extra, missing_generated = compare(reference, cmds, verify)
     counts = Counter(r["result"] for r in rows)
+    # On a failed command the driver's recovery appendage consists only of a
+    # name. Count these as diagnostic restorations, never as source emissions.
+    restored = {d["name"] for c in cmds if trust_olean and c["status"] != "ok"
+                for d in c.get("declarations", []) if set(d) == {"name"}}
     blockers = Counter(c["status"].partition(":")[2].strip() or c.get("reason") or c.get("what") or "unspecified"
                        for c in cmds if c["status"] == "unsupported" or c["status"].startswith("unsupported:"))
     return {"command_evidence_id": evidence_id(cmds), "verified": [r for r in rows if r["result"] in (*SAME_TERMS, CHECKED)][:20],
             "module": mod, "file": str(file), "import_ms": header["import_ms"] if header else None, "total": len(rows),
             "counts": {k: counts[k] for k in CLASSES},
+            "restored_names": sorted(restored),
             "missing_generated": missing_generated,
             "declaration_causes": declaration_causes(rows),
             "unsupported_commands": blockers.most_common(20),
@@ -337,14 +345,22 @@ def main():
     ap.add_argument("--mathlib", type=absolute)
     ap.add_argument("--loeb-elab", default=os.environ.get("LOEB_ELAB", "loeb-elab"))
     ap.add_argument("--evidence", type=Path, help="replay captured frontend JSONL")
-    ap.add_argument("--trust-olean", action="store_true", help="enable driver recovery; recovered declarations receive no credit")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--trust-olean", action="store_true", help="show only the recovery run")
+    mode.add_argument("--strict", action="store_true", help="show only the strict run")
     ap.add_argument("--details", action="store_true")
     args = ap.parse_args()
-    r = report(args.file, args.loeb_elab, args.mathlib, args.evidence, args.trust_olean)
-    if not args.details:
-        del r["declarations"]
-    print(json.dumps(r, indent=2, ensure_ascii=False))
-    return 0 if r["all_same"] else 1
+    ref = lean([args.file.resolve(), module_name(args.file.resolve(), args.mathlib)])
+    paired = not (args.strict or args.trust_olean or args.evidence)
+    modes = (False, True) if paired else (args.trust_olean,)
+    data = {}
+    for trust in modes:
+        r = report(args.file, args.loeb_elab, args.mathlib, args.evidence, trust, reference=ref)
+        if not args.details:
+            del r["declarations"]
+        data["recovery" if trust else "strict"] = r
+    print(json.dumps(data if paired else r, indent=2, ensure_ascii=False))
+    return 0 if data.get("strict", r)["all_same"] else 1
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 # Comparing source elaborators
 
-Run `python3 bench/elab/compare.py FILE.lean` with `loeb-elab` on PATH or
+Run `python3 bench/elab/compare.py FILE.lean` for paired strict and recovery JSON (use
+`--strict` or `--trust-olean` to inspect only one run) with `loeb-elab` on PATH or
 pass `--loeb-elab /path/to/binary`. Set LEAN_PATH for external imports; pass
 `--mathlib /absolute/path/to/mathlib` for a Mathlib source. The driver is invoked
 as `loeb-elab FILE.lean --search SOURCE_ROOT --search LEAN_LIB [--mathlib DIR]`. Use `--details` for per-constant
@@ -58,8 +59,8 @@ No schema field can request or override a passing verdict.
     nice python3 bench/elab/compare_tests.py
 
 With `--trust-olean`, failed commands remain failed for every name even if the
-driver recovered their terms from the installed module. Benchmarks use the
-default without recovery. A recovered declaration is never term evidence.
+driver recovered their terms from the installed module. The six-file benchmark runs both modes with the same executable and source.
+Strict coverage and strict end-to-end timing remain authoritative. A recovered declaration is never term evidence.
 
 Run the 100-file suite with `nice python3 bench/elab/features.py`, optionally
 filtering by substring (e.g. `meta/`) or passing `--loeb-elab /path/to/driver`.
@@ -68,3 +69,12 @@ crash or unsupported response is not a passing negative test. With `--replay`,
 fixtures are built in a temporary project and the installed `loeb-replay`
 second-checks the exact named positive theorems. Exit 2 means incomplete export
 coverage. These replay verdicts are separate from source elaborator results.
+
+`measure.py` reports both modes against one Lean reference and rotates Lean,
+strict and recovery processes through five runs. The strict dependency ranking
+uses `CommandOrigins.lean` to find the first post-command environment containing
+each local constant, including generated siblings. `blockers.py` follows local
+reverse references in the reference DAGs. Rankings overlap and describe
+potential impact rather than a predicted increase in coverage. The JSON
+contains every positively ranked command, its seed names, direct and transitive
+totals, reached and unreached counts, and example dependents.
