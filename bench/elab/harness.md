@@ -116,6 +116,16 @@ The driver loads compiled tactics from `LOEB_RUNTIME_DIR`, by default
 that the driver was built from. The survey records the digests of these files
 and refuses to start without them.
 
+## Canary
+
+`canary.sh BASE.json` checks ten library files by declaration name in about
+half a minute with 8 GB, once Lean's references are cached. It needs a built
+`.build/loeb-elab`, `MATHLIB` and `LEAN_PATH`. Exit 1 means a lost declaration
+or a newly wrong type; exit 2 means that a file was not measured and says
+nothing about the change. It writes `.build/canary.json`, the next base. Make a
+base from a survey with `canary.py --from-survey DIR OUT.json`. The canary does
+not replace the survey of the 80 files.
+
 ## End-to-end time
 
 `end_to_end.py` times `loeb check` against `lean` on modules that match
