@@ -168,11 +168,29 @@ private def handler? (ci : ContextInfo) (t : TacticInfo) : Option (String × Nam
   let owner := (ci.env.getModuleIdxFor? t.elaborator).map (ci.env.header.modules[·]!.module)
   return some (mode,owner.getD ci.env.mainModule)
 
+private def rejectionKind (msg : String) : String := Id.run do
+  if msg.contains "Did not find an occurrence of the pattern" then return "rewrite-no-match"
+  if msg.contains "simp` made no progress" then return "simp-unchanged"
+  if msg.contains "Expected the goal to be a binary relation" then return "reflexivity-not-binary"
+  if msg.contains "No `[refl]` lemma registered for relation" then return "reflexivity-no-lemma"
+  if msg.contains "is not a reflexive relation" || msg.contains "is not a binary relation" ||
+     msg.contains "Not a reflexive relation" || msg.contains "is not definitionally equal" ||
+     msg.contains "failed to apply reflexivity" then return "reflexivity"
+  if msg.contains "assumption` failed" then return "assumption"
+  if msg.startsWith "Tactic `apply` failed: could not unify the" then return "apply-no-unifier"
+  if msg.startsWith "failed to synthesize" then return "instance"
+  if msg.startsWith "Type mismatch" then return "type-mismatch"
+  if msg.startsWith "The main goal is" && msg.contains "but was expected to be" then return "guard-target"
+  if msg.startsWith "unsolved goals" then return "unsolved-goals"
+  if msg.contains "motive is not type correct" then return "motive"
+  if msg.startsWith "omega could not prove the goal" then return "omega"
+  return "other"
+
 -- TacticInfo is also emitted by tryFinally on a failed tactic (e.g. inside first).
 -- For unchanged goals, rerun the exact syntax in the entry context without recovery
 -- to distinguish a genuine no-op from a failed branch. Only recognized domain
 -- rejections are classified; missing replay context is not evidence of rejection.
-private def checkedRejection (ci : ContextInfo) (t : TacticInfo) : IO (Option String) := do
+private def checkedRejection (ci : ContextInfo) (t : TacticInfo) : IO (Option (String × String)) := do
   unless t.goalsBefore == t.goalsAfter do return none
   let g :: _ := t.goalsBefore | return none
   ci.runMetaM {} do
@@ -184,15 +202,7 @@ private def checkedRejection (ci : ContextInfo) (t : TacticInfo) : IO (Option St
       return none
     catch err =>
       let msg ← err.toMessageData.toString
-      if msg.contains "Did not find an occurrence of the pattern" then return some "rewrite-no-match"
-      if msg.contains "simp` made no progress" then return some "simp-unchanged"
-      if msg.contains "Expected the goal to be a binary relation" then return some "reflexivity-not-binary"
-      if msg.contains "No `[refl]` lemma registered for relation" then return some "reflexivity-no-lemma"
-      if msg.contains "is not a reflexive relation" || msg.contains "is not a binary relation" ||
-         msg.contains "Not a reflexive relation" || msg.contains "is not definitionally equal" ||
-         msg.contains "failed to apply reflexivity" then return some "reflexivity"
-      if msg.contains "assumption` failed" then return some "assumption"
-      return none
+      return some (rejectionKind msg, msg)
 
 private unsafe def record (selection : Selection) (out : IO.FS.Stream) (dir : System.FilePath) (ref : IO.Ref Cache) (ci : ContextInfo) (i : Info) : IO Unit := do
   let .ofTacticInfo t := i | return
@@ -292,7 +302,7 @@ private unsafe def record (selection : Selection) (out : IO.FS.Stream) (dir : Sy
   out.putStrLn <| (Json.mkObj [("id", toJson cache.count), ("tactic", toJson tac), ("env", toJson envId),
     ("db",toJson dbId), ("start",toJson (t.stx.getPos? true |>.map (·.byteIdx))),
     ("end",toJson (t.stx.getTailPos? true |>.map (·.byteIdx))), ("before",toJson (gs.map goalJson)),
-    ("after",toJson (after.map goalJson)), ("rejected",toJson rejected)]).compress
+    ("after",toJson (after.map goalJson)), ("rejected",toJson (rejected.map (·.1))), ("message",toJson (rejected.map (·.2)))]).compress
   ref.set {cache with count := cache.count+1}
 
 end TacticCapture
