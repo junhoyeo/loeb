@@ -1,0 +1,188 @@
+namespace loeb.rt
+
+// A large function of Lean becomes several functions of Blood, because the time to compile one grows
+// faster than its length. The IR is a tree of steps, so a piece is everything after some step: it
+// gets the variables that it uses, and its result is the result of the whole function. A piece
+// cannot contain a jump back to the start of the function, or a jump to a join point that is not
+// a piece itself.
+
+/// Steps in a piece, about.
+priv const AOT_PIECE: u64 = 120
+
+pub struct AotSplit {
+    /// The first step of each piece, and the variables that it uses.
+    pieces: Map<u64,u64> = Map.new(), free: Vec<Vec<u64>> = [],
+    types: Map<u64,u64> = Map.new(),
+    /// For each join point: its first step and its parameters.
+    joins: Map<u64,(u64,Vec<u64>)> = Map.new(),
+    /// The steps from which the function can start again, and the join points of an outer step that
+    /// a step can reach.
+    again: Set<u64> = Set.new(), outer: Map<u64,Set<u64>> = Map.new(),
+}
+
+/// The steps from `start` to the one that ends the path or branches.
+priv fn aot_path(mut vm: Vm, image: u64, fun: u64, start: u64) -> Vec<(u64,u64)> fails { RtError } {
+    let out: Vec<(u64,u64)> = []
+    let pc = start
+    while true {
+        let id = ir_step(mut vm,image,pc)?
+        out.push((pc,id))
+        match vm.ir.code[id] {
+            .Let { op,next,tail, .. } => { if aot_restart(op,tail,fun) { return out }; pc = next },
+            .Join { next, .. } | .Set { next, .. } | .SetTag { next, .. } | .ScalarSet { next, .. } | .Rc { next, .. } | .Del { next, .. } => pc = next,
+            _ => return out,
+        }
+    }
+    out
+}
+
+priv fn aot_restart(op: Op, tail: bool, fun: u64) -> bool { tail && op is .Call { name, .. } && name == fun }
+
+/// Find the types of the variables, the join points and what each step can reach.
+priv fn aot_reach(mut vm: Vm, mut s: AotSplit, image: u64, fun: u64, start: u64) fails { RtError } {
+    let path = aot_path(mut vm,image,fun,start)?
+    for (pc,id) in path {
+        match vm.ir.code[id] {
+            .Let { x,ty, .. } => s.types.insert(x,ty),
+            .Join { j,params,body, .. } => s.joins.insert(j,(body,params.clone())),
+            _ => {},
+        }
+    }
+    let again = false
+    let outer: Set<u64> = Set.new()
+    for at in 0..path.len() {
+        let (pc,id) = path[path.len()-1-at]
+        let step = vm.ir.code[id].clone()
+        match step {
+            .Let { op,tail, .. } => { if aot_restart(op,tail,fun) { again = true } },
+            .Jump { j,args } => {
+                let _ = outer.insert(j)
+                let .Some((_,params)) = s.joins.get_cloned(j) else { fail aot_stop("a jump without a target") }
+                if params.len() != args.len() { fail aot_stop("a jump with a wrong number of arguments") }
+                for i in 0..args.len() { if !s.types.contains(params[i]) { s.types.insert(params[i],if args[i] == 0 { 7 } else { s.types.get_cloned(args[i]) ?? 7 }) } }
+            },
+            .Case { alts, .. } => {
+                for alt in alts {
+                    aot_reach(mut vm,mut s,image,fun,alt.1)?
+                    again = again || s.again.contains(alt.1)
+                    if s.outer.get_view(alt.1) is .Some(more) { for j in more.items_view() { let _ = outer.insert(j) } }
+                    if alt.0 == std.u64.MAX { break }
+                }
+            },
+            .Join { j,body, .. } => {
+                aot_reach(mut vm,mut s,image,fun,body)?
+                again = again || s.again.contains(body)
+                let _ = outer.remove(j)
+                if s.outer.get_view(body) is .Some(more) { for k in more.items_view() { let _ = outer.insert(k) } }
+            },
+            _ => {},
+        }
+        if again { let _ = s.again.insert(pc) }
+        s.outer.insert(pc,outer.clone())
+    }
+}
+
+priv fn aot_can_split(s: AotSplit, pc: u64) -> bool {
+    if s.pieces.contains(pc) { return true }
+    if s.again.contains(pc) { return false }
+    if s.outer.get_view(pc) is .Some(js) { for j in js.items_view() { if s.joins.get_view(j) is .Some(t) && !aot_can_split(s,t.0) { return false } } }
+    true
+}
+
+priv fn aot_add_piece(mut s: AotSplit, pc: u64) {
+    if s.pieces.contains(pc) { return }
+    s.pieces.insert(pc,s.pieces.len())
+    s.free.push([])
+    for j in (s.outer.get_cloned(pc) ?? Set.new()).items_view() { if s.joins.get_cloned(j) is .Some((body,_)) { aot_add_piece(mut s,body) } }
+}
+
+/// Choose pieces from the end of the tree. The result is what stays with the step `start`.
+priv fn aot_choose(mut vm: Vm, mut s: AotSplit, image: u64, fun: u64, start: u64, root: bool) -> u64 fails { RtError } {
+    let path = aot_path(mut vm,image,fun,start)?
+    let size = 0u64
+    for at in 0..path.len() {
+        let (pc,id) = path[path.len()-1-at]
+        let step = vm.ir.code[id].clone()
+        size += match step {
+            .Case { alts, .. } => {
+                let sum = 1u64
+                for alt in alts { sum += aot_choose(mut vm,mut s,image,fun,alt.1,false)?; if alt.0 == std.u64.MAX { break } }
+                sum
+            },
+            // Every jump to it is in the steps after it, which have been chosen.
+            .Join { body, .. } => aot_choose(mut vm,mut s,image,fun,body,false)?,
+            .Let { op, .. } => match op { .Call { args, .. } | .Make { args, .. } | .Apply { args, .. } | .Reuse { args, .. } => 1+args.len()/4, _ => 1 },
+            _ => 1,
+        }
+        // The start of a branch is a better place than the middle of a path.
+        if (size > AOT_PIECE*2 || (size > AOT_PIECE && at+1 == path.len())) && !(root && at+1 == path.len()) && aot_can_split(s,pc) {
+            aot_add_piece(mut s,pc)
+            size = 1
+        }
+    }
+    if s.pieces.contains(start) { 1 } else { size }
+}
+
+/// The variables that the steps from `start` use and do not define.
+priv fn aot_free_vars(mut vm: Vm, mut s: AotSplit, image: u64, fun: u64, start: u64) -> Set<u64> fails { RtError } {
+    let path = aot_path(mut vm,image,fun,start)?
+    // A jump needs what its join point uses, so the join points come first.
+    let bodies: Map<u64,Set<u64>> = Map.new()
+    for (pc,id) in path {
+        let body = match vm.ir.code[id] { .Join { body, .. } => body, _ => continue }
+        bodies.insert(pc,aot_free_vars(mut vm,mut s,image,fun,body)?)
+    }
+    let live: Set<u64> = Set.new()
+    for at in 0..path.len() {
+        let (pc,id) = path[path.len()-1-at]
+        let step = vm.ir.code[id].clone()
+        let used: Vec<u64> = []
+        match step {
+            .Let { x,op, .. } => {
+                let _ = live.remove(x)
+                match op {
+                    .Make { args, .. } | .Call { args, .. } | .Pap { args, .. } => used.append_copy(args),
+                    .Reuse { x: y,args, .. } | .Apply { x: y,args } => { used.append_copy(args); used.push(y) },
+                    .Reset { x: y, .. } | .Proj { x: y, .. } | .Scalar { x: y, .. } | .Boxed { x: y, .. } | .Unbox { x: y, .. } | .Shared { x: y } => used.push(y),
+                    .Num { .. } | .String { .. } => {},
+                }
+            },
+            .Join { params, .. } => {
+                let more = bodies.get_cloned(pc) ?? Set.new()
+                for q in params { let _ = more.remove(q) }
+                used.append_copy(more.items_view().to_vec())
+            },
+            .Set { x,y, .. } | .ScalarSet { x,y, .. } => { used.push(x); used.push(y) },
+            .SetTag { x, .. } | .Rc { x, .. } | .Del { x, .. } | .Ret { x } => used.push(x),
+            .Case { x,alts } => {
+                used.push(x)
+                for alt in alts {
+                    used.append_copy(aot_free_vars(mut vm,mut s,image,fun,alt.1)?.items_view().to_vec())
+                    if alt.0 == std.u64.MAX { break }
+                }
+            },
+            .Jump { j,args } => {
+                used.append_copy(args)
+                // The caller of a join point that is a piece passes what the join point uses.
+                if s.joins.get_cloned(j) is .Some((body,params)) && s.pieces.get_cloned(body) is .Some(k) {
+                    for v in s.free[k].clone() { if !params.contains(v) { used.push(v) } }
+                }
+            },
+            .Unreachable => {},
+        }
+        for v in used { if v != 0 { let _ = live.insert(v) } }
+        if s.pieces.get_cloned(pc) is .Some(k) { let vs = live.items_view().to_vec(); vs.sort(); s.free[k] = move vs }
+    }
+    live
+}
+
+/// The pieces of a function, or none when it is short.
+priv fn aot_split(mut vm: Vm, d: IrDecl, fun: u64) -> AotSplit fails { RtError } {
+    let s = AotSplit {}
+    for i in 0..d.params.len() { s.types.insert(d.params[i],d.types[i]) }
+    aot_reach(mut vm,mut s,d.image,fun,d.body)?
+    if aot_choose(mut vm,mut s,d.image,fun,d.body,true)? == 0 { fail .Panic }
+    if s.pieces.is_empty() { return s }
+    let _ = aot_free_vars(mut vm,mut s,d.image,fun,d.body)?
+    s
+}
