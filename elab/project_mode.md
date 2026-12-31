@@ -14,9 +14,10 @@ that decides the design: **a file gives the same output, byte for byte, as in a 
   now (`project_trace.blood`). So Löb checks again what Lake would build again. With `--old`, as in
   Lake, a module is built when its `.olean` is not older than its source: the traces of a Mathlib from
   the cache have no such hashes.
-- Up to N workers (default: the number of cores, at most 64) take the next step whose imports are
-  finished and start `loeb check --one`, today's check of one file. The system shares the mapped
-  `.olean` files between the processes.
+- One loop starts a step when its imports are finished, up to N (default: the number of cores) at a
+  time. Each is a `loeb check --one`, today's check of one file. The system shares the mapped `.olean`
+  files between the processes. The loop uses no threads: only `main` could provide Blood's pool, and
+  `main.blood` belongs to the trusted program.
 - The output is printed in the order of the plan, whatever finishes first.
 - A module that fails, is in a cycle or is missing has an error of its own. What imports it, also
   through a module that is not checked, is reported as `not checked`. The exit code is 1 when a file
