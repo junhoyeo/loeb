@@ -34,6 +34,10 @@ open Lean System
 structure State where
   env : Kernel.Environment
   constants : Std.HashMap Name ConstantInfo
+  /-- The constructors the file lists for an inductive type, in the order of the `ctors` array. -/
+  ctorsOf : Std.HashMap Name (Array Name) := {}
+  /-- The recursors the file lists with an inductive type in `all`. -/
+  recsOf : Std.HashMap Name (Array Name) := {}
   constructors : NameSet := {}
   recursors : NameSet := {}
 
@@ -66,6 +70,30 @@ def inductiveTypeOf (block : Name) (n : Name) : M InductiveType := do
     | throw s!"the inductive block of `{block}` does not list `{n}` as one of its types"
   return { name := v.name, type := v.type, ctors := ← v.ctors.mapM constructorOf }
 
+/-- What the file states about an inductive block beyond the kernel's own checks, which a reader
+of the format relies on: the `ctors` array of the line lists the constructors in the order in
+which the types name them, no constructor or recursor of a safe block is marked unsafe, and the
+recursor `T.rec` the kernel makes for every type is listed. -/
+def checkBlock (block : Name) (info : InductiveVal) (types : List InductiveType) : M Unit := do
+  let s ← get
+  let none : Array Name := #[]
+  let listed : Array Name := info.all.foldr (fun n cs => cs ++ (s.ctorsOf[n]? |>.getD none)) none
+  let stated : Array Name := (types.flatMap fun t => t.ctors.map (·.name)).toArray
+  if listed.size != stated.size then
+    throw s!"the `ctors` array of the block of `{block}` lists {listed.size} constructors, the types name {stated.size}"
+  unless listed == stated do
+    throw s!"the `ctors` array of the block of `{block}` is not in the order in which the types name them"
+  for n in listed do
+    if let some (.ctorInfo cv) := s.constants[n]? then
+      if cv.isUnsafe then throw s!"the constructor `{n}` of the safe block of `{block}` is marked unsafe"
+  let recs : Array Name := info.all.foldr (fun n cs => cs ++ (s.recsOf[n]? |>.getD none)) none
+  for n in recs do
+    if let some (.recInfo rv) := s.constants[n]? then
+      if rv.isUnsafe then throw s!"the recursor `{n}` of the safe block of `{block}` is marked unsafe"
+  for n in info.all do
+    unless recs.contains (Name.mkStr n "rec") do
+      throw s!"the recursor `{Name.mkStr n "rec"}` of the block of `{block}` is missing from the file"
+
 /-- Replay the constant `name` of the file. -/
 def replayConstant (name : Name) : M Unit := do
   let some ci := (← get).constants[name]? | throw s!"`{name}` is not in the file"
@@ -79,6 +107,7 @@ def replayConstant (name : Name) : M Unit := do
     -- The types of a mutual block share one line; the first one adds the whole block.
     if (← get).env.find? info.name |>.isSome then return
     let types ← info.all.mapM (inductiveTypeOf name)
+    checkBlock name info types
     addDecl (.inductDecl info.levelParams info.numParams types false)
     for n in info.all do checkGenerated n "inductive type"
   | .ctorInfo info => modify fun s => { s with constructors := s.constructors.insert info.name }
@@ -102,6 +131,26 @@ def replay (exported : Export.ExportedEnv) : M Unit := do
 def flatten (s : String) : String :=
   " ".intercalate (s.splitOn "\n" |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty))
 
+/-- For every inductive type, the constructors the file lists for it, in file order. -/
+def ctorsOf (exported : Export.ExportedEnv) : Std.HashMap Name (Array Name) :=
+  let none : Array Name := #[]
+  exported.constOrder.foldl (init := {}) fun m n =>
+    let ci : Option ConstantInfo := exported.constMap[n]?
+    match ci with
+    | some (.ctorInfo cv) => m.insert cv.induct ((m[cv.induct]? |>.getD none).push n)
+    | _ => m
+
+/-- For every inductive type, the recursors the file lists with it in `all`. -/
+def recsOf (exported : Export.ExportedEnv) : Std.HashMap Name (Array Name) :=
+  let none : Array Name := #[]
+  let add (m : Std.HashMap Name (Array Name)) (t : Name) (n : Name) : Std.HashMap Name (Array Name) :=
+    m.insert t ((m[t]? |>.getD none).push n)
+  exported.constOrder.foldl (init := {}) fun m n =>
+    let ci : Option ConstantInfo := exported.constMap[n]?
+    match ci with
+    | some (.recInfo rv) => rv.all.foldl (fun m t => add m t n) m
+    | _ => m
+
 /-- `accept`, or `reject: <reason>` on one line (the kernel's message may have several). A file
 the parser cannot read is `reject: badformat: ...`. -/
 def verdict (path : FilePath) : IO String := do
@@ -113,7 +162,8 @@ def verdict (path : FilePath) : IO String := do
       | .userError msg => return s!"reject: badformat: {msg}"
       | _ => throw e
   let env ← mkEmptyEnvironment
-  let (r, _) ← (replay exported).run { env := env.toKernelEnv, constants := exported.constMap }
+  let state : State := { env := env.toKernelEnv, constants := exported.constMap, ctorsOf := ctorsOf exported, recsOf := recsOf exported }
+  let (r, _) ← (replay exported).run state
   return match r with
     | .ok _ => "accept"
     | .error reason => "reject: " ++ flatten reason

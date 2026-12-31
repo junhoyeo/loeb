@@ -17,8 +17,10 @@ the kernel of Lean 4.35.0, compare the verdicts.
 Mutations: a `bvar` index, the two sides of an `app`, a `const` name, the levels of a `const` or
 `sort` (`succ`, `max`↔`imax`, a parameter, a swap, zero), `lam`↔`forallE`, a `proj` index or type
 name, a `natVal`, the hint of a `def`, `thm`↔`def`, dropping or moving a declaration, and inside
-`inductive`: `numParams`, `numIndices`, a constructor type, the order of constructors, a recursor
-rule, `k`.
+`inductive`: `numParams`, `numIndices`, a constructor type, the order of constructors (in the
+types and in the `ctors` array), a recursor rule, a dropped recursor, `isUnsafe`, `k`. The oracle
+rejects a file that states something false about itself (the `ctors` array in another order, an
+unsafe constructor or recursor of a safe type, a missing recursor) as the loader does.
 
 Exit status: 0 only when no verdict differs (policy cases do not count) and nothing crashed
 (without --loeb: when the oracle parsed every mutant); 1 otherwise; 3 when the harness itself failed.
@@ -58,6 +60,7 @@ KINDS = [
     "level-succ", "max-imax", "level-param", "level-swap", "level-zero", "sort-level",
     "lam-forall", "proj-index", "proj-type", "natval", "hint", "thm-def", "drop-decl", "move-decl",
     "ind-num-params", "ind-num-indices", "ind-ctor-type", "ind-ctor-order", "ind-rec-rule", "ind-k",
+    "ind-ctor-array-order", "ind-rec-drop", "ind-unsafe",
 ]
 CLASSES = ["both-accept", "both-reject", "LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT", "policy", "crash"]
 
@@ -83,11 +86,12 @@ def remap(value, maps):
 
 
 class Record:
-    """One line after the metadata: a primitive (`kind` name/level/expr with its index) or a declaration."""
-    __slots__ = ("kind", "idx", "obj")
+    """One line after the metadata: a primitive (`kind` name/level/expr with its index) or a
+    declaration. `raw` is the text of the line the file had; a record a mutation made has none."""
+    __slots__ = ("kind", "idx", "obj", "raw")
 
-    def __init__(self, kind, idx, obj):
-        self.kind, self.idx, self.obj = kind, idx, obj
+    def __init__(self, kind, idx, obj, raw=None):
+        self.kind, self.idx, self.obj, self.raw = kind, idx, obj, raw
 
     @property
     def decl_kind(self):
@@ -95,8 +99,8 @@ class Record:
 
 
 class Model:
-    def __init__(self, meta, records):
-        self.meta, self.records = meta, records
+    def __init__(self, meta, records, meta_raw=None):
+        self.meta, self.records, self.meta_raw = meta, records, meta_raw
 
     @classmethod
     def parse(cls, text: str) -> "Model":
@@ -110,13 +114,13 @@ class Model:
         for line in lines[1:]:
             obj = json.loads(line)
             if any(k in obj for k in DECLARATIONS):
-                records.append(Record("decl", None, obj))
+                records.append(Record("decl", None, obj, line))
             else:
                 kind = next((k for k, key in PRIMITIVE_KEY.items() if key in obj), None)
                 if kind is None:
                     raise ValueError(f"unknown line {sorted(obj)}")
-                records.append(Record(kind, obj[PRIMITIVE_KEY[kind]], obj))
-        return cls(meta, records)
+                records.append(Record(kind, obj[PRIMITIVE_KEY[kind]], obj, line))
+        return cls(meta, records, lines[0])
 
     def copy(self) -> "Model":
         return Model(self.meta, [Record(r.kind, r.idx, copy.deepcopy(r.obj)) for r in self.records])
@@ -129,8 +133,12 @@ class Model:
         for r in self.records:
             if r.kind != "decl":
                 maps[r.kind][r.idx] = len(maps[r.kind])
-        out = [dumps(self.meta)]
+        renumbered = any(k != v for m in maps.values() for k, v in m.items())
+        out = [self.meta_raw or dumps(self.meta)]
         for r in self.records:
+            if r.raw is not None and not renumbered:
+                out.append(r.raw)  # untouched line, indices as they were
+                continue
             obj = dict(r.obj)
             if r.kind != "decl":
                 obj[PRIMITIVE_KEY[r.kind]] = maps[r.kind][r.idx]
@@ -532,6 +540,46 @@ def m_ind_k(m, rng):
     return out
 
 
+def m_ind_ctor_array_order(m, rng):
+    """The `ctors` array of the line in another order than the types name them: a false statement
+    about the file itself, which the kernel does not look at."""
+    r = pick(rng, [d for d in m.decls("inductive") if len(d.obj["inductive"]["ctors"]) >= 2])
+    if r is None:
+        return None
+    out = m.copy()
+    body = out.edit(m.position(r)).obj["inductive"]
+    body["ctors"] = list(reversed(body["ctors"]))
+    return out
+
+
+def m_ind_rec_drop(m, rng):
+    """A recursor missing from `recs`."""
+    r = pick(rng, [d for d in m.decls("inductive") if d.obj["inductive"]["recs"]])
+    if r is None:
+        return None
+    out = m.copy()
+    body = out.edit(m.position(r)).obj["inductive"]
+    del body["recs"][rng.randrange(len(body["recs"]))]
+    return out
+
+
+def m_ind_unsafe(m, rng):
+    """`isUnsafe: true` on a constructor or a recursor of a safe type."""
+    r = pick(rng, m.decls("inductive"))
+    if r is None:
+        return None
+    body0 = r.obj["inductive"]
+    parts = body0["ctors"] + body0["recs"]
+    if not parts:
+        return None
+    hit = pick(rng, parts)
+    out = m.copy()
+    body = out.edit(m.position(r)).obj["inductive"]
+    target = [p for p in body["ctors"] + body["recs"] if p["name"] == hit["name"]][0]
+    target["isUnsafe"] = not target["isUnsafe"]
+    return out
+
+
 MUTATIONS = {
     "bvar": m_bvar, "app-swap": m_app_swap, "const-name": m_const_name,
     "level-succ": m_level_succ, "max-imax": m_max_imax, "level-param": m_level_param,
@@ -540,6 +588,7 @@ MUTATIONS = {
     "natval": m_natval, "hint": m_hint, "thm-def": m_thm_def, "drop-decl": m_drop_decl, "move-decl": m_move_decl,
     "ind-num-params": m_ind_num_params, "ind-num-indices": m_ind_num_indices, "ind-ctor-type": m_ind_ctor_type,
     "ind-ctor-order": m_ind_ctor_order, "ind-rec-rule": m_ind_rec_rule, "ind-k": m_ind_k,
+    "ind-ctor-array-order": m_ind_ctor_array_order, "ind-rec-drop": m_ind_rec_drop, "ind-unsafe": m_ind_unsafe,
 }
 
 
@@ -627,12 +676,14 @@ def run(args):
     parents = load_corpus(args.corpus, args.limit)
     if not parents:
         raise HarnessError(f"no *.ndjson files in {args.corpus}")
-    models = {}
-    for p in parents:
-        text = Path(p["path"]).read_text(encoding="utf-8")
-        models[p["name"]] = Model.parse(text)
-        if not models[p["name"]].render_check(text):
-            raise HarnessError(f"rendering {p['path']} without a mutation changed it")
+    def parse(parent):
+        """The model of a closure; rendering it without a mutation must give the file back."""
+        text = Path(parent["path"]).read_text(encoding="utf-8")
+        model = Model.parse(text)
+        if not model.render_check(text):
+            raise HarnessError(f"rendering {parent['path']} without a mutation changed it")
+        return model
+
 
     # ---- (a) the parents
     parent_paths = [p["path"] for p in parents]
@@ -665,7 +716,7 @@ def run(args):
         for n, batch in enumerate(batches, start=1):
             made = []
             for p in batch:
-                produced, skipped = make_mutants(p["name"], models[p["name"]], args.seed, args.mutants_per_file, seen)
+                produced, skipped = make_mutants(p["name"], parse(p), args.seed, args.mutants_per_file, seen)
                 noop += skipped
                 for j, (kind, text) in enumerate(produced):
                     path = mut_dir / f"{p['name']}__{j:02d}_{kind}.ndjson"
