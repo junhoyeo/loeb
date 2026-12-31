@@ -339,16 +339,15 @@ test "definitions with the names of quotients do not reduce as quotients" {
 test "a public query gives its free variables back" {
     let k = Kernel.new(10000)
     let t = bpi(mut k, [bs(mut k, 0)], bv(mut k, 0))
-    let mine = fresh_fvar(mut k, t)
     let ty = k.infer(t)?
     let nodes = k.nodes.len()
-    assert k.fvars.len() == 1 && k.infer(t)? == ty && k.infer(mine)? == t
+    assert k.fvars.is_empty() && k.infer(t)? == ty
     // The second query makes the terms of the first one again.
     assert k.nodes.len() == nodes
     // The same variable under another type: nothing of the first query is left.
     let u = bpi(mut k, [type0(mut k)], bv(mut k, 0))
     assert k.infer(u)? != ty && k.infer(t)? == ty
-    assert (try k.check(t, t)) is .Err(.TypeMismatch) && k.fvars.len() == 1
+    assert (try k.check(t, t)) is .Err(.TypeMismatch) && k.fvars.is_empty()
 }
 
 test "rollback forgets what was inferred for ids that are used again" {
@@ -426,4 +425,160 @@ test "without fuel a walk ends early and no query succeeds with its result" {
     assert inst1(mut k, t, prop) == t
     assert (try k.infer(redex)) is .Err(.OutOfFuel)
     assert k.whnf(prop)? == prop
+}
+
+test "a query refuses a term with a free variable" {
+    let k = Kernel.new(10000)
+    let prop = bs(mut k, 0)
+    let t = bpi(mut k, [prop], bv(mut k, 0))
+    // Variables of the caller and variables that an earlier query left in its terms.
+    let mine = fresh_fvar(mut k, prop)
+    let hidden = mk(mut k, .Lam { domain: prop, body: mine })
+    let _ = k.infer(t)?
+    let left = mk(mut k, .FVar(1))
+    let id = mk(mut k, .Lam { domain: prop, body: bv(mut k, 0) })
+    for x in [mine, hidden, left] {
+        assert (try k.infer(x)) is .Err(.BadTerm)
+        assert (try k.whnf(x)) is .Err(.BadTerm)
+        assert (try k.check(x, prop)) is .Err(.BadTerm) && (try k.check(prop, x)) is .Err(.BadTerm)
+        assert (try k.defeq(x, id)) is .Err(.BadTerm) && (try k.defeq(id, x)) is .Err(.BadTerm)
+        assert (try prove(mut k, x, "assumption")) is .Err(.BadTerm)
+        assert (try k.define(prop, x, true)) is .Err(.BadDeclaration)
+    }
+}
+
+test "a type or value made without fuel does not stay" {
+    let k = Kernel.new(10000)
+    let u = k.parameter(0)
+    let s = k.declare(1, bs(mut k, k.successor(u)?), bs(mut k, u), false)?
+    let one = k.successor(0)?
+    let at_one = k.constant(s, [one])?
+    let .Const { levels, .. } = k.nodes[at_one] else { fail Error.BadTerm }
+    k.remaining = 0
+    let _ = type_at(mut k, levels)
+    let _ = value_at(mut k, levels)
+    assert k.instances[levels].ty.is_none() && k.instances[levels].value.is_none()
+    assert k.infer(at_one)? == bs(mut k, k.successor(one)?) && k.whnf(at_one)? == bs(mut k, one)
+}
+
+test "with any budget the answer is the right one or there is no answer" {
+    // def f : Type → Prop → Type := fun A P => (fun X => X → P) A, and a wrong type for it.
+    for budget in 1..160u64 {
+        let k = Kernel.new(budget)
+        let prop = bs(mut k, 0)
+        let ty0 = type0(mut k)
+        let inner = mk(mut k, .Lam { domain: ty0, body: bpi(mut k, [bv(mut k, 0)], bv(mut k, 2)) })
+        let body = mk(mut k, .App { fun: inner, arg: bv(mut k, 1) })
+        let f = mk(mut k, .Lam { domain: ty0, body: mk(mut k, .Lam { domain: prop, body }) })
+        let plain = bpi(mut k, [bv(mut k, 1)], bv(mut k, 1))
+        let g = mk(mut k, .Lam { domain: ty0, body: mk(mut k, .Lam { domain: prop, body: plain }) })
+        let h = mk(mut k, .Lam { domain: ty0, body: mk(mut k, .Lam { domain: prop, body: bv(mut k, 0) }) })
+        let right = bpi(mut k, [ty0, prop], prop)
+        let wrong = bpi(mut k, [prop, prop], prop)
+        let same = try k.defeq(f, g)
+        assert same is .Ok(true) | .Err(.OutOfFuel)
+        let other = try k.defeq(f, h)
+        assert other is .Ok(false) | .Err(.OutOfFuel)
+        assert (try k.infer(f)) is .Ok(_) | .Err(.OutOfFuel)
+        assert (try k.check(f, wrong)) is .Err(.TypeMismatch) | .Err(.OutOfFuel)
+        assert (try k.add_definition("w", 0, wrong, f, .Abbrev)) is .Err(.TypeMismatch) | .Err(.OutOfFuel)
+        let added = try k.add_definition("f", 0, right, f, .Abbrev)
+        assert added is .Ok(_) | .Err(.OutOfFuel)
+        if budget == 159 { assert added.is_ok() && same.is_ok() && other.is_ok() }
+    }
+}
+
+/// S.{u} : Sort (u + 1) := Sort u at the level 0, given to a function on Sort 1.
+priv fn constant_argument(mut k: Kernel) -> (u64, u64) fails { Error } {
+    let u = k.parameter(0)
+    let s = k.declare(1, bs(mut k, k.successor(u)?), bs(mut k, u), false)?
+    let at_zero = k.constant(s, [0])?
+    let one = k.successor(0)?
+    let to_prop = mk(mut k, .Lam { domain: bs(mut k, one), body: bs(mut k, 0) })
+    (at_zero, mk(mut k, .App { fun: to_prop, arg: at_zero }))
+}
+
+test "with any budget the levels of a constant are the right ones or there is no answer" {
+    for budget in 1..80u64 {
+        // Each query on terms that no other one has seen, because a second one needs less fuel.
+        for query in 0..5u64 {
+            let k = Kernel.new(1000)
+            let (at_zero, app) = constant_argument(mut k)?
+            let prop = bs(mut k, 0)
+            let sort_one = bs(mut k, k.successor(0)?)
+            let next = bs(mut k, k.successor(k.parameter(0))?)
+            k.budget = budget
+            let error: Option<Error> = match query {
+                0 => (try k.infer(app)).err(),
+                1 => (try k.whnf(app)).err(),
+                2 => (try k.check(app, sort_one)).err(),
+                3 => match try k.defeq(app, prop) {
+                    .Ok(equal) => if equal { .None } else { .Some(Error.TypeMismatch) },
+                    .Err(e) => .Some(e),
+                },
+                _ => (try k.add_definition("x", 0, sort_one, at_zero, .Abbrev)).err(),
+            }
+            assert error is .None | .Some(.OutOfFuel)
+            if budget == 79 { assert error.is_none() }
+            let wrong = try k.add_definition("w", 1, next, at_zero, .Abbrev)
+            assert wrong is .Err(.TypeMismatch) | .Err(.OutOfFuel)
+        }
+    }
+}
+
+test "fuel bounds the new terms of a loop over binders" {
+    let k = Kernel.new(3000)
+    let ty = bs(mut k, 0)
+    for _ in 0..200u64 { ty = mk(mut k, .Pi { domain: ty, body: ty }) }
+    let before = k.nodes.len()
+    assert (try k.infer(ty)) is .Err(.OutOfFuel)
+    assert k.nodes.len() - before < 3500
+}
+
+test "every part of a term is a part" {
+    let k = Kernel.new(1000)
+    let prop = bs(mut k, 0)
+    let v = bv(mut k, 0)
+    let up = bv(mut k, 1)
+    for t in [
+        mk(mut k, .App { fun: v, arg: prop }), mk(mut k, .App { fun: prop, arg: v }),
+        mk(mut k, .Lam { domain: v, body: prop }), mk(mut k, .Lam { domain: prop, body: up }),
+        mk(mut k, .Pi { domain: v, body: prop }), mk(mut k, .Pi { domain: prop, body: up }),
+        mk(mut k, .Let { ty: v, value: prop, body: prop }), mk(mut k, .Let { ty: prop, value: v, body: prop }),
+        mk(mut k, .Let { ty: prop, value: prop, body: up }), mk(mut k, .Proj { strukt: 0, index: 0, value: v }),
+    ] {
+        assert has_loose_var(k, t, 0) && !has_loose_var(k, t, 1)
+        assert loose_range(k, inst1(mut k, t, prop)) == 0
+    }
+}
+
+test "a full check counts for its own universe parameters only" {
+    let k = Kernel.new(1000)
+    let sort = bs(mut k, k.parameter(1))
+    k.arity = .Some(2)
+    let _ = tc_check(mut k, sort)?
+    k.arity = .Some(1)
+    assert (try tc_check(mut k, sort)) is .Err(.BadLevel)
+    k.arity = .None
+    let _ = tc_check(mut k, sort)?
+}
+
+test "the variable of a local is not one that a rollback or a query gave back" {
+    let k = Kernel.new(1000)
+    let prop = bs(mut k, 0)
+    let ty = type0(mut k)
+    let v = bv(mut k, 0)
+    k.locals = [Local { ty: prop }]
+    let start = mark(k)
+    let _ = open_term(mut k, v)
+    rollback(mut k, start)
+    let other = fresh_fvar(mut k, ty)
+    let opened = open_term(mut k, v)
+    assert opened != other && tc_infer(mut k, opened)? == prop
+    k.fvars.truncate(0)
+    k.opened.clear()
+    let _ = k.infer(mk(mut k, .Lam { domain: v, body: v }))?
+    let next = fresh_fvar(mut k, ty)
+    let again = open_term(mut k, v)
+    assert again != next && tc_infer(mut k, again)? == prop
 }

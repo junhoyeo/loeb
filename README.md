@@ -426,12 +426,11 @@ source found. `make verify` checks them. Löb gives Lean's verdict on all 160.
   Lean's statements, and no other axiom. Lean's kernel admits every
   well-typed axiom.
 - **Names that the kernel knows.** Lean's kernel finds 32 constants by
-  name, such as `Nat`, `Nat.add`, `String` and `outParam`. It computes with
-  them, or reads them as type annotations, and never checks what a file
-  declares under these names. Löb refuses a file that declares one of them
-  differently from Lean 4.35.0 or 4.37.1. The kernel itself also refuses an
-  inductive type named `outParam`, `semiOutParam`, `optParam` or
-  `autoParam`.
+  name, such as `Nat`, `Nat.add`, `String` and `outParam`, to compute with
+  them or to read them as type annotations. Löb compares what a file
+  declares under these names with Lean 4.35.0 and 4.37.1, and refuses a file
+  with a difference. The kernel itself also refuses an inductive type named
+  `outParam`, `semiOutParam`, `optParam` or `autoParam`.
 - **Unsafe and partial declarations** are refused.
 - **`mdata`.** Files written with `--export-mdata` are refused. Lean's kernel
   does not ignore `mdata` inside an inductive declaration, and Löb's terms
