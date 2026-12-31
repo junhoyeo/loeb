@@ -1,0 +1,110 @@
+namespace loeb.elab
+
+// Lean/Elab/Quotation/Precheck.lean: find unbound identifiers in a checked quotation. `locals` are the
+// names that the quotation itself binds.
+
+priv fn quote_precheck(mut s: State, stx: u64, locals: Vec<u64>) fails { ElabError } {
+    s.tick()?
+    if s.stx[stx].node is .Ident { name, .. } {
+        if !parser_ident_resolutions(s, stx).is_empty() || !resolve_global(mut s, name)?.is_empty() || locals.contains(name) { return }
+        let sections = s.scope.options.get_cloned(s.name("quotPrecheck.allowSectionVars")) == Option.Some("true")
+        let p = name
+        while sections && p != 0 { if quote_section_var(s, p) { return }; p = s.names.parent(p) }
+        fail .Message { text: "Unknown identifier `${s.names.show(name)}` at quotation precheck", pos: s.stx[stx].start }
+    }
+    if quote_any_anti(s, stx) || !quote_mentions(s, stx) { return }
+    let args = term_children(s, stx)
+    match term_kind(s, stx) {
+        "Lean.Parser.Term.app" => {
+            quote_precheck(mut s, args[0], locals)?
+            for a in term_children(s, args[1]) {
+                if term_kind(s, a) == "Lean.Parser.Term.namedArgument" { quote_precheck(mut s, s.stx_arg(a, 3), locals)? }
+                else if term_kind(s, a) != "Lean.Parser.Term.ellipsis" { quote_precheck(mut s, a, locals)? }
+            }
+        },
+        "Lean.Parser.Term.typeAscription" => {
+            quote_precheck(mut s, args[1], locals)?
+            for ty in term_children(s, args[3]) { quote_precheck(mut s, ty, locals)? }
+        },
+        "Lean.Parser.Term.explicit" if !(term_kind(s, args[1]) == "Lean.Parser.Term.fun") => quote_precheck(mut s, args[1], locals)?,
+        "Lean.Parser.Term.arrow" => { quote_precheck(mut s, args[0], locals)?; quote_precheck(mut s, args[2], locals)? },
+        "Lean.Parser.Term.fun" if term_kind(s, args[1]) == "Lean.Parser.Term.basicFun" => precheck_fun(mut s, args[1], locals)?,
+        "Lean.Parser.Term.match" if s.stx_arg(args[1], 0) == 0 && s.stx_arg(args[2], 0) == 0 => precheck_match(mut s, args, locals)?,
+        "choice" | "Lean.Parser.Term.binrel" | "Lean.Parser.Term.binrel_no_prop" | "Lean.Parser.Term.binop" | "Lean.Parser.Term.binop_lazy" |
+        "Lean.Parser.Term.leftact" | "Lean.Parser.Term.rightact" | "Lean.Parser.Term.unop" |
+        // Mathlib registers these with `quot_precheck`.
+        "Filter.eventuallyEqStx" | "Filter.eventuallyLEStx" | "finsetStx" => for a in args { quote_precheck(mut s, a, locals)? },
+        k => {
+            if expand_macro(mut s, stx)? is .Some(next) { return quote_precheck(mut s, next, locals)? }
+            // A user kind can have a `quot_precheck` instance, and some built-in macros are not ported.
+            if !k.starts_with("Lean.Parser.Term.") || precheck_unported(s.names.last(s.stx_kind(stx))) { fail .Unsupported("quotation precheck of $k") }
+            fail .Message { text: "no macro or `[quot_precheck]` instance for syntax kind `$k` found", pos: s.stx[stx].start }
+        },
+    }
+}
+
+/// The kinds of terms with a `builtin_macro` in Lean.
+priv fn precheck_unported(kind: str) -> bool {
+    match kind {
+        "assert" | "dbgTrace" | "forall" | "letExpr" | "matchExpr" | "paren" | "show" | "structInst" | "suffices" | "termFor" | "termReturn" |
+        "termTry" | "termUnless" | "tuple" | "typeAscription" | "unreachable" | "explicit" | "fun" => true,
+        _ => false,
+    }
+}
+
+/// precheckFun. A binder that is a pattern becomes a `match` around the body.
+priv fn precheck_fun(mut s: State, basic: u64, locals: Vec<u64>) fails { ElabError } {
+    let known = locals.clone()
+    let checked = true
+    for b in term_children(s, s.stx_arg(basic, 0)) {
+        let kind = term_kind(s, b)
+        let bracket = kind == "Lean.Parser.Term.implicitBinder" || kind == "Lean.Parser.Term.strictImplicitBinder" || kind == "Lean.Parser.Term.explicitBinder"
+        let names: Option<Vec<u64>> = if s.stx[b].node is .Ident { name, .. } { .Some([name]) }
+            else if kind == "Lean.Parser.Term.hole" { .Some([]) }
+            else if bracket { precheck_names(s, term_children(s, s.stx_arg(b, 1))) }
+            else if kind == "Lean.Parser.Term.instBinder" { precheck_names(s, term_children(s, s.stx_arg(b, 1)).slice(0, std.num.min(1, term_children(s, s.stx_arg(b, 1)).len()))) }
+            else if kind == "Lean.Parser.Term.typeAscription" || kind == "Lean.Parser.Term.paren" {
+                let inner = s.stx_arg(b, 1)
+                let ids: Vec<u64> = [inner]
+                if term_kind(s, inner) == "Lean.Parser.Term.app" { ids = [s.stx_arg(inner, 0)]; ids.append_move(term_children(s, s.stx_arg(inner, 1))) }
+                precheck_names(s, ids)
+            } else { .None }
+        let ty = if bracket { s.stx_arg(s.stx_arg(b, 2), 1) } else if kind == "Lean.Parser.Term.instBinder" { s.stx_arg(b, 2) }
+            else if kind == "Lean.Parser.Term.typeAscription" { s.stx_arg(s.stx_arg(b, 3), 0) } else { 0u64 }
+        if ty != 0 { quote_precheck(mut s, ty, known)? }
+        if names is .Some(ns) { known.append_copy(ns); continue }
+        let c = MatchCollect {}
+        if quote_deep_anti(s, b) || (try match_collect_stx(mut s, b, mut c)) is .Err(_) { checked = false } else { known.append_copy(c.names) }
+    }
+    let result = s.stx_arg(s.stx_arg(basic, 1), 0)
+    if result != 0 { quote_precheck(mut s, s.stx_arg(result, 1), known)? }
+    if checked { quote_precheck(mut s, s.stx_arg(basic, 3), known)? }
+}
+
+/// The names of plain binders, or nothing when one of them is a pattern.
+priv fn precheck_names(s: State, ids: Vec<u64>) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for id in ids {
+        if s.stx[id].node is .Ident { name, .. } { out.push(name) } else if term_kind(s, id) != "Lean.Parser.Term.hole" { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn quote_deep_anti(s: State, stx: u64) -> bool { quote_any_anti(s, stx) || term_children(s, stx).any { a => quote_deep_anti(s, a) } }
+
+/// precheckMatch. Lean stops at a pattern that contains an antiquotation.
+priv fn precheck_match(mut s: State, args: Vec<u64>, locals: Vec<u64>) fails { ElabError } {
+    for d in match_separated(s, args[3]) {
+        if s.stx_arg(s.stx_arg(d, 0), 0) != 0 { fail .Unsupported("quotation precheck of a match with an equation") }
+        quote_precheck(mut s, s.stx_arg(d, 1), locals)?
+    }
+    for row in match_alts(mut s, args[5])? {
+        let known = locals.clone()
+        for p in row.pats {
+            let c = MatchCollect {}
+            if quote_deep_anti(s, p) || (try match_collect_stx(mut s, p, mut c)) is .Err(_) { return }
+            known.append_copy(c.names)
+        }
+        quote_precheck(mut s, row.rhs, known)?
+    }
+}

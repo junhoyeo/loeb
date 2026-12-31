@@ -1,0 +1,164 @@
+namespace loeb.elab
+
+/// Lean.Server.Rpc.Deriving. The packet mirrors the type with a `Json` for every field, and the
+/// instance converts through it. The commands are written as source text: each name that Lean's
+/// quotation makes hygienic is spelled `rpc_NAME` there and gets its macro scope afterwards.
+priv fn derive_rpc(mut s: State, target: u64) -> Vec<u64> fails { ElabError } {
+    let t = derive_type(mut s, target)?
+    if t.all.len() != 1 { fail .Message { text: "mutually inductive types are not supported", pos: 0 } }
+    if t.nindices != 0 { fail .Message { text: "indexed inductive families are not supported", pos: 0 } }
+    let outer = s.ctx
+    defer s.ctx = outer
+    let (params, _) = derive_telescope(mut s, t.ty, std.u64.MAX)?
+    let idents: Map<str, u64> = Map.new()
+    let binders = ""
+    let subject = "(@rpc_type"
+    for i in 0..params.len() {
+        idents.insert("rpc_param$i", derive_local(s, params[i])?.name)
+        subject.push(" rpc_param$i")
+        let kind = whnf(mut s, derive_local(s, params[i])?.ty, .SemiReducible)?
+        if s.terms.at(kind) is .Sort(_) { binders.push(" [_root_.Lean.Server.RpcEncodable rpc_param$i]") }
+    }
+    subject.push(")")
+    let (packet, enc, dec) = if s.env.structures.contains(target) { derive_rpc_structure(mut s, t)? }
+        else { derive_rpc_inductive(mut s, t, subject, mut idents)? }
+    let partial = if s.env.structures.contains(target) { "" } else { "partial " }
+    let code = "${partial}instance : _root_.Lean.Server.RpcEncodable $subject :=
+  { rpcEncode := rpc_enc, rpcDecode := rpc_dec }
+where
+$enc
+$dec"
+    if !binders.is_empty() { code = "variable$binders in\n$code" }
+    let scope = derive_command_scope(s)
+    let cmds: Vec<u64> = []
+    for text in ["$packet\n  deriving _root_.Lean.FromJson, _root_.Lean.ToJson", code] {
+        let start = s.stx.len()
+        let .Some((cmd, end)) = parse_command(mut s, text, 0)? else { fail .Unsupported("empty deriving command") }
+        if end < text.len() { fail .Unsupported("deriving command syntax: ${text[end..text.len()]}") }
+        derive_rpc_names(mut s, start, scope, target, idents)
+        cmds.push(cmd)
+    }
+    cmds
+}
+
+/// `currMacroScope`: a clause runs in the scope of its declaration, `deriving instance` in a new one.
+priv fn derive_command_scope(s: State) -> u64 {
+    if s.scope.top_command != 0 && s.names.show(s.stx_kind(s.scope.top_command)) == "Lean.Parser.Command.deriving" { 2 } else { 1 }
+}
+
+priv fn derive_rpc_names(mut s: State, start: u64, scope: u64, target: u64, idents: Map<str, u64>) {
+    let context = if s.terms_elab.quotation_context != 0 { s.terms_elab.quotation_context } else { s.scope.main_module }
+    for i in start..s.stx.len() {
+        let .Ident { name, .. } = s.stx[i].node else { continue }
+        let limbs = command_limbs(s.names, name)
+        if limbs.is_empty() { continue }
+        let first = s.names.last(limbs[0])
+        if !first.starts_with("rpc_") { continue }
+        if first == "rpc_type" { s.stx[i].node = s.stx[derive_ident(mut s, target)].node.clone(); s.terms_elab.preresolved.insert(i, target); continue }
+        let n = if idents.get_cloned(first) is .Some(own) { own } else { parser_scoped_name(mut s.names, context, s.names.str(0, first[4..first.len()].clone()), scope) }
+        s.stx[i].node = s.stx[derive_ident(mut s, n)].node.clone()
+    }
+}
+
+/// An identifier token for one limb.
+priv fn derive_rpc_ident(s: State, name: u64) -> str fails { ElabError } {
+    if s.names.parent(name) != 0 || !(s.names.node(name) is .Str { .. }) { fail .Unsupported("deriving RpcEncodable for a hygienic field name") }
+    let text = s.names.last(name)
+    if text == "__rpcref" { fail .Message { text: "'__rpcref' is reserved and cannot be used as a field name", pos: 0 } }
+    if text.contains("»") { fail .Unsupported("quoted name in deriving RpcEncodable") }
+    "«$text»"
+}
+
+/// `isOptField` reads `Name.toString`, where a name that needs quotes ends in a quote.
+priv fn derive_rpc_optional(field: str) -> bool { derive_escape_limb(field).ends_with("?") }
+
+/// The packet, the encoder and the decoder.
+priv fn derive_rpc_structure(mut s: State, t: DeriveType) -> (str, str, str) fails { ElabError } {
+    let fields: Vec<u64> = []
+    derive_flat_fields(s, t.name, mut fields)
+    let packet = "structure rpc_RpcEncodablePacket where"
+    let encoded: Vec<str> = []
+    let decoded: Vec<str> = []
+    for f in fields {
+        let id = derive_rpc_ident(s, f)?
+        let optional = derive_rpc_optional(s.names.last(f))
+        packet.push("\n  ($id : ${if optional { "(_root_.Option _root_.Lean.Json)" } else { "_root_.Lean.Json" }})")
+        for (op, out) in [("rpcEncode", true), ("rpcDecode", false)] {
+            let f = "_root_.Lean.Server.RpcEncodable.$op"
+            let item = if optional { "$id := ← ((rpc_a).$id).mapM $f" } else { "$id := ← $f (rpc_a).$id" }
+            if out { encoded.push(item) } else { decoded.push(item) }
+        }
+    }
+    let enc = "  rpc_enc rpc_a := return _root_.Lean.ToJson.toJson { ${std.text.join(encoded, ", ")} : rpc_RpcEncodablePacket }"
+    let dec = "  rpc_dec rpc_j := do
+    let rpc_a : rpc_RpcEncodablePacket ← _root_.Lean.FromJson.fromJson? rpc_j
+    return { ${std.text.join(decoded, ", ")} }"
+    (packet, enc, dec)
+}
+
+priv fn derive_rpc_inductive(mut s: State, t: DeriveType, subject: str, mut idents: Map<str, u64>) -> (str, str, str) fails { ElabError } {
+    let packet = "inductive rpc_RpcEncodablePacket where"
+    let encoders = ""
+    let decoders = ""
+    let count = 0u64
+    let outer = s.ctx
+    defer s.ctx = outer
+    for ctor in t.ctors {
+        s.ctx = outer
+        let c = derive_ctor(mut s, ctor)?
+        let short = derive_rpc_ident(s, s.names.str(0, s.names.last(ctor)))?
+        packet.push("\n  | $short")
+        let pattern = "    | .$short"
+        let enc = ".$short"
+        let dec = ".$short"
+        for i in 0..c.nfields {
+            // An anonymous field has a hygienic name, which the packet repeats.
+            let own = derive_local(s, c.xs[c.nparams + i])?.name
+            if s.names.show(own) == "__rpcref" { fail .Message { text: "'__rpcref' is reserved and cannot be used as an argument name", pos: 0 } }
+            idents.insert("rpc_f$count", own)
+            packet.push(" (rpc_f$count : _root_.Lean.Json)")
+            let x = "rpc_x$count"
+            count += 1
+            idents.insert(x.clone(), derive_fresh(mut s, "x"))
+            pattern.push(" $x")
+            enc.push(" (← _root_.Lean.Server.RpcEncodable.rpcEncode $x)")
+            dec.push(" (← _root_.Lean.Server.RpcEncodable.rpcDecode $x)")
+        }
+        packet.push(" : rpc_RpcEncodablePacket")
+        encoders.push("\n$pattern => return _root_.Lean.ToJson.toJson ($enc : rpc_RpcEncodablePacket)")
+        decoders.push("\n$pattern => return ($dec)")
+    }
+    let inst = "have rpc_inst : _root_.Lean.Server.RpcEncodable $subject := { rpcEncode := rpc_enc, rpcDecode := rpc_dec }"
+    let enc = "  rpc_enc rpc_x :=\n    $inst\n    match rpc_x with$encoders"
+    let dec = "  rpc_dec rpc_j := do
+    $inst
+    let rpc_pkt : rpc_RpcEncodablePacket ← _root_.Lean.FromJson.fromJson? rpc_j
+    _root_.id <| match rpc_pkt with$decoders"
+    (packet, enc, dec)
+}
+
+/// The macro scope in the names of the FromJson and ToJson instances of a packet. Lean counts every
+/// scope that the elaboration of the packet took before, which Loeb does not follow in general. The
+/// declaration of a packet varies only in its fields, so that this count is a function of them. The
+/// function was measured on Lean 4.35.0, over 44 shapes and all packets of its library.
+priv fn derive_rpc_scope(mut s: State, class: u64, t: DeriveType) -> Option<u64> fails { ElabError } {
+    let label = s.names.show(class)
+    if label != "Lean.FromJson" && label != "Lean.ToJson" { return .None }
+    if !s.names.has_scopes(t.name) || s.names.last(term_erase_scopes(s.names, t.name)) != "RpcEncodablePacket" { return .None }
+    let outer = s.ctx
+    defer s.ctx = outer
+    let k = t.ctors.len()
+    let (total, filled, optional) = (0u64, 0u64, 0u64)
+    for ctor in t.ctors {
+        s.ctx = outer
+        let c = derive_ctor(mut s, ctor)?
+        total += c.nfields
+        if c.nfields != 0 { filled += 1 }
+        for x in c.xs { if s.names.last(derive_local(s, x)?.name).ends_with("?") { optional += 1 } }
+    }
+    let structure = s.env.structures.contains(t.name)
+    let first = if structure { if total == 0 { 9 } else { 8 + 2 * total + optional } }
+        else if total == 0 { 9 + k }
+        else { 9 + k + 2 * total + filled + k - if k == 1 { 3u64 } else { 2u64 } }
+    .Some(if label == "Lean.FromJson" { first } else { first + 19 + if structure { 0 } else { total } })
+}
