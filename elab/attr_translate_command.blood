@@ -1,0 +1,412 @@
+namespace loeb.elab
+
+/// The declaration with the attribute, and its translation.
+priv struct TranslateRoot { dual: bool, cfg: TranslateConfig, source: u64, target: u64 }
+
+priv fn translate_attr_name(dual: bool) -> str { if dual { "to_dual" } else { "to_additive" } }
+
+/// getRelevantArg: a type without a relevant argument uses its first one.
+priv fn translate_relevant(s: State, ty: u64, found: Option<u64>, cfg: TranslateConfig) -> Option<u64> {
+    if cfg.specified { return cfg.relevant }
+    if found.is_none() && s.terms.at(induct_pi_end(s.terms,ty)) is .Sort { .. } { return .Some(0) }
+    found
+}
+
+priv fn translate_const(mut s: State, name: u64) -> ConstInfo fails { ElabError } {
+    let .Some(i) = find_const(mut s,name)? else { fail .Message { text: "unknown declaration ${s.names.show(name)}", pos: 0 } }
+    s.env.consts[i].clone()
+}
+
+/// ensureClassTranslated: the class of a projection or constructor translates at least to itself.
+priv fn translate_class(mut s: State, dual: bool, source: u64, cfg: TranslateConfig) fails { ElabError } {
+    let class = if s.env.projections.get_cloned(source) is .Some(p) { p.strukt } else {
+        let .Constructor { induct,.. } = translate_const(mut s,source)?.kind else { return }
+        induct
+    }
+    if !s.env.classes.contains(class) || translate_rule(s,dual,class).is_some() { return }
+    let ty = translate_const(mut s,class)?.ty
+    let (new_type,found) = translate_term(mut s,dual,ty,false,cfg.fixed)?
+    if !is_def_eq(mut s,new_type,ty,.Reducible)? { fail .Message { text: "the type of ${s.names.show(class)} does not translate to itself", pos: 0 } }
+    let relevant = translate_relevant(s,ty,found,cfg)
+    s.env.undo.push(.Translation { dual, name: class, old: .None })
+    translate_set(mut s,dual,class,.Some(TranslateRule { target: class, relevant }))
+}
+
+/// checkExistingType: the type of `source` has to translate to that of `target`.
+priv fn translate_check(mut s: State, dual: bool, source: u64, target: u64, cfg: TranslateConfig, main: bool) -> TranslateRule fails { ElabError } {
+    let src = translate_const(mut s,source)?
+    let dst = translate_const(mut s,target)?
+    let label = translate_attr_name(dual)
+    if src.params.len() != dst.params.len() { fail .Message { text: "`$label` validation failed: different numbers of universe levels", pos: 0 } }
+    let point = save(mut s)?
+    let (plain,found) = translate_term(mut s,dual,src.ty,false,cfg.fixed)?
+    let guess = translate_order_guess(mut s,plain,dst.ty)?
+    let order = guess.clone()
+    if cfg.order is .Some(given) {
+        let range = translate_order_range(given)
+        if range > translate_params(s.terms,plain).len() {
+            if main { fail .Message { text: "the given reorder is out of bounds for ${s.names.show(source)}", pos: 0 } }
+        } else if main || guess.cycles.len() < given.cycles.len() { order = given.clone() }
+    }
+    let ty = translate_reorder(mut s,order,plain,false)?
+    let levels = mk_level_mvars(mut s,src.params.len())?
+    let actual = s.terms.instantiate_params(ty,src.params,levels)
+    if !is_def_eq(mut s,actual,dst.ty,.Reducible)? { fail .Message { text: "`$label` validation failed: ${s.names.show(target)} has another type", pos: 0 } }
+    let params: Vec<u64> = []
+    for i in 0..levels.len() {
+        let sort = instantiate_mvars(mut s,s.terms.mk(.Sort { level: levels[i] }))?
+        let .Sort { level } = s.terms.at(sort) else { fail .Unsupported("universe of a translation") }
+        params.push(if s.terms.level_at(level) is .Param(p) { p } else { dst.params[i] })
+    }
+    restore(mut s,point)?
+    let .Some(universes) = translate_permutation(params,dst.params) else { fail .Message { text: "the inferred universe parameters are not a reordering", pos: 0 } }
+    TranslateRule { target, relevant: translate_relevant(s,src.ty,found,cfg), universes, order }
+}
+
+/// insertTranslationsChecked: each source goes to the first target that fits. Lean only warns about the others.
+priv fn translate_pair_all(mut s: State, dual: bool, sources: Vec<u64>, targets: Vec<u64>, cfg: TranslateConfig) fails { ElabError } {
+    if sources.len() != targets.len() { fail .Message { text: "${translate_attr_name(dual)}: different numbers of declarations to translate", pos: 0 } }
+    let left = targets.clone()
+    for source in sources {
+        let missing: Option<str> = .None
+        let chosen: Option<u64> = .None
+        for i in 0..left.len() {
+            match try translate_check(mut s,dual,source,left[i],cfg,false) {
+                .Ok(rule) => { translate_insert(mut s,dual,source,rule.clone()); chosen = .Some(i); break },
+                .Err(.Unsupported(what)) => missing = .Some(what.clone()),
+                .Err(.Message { .. }) => (),
+                .Err(e) => fail e.clone(),
+            }
+        }
+        if chosen is .Some(k) { left = [left[i] for i in 0..left.len() if i != k] } else if missing is .Some(what) { fail .Unsupported(what.clone()) }
+    }
+}
+
+/// Fields, parents that are no subobjects, and constructors.
+priv fn translate_members(s: State, id: u64) -> Vec<Vec<u64>> fails { ElabError } {
+    let name = s.env.consts[id].name
+    let fields: Vec<u64> = []
+    let parents: Vec<u64> = []
+    if s.env.structures.get_view(name) is .Some(st) {
+        for f in st.fields {
+            let .Some(p) = st.field_projections.get_cloned(f) else { fail .Unsupported("projection of a translated structure") }
+            fields.push(p)
+        }
+        for parent in st.parents {
+            let .Some(p) = st.parent_projections.get_cloned(parent) else { fail .Unsupported("parent of a translated structure") }
+            if !fields.contains(p) { parents.push(p) }
+        }
+    }
+    let constructors = if s.env.consts[id].kind is .Inductive { ctors,.. } { ctors.clone() } else { [] }
+    [move fields,move parents,move constructors]
+}
+
+/// findAuxDecls, in the order in which the constants occur.
+priv fn translate_aux(mut s: State, src: ConstInfo, root: u64) -> Vec<u64> fails { ElabError } {
+    let base = translate_user(mut s.names,root).1
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let todo: Vec<u64> = []
+    if translate_value(src) is .Some(v) { todo.push(v) }
+    todo.push(src.ty)
+    while !todo.is_empty() {
+        let t = todo.pop() ?? break
+        if !seen.insert(t) { continue }
+        match s.terms.at(t) {
+            .App { fun,arg } => { todo.push(arg); todo.push(fun) },
+            .Lam { ty,body,.. } | .Pi { ty,body,.. } => { todo.push(body); todo.push(ty) },
+            .Let { ty,value,body,.. } => { todo.push(body); todo.push(value); todo.push(ty) },
+            .Proj { value,.. } => todo.push(value),
+            .Const { name,.. } => {
+                let proof = s.names.node(name) is .Str { .. } && s.names.last(name).starts_with("_proof_")
+                let user = translate_user(mut s.names,name).1
+                if !(proof || s.names.parent(user) == base || s.names.node(name) is .Num { .. }) || out.contains(name) { continue }
+                let .Some(id) = find_const(mut s,name)? else { continue }
+                if translate_value(s.env.consts[id]).is_some() { out.push(name) }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Name.isInternalDetail
+priv fn translate_internal(ns: Names, name: u64) -> bool {
+    let .Str { parent,.. } = ns.node(name) else { return name != 0 }
+    let s = ns.last(name)
+    if s.starts_with("_") { return true }
+    for pre in ["eq_","match_","proof_","omega_"] {
+        if s.starts_with(pre) && translate_digits(s,pre.len(),true) { return true }
+    }
+    while parent != 0 {
+        if ns.node(parent) is .Num { .. } || ns.last(parent).starts_with("_") { return true }
+        parent = ns.parent(parent)
+    }
+    false
+}
+
+/// A new name `OWNER._to_additive_N`.
+priv fn translate_new_name(mut s: State, dual: bool, owner: u64) -> u64 fails { ElabError } {
+    let i = 1u64
+    while true {
+        let name = s.names.str(owner,"_${translate_attr_name(dual)}_$i")
+        let user = translate_user(mut s.names,name).1
+        if find_const(mut s,name)?.is_none() && command_lookup(mut s,user)?.is_none() { return name }
+        i += 1
+    }
+    fail .Timeout
+}
+
+/// transformDeclRec: translate `source` after the auxiliary declarations that it uses.
+priv fn translate_decl(mut s: State, root: TranslateRoot, source: u64, mut batch: CommandGeneratorBatch) fails { ElabError } {
+    let main = source == root.source
+    if !main && translate_rule(s,root.dual,source).is_some() { return }
+    let (private,user) = translate_user(mut s.names,source)
+    if !main && !translate_internal(s.names,user) {
+        fail .Message { text: "the declaration ${s.names.show(root.source)} depends on ${s.names.show(source)}, which has no translation", pos: 0 }
+    }
+    let base = translate_user(mut s.names,root.source).1
+    let target = if main { root.target } else if command_replace_prefix(mut s.names,user,base,root.target) is .Some(n) {
+        if private != 0 { translate_private(mut s,n) } else { n }
+    } else if s.names.node(source) is .Num { .. } { fail .Unsupported("translation of a name with macro scopes") }
+    else { translate_new_name(mut s,root.dual,source)? }
+    if find_const(mut s,target)?.is_some() { return }
+    let src = translate_const(mut s,source)?
+    if src.safety != .Safe { fail .Unsupported("translation of an unsafe declaration") }
+    let original = src.ty
+    let cache: Map<u64,u64> = Map.new()
+    src.ty = translate_unfold_aux(mut s,src.ty,mut cache)?
+    if translate_value(src) is .Some(v) {
+        let value = translate_unfold_aux(mut s,v,mut cache)?
+        src.kind = match src.kind {
+            .Definition { height,abbreviation,.. } => .Definition { value,height,abbreviation },
+            .Theorem(_) => .Theorem(value), _ => .Opaque(value),
+        }
+    }
+    for aux in translate_aux(mut s,src,root.source)? { if aux != source { translate_decl(mut s,root,aux,mut batch)? } }
+    let fixed = if main { root.cfg.fixed.clone() } else { [] }
+    if !main && !root.cfg.fixed.is_empty() {
+        let outer = translate_params(s.terms,translate_const(mut s,root.source)?.ty)
+        let inner = translate_params(s.terms,original)
+        for i in root.cfg.fixed { if i < outer.len() && inner.find_index({ n => n == outer[i] }) is .Some(j) { fixed.push(j) } }
+    }
+    if !main { batch.expected.push(s.names.show(target)) }
+    let order = if main { root.cfg.order.clone() ?? TranslateOrder {} } else { TranslateOrder {} }
+    let rename = if main { root.cfg.rename.clone() } else { Map.new() }
+    let (made,found) = translate_copy(mut s,root.dual,src,target,order,fixed,rename)?
+    let id = s.add_const(move made)
+    let relevant = if main { translate_relevant(s,src.ty,found,root.cfg) } else { found }
+    translate_insert(mut s,root.dual,source,TranslateRule { target,relevant,order })
+    translate_flags(mut s,source,target,id)?
+}
+
+/// What transformDeclRec copies besides the declaration.
+priv fn translate_flags(mut s: State, source: u64, target: u64, id: u64) fails { ElabError } {
+    if s.env.protected.contains(source) { let _ = s.env.protected.insert(target) }
+    if s.scope.unexposed.contains(source) { let _ = s.scope.unexposed.insert(target) }
+    if s.scope.noncomputable_names.contains(source) { let _ = s.scope.noncomputable_names.insert(target) }
+    if s.env.consts[id].kind is .Definition { abbreviation: true,.. } && s.env.reducibility.get_cloned(source) == .Some(.Reducible) {
+        s.env.reducibility.insert(target,.Reducible)
+    }
+    if tactic_is_defeq(mut s,source) {
+        tactic_infer_defeq(mut s,id)?
+        if tactic_is_backward_defeq(mut s,target) && !tactic_is_defeq(mut s,target) { tactic_tag(mut s,"defeq",target) }
+    }
+    if s.modules.extensions.matchers.get_cloned(source) is .Some(m) { s.modules.extensions.matchers.insert(target,m.clone()) }
+}
+
+/// getEqnsFor? for a definition. Equations that Löb cannot make are recorded as missing.
+priv fn translate_equations(mut s: State, name: u64) -> Vec<u64> fails { ElabError } {
+    let out: Vec<u64> = []
+    let c = translate_const(mut s,name)?
+    if !(c.kind is .Definition { .. }) || s.modules.extensions.matchers.contains(name) || s.env.projections.contains(name) { return out }
+    if term_type_level(mut s,c.ty)? == 0 { return out }
+    while tactic_equation_at(mut s,name,out.len()+1)? is .Some(thm) { out.push(thm) }
+    out
+}
+
+/// copyInstanceAttribute
+priv fn translate_instance(mut s: State, source: u64, target: u64) fails { ElabError } {
+    let global = [(e.priority,e.depth) for e in s.env.instances if e.name == source]
+    let scoped = [(e.0,e.1.priority) for e in s.modules.extensions.scoped_instances if e.1.name == source]
+    if global.is_empty() && scoped.is_empty() { return }
+    if s.env.reducibility.get_cloned(source) is .Some(r) && (r == .Implicit || r == .Instances) { s.env.reducibility.insert(target,r) }
+    if !global.is_empty() {
+        let (priority,depth) = global[global.len()-1]
+        if depth == 0 { add_instance(mut s,target,priority)? } else { add_local_instance(mut s,target,priority)? }
+    } else {
+        let (ns,priority) = scoped[scoped.len()-1]
+        add_scoped_instance(mut s,ns,target,priority)?
+    }
+}
+
+/// The attributes run in the order of their application time.
+priv fn translate_attr_late(name: str) -> bool { name.starts_with("simps") || name == "reassoc" }
+
+/// Term.applyAttributes for one attribute. Generated declarations belong to this transaction.
+priv fn translate_attr(mut s: State, decl: u64, stx: u64, mut batch: CommandGeneratorBatch) fails { ElabError } {
+    let list = s.stx_node(s.name("null"),[stx],s.stx[stx].start,s.stx[stx].end)
+    let waiting = std.mem.replace(mut s.scope.generators,[])
+    command_apply_attrs(mut s,decl,command_attrs(mut s,list)?)?
+    command_collect_raw(mut s,decl,list)?
+    let calls = std.mem.replace(mut s.scope.generators,move waiting)
+    for call in calls {
+        let label = s.names.show(call.attribute)
+        match label {
+            "ext" => term_ext_generator(mut s,call,mut batch)?,
+            "mk_iff" => induct_iff_generator(mut s,call,mut batch)?,
+            _ if label.starts_with("to_additive") || label.starts_with("to_dual") => translate_run(mut s,call.parent,label,call.raw,mut batch)?,
+            _ => command_generated(mut s,call.parent,label,call.raw)?,
+        }
+    }
+}
+
+/// applyAttributes. The result has the translations of a nested `to_additive`.
+priv fn translate_attributes(mut s: State, root: TranslateRoot, mut batch: CommandGeneratorBatch) -> Vec<u64> fails { ElabError } {
+    let cfg = root.cfg.clone()
+    if !cfg.existing && !cfg.hidden { translate_instance(mut s,root.source,root.target)? }
+    let same = [a for a in cfg.attrs if command_attr_name(s,a) == translate_attr_name(root.dual)]
+    if same.len() > 1 { fail .Message { text: "cannot apply ${translate_attr_name(root.dual)} multiple times.", pos: 0 } }
+    let nested: Vec<u64> = []
+    if !same.is_empty() {
+        let inner = translate_config(mut s,same[0],translate_const(mut s,root.source)?.ty)?
+        nested = translate_apply(mut s,root.dual,root.target,inner,mut batch)?
+    }
+    let decls: Vec<u64> = [root.source,root.target]
+    decls.append_copy(nested)
+    for late in [false,true] {
+        for a in cfg.attrs {
+            let name = command_attr_name(s,a)
+            if name == translate_attr_name(root.dual) || late != translate_attr_late(name) { continue }
+            if !name.starts_with("simps") { for d in decls { translate_attr(mut s,d,a,mut batch)? }; continue }
+            let made: Vec<Vec<u64>> = []
+            for d in decls {
+                let run = SimpsRun { parent: 0, params: [], pos: s.stx[a].start }
+                let result = try simps_run(mut s,d,s.stx_arg(a,1),mut run)
+                for n in run.expected { batch.expected.push(n.clone()) }
+                result?
+                made.push(run.made.clone())
+            }
+            translate_lemmas(mut s,root,made)?
+        }
+    }
+    nested
+}
+
+/// translateLemmas: pair what an attribute made for each declaration.
+priv fn translate_lemmas(mut s: State, root: TranslateRoot, made: Vec<Vec<u64>>) fails { ElabError } {
+    for i in 1..made.len() {
+        let sources = [n for n in made[i-1] if translate_rule(s,root.dual,n).is_none()]
+        let targets = [n for n in made[i] if translate_rule(s,root.dual,n).is_none()]
+        translate_pair_all(mut s,root.dual,sources,targets,root.cfg)?
+    }
+}
+
+/// addTranslationAttr: the result has all translations that it made or found.
+priv fn translate_apply(mut s: State, dual: bool, source: u64, cfg: TranslateConfig, mut batch: CommandGeneratorBatch) -> Vec<u64> fails { ElabError } {
+    let target = if cfg.same { source } else if cfg.hidden { translate_new_name(mut s,dual,source)? } else { translate_target(mut s,dual,source,cfg.explicit)? }
+    if target == source && !cfg.same {
+        fail .Message { text: "${translate_attr_name(dual)}: the generated translated name equals the original name `${s.names.show(source)}`", pos: 0 }
+    }
+    let root = TranslateRoot { dual, cfg: cfg.clone(), source, target }
+    if find_const(mut s,target)?.is_some() {
+        translate_class(mut s,dual,source,cfg)?
+        let rule = translate_check(mut s,dual,source,target,cfg,true)?
+        translate_insert(mut s,dual,source,rule)
+        let .Some(i) = find_const(mut s,source)? else { fail .Unsupported("translated declaration") }
+        let .Some(j) = find_const(mut s,target)? else { fail .Unsupported("translation") }
+        let a = translate_members(s,i)?
+        let b = translate_members(s,j)?
+        for k in 0..a.len() { translate_pair_all(mut s,dual,a[k],b[k],cfg)? }
+    } else {
+        batch.expected.push(s.names.show(target))
+        if translate_value(translate_const(mut s,source)?).is_none() {
+            fail .Message { text: "`${translate_attr_name(dual)}` cannot translate `${s.names.show(source)}` because it has no value.", pos: 0 }
+        }
+        translate_decl(mut s,root,source,mut batch)?
+    }
+    if !cfg.existing {
+        let made: Vec<Vec<u64>> = []
+        let failed: Option<str> = .None
+        for name in [source,target] {
+            match try translate_equations(mut s,name) {
+                .Ok(names) => made.push(names.clone()),
+                .Err(.Unsupported(what)) => failed = .Some(what.clone()),
+                .Err(e) => fail e.clone(),
+            }
+        }
+        if failed is .Some(_) { command_missing(mut s,source,"equation lemmas for ${translate_attr_name(dual)}",.None)? }
+        else { translate_lemmas(mut s,root,made)? }
+    }
+    let nested = translate_attributes(mut s,root,mut batch)?
+    nested.push(target)
+    nested
+}
+
+priv fn translate_generator(mut s: State, call: CommandGeneratorCall, mut batch: CommandGeneratorBatch) -> Result<(),ElabError> {
+    let attr = s.names.show(call.attribute)
+    try translate_run(mut s,call.parent,attr,call.raw,mut batch)
+}
+
+priv fn translate_run(mut s: State, source: u64, attr: str, raw: u64, mut batch: CommandGeneratorBatch) fails { ElabError } {
+    let dual = attr.starts_with("to_dual")
+    if attr.ends_with("_dont_translate") {
+        let fresh = if dual { s.modules.extensions.dual.fixed.insert(source) } else { s.modules.extensions.additive.fixed.insert(source) }
+        if !fresh { fail command_fail(s,raw,"duplicate $attr") }
+        return
+    }
+    if attr.ends_with("_do_translate") {
+        if translate_rule(s,dual,source).is_some() { fail command_fail(s,raw,"duplicate $attr") }
+        s.env.undo.push(.Translation { dual, name: source, old: .None })
+        translate_set(mut s,dual,source,.Some(TranslateRule { target: source, relevant: .None }))
+        return
+    }
+    if dual { fail .Unsupported("to_dual") }
+    if s.modules.extensions.additive.rules.len() == 0 && !s.modules.loaded.contains(s.name("Mathlib.Tactic.Translate.ToAdditive")) {
+        fail .Unsupported("to_additive without Mathlib translation data")
+    }
+    let cfg = translate_config(mut s,raw,translate_const(mut s,source)?.ty)?
+    let _ = translate_apply(mut s,dual,source,cfg,mut batch)?
+}
+
+/// The commands of `to_additive` and `to_dual`, by their first word.
+priv fn translate_command_kind(s: State, stx: u64) -> bool {
+    let kind = term_kind(s,stx)
+    kind.starts_with("Mathlib.Tactic.ToAdditive.") || kind.starts_with("Mathlib.Tactic.ToDual.")
+}
+
+priv fn translate_command(mut s: State, stx: u64) fails { ElabError } {
+    let word = command_atom(s,s.stx_arg(stx,0))
+    let dual = word.contains("to_dual")
+    match word {
+        "insert_to_additive_translation" | "insert_to_dual_translation" => {
+            let source = command_ident(s,s.stx_arg(stx,1))?
+            let target = command_ident(s,s.stx_arg(stx,2))?
+            if translate_rule(s,dual,source).is_some() || (dual && translate_rule(s,dual,target).is_some()) { fail command_fail(s,stx,"the translation exists already") }
+            translate_insert(mut s,dual,source,TranslateRule { target })
+        },
+        "to_additive_name_hint" | "to_dual_name_hint" => {
+            let ids: Vec<u64> = []
+            let todo = command_args(s,stx)
+            todo.reverse()
+            while !todo.is_empty() {
+                let at = todo.pop() ?? break
+                if s.stx[at].node is .Ident { .. } { ids.push(at) }
+                else if s.stx[at].node is .Node { .. } { let inner = command_args(s,at); inner.reverse(); todo.append_move(inner) }
+            }
+            let names: Vec<str> = []
+            for id in ids {
+                let text = s.names.show(command_ident(s,id)?)
+                let first = text.byte(0)
+                if first >= 97 && first <= 122 { fail command_fail(s,id,"`$text` should be capitalized") }
+                names.push(text)
+            }
+            for i in 0..names.len()/2 {
+                let (a,b) = (names[2*i].clone(),names[2*i+1].clone())
+                if dual { translate_hint(mut s.modules.extensions.dual,a,b); translate_hint(mut s.modules.extensions.dual,b,a) }
+                else { translate_hint(mut s.modules.extensions.additive,a,b) }
+            }
+        },
+        _ => fail .Unsupported(word.clone()),
+    }
+}
