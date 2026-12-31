@@ -20,6 +20,53 @@ priv fn meta_imax(mut ts: Terms, a: u64, b: u64) -> u64 {
     ts.level(.IMax { a, b })
 }
 
+// inferAppType uses instantiateBetaRevRange: only applications originally
+// headed by a bound variable acquire a beta redex during this substitution.
+priv fn meta_instantiate_beta(mut ts: Terms, body: u64, args: Vec<u64>) -> u64 {
+    if ts.facts[body].loose == 0 || args.is_empty() { return body }
+    let beta = args.any { a => ts.at(a) is .Lam }
+    if !beta { return ts.instantiate(body, args) }
+    let seen: Map<(u64, u64), u64> = Map.new()
+    meta_beta_at(mut ts, body, args, 0, mut seen)
+}
+
+priv fn meta_beta_at(mut ts: Terms, e: u64, args: Vec<u64>, depth: u64, mut seen: Map<(u64, u64), u64>) -> u64 {
+    if ts.facts[e].loose <= depth { return e }
+    if seen.get_cloned((e, depth)) is .Some(r) { return r }
+    let r = match ts.at(e) {
+        .BVar { index } => {
+            let i = index - depth
+            if i < args.len() { ts.lift(args[args.len() - 1 - i], depth) }
+            else { ts.mk(.BVar { index: index - args.len() }) }
+        },
+        .App { fun, arg } => {
+            let f = meta_beta_at(mut ts, fun, args, depth, mut seen)
+            let a = meta_beta_at(mut ts, arg, args, depth, mut seen)
+            if ts.at(ts.head(e)) is .BVar { meta_beta_apps(mut ts, f, [a]) }
+            else { ts.mk(.App { fun: f, arg: a }) }
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            let d = meta_beta_at(mut ts, ty, args, depth, mut seen)
+            let b = meta_beta_at(mut ts, body, args, depth + 1, mut seen)
+            if ts.at(e) is .Lam { ts.mk(.Lam { name, info, ty: d, body: b }) }
+            else { ts.mk(.Pi { name, info, ty: d, body: b }) }
+        },
+        .Let { name, ty, value, body } => {
+            let d = meta_beta_at(mut ts, ty, args, depth, mut seen)
+            let v = meta_beta_at(mut ts, value, args, depth, mut seen)
+            let b = meta_beta_at(mut ts, body, args, depth + 1, mut seen)
+            ts.mk(.Let { name, ty: d, value: v, body: b })
+        },
+        .Proj { strukt, index, value } => {
+            let v = meta_beta_at(mut ts, value, args, depth, mut seen)
+            ts.mk(.Proj { strukt, index, value: v })
+        },
+        _ => e,
+    }
+    seen.insert((e, depth), r)
+    r
+}
+
 priv fn meta_get_level(mut s: State, e: u64) -> u64 fails { ElabError } {
     let ty = infer_type(mut s, e)?
     let w = whnf(mut s, ty, .SemiReducible)?
@@ -55,6 +102,16 @@ priv fn meta_infer_proj(mut s: State, strukt: u64, idx: u64, value: u64) -> u64 
 }
 
 pub fn infer_type(mut s: State, t: u64) -> u64 fails { ElabError } {
+    meta_begin(mut s)
+    defer { meta_end(mut s) }
+    let cache = meta_closed(s.terms, t)
+    if cache && s.meta.inference.get_cloned(t) is .Some(r) { return r }
+    let r = meta_infer_core(mut s, t)?
+    if cache && meta_closed(s.terms, r) { s.meta.inference.insert(t, r) }
+    r
+}
+
+priv fn meta_infer_core(mut s: State, t: u64) -> u64 fails { ElabError } {
     match s.terms.at(t) {
         .BVar { .. } => fail .Message { text: "unexpected bound variable", pos: 0 },
         .FVar { id } => {
@@ -80,14 +137,14 @@ pub fn infer_type(mut s: State, t: u64) -> u64 fails { ElabError } {
             let start = 0u64
             for j in 0..args.len() {
                 if !(s.terms.at(ty) is .Pi) {
-                    let inst = s.terms.instantiate(ty, args.slice(start, j))
+                    let inst = meta_instantiate_beta(mut s.terms, ty, args.slice(start, j))
                     ty = whnf(mut s, inst, .SemiReducible)?
                     start = j
                 }
                 let .Pi { body, .. } = s.terms.at(ty) else { fail .Message { text: "function expected", pos: 0 } }
                 ty = body
             }
-            s.terms.instantiate(ty, args.slice(start, args.len()))
+            meta_instantiate_beta(mut s.terms, ty, args.slice(start, args.len()))
         },
         .Pi { name, info, ty, body } | .Lam { name, info, ty, body } => {
             let old = s.ctx
@@ -101,7 +158,9 @@ pub fn infer_type(mut s: State, t: u64) -> u64 fails { ElabError } {
                 let v = meta_get_level(mut s, b)?
                 let u = meta_get_level(mut s, ty)?
                 let l = meta_imax(mut s.terms, u, v)
-                s.terms.mk(.Sort { level: l })
+                let seen: Map<u64,u64> = Map.new()
+                let normalized = meta_norm_level_core(.Some(s.names), mut s.terms, l, mut seen)
+                s.terms.mk(.Sort { level: normalized })
             }
         },
         .Let { name, ty, value, body } => {
