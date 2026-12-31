@@ -274,7 +274,8 @@ def render(results, manifest, sig):
                      "of 120 s per file; later runs use the options of Mathlib's lakefile.")
     parts.extend(type_sections(results))
     parts.extend(root_sections(results))
-    exceptions = [r for r in results if r["status"] != "ok"]
+    exceptions = [r for r in results if r["status"] not in ("ok", "timeout")]
+    limited = [r for r in results if r["status"] == "timeout"]
     parts += ["## Crashes, timeouts and measurement failures",
               f"{statuses['crash']} crashes; {statuses['timeout']} timeouts ({sig['limit_s']} s per file, including the reference check); "
               f"{statuses['protocol error']} protocol errors; {statuses['harness error']} oracle/harness errors. "
@@ -283,6 +284,11 @@ def render(results, manifest, sig):
     if exceptions:
         parts.append(table([["Module","Outcome","Diagnostic / stage"], *[[r["module"],r["status"],
             r["diagnostic"].replace("\n"," ")[:260]] for r in exceptions]]))
+    parts += ["## Files stopped by the time limit",
+              f"The limit is the same for all files: {sig['limit_s']} s. The first compiled tactic of a file also starts the "
+              "runtime inside this limit. These files were not verified; they are not failures of the elaborator.",
+              table([["Module","Lean constants","Stage"],*[[r["module"],r["total"],r["diagnostic"]] for r in limited]])
+              if limited else "None."]
     parts += ["## Complete files", ", ".join(r["module"] for r in results if r["complete"]) or "None."]
     buckets=Counter()
     examples={}

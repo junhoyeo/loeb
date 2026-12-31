@@ -1,0 +1,731 @@
+namespace loeb.elab
+
+/// A discriminant and the user name of its equation, or 0.
+@derive(Copy)
+priv struct MatchDiscr { e: u64, h: u64 }
+
+/// AltLHS with the finished right-hand side and the equation variables.
+priv struct MatchAlt { vars: Vec<u64>, pats: Vec<MatchPat>, pos: u64 }
+
+/// elabPatterns: the patterns with the type of the right-hand side, or the index that has to
+/// become a discriminant because a pattern does not have the type of its discriminant.
+priv enum MatchLhs { Done { pats: Vec<u64>, ty: u64 }, Refine { column: u64, path: Vec<u64>, text: str, at: u64 } }
+
+priv enum MatchTry { Done { alts: Vec<MatchAlt>, rhss: Vec<u64> }, Refine { column: u64, path: Vec<u64>, text: str, at: u64 } }
+
+@derive(Copy)
+priv struct MatchPoint { trail: u64, pending: u64, holes: u64, consts: u64 }
+
+priv fn match_point(mut s: State) -> MatchPoint fails { ElabError } {
+    MatchPoint { trail: save(mut s)?, pending: s.terms_elab.pending.len(), holes: s.terms_elab.named_holes.len(), consts: s.env.consts.len() }
+}
+
+/// Core's SavedState.restore drops new declarations but keeps the auxiliary name generator.
+priv fn match_rewind(mut s: State, p: MatchPoint) fails { ElabError } {
+    restore(mut s, p.trail)?
+    s.terms_elab.pending.truncate(p.pending)
+    s.terms_elab.named_holes.truncate(p.holes)
+    // Constants that were only read from an imported module stay.
+    let declared: Set<u64> = Set.new()
+    for i in p.consts..s.env.consts.len() {
+        let n = s.env.consts[i].name
+        if !s.modules.constants.contains(n) { declared.insert(n) }
+    }
+    if declared.is_empty() { return }
+    while s.matching.by_value.len() > 0 {
+        let k = s.matching.by_value.keys_view()[s.matching.by_value.len() - 1]
+        if (s.matching.by_value.get_cloned(k) ?? 0) < p.consts { break }
+        let _ = s.matching.by_value.remove(k)
+    }
+    while s.matching.sparse.len() > 0 {
+        let k = s.matching.sparse.keys_view()[s.matching.sparse.len() - 1].clone()
+        if (s.matching.sparse.get_cloned(k) ?? 0) < p.consts { break }
+        let _ = s.matching.sparse.remove(k)
+    }
+    induct_restore_env(mut s, p.consts, declared)
+    let kept: Map<(u64, u64), (u64, u64, u64)> = Map.new()
+    for e in s.matching.aux_progress.entries() {
+        let (next, anchor, id) = e.1
+        if anchor != 0 && id >= p.consts { kept.insert(e.0, (next, 0, 0)) } else { kept.insert(e.0, (next, anchor, id)) }
+    }
+    s.matching.aux_progress = move kept
+}
+
+/// elabInaccessible. The marked metavariable stands for the annotation of the term.
+priv fn match_inaccessible(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let v = elab_term(mut s, s.stx_arg(stx, 1), expected)?
+    if s.terms.at(v) is .MVar { id } && s.mvars[id].value.is_none() { s.matching.inaccessible.insert(id); return v }
+    let hole = mk_mvar(mut s, infer_type(mut s, v)?, .Natural, 0)?
+    let .MVar { id } = s.terms.at(hole) else { return v }
+    meta_set_expr(mut s, id, v)
+    s.matching.inaccessible.insert(id)
+    hole
+}
+
+/// withSynthesize (elabTermEnsuringType stx ty).
+priv fn match_elab_synth(mut s: State, stx: u64, ty: u64) -> u64 fails { ElabError } {
+    let start = s.terms_elab.pending.len()
+    let floor = s.terms_elab.synth_floor
+    defer s.terms_elab.synth_floor = floor
+    s.terms_elab.synth_floor = start
+    let v = term_checked(mut s, stx, .Some(ty))?
+    term_synthesize(mut s, start)?
+    v
+}
+
+/// eraseIndices: the same family with fresh metavariables for its indices.
+priv fn match_erase_indices(mut s: State, ty: u64) -> u64 fails { ElabError } {
+    let w = whnf(mut s, ty, .SemiReducible)?
+    let h = s.terms.head(w)
+    let .Const { name, .. } = s.terms.at(h) else { return ty }
+    let .Some(i) = find_const(mut s, name)? else { return ty }
+    let .Inductive { nparams, .. } = s.env.consts[i].kind else { return ty }
+    let args = s.terms.args(w)
+    let r = h
+    for j in 0..std.num.min(nparams, args.len()) { r = s.terms.apps(r, [match_erase_indices(mut s, args[j])?]) }
+    let tel = infer_type(mut s, r)?
+    for _ in std.num.min(nparams, args.len())..args.len() {
+        if !(s.terms.at(tel) is .Pi { .. }) { tel = whnf(mut s, tel, .SemiReducible)? }
+        let .Pi { ty: dom, body, .. } = s.terms.at(tel) else { break }
+        let hole = mk_mvar(mut s, dom, .Natural, 0)?
+        r = s.terms.apps(r, [hole])
+        tel = s.terms.instantiate(body, [hole])
+    }
+    r
+}
+
+/// findDiscrRefinementPath, in the type of an inductive family first and then in its indices.
+priv fn match_refine_path(mut s: State, a: u64, b: u64, index: bool) -> Option<Vec<u64>> fails { ElabError } {
+    let t = whnf(mut s, a, .SemiReducible)?
+    let d = whnf(mut s, b, .SemiReducible)?
+    if index && (s.terms.at(t) is .FVar { .. } || s.terms.at(d) is .FVar { .. }) { return .Some([]) }
+    let xs = s.terms.args(t)
+    let ys = s.terms.args(d)
+    if ys.is_empty() || xs.len() != ys.len() { return .None }
+    let f = s.terms.head(t)
+    let g = s.terms.head(d)
+    let .Const { name, .. } = s.terms.at(f) else { return .None }
+    if !(s.terms.at(g) is .Const { .. }) || !is_def_eq(mut s, f, g, .SemiReducible)? { return .None }
+    let .Some(i) = find_const(mut s, name)? else { return .None }
+    let np = match s.env.consts[i].kind {
+        .Inductive { nparams, .. } if !index => nparams,
+        .Constructor { nparams, .. } if index => nparams,
+        _ => return .None,
+    }
+    for j in 0..xs.len() {
+        if is_def_eq(mut s, xs[j], ys[j], .SemiReducible)? { continue }
+        if index && j < np { return .None }
+        let .Some(rest) = match_refine_path(mut s, xs[j], ys[j], j >= np)? else { return .None }
+        let path: Vec<u64> = [j]
+        path.append_move(move rest)
+        return .Some(move path)
+    }
+    .None
+}
+
+/// The text of an error that Lean's `catch` around a pattern sees. A coercion that stays stuck is
+/// a type mismatch there; a feature that this elaborator lacks is not an answer.
+priv fn match_pattern_error(e: ElabError, at: u64) -> Option<(str, u64)> {
+    match e {
+        .Message { text, pos } => .Some((text.clone(), pos)),
+        .Unsupported { what } => if what.starts_with("stuck coercion") || what == "missing builtin: CoeT" { .Some(("type mismatch", at)) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn match_elab_patterns(mut s: State, stxs: Vec<u64>, match_ty: u64) -> MatchLhs fails { ElabError } {
+    let inside = s.matching.in_pattern
+    defer s.matching.in_pattern = inside
+    s.matching.in_pattern = true
+    let ty = match_ty
+    let pats: Vec<u64> = []
+    for i in 0..stxs.len() {
+        if !(s.terms.at(ty) is .Pi { .. }) { ty = whnf(mut s, ty, .SemiReducible)? }
+        let .Pi { ty: dom, body, .. } = s.terms.at(ty) else { fail .Message { text: "Failed to elaborate match expression", pos: s.stx[stxs[i]].start } }
+        let point = match_point(mut s)?
+        match (try match_elab_synth(mut s, stxs[i], dom)) {
+            .Ok(p) => { pats.push(p); ty = s.terms.instantiate(body, [p]) },
+            .Err(e) => {
+                let .Some((text, pos)) = match_pattern_error(e, s.stx[stxs[i]].start) else { fail e }
+                match_rewind(mut s, point)?
+                let erased = match_erase_indices(mut s, dom)?
+                match (try match_elab_synth(mut s, stxs[i], erased)) {
+                    .Ok(p) => {
+                        let path = match_refine_path(mut s, instantiate_mvars(mut s, infer_type(mut s, p)?)?, dom, false)?
+                        match_rewind(mut s, point)?
+                        if path is .Some(at) { return .Refine { column: i, path: at.clone(), text: text.clone(), at: pos } }
+                    },
+                    .Err(other) => { if match_pattern_error(other, pos).is_none() { fail other }; match_rewind(mut s, point)? },
+                }
+                fail .Message { text, pos }
+            },
+        }
+    }
+    .Done { pats: move pats, ty }
+}
+
+/// ToDepElimPattern.normalize: decide which terms are inaccessible and collect the variables.
+priv struct MatchNormal { locals: Vec<u64>, vars: Vec<u64> = [] }
+
+priv fn match_normal_var(mut n: MatchNormal, e: u64) -> MatchPat {
+    if n.vars.contains(e) { return .Inaccessible { e } }
+    n.vars.push(e)
+    .Var { x: e }
+}
+
+priv fn match_normal(mut s: State, e: u64, mut n: MatchNormal) -> MatchPat fails { ElabError } {
+    s.tick()?
+    if s.terms.at(e) is .MVar { id } {
+        if s.matching.inaccessible.contains(id) { return match_normal_forced(mut s, e, mut n)? }
+        if s.mvars[id].value is .Some(v) { return match_normal(mut s, v, mut n)? }
+        return match_normal_var(mut n, e)
+    }
+    if match_as(mut s, e) is .Some(a) {
+        let x = instantiate_mvars(mut s, a[1])?
+        let h = instantiate_mvars(mut s, a[3])?
+        if !n.vars.contains(x) { n.vars.push(x) }
+        let p = match_normal(mut s, a[2], mut n)?
+        if !n.vars.contains(h) { n.vars.push(h) }
+        return .As { x, p: [move p], h }
+    }
+    if match_value(mut s, e)? is .Some(v) { return .Val { e: v } }
+    if s.terms.at(e) is .FVar { .. } { return if n.locals.contains(e) { match_normal_var(mut n, e) } else { .Inaccessible { e } } }
+    if s.terms.at(s.terms.head(e)) is .MVar { .. } {
+        let next = instantiate_mvars(mut s, e)?
+        if next != e { return match_normal(mut s, next, mut n)? }
+        fail .Message { text: "Invalid pattern", pos: 0 }
+    }
+    if s.terms.head(e) == match_const(mut s, s.name("List.toArray"), 0) { fail .Unsupported("array literal pattern") }
+    if match_ctor_spine(mut s, e)? is .Some((name, args)) {
+        let .Const { levels, .. } = s.terms.at(s.terms.head(e)) else { fail .Unsupported("pattern constructor head") }
+        let np = match_ctor_params(mut s, name)?
+        let params = [instantiate_mvars(mut s, a)? for a in args.slice(0, np)]
+        let fields: Vec<MatchPat> = []
+        for a in args.slice(np, args.len()) { fields.push(match_normal(mut s, a, mut n)?) }
+        return .Ctor { name, levels, params: move params, fields: move fields }
+    }
+    let next = if match_offset(mut s, instantiate_mvars(mut s, e)?)? is .Some(v) { v } else { whnf(mut s, e, .SemiReducible)? }
+    if next != e { return match_normal(mut s, next, mut n)? }
+    .Inaccessible { e: instantiate_mvars(mut s, e)? }
+}
+
+priv fn match_normal_forced(mut s: State, e: u64, mut n: MatchNormal) -> MatchPat fails { ElabError } {
+    let v = instantiate_mvars(mut s, e)?
+    if s.terms.at(v) is .MVar { .. } || (s.terms.at(v) is .FVar { .. } && n.locals.contains(v)) { return match_normal_var(mut n, v) }
+    .Inaccessible { e: v }
+}
+
+/// isMatchValue and normLitValue.
+priv fn match_value(mut s: State, t: u64) -> Option<u64> fails { ElabError } {
+    let e = instantiate_mvars(mut s, t)?
+    if match_nat_digits(mut s, e) is .Some(d) { return .Some(match_nat_lit(mut s, d)) }
+    if s.terms.at(e) is .NatLit { id } { return .Some(match_nat_lit(mut s, s.terms.nats.keys_view()[id].clone())) }
+    if s.terms.at(e) is .StrLit { .. } { return .Some(e) }
+    let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return .None }
+    let args = s.terms.args(e)
+    if name == s.name("Char.ofNat") && args.len() == 1 && (match_nat_digits(mut s, args[0]).is_some() || s.terms.at(args[0]) is .NatLit { .. }) { return .Some(e) }
+    if name == s.name("Neg.neg") && args.len() == 3 && match_literal_type(mut s, args[2])? is .Some(ty) && ty == "Int" { return .Some(e) }
+    if match_literal_type(mut s, e)? is .Some(_) { return .Some(e) }
+    .None
+}
+
+priv fn match_literal_type(mut s: State, e: u64) -> Option<str> fails { ElabError } {
+    let args = s.terms.args(e)
+    if !(s.terms.at(s.terms.head(e)) is .Const { name, .. } && name == s.name("OfNat.ofNat")) || args.len() != 3 || !(s.terms.at(args[1]) is .NatLit { .. }) { return .None }
+    let ty = whnf(mut s, args[0], .SemiReducible)?
+    let .Const { name, .. } = s.terms.at(s.terms.head(ty)) else { return .None }
+    let n = s.names.show(name)
+    if n == "Int" || n == "Fin" || n == "BitVec" || n == "UInt8" || n == "UInt16" || n == "UInt32" || n == "UInt64" { .Some(n) } else { .None }
+}
+
+/// topSort: a pattern variable comes after the variables of its type.
+priv fn match_sort_vars(mut s: State, e: u64, vars: Vec<u64>, mut seen: Set<u64>, mut out: Vec<u64>) fails { ElabError } {
+    let t = instantiate_mvars(mut s, e)?
+    if (!s.terms.facts[t].fvar && !s.terms.facts[t].mvar) || !seen.insert(t) { return }
+    match s.terms.at(t) {
+        .FVar { .. } | .MVar { .. } => {
+            if !vars.contains(t) { return }
+            match_sort_vars(mut s, infer_type(mut s, t)?, vars, mut seen, mut out)?
+            out.push(t)
+        },
+        .App { fun, arg } => { match_sort_vars(mut s, fun, vars, mut seen, mut out)?; match_sort_vars(mut s, arg, vars, mut seen, mut out)? },
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } => { match_sort_vars(mut s, ty, vars, mut seen, mut out)?; match_sort_vars(mut s, body, vars, mut seen, mut out)? },
+        .Let { ty, value, body, .. } => {
+            match_sort_vars(mut s, ty, vars, mut seen, mut out)?
+            match_sort_vars(mut s, value, vars, mut seen, mut out)?
+            match_sort_vars(mut s, body, vars, mut seen, mut out)?
+        },
+        .Proj { value, .. } => match_sort_vars(mut s, value, vars, mut seen, mut out)?,
+        _ => {},
+    }
+}
+
+/// mkEqHEq.
+priv fn match_eq_heq(mut s: State, a: u64, b: u64) -> u64 fails { ElabError } { match_eq_and_proof(mut s, a, b)?.0 }
+
+/// The context without `clear`, as far as nothing else depends on it (withToClear).
+priv fn match_clear_ctx(mut s: State, clear: Vec<u64>, ty: u64) -> u64 fails { ElabError } {
+    let gone: Vec<u64> = []
+    let goal = instantiate_mvars(mut s, ty)?
+    let ids = s.locals(s.ctx)
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        let x = s.terms.mk(.FVar { id: ids[i] })
+        if !clear.contains(x) || s.terms.abstract_over(goal, [x]) != goal { continue }
+        let used = for id in ids.slice(i + 1, ids.len()) {
+            let y = s.terms.mk(.FVar { id })
+            if !gone.contains(y) && match_decl_depends(mut s, y, [x])? { break true }
+        } else { false }
+        if !used { gone.push(x) }
+    }
+    if gone.is_empty() { return s.ctx }
+    let ctx = s.ctx
+    while !gone.contains(s.terms.mk(.FVar { id: s.contexts[ctx].fvar })) || (for id in s.locals(s.contexts[ctx].parent) { if gone.contains(s.terms.mk(.FVar { id })) { break true } } else { false }) {
+        ctx = s.contexts[ctx].parent
+    }
+    let shared = s.locals(ctx).len() - 1
+    ctx = s.contexts[ctx].parent
+    for id in ids.slice(shared, ids.len()) {
+        if gone.contains(s.terms.mk(.FVar { id })) { continue }
+        s.contexts.push(Context { parent: ctx, fvar: id })
+        ctx = s.contexts.len() - 1
+    }
+    ctx
+}
+
+/// elabMatchAltView. The right-hand side is abstracted over the variables and equations.
+priv fn match_elab_alt(mut s: State, discrs: Vec<MatchDiscr>, row: MatchAltSyntax, match_ty: u64, clear: Vec<u64>, mut alts: Vec<MatchAlt>, mut rhss: Vec<u64>)
+    -> Option<MatchTry> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    if row.pats.len() != discrs.len() { fail .Message { text: "Incorrect number of patterns", pos: row.pos } }
+    let c = MatchCollect {}
+    let stxs: Vec<u64> = []
+    for p in row.pats { stxs.push(match_collect_stx(mut s, p, mut c)?) }
+    let locals: Vec<u64> = []
+    for name in c.names {
+        let ty = term_fresh_type(mut s)?
+        locals.push(s.push_local(LocalDecl { name, info: .Default, ty }))
+    }
+    let start = s.terms_elab.pending.len()
+    let pats: Vec<u64> = []
+    let ty = match_ty
+    match match_elab_patterns(mut s, stxs, match_ty)? {
+        .Done { pats: ps, ty: t } => { pats = ps.clone(); ty = t },
+        .Refine { column, path, text, at } => return .Some(.Refine { column, path: path.clone(), text: text.clone(), at }),
+    }
+    term_synthesize(mut s, start)?
+    let n = MatchNormal { locals: locals.clone() }
+    let normal: Vec<MatchPat> = []
+    for p in pats { normal.push(match_normal(mut s, p, mut n)?) }
+    for x in locals {
+        if !n.vars.contains(x) { fail .Message { text: "Invalid pattern: a variable only occurs in inaccessible positions", pos: row.pos } }
+    }
+    let seen: Set<u64> = Set.new()
+    let sorted: Vec<u64> = []
+    for v in n.vars { match_sort_vars(mut s, v, n.vars, mut seen, mut sorted)? }
+    let types: Vec<u64> = []
+    for v in sorted { types.push(instantiate_mvars(mut s, infer_type(mut s, v)?)?) }
+    ty = instantiate_mvars(mut s, ty)?
+    s.ctx = ctx
+    let vars: Vec<u64> = []
+    let renamed: Map<u64, u64> = Map.new()
+    for i in 0..sorted.len() {
+        let name = if s.terms.at(sorted[i]) is .FVar { id } { s.fvars[id].name } else { term_fresh_binder_name(mut s, "x") }
+        let dom = match_head_beta(mut s.terms, match_replace_vars(mut s, types[i], sorted.slice(0, i), vars))
+        let x = s.push_local(LocalDecl { name, info: .Default, ty: dom })
+        renamed.insert(sorted[i], x)
+        vars.push(x)
+    }
+    ty = match_replace_vars(mut s, ty, sorted, vars)
+    let ps: Vec<MatchPat> = []
+    for p in normal { ps.push(match_pat_beta_all(mut s, match_pat_subst(mut s, p, sorted, vars, renamed))) }
+    let eqs: Vec<u64> = []
+    for i in 0..discrs.len() {
+        if discrs[i].h == 0 { continue }
+        eqs.push(match_local(mut s, discrs[i].h, match_eq_heq(mut s, discrs[i].e, match_pat_term(mut s, ps[i], false)?)?))
+    }
+    let flexible = s.terms.at(s.terms.head(ty)) is .MVar { .. }
+    let goal = if flexible { term_fresh_type(mut s)? } else { ty }
+    s.ctx = match_clear_ctx(mut s, clear, goal)?
+    let rhs = match_checked_rhs(mut s, row.rhs, goal)?
+    if flexible {
+        let approx = s.meta.const_approx
+        defer s.meta.const_approx = approx
+        s.meta.const_approx = true
+        if !is_def_eq(mut s, goal, ty, .SemiReducible)? { fail .Message { text: "Type mismatch: Alternative", pos: s.stx[row.rhs].start } }
+    }
+    let binders = vars.clone()
+    binders.append_copy(eqs)
+    rhss.push(if binders.is_empty() { match_thunk(mut s, rhs, true) } else { mk_lambda(mut s, binders, rhs)? })
+    alts.push(MatchAlt { vars: move vars, pats: move ps, pos: row.pos })
+    .None
+}
+
+priv fn match_pat_beta_all(mut s: State, p: MatchPat) -> MatchPat {
+    match p {
+        .Inaccessible { e } => .Inaccessible { e: match_pat_beta(mut s, e) },
+        .Ctor { name, levels, params, fields } => {
+            let ps = [match_pat_beta(mut s, q) for q in params]
+            let fs: Vec<MatchPat> = []
+            for f in fields { fs.push(match_pat_beta_all(mut s, f)) }
+            .Ctor { name, levels, params: move ps, fields: move fs }
+        },
+        .As { x, p: sub, h } => .As { x, p: [match_pat_beta_all(mut s, sub[0])], h },
+        _ => p.clone(),
+    }
+}
+
+priv fn match_elab_alts(mut s: State, discrs: Vec<MatchDiscr>, rows: Vec<MatchAltSyntax>, match_ty: u64, clear: Vec<u64>) -> MatchTry fails { ElabError } {
+    let alts: Vec<MatchAlt> = []
+    let rhss: Vec<u64> = []
+    for row in rows {
+        if match_elab_alt(mut s, discrs, row, match_ty, clear, mut alts, mut rhss)? is .Some(.Refine { column, path, text, at }) {
+            return .Refine { column, path: path.clone(), text: text.clone(), at }
+        }
+    }
+    .Done { alts: move alts, rhss: move rhss }
+}
+
+/// Whether abstracting the telescope of `match_ty` keeps its applications type correct.
+priv fn match_type_correct(mut s: State, match_ty: u64, n: u64) -> bool fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let xs: Vec<u64> = []
+    let t = match_ty
+    for _ in 0..n {
+        let .Pi { ty, .. } = s.terms.at(t) else { return true }
+        for x in xs {
+            let seen: Set<u64> = Set.new()
+            if !term_type_correct(mut s, ty, x, mut seen)? { return false }
+        }
+        let (x, rest) = match_open_pi(mut s, t)?
+        xs.push(x)
+        t = rest
+    }
+    for x in xs {
+        let seen: Set<u64> = Set.new()
+        if !term_type_correct(mut s, t, x, mut seen)? { return false }
+    }
+    true
+}
+
+/// getFVarsToGeneralize with mkGeneralizationForbiddenSet.
+priv fn match_generalized(mut s: State, targets: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let ids = s.locals(s.ctx)
+    let forbidden: Vec<u64> = []
+    let roots: Vec<u64> = []
+    for t in targets {
+        if s.terms.at(t) is .FVar { .. } { forbidden.push(t) } else { roots.push(instantiate_mvars(mut s, infer_type(mut s, t)?)?) }
+    }
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        let x = s.terms.mk(.FVar { id: ids[i] })
+        let used = forbidden.contains(x) || (for t in roots { if s.terms.abstract_over(t, [x]) != t { break true } } else { false })
+        if !used { continue }
+        if !forbidden.contains(x) { forbidden.push(x) }
+        roots.push(instantiate_mvars(mut s, s.fvars[ids[i]].ty)?)
+        if s.fvars[ids[i]].value is .Some(v) { roots.push(instantiate_mvars(mut s, v)?) }
+    }
+    let live = [t for t in targets if s.terms.at(t) is .FVar { .. }]
+    let out: Vec<u64> = []
+    for id in ids {
+        let x = s.terms.mk(.FVar { id })
+        let d = s.fvars[id]
+        if forbidden.contains(x) || d.value.is_some() || d.info == .InstImplicit || s.terms_elab.family_names.contains(id) ||
+            (s.terms_elab.rec_name is .Some(rec) && rec.1 == x) { continue }
+        if match_depends(mut s, d.ty, live)? { live.push(x); out.push(x) }
+    }
+    out
+}
+
+/// getIndexToInclude?: follow a path into the type of a discriminant.
+priv fn match_index_at(mut s: State, e: u64, path: Vec<u64>) -> Option<u64> fails { ElabError } {
+    let t = infer_type(mut s, e)?
+    for i in path {
+        let args = s.terms.args(whnf(mut s, t, .SemiReducible)?)
+        if i >= args.len() { return .None }
+        t = args[i]
+    }
+    .Some(t)
+}
+
+/// collectDeps: variables between the new index and the types of the discriminants.
+priv fn match_index_deps(mut s: State, index: u64, discrs: Vec<MatchDiscr>) -> Vec<u64> fails { ElabError } {
+    if !(s.terms.at(index) is .FVar { .. }) { return [index] }
+    let types: Vec<u64> = []
+    for d in discrs { types.push(instantiate_mvars(mut s, infer_type(mut s, d.e)?)?) }
+    let out: Vec<u64> = []
+    for id in s.locals(s.ctx) {
+        let x = s.terms.mk(.FVar { id })
+        if x == index { out.push(x); continue }
+        if discrs.any({ d => d.e == x }) || !(for t in types { if s.terms.abstract_over(t, [x]) != t { break true } } else { false }) { continue }
+        if match_decl_depends(mut s, x, [index])? { out.push(x) }
+    }
+    out
+}
+
+priv fn match_abstract_discr(mut s: State, match_ty: u64, e: u64) -> (u64, bool) fails { ElabError } {
+    let body = kabstract(mut s, instantiate_mvars(mut s, match_ty)?, e, .SemiReducible)?
+    let name = if s.terms.at(e) is .FVar { id } { s.fvars[id].name } else { s.name("x") }
+    let ty = instantiate_mvars(mut s, infer_type(mut s, e)?)?
+    (s.terms.mk(.Pi { name, info: .Default, ty, body }), s.terms.facts[body].loose != 0)
+}
+
+/// elabMatchAltViews and the rest of elabMatchAux: the match type is a `telescope` over the discriminants.
+priv fn match_elab(mut s: State, move discrs: Vec<MatchDiscr>, telescope: u64, move rows: Vec<MatchAltSyntax>, gen: bool, dependent: bool, pos: u64)
+    -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let clear: Vec<u64> = []
+    let first: Option<(str, u64)> = .None
+    let dep = dependent
+    let match_ty = telescope
+    loop {
+        s.tick()?
+        let point = match_point(mut s)?
+        let ds = discrs.clone()
+        let rs = rows.clone()
+        let ty = match_ty
+        let gone = clear.clone()
+        if gen {
+            let ys = match_generalized(mut s, [d.e for d in discrs])?
+            if !ys.is_empty() {
+                let wide = match_generalize(mut s, match_ty, discrs, ys)?
+                if match_type_correct(mut s, wide, discrs.len() + ys.len())? {
+                    ty = wide
+                    dep = true
+                    gone.append_copy(ys)
+                    for y in ys { ds.push(MatchDiscr { e: y, h: 0 }) }
+                    for r in mut rs { r.pats.append_move(match_generalized_names(mut s, ys, r, pos)?) }
+                }
+            }
+        }
+        match match_elab_alts(mut s, ds, rs, ty, gone)? {
+            .Done { alts, rhss } => return match_finish(mut s, ds, ty, alts.clone(), rhss.clone(), dep, pos)?,
+            .Refine { column, path, text, at } => {
+                if first.is_none() { first = .Some((text.clone(), at)) }
+                let .Some((why, where_at)) = first.clone() else { fail .Unsupported("match refinement") }
+                if column >= discrs.len() { fail .Message { text: why, pos: where_at } }
+                let .Some(index) = match_index_at(mut s, discrs[column].e, path)? else { fail .Message { text: why, pos: where_at } }
+                for d in discrs { if match_def_eq_guarded(mut s, d.e, index)? { fail .Message { text: why, pos: where_at } } }
+                match_rewind(mut s, point)?
+                let indices = match_index_deps(mut s, index, discrs)?
+                let i = indices.len()
+                while i > 0 { i -= 1; match_ty = match_abstract_discr(mut s, match_ty, indices[i])?.0 }
+                if !match_type_correct(mut s, match_ty, discrs.len() + indices.len())? { fail .Message { text: why, pos: where_at } }
+                let named = discrs[column].h != 0
+                let next: Vec<MatchDiscr> = []
+                for e in indices {
+                    next.push(MatchDiscr { e, h: if named { term_fresh_binder_name(mut s, "h") } else { 0 } })
+                    if s.terms.at(e) is .FVar { .. } { clear.push(e) }
+                }
+                next.append_copy(discrs)
+                discrs = move next
+                for r in mut rows {
+                    let ps = [match_syntax(mut s, "Lean.Parser.Term.hole", [], 0) for _ in indices]
+                    ps.append_copy(r.pats)
+                    r.pats = move ps
+                }
+                dep = true
+            },
+        }
+    }
+}
+
+/// The telescope with the generalized variables `ys` after the discriminants.
+priv fn match_generalize(mut s: State, match_ty: u64, discrs: Vec<MatchDiscr>, ys: Vec<u64>) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let xs: Vec<u64> = []
+    let t = match_ty
+    for _ in discrs {
+        if !(s.terms.at(t) is .Pi { .. }) { t = whnf(mut s, t, .SemiReducible)? }
+        let (x, rest) = match_open_pi(mut s, t)?
+        xs.push(x)
+        t = rest
+    }
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    for i in 0..discrs.len() { if s.terms.at(discrs[i].e) is .FVar { .. } { from.push(discrs[i].e); to.push(xs[i]) } }
+    mk_pi(mut s, xs, match_replace_vars(mut s, mk_pi(mut s, ys, t)?, from, to))?
+}
+
+/// Pattern variables for generalized variables keep a name that the source can still mean.
+priv fn match_generalized_names(mut s: State, ys: Vec<u64>, row: MatchAltSyntax, pos: u64) -> Vec<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let c = MatchCollect {}
+    for p in row.pats { let _ = match_collect_stx(mut s, p, mut c)? }
+    let out: Vec<u64> = []
+    let i = ys.len()
+    while i > 0 {
+        i -= 1
+        let .FVar { id } = s.terms.at(ys[i]) else { continue }
+        let name = s.fvars[id].name
+        if name == 0 || s.fvars[id].hidden || c.names.contains(name) || (s.names.parent(name) != 0 && !match_scoped_name(s, name)) { name = term_fresh_binder_name(mut s, "x") }
+        c.names.push(name)
+        let stx = match_name_syntax(mut s, name, 0, false)
+        if (match_head_const(mut s, stx)?).is_some() { stx = match_name_syntax(mut s, term_fresh_binder_name(mut s, "x"), 0, false) }
+        out.push(stx)
+    }
+    let _ = pos
+    out.reverse()
+    out
+}
+
+/// The matcher and its application, after the alternatives are elaborated.
+priv fn match_finish(mut s: State, discrs: Vec<MatchDiscr>, match_ty: u64, move alts: Vec<MatchAlt>, move rhss: Vec<u64>, dependent: bool, pos: u64)
+    -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    term_synth_defaults(mut s)?
+    let whole = instantiate_mvars(mut s, match_ty)?
+    for a in mut alts {
+        for v in a.vars {
+            let .FVar { id } = s.terms.at(v) else { continue }
+            let t = instantiate_mvars(mut s, s.fvars[id].ty)?
+            if s.terms.facts[t].mvar {
+                term_try_postpone(s)?
+                fail .Message { text: "Invalid match expression: The type of a pattern variable contains metavariables", pos: a.pos }
+            }
+            s.fvars[id].ty = t
+        }
+        for p in mut a.pats {
+            p = match_pat_instantiate(mut s, p)?
+            if s.terms.facts[match_pat_term(mut s, p, false)?].mvar {
+                term_try_postpone(s)?
+                fail .Message { text: "Invalid match expression: This pattern contains metavariables", pos: a.pos }
+            }
+        }
+    }
+    if !dependent && alts.len() == 1 && alts[0].vars.is_empty() && alts[0].pats.len() == 1 && alts[0].pats[0] is .Ctor { name, .. } &&
+        name == s.name("PUnit.unit") && s.terms.at(rhss[0]) is .Lam { body, .. } && s.terms.facts[body].loose == 0 { return body }
+    let xs: Vec<u64> = []
+    let t = whole
+    for _ in discrs {
+        if !(s.terms.at(t) is .Pi { .. }) { t = whnf(mut s, t, .SemiReducible)? }
+        let (x, rest) = match_open_pi(mut s, t)?
+        xs.push(x)
+        t = rest
+    }
+    let level = match_sort_level(mut s, t)?
+    let motive = mk_lambda(mut s, xs, t)?
+    let matcher = match_build(mut s, ctx, xs, [d.h for d in discrs], alts, level, pos)?
+    let e = s.terms.apps(matcher, [motive])
+    e = s.terms.apps(e, [d.e for d in discrs])
+    s.terms.apps(e, rhss)
+}
+
+priv fn match_pat_instantiate(mut s: State, p: MatchPat) -> MatchPat fails { ElabError } {
+    match p {
+        .Inaccessible { e } => .Inaccessible { e: instantiate_mvars(mut s, e)? },
+        .Val { e } => .Val { e: instantiate_mvars(mut s, e)? },
+        .Var { x } => .Var { x },
+        .Ctor { name, levels, params, fields } => {
+            let head = instantiate_mvars(mut s, match_const(mut s, name, levels))?
+            let .Const { levels: ls, .. } = s.terms.at(head) else { fail .Unsupported("pattern constructor head") }
+            let ps = [instantiate_mvars(mut s, q)? for q in params]
+            let fs: Vec<MatchPat> = []
+            for f in fields { fs.push(match_pat_instantiate(mut s, f)?) }
+            .Ctor { name, levels: ls, params: move ps, fields: move fs }
+        },
+        .As { x, p: sub, h } => .As { x, p: [match_pat_instantiate(mut s, sub[0])?], h },
+    }
+}
+
+/// `match`, `nomatch` and `fun` with alternatives, after `term_match` has elaborated compound discriminants.
+pub fn elab_match(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let pos = s.stx[stx].start
+    let kind = term_kind(s, stx)
+    if kind != "Lean.Parser.Term.match" && kind != "Lean.Parser.Term.nomatch" {
+        return match_fun(mut s, match_alts(mut s, if kind == "Lean.Parser.Term.fun" { s.stx_arg(stx, 1) } else { stx })?, expected, pos)?
+    }
+    let nomatch = kind == "Lean.Parser.Term.nomatch"
+    let rows: Vec<MatchAltSyntax> = if nomatch { [] } else { match_alts(mut s, s.stx_arg(stx, 5))? }
+    let nodes = match_separated(s, s.stx_arg(stx, if nomatch { 1 } else { 3 }))
+    let option = if nomatch { 0 } else { s.stx_arg(s.stx_arg(stx, 1), 0) }
+    let motive = if nomatch { 0 } else { s.stx_arg(s.stx_arg(stx, 2), 0) }
+    let gen = option == 0 || s.stx_kind(s.stx_arg(option, 3)) != s.name("Lean.Parser.Term.falseVal")
+    let discrs: Vec<MatchDiscr> = []
+    if motive != 0 {
+        if option != 0 && gen { fail .Message { text: "Cannot generalize with an explicit motive", pos: s.stx[option].start } }
+        let ty = elab_type(mut s, s.stx_arg(motive, 3))?
+        let tel = ty
+        let dep = false
+        for d in nodes {
+            if s.stx_arg(s.stx_arg(d, 0), 0) != 0 { fail .Message { text: "Explicit motive with a discriminant equality", pos: s.stx[d].start } }
+            if !(s.terms.at(tel) is .Pi { .. }) { tel = whnf(mut s, tel, .SemiReducible)? }
+            let .Pi { ty: dom, body, .. } = s.terms.at(tel) else {
+                fail .Message { text: "Function type expected for match motive", pos: s.stx[motive].start }
+            }
+            let v = instantiate_mvars(mut s, match_checked_rhs(mut s, s.stx_arg(d, 1), dom)?)?
+            if s.terms.facts[body].loose != 0 { dep = true }
+            tel = s.terms.instantiate(body, [v])
+            discrs.push(MatchDiscr { e: v, h: 0 })
+        }
+        return match_elab(mut s, move discrs, ty, move rows, false, dep, pos)?
+    }
+    for d in nodes {
+        let v = instantiate_mvars(mut s, elab_term(mut s, if nomatch { d } else { s.stx_arg(d, 1) }, .None)?)?
+        let h = if nomatch { 0 } else { s.stx_arg(s.stx_arg(d, 0), 0) }
+        let name = if h == 0 { 0 } else if s.stx_kind(h) == s.name("Lean.Parser.Term.hole") { term_fresh_binder_name(mut s, "h") } else { match_ident(s, h)? }
+        discrs.push(MatchDiscr { e: v, h: name })
+    }
+    if option == 0 && rows.len() == 1 && discrs.len() == 1 && discrs[0].h == 0 && rows[0].pats.len() == 1 {
+        let p = rows[0].pats[0]
+        if s.stx[p].node is .Ident { .. } && (match_head_const(mut s, p)?).is_none() && s.names.parent(match_ident(s, p)?) == 0 {
+            let name = match_ident(s, p)?
+            let ty = instantiate_mvars(mut s, infer_type(mut s, discrs[0].e)?)?
+            let x = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(discrs[0].e) })
+            let body = s.terms.abstract_over(instantiate_mvars(mut s, term_checked(mut s, rows[0].rhs, expected)?)?, [x])
+            return s.terms.mk(.Let { name, ty, value: discrs[0].e, body, nondep: false })
+        }
+    }
+    let ty = if expected is .Some(t) { instantiate_mvars(mut s, t)? } else { term_fresh_type(mut s)? }
+    let dep = false
+    let i = discrs.len()
+    while i > 0 {
+        i -= 1
+        let (next, used) = match_abstract_discr(mut s, ty, discrs[i].e)?
+        ty = next
+        if used { dep = true }
+    }
+    match_elab(mut s, move discrs, ty, move rows, gen, dep, pos)?
+}
+
+/// expandMatchAltsIntoMatch: `fun x₁ .. => match x₁, .. with alternatives`.
+priv fn match_fun(mut s: State, move rows: Vec<MatchAltSyntax>, expected: Option<u64>, pos: u64) -> u64 fails { ElabError } {
+    if rows.is_empty() { fail .Message { text: "empty match alternatives", pos } }
+    term_postpone_expected(mut s, expected)?
+    let .Some(result) = expected else { fail .Message { text: "expected function type for alternatives", pos } }
+    let xs: Vec<u64> = []
+    for _ in rows[0].pats {
+        let tel = whnf(mut s, result, .SemiReducible)?
+        let .Pi { ty, body, .. } = s.terms.at(tel) else { fail .Message { text: "expected function type for alternatives", pos } }
+        let x = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s, "x"), info: .Default, ty })
+        xs.push(x)
+        result = s.terms.instantiate(body, [x])
+    }
+    let ty = instantiate_mvars(mut s, result)?
+    let dep = false
+    let i = xs.len()
+    while i > 0 {
+        i -= 1
+        let (next, used) = match_abstract_discr(mut s, ty, xs[i])?
+        ty = next
+        if used { dep = true }
+    }
+    let e = match_elab(mut s, [MatchDiscr { e: x, h: 0 } for x in xs], ty, move rows, true, dep, pos)?
+    mk_lambda(mut s, xs, e)?
+}
+
+/// A single alternative on the variable `x`, for `intro` with a pattern.
+priv fn match_variable(mut s: State, x: u64, row: MatchAltSyntax, goal: u64, pos: u64) -> u64 fails { ElabError } {
+    let (ty, dep) = match_abstract_discr(mut s, goal, x)?
+    match_elab(mut s, [MatchDiscr { e: x, h: 0 }], ty, [row.clone()], false, dep, pos)?
+}
