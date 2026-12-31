@@ -138,6 +138,12 @@ def containsSample (_ : Nat) (x y : UInt64) : UInt64 := Id.run do
   let c := Char.ofNat (#[0,97,98,44032,128578,233,955,769][y.toNat%8]!)
   return flag (String.Internal.contains s c)
 
+def setSample (i : Nat) (x y : UInt64) : UInt64 := Id.run do
+  let s := #["", "abc", "가나🙂", "a\x00b", "éxλ", "🙂aé"][x.toNat%6]!
+  let offset := if i%13==0 then 2^80 else y.toNat%(s.utf8ByteSize+2)
+  let c := Char.ofNat (#[0,65,97,233,44032,128578][i%6]!)
+  return (String.Pos.Raw.set s ⟨offset⟩ c).hash
+
 def main : IO Unit := do
   printGroup natOps 20
   printGroup intOps 14
@@ -151,3 +157,4 @@ def main : IO Unit := do
   IO.println (digest memcmpSample)
   IO.println (digest containsSample)
   IO.println (digest fun _ x _ => x.toFloat.toBits)
+  IO.println (digest setSample)
