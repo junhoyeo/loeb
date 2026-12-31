@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Strict survey of every module of Init, Std, Lean and Mathlib, in resumable parts.
 
-    full_survey.py plan   --mathlib DIR --out DIR --base REV --loeb-elab EXE [--sample N --seed S]
+    full_survey.py plan   --mathlib DIR --out DIR --base REV --loeb-elab EXE [--sample N --seed S | --modules FILE.json]
     full_survey.py run    --out DIR --part K [--jobs N] [--memory GB]
     full_survey.py status --out DIR
     full_survey.py report --out DIR --file FILE.md
@@ -74,10 +74,16 @@ def plan(args):
     prefix = Path(subprocess.check_output([*LEAN, "--print-prefix"], text=True).strip())
     mods = order([*inventory(prefix/"src/lean", prefix/"lib/lean", GROUPS[:3]),
                   *inventory(args.mathlib, args.mathlib/".lake/build/lib/lean", GROUPS[3:])])
+    seed = args.seed
     if args.sample:
-        mods = draw(mods, args.sample, args.seed)
+        mods = draw(mods, args.sample, seed)
+    if args.modules:
+        fixed = json.loads(args.modules.read_text())
+        if missing := set(fixed["modules"])-set(mods):
+            raise SystemExit("not in the inventory: "+", ".join(sorted(missing)))
+        mods, seed = fixed["modules"], fixed["seed"]
     args.out.mkdir(parents=True, exist_ok=True)
-    atomic(path, dict(sample=args.sample, seed=args.seed if args.sample else None, base=args.base, exe=str(args.loeb_elab), mathlib=str(args.mathlib), src=str(prefix/"src/lean"),
+    atomic(path, dict(sample=args.sample, seed=seed, base=args.base, exe=str(args.loeb_elab), mathlib=str(args.mathlib), src=str(prefix/"src/lean"),
                       limit=args.limit, inputs=inputs(args.loeb_elab, args.mathlib),
                       parts=[mods[i:i+args.part_size] for i in range(0, len(mods), args.part_size)]))
     print(f"{len(mods)} modules in {-(-len(mods)//args.part_size)} parts:", dict(Counter(m.split('.')[0] for m in mods)))
@@ -187,6 +193,7 @@ def main():
     a.add_argument("--part-size", type=int, default=PART)
     a.add_argument("--sample", type=int)
     a.add_argument("--seed", type=int)
+    a.add_argument("--modules", type=Path, help="a recorded list, for example library-fresh-100.json")
     d.add_argument("--file", required=True, type=Path)
     b.add_argument("--part", required=True, type=int)
     b.add_argument("--jobs", type=int, default=8)
