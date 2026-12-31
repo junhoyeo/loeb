@@ -1,0 +1,166 @@
+namespace loeb.elab
+
+// Lean.Elab.BuiltinDo.Match and MatchExpr. By default the `match` of a `do` block does not
+// generalize: its motive is the constant type `m γ` of the block.
+
+/// `Term.isAtomicDiscr`: an identifier, `@x` or `?x`.
+priv fn do_atomic(s: State, stx: u64) -> bool {
+    if s.terms_elab.references.contains(stx) { return true }
+    let kind = term_kind(s, stx)
+    let id = if kind == "Lean.Parser.Term.explicit" || kind == "Lean.Parser.Term.syntheticHole" { s.stx_arg(stx, 1) } else { stx }
+    s.stx[id].node is .Ident { .. }
+}
+
+/// Whether the pattern is a syntax quotation, or `x@quotation`.
+priv fn do_quoted(s: State, pat: u64) -> bool {
+    let p = if term_kind(s, pat) == "Lean.Parser.Term.namedPattern" { s.stx_arg(pat, 3) } else { pat }
+    s.names.last(s.stx_kind(p)) == "quot" || term_kind(s, p) == "Lean.Parser.Term.dynamicQuot"
+}
+
+/// `elabDoMatch`.
+priv fn do_match(mut s: State, ctx: DoCtx, given: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let elem = given
+    let a = term_children(s, elem)
+    let discrs = term_children(s, a[4])
+    let changed = false
+    let i = 0u64
+    while i < discrs.len() {
+        let e = s.stx_arg(discrs[i], 1)
+        if !do_atomic(s, e) {
+            let value = term_ref(mut s, e, elab_term(mut s, e, .None)?)
+            discrs[i] = match_syntax(mut s, "Lean.Parser.Term.matchDiscr", [s.stx_arg(discrs[i], 0), value], e)
+            changed = true
+        }
+        i += 2
+    }
+    let dependent = s.stx_kind(s.stx_arg(s.stx_arg(a[1], 0), 3)) == s.name("Lean.Parser.Term.trueVal")
+    if changed {
+        a[4] = match_syntax(mut s, "null", discrs.clone(), a[4])
+        // Lean drops `(dependent := true)` here.
+        if dependent { a[1] = match_syntax(mut s, "null", [], elem) }
+        return do_element(mut s, ctx, s.stx_node(s.stx_kind(elem), move a, s.stx[elem].start, s.stx[elem].end), dec)?
+    }
+    let rows = match_alts(mut s, a[6])?
+    if rows.len() == 1 && rows[0].pats.len() == 1 && s.stx_arg(s.stx_arg(discrs[0], 0), 0) == 0 {
+        let y = rows[0].pats[0]
+        if s.stx[y].node is .Ident { .. } && match_head_const(mut s, y)?.is_none() {
+            let nested = match_syntax(mut s, "Lean.Parser.Term.doNested", [parser_matom(mut s, "do", elem), rows[0].rhs], elem)
+            return do_seq(mut s, ctx, do_seq_syntax(mut s, [do_let_syntax(mut s, y, s.stx_arg(discrs[0], 1), false), nested], elem), dec)?
+        }
+    }
+    let info = do_info_empty()
+    for row in rows { info = do_info_or(info, do_info_seq(mut s, row.rhs)?) }
+    if dependent || rows.any({ row => row.pats.any({ p => do_quoted(s, p) }) }) {
+        let same = do_rigid_eq(mut s, dec.ty, ctx.ty)?
+        if dependent && !same { fail .Message { text: "Dependent match is not supported when the result type of the `do` block is different to the result type of the `match`", pos: s.stx[elem].start } }
+        return do_fork(mut s, ctx, info, .TermMatch, elem, dec)?
+    }
+    if s.stx_arg(a[3], 0) != 0 { fail .Message { text: "The `do` elaborator does not support custom motives.", pos: s.stx[a[3]].start } }
+    if s.stx_arg(a[2], 0) != 0 { fail .Message { text: "The `do` elaborator does not support dependent matches and generalization by default.", pos: s.stx[a[2]].start } }
+    for row in rows { do_check_shadowing(s, ctx, do_pattern_vars(mut s, row.pats)?)? }
+    do_fork(mut s, ctx, info, .Match, elem, dec)?
+}
+
+/// `elabDoMatchCore` below the join point.
+priv fn do_match_branches(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let nodes = match_separated(s, s.stx_arg(elem, 4))
+    for d in nodes {
+        let e = elab_term(mut s, s.stx_arg(d, 1), .None)?
+        term_postpone_mvar(mut s, infer_type(mut s, e)?)?
+    }
+    let start = s.terms_elab.pending.len()
+    let discrs: Vec<MatchDiscr> = []
+    for d in nodes {
+        let e = instantiate_mvars(mut s, elab_term(mut s, s.stx_arg(d, 1), .None)?)?
+        let h = s.stx_arg(s.stx_arg(d, 0), 0)
+        if term_kind(s, h) == "Lean.binderIdent" { h = s.stx_arg(h, 0) }
+        discrs.push(MatchDiscr { e, h: if h == 0 { 0 } else if s.stx[h].node is .Ident { name, .. } { name } else { term_fresh_binder_name(mut s, "h") } })
+    }
+    term_synthesize(mut s, start)?
+    let ty = do_m(mut s.terms, ctx.monad, ctx.ty)
+    let i = discrs.len()
+    while i > 0 {
+        i -= 1
+        let dom = instantiate_mvars(mut s, infer_type(mut s, discrs[i].e)?)?
+        let before = [d.e for d in discrs.slice(0, i)]
+        ty = s.terms.mk(.Pi { name: term_fresh_binder_name(mut s, "x"), info: .Default, ty: s.terms.abstract_over(dom, before), body: ty })
+    }
+    let rows = match_alts(mut s, s.stx_arg(elem, 6))?
+    for row in mut rows { row.rhs = do_embed(mut s, ctx, .Seq { seq: row.rhs, dec }, row.rhs) }
+    let pos = s.stx[elem].start
+    match match_elab_alts(mut s, discrs, rows, ty, [])? {
+        .Done { alts, rhss } => match_finish(mut s, discrs, ty, alts.clone(), rhss.clone(), true, pos, false)?,
+        .Refine { text, at, .. } => fail .Message { text: text.clone(), pos: at },
+    }
+}
+
+/// `expandToTermMatch`, for syntax patterns and `(dependent := true)`.
+priv fn do_term_match(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let a = term_children(s, elem)
+    let dependent = s.stx_kind(s.stx_arg(s.stx_arg(a[1], 0), 3)) == s.name("Lean.Parser.Term.trueVal")
+    let alts = term_children(s, s.stx_arg(a[6], 0))
+    for alt in mut alts {
+        let parts = term_children(s, alt)
+        for lhs in match_separated(s, parts[1]) {
+            if match_separated(s, lhs).any({ p => do_quoted(s, p) }) { fail .Unsupported("syntax pattern in a do match") }
+            do_check_shadowing(s, ctx, do_pattern_vars(mut s, match_separated(s, lhs))?)?
+        }
+        parts[3] = do_embed(mut s, ctx, if dependent { .Refined { seq: parts[3], dec } } else { .Seq { seq: parts[3], dec } }, parts[3])
+        alt = s.stx_node(s.stx_kind(alt), move parts, s.stx[alt].start, s.stx[alt].end)
+    }
+    let body = match_syntax(mut s, "Lean.Parser.Term.matchAlts", [match_syntax(mut s, "null", move alts, a[6])], a[6])
+    let stx = match_syntax(mut s, "Lean.Parser.Term.match", [a[0], a[2], a[3], a[4], a[5], body], elem)
+    elab_term(mut s, stx, .Some(do_m(mut s.terms, ctx.monad, ctx.ty)))?
+}
+
+/// `elabDoSeqWithRefinedType`: `ty` is `m γ` for the type `γ` of this alternative.
+priv fn do_refined(mut s: State, ctx: DoCtx, seq: u64, dec: DoCont, ty: u64) -> u64 fails { ElabError } {
+    let result = {
+        let depth = meta_enter_depth(mut s, false)
+        defer meta_leave_depth(mut s, depth)
+        let hole = do_fresh_type(mut s, ctx.monad)?
+        if !is_def_eq(mut s, ty, do_m(mut s.terms, ctx.monad, hole), .SemiReducible)? {
+            fail .Message { text: "Could not determine dependently-refined result type of `do` block.", pos: s.stx[seq].start }
+        }
+        instantiate_mvars(mut s, hole)?
+    }
+    let inner = DoCtx { ty: result, ret: result, ..ctx.clone() }
+    do_seq(mut s, inner, seq, DoCont { ty: result, ..dec })?
+}
+
+/// `elabDoMatchExpr`. Without `(meta := false)` the discriminant is instantiated first.
+priv fn do_match_expr(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    if s.stx_arg(s.stx_arg(elem, 1), 0) != 0 {
+        return do_fork(mut s, ctx, do_info(mut s, elem)?, .MatchExpr { discr: s.stx_arg(elem, 2) }, elem, dec)?
+    }
+    let call = parser_mapp(mut s, parser_macro_const(mut s, s.name("Lean.instantiateMVarsIfMVarApp"), "instantiateMVarsIfMVarApp"), [s.stx_arg(elem, 2)])
+    let action = match_syntax(mut s, "Lean.Parser.Term.doExpr", [call], elem)
+    do_bind_action(mut s, ctx, term_fresh_binder_name(mut s, "__x"), 0, action, false, .MatchExpr { elem, next: dec })?
+}
+
+priv fn do_match_expr_bound(mut s: State, ctx: DoCtx, elem: u64, x: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let discr = match_name_syntax(mut s, x, elem, false)
+    do_fork(mut s, ctx, do_info(mut s, elem)?, .MatchExpr { discr }, elem, dec)?
+}
+
+priv fn do_match_expr_branches(mut s: State, ctx: DoCtx, elem: u64, discr: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let parts = term_children(s, s.stx_arg(elem, 4))
+    let alts = term_children(s, parts[0])
+    for alt in mut alts {
+        let a = term_children(s, alt)
+        // matchExprPat: optional `x@`, the function and its arguments.
+        let vars: Vec<u64> = []
+        if s.stx_arg(s.stx_arg(a[1], 0), 0) != 0 { vars.push(s.stx_arg(s.stx_arg(a[1], 0), 0)) }
+        for p in term_children(s, s.stx_arg(a[1], 2)) { if s.stx[p].node is .Ident { .. } { vars.push(p) } }
+        do_check_shadowing(s, ctx, vars)?
+        a[3] = do_embed(mut s, ctx, .Seq { seq: a[3], dec }, a[3])
+        alt = s.stx_node(s.stx_kind(alt), move a, s.stx[alt].start, s.stx[alt].end)
+    }
+    let last = term_children(s, parts[1])
+    last[3] = do_embed(mut s, ctx, .Seq { seq: last[3], dec }, last[3])
+    parts[1] = s.stx_node(s.stx_kind(parts[1]), move last, s.stx[parts[1]].start, s.stx[parts[1]].end)
+    parts[0] = match_syntax(mut s, "null", move alts, elem)
+    let body = match_syntax(mut s, "Lean.Parser.Term.matchExprAlts", move parts, elem)
+    let stx = match_syntax(mut s, "Lean.Parser.Term.matchExpr", [s.stx_arg(elem, 0), discr, s.stx_arg(elem, 3), body], elem)
+    elab_term(mut s, stx, .Some(do_m(mut s.terms, ctx.monad, ctx.ty)))?
+}

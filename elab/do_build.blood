@@ -1,0 +1,269 @@
+namespace loeb.elab
+
+// The applications that Lean.Elab.Do builds: `DoOps.default`, `mkBindUnlessPure`,
+// `continueWithUnit`, the monad of the expected type and Lean.Meta.ProdN.
+
+priv fn do_m(mut ts: Terms, mi: DoMonad, ty: u64) -> u64 { ts.mk(.App { fun: mi.m, arg: ty }) }
+
+priv fn do_type(mut ts: Terms, u: u64) -> u64 { ts.mk(.Sort { level: ts.level(.Succ { of: u }) }) }
+
+priv fn do_fresh_type(mut s: State, mi: DoMonad) -> u64 fails { ElabError } {
+    mk_mvar(mut s, do_type(mut s.terms, mi.u), .Natural, 0)?
+}
+
+/// `MonadInfo.cachedPUnit`.
+priv fn do_punit(mut s: State, mi: DoMonad) -> u64 { do_unit_const(mut s, mi.u, "Unit", "PUnit") }
+
+/// `MonadInfo.cachedPUnitUnit`.
+priv fn do_punit_unit(mut s: State, mi: DoMonad) -> u64 { do_unit_const(mut s, mi.u, "Unit.unit", "PUnit.unit") }
+
+priv fn do_unit_const(mut s: State, u: u64, small: str, general: str) -> u64 {
+    if u == 0 { return match_const(mut s, s.name(small), 0) }
+    match_const(mut s, s.name(general), s.terms.list([s.terms.level(.Succ { of: u })]))
+}
+
+/// A name that Lean gives to implementation details: they do not count as hypotheses.
+priv fn do_internal(s: State, name: u64) -> bool {
+    let n = name
+    while s.names.parent(n) != 0 { n = s.names.parent(n) }
+    s.names.last(n).starts_with("__")
+}
+
+/// `getFVarFromUserName`.
+priv fn do_local(mut s: State, name: u64) -> u64 fails { ElabError } {
+    let internal = do_internal(s, name)
+    let c = s.ctx
+    while c != 0 {
+        let id = s.contexts[c].fvar
+        if s.fvars[id].name == name && (internal || !s.fvars[id].hidden) { return s.terms.mk(.FVar { id }) }
+        c = s.contexts[c].parent
+    }
+    fail .Message { text: "unknown local variable `${s.names.show(name)}`", pos: 0 }
+}
+
+priv fn do_push(mut s: State, name: u64, ty: u64, value: Option<u64>, nondep: bool) -> u64 {
+    s.push_local(LocalDecl { name, info: .Default, ty, value, nondep, hidden: do_internal(s, name) })
+}
+
+// ------------------------------------------------------------ pure and bind
+
+priv fn do_pure(mut s: State, mi: DoMonad, ty: u64, e: u64) -> u64 fails { ElabError } {
+    let alpha = ensure_has_type(mut s, do_type(mut s.terms, mi.u), ty, 0)?
+    let v = ensure_has_type(mut s, alpha, e, 0)?
+    let inst = term_instance(mut s, s.terms.apps(term_builtin(mut s, "Pure", [mi.u, mi.v])?, [mi.m]))?
+    s.terms.apps(term_builtin(mut s, "Pure.pure", [mi.u, mi.v])?, [mi.m, instantiate_mvars(mut s, inst)?, alpha, v])
+}
+
+priv fn do_bind(mut s: State, mi: DoMonad, a: u64, b: u64, e: u64, k: u64) -> u64 fails { ElabError } {
+    let alpha = ensure_has_type(mut s, do_type(mut s.terms, mi.u), a, 0)?
+    let v = ensure_has_type(mut s, do_m(mut s.terms, mi, alpha), e, 0)?
+    let arrow = s.terms.mk(.Pi { name: 0, info: .Default, ty: alpha, body: do_m(mut s.terms, mi, b) })
+    let f = ensure_has_type(mut s, arrow, k, 0)?
+    let inst = term_instance(mut s, s.terms.apps(term_builtin(mut s, "Bind", [mi.u, mi.v])?, [mi.m]))?
+    s.terms.apps(term_builtin(mut s, "Bind.bind", [mi.u, mi.v])?, [mi.m, inst, alpha, b, v, f])
+}
+
+/// `isPureApp?`.
+priv fn do_pure_value(mut s: State, e: u64) -> Option<u64> {
+    let args = s.terms.args(e)
+    if args.len() == 4 && s.terms.at(s.terms.head(e)) is .Const { name, .. } && name == s.name("Pure.pure") { .Some(args[3]) } else { .None }
+}
+
+/// `withNewMCtxDepth do isDefEq a b`.
+priv fn do_rigid_eq(mut s: State, a: u64, b: u64) -> bool fails { ElabError } {
+    let depth = meta_enter_depth(mut s, false)
+    defer meta_leave_depth(mut s, depth)
+    is_def_eq(mut s, a, b, .SemiReducible)?
+}
+
+/// `e.replaceFVarsM #[x] #[v]`.
+priv fn do_replace(mut s: State, e: u64, x: u64, v: u64) -> u64 fails { ElabError } {
+    s.terms.instantiate(s.terms.abstract_over(meta_revert_deps(mut s, x, [x], e)?, [x]), [v])
+}
+
+/// `DoElemCont.mkBindUnlessPure`. When `e` is `pure v` in `PUnit`, Lean elaborates the rest twice.
+priv fn do_bind_unless_pure(mut s: State, ctx: DoCtx, dec: DoCont, e: u64) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let mi = ctx.monad
+    let rest_ty = do_fresh_type(mut s, mi)?
+    let x = do_push(mut s, dec.result, dec.ty, .None, false)
+    let body = do_run(mut s, ctx, dec)?
+    if do_pure_value(mut s, body) == .Some(x) {
+        let again = do_pure(mut s, mi, dec.ty, x)?
+        if do_rigid_eq(mut s, body, again)? { return e }
+    }
+    if do_pure_value(mut s, e) is .Some(v) {
+        let again = do_pure(mut s, mi, dec.ty, v)?
+        if do_rigid_eq(mut s, e, again)? && do_rigid_eq(mut s, dec.ty, do_punit(mut s, mi))? {
+            let y = do_push(mut s, dec.result, dec.ty, .Some(v), true)
+            return do_replace(mut s, do_run(mut s, ctx, dec)?, y, v)?
+        }
+    }
+    let checked = ensure_has_type(mut s, do_m(mut s.terms, mi, rest_ty), body, 0)?
+    let k = mk_lambda(mut s, [x], checked)?
+    s.ctx = old
+    do_bind(mut s, mi, dec.ty, rest_ty, e, k)?
+}
+
+/// `DoElemCont.ensureUnitAt`.
+priv fn do_check_unit(mut s: State, mi: DoMonad, dec: DoCont, at: u64) fails { ElabError } {
+    if is_def_eq(mut s, dec.ty, do_punit(mut s, mi), .SemiReducible)? { return }
+    fail .Message { text: "Type mismatch. The `do` element has monadic result type `PUnit`, but the rest of the `do` block has another one", pos: s.stx[at].start }
+}
+
+/// `DoElemCont.continueWithUnit`.
+priv fn do_unit(mut s: State, ctx: DoCtx, dec: DoCont) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    do_check_unit(mut s, ctx.monad, dec, 0)?
+    let unit = do_punit_unit(mut s, ctx.monad)
+    let x = do_push(mut s, dec.result, do_punit(mut s, ctx.monad), .Some(unit), true)
+    do_replace(mut s, do_run(mut s, ctx, dec)?, x, unit)?
+}
+
+// ------------------------------------------------------------ levels and tuples
+
+/// `normalizeLevel`.
+priv fn do_norm_level(mut s: State, u: u64) -> u64 fails { ElabError } {
+    let t = instantiate_mvars(mut s, s.terms.mk(.Sort { level: u }))?
+    let .Sort { level } = s.terms.at(t) else { return u }
+    let seen: Map<u64, u64> = Map.new()
+    meta_norm_level_core(.Some(s.names), mut s.terms, level, mut seen)
+}
+
+/// `decAux?` for a level without assigned metavariables.
+priv fn do_level_below(mut s: State, u: u64, assign_mvars: bool) -> Option<u64> fails { ElabError } {
+    match s.terms.level_at(u) {
+        .Zero | .Param { .. } => .None,
+        .Succ { of } => .Some(of),
+        .MVar { id } => {
+            if !assign_mvars || !meta_level_assignable(s, id) { return .None }
+            let v = mk_level_mvar(mut s)?
+            meta_set_level(mut s, id, s.terms.level(.Succ { of: v }))
+            .Some(v)
+        },
+        .Max { a, b } | .IMax { a, b } => {
+            let .Some(x) = do_level_below(mut s, a, false)? else { return .None }
+            let .Some(y) = do_level_below(mut s, b, false)? else { return .None }
+            .Some(term_level_max(mut s.terms, x, y, false))
+        },
+    }
+}
+
+/// `getDecLevel`: the `u` of a type `ty : Type u`.
+priv fn do_level_of(mut s: State, ty: u64) -> u64 fails { ElabError } {
+    let level = do_norm_level(mut s, meta_get_level(mut s, ty)?)?
+    do_level_below(mut s, level, true)? ?? (fail .Message { text: "invalid universe level, it is not greater than 0", pos: 0 })
+}
+
+priv fn do_level_max(mut s: State, u: u64, v: u64) -> u64 fails { ElabError } {
+    do_norm_level(mut s, s.terms.level(.Max { a: u, b: v }))?
+}
+
+/// `mkProdN`.
+priv fn do_product(mut s: State, types: Vec<u64>, u: u64) -> u64 fails { ElabError } {
+    if types.is_empty() { return match_const(mut s, s.name("PUnit"), s.terms.list([s.terms.level(.Succ { of: u })])) }
+    let i = types.len() - 1
+    let ty = types[i]
+    let level = do_level_of(mut s, ty)?
+    while i > 0 {
+        i -= 1
+        let below = do_level_of(mut s, types[i])?
+        ty = s.terms.apps(term_builtin(mut s, "Prod", [below, level])?, [types[i], ty])
+        level = do_level_max(mut s, level, below)?
+    }
+    ty
+}
+
+/// `mkProdMkN`: the tuple and its type.
+priv fn do_tuple(mut s: State, values: Vec<u64>, u: u64) -> (u64, u64) fails { ElabError } {
+    if values.is_empty() {
+        let us = s.terms.list([s.terms.level(.Succ { of: u })])
+        return (match_const(mut s, s.name("PUnit.unit"), us), match_const(mut s, s.name("PUnit"), us))
+    }
+    let i = values.len() - 1
+    let tuple = values[i]
+    let ty = infer_type(mut s, tuple)?
+    let level = do_level_of(mut s, ty)?
+    while i > 0 {
+        i -= 1
+        let first = infer_type(mut s, values[i])?
+        let below = do_level_of(mut s, first)?
+        tuple = s.terms.apps(term_builtin(mut s, "Prod.mk", [below, level])?, [first, ty, values[i], tuple])
+        ty = s.terms.apps(term_builtin(mut s, "Prod", [below, level])?, [first, ty])
+        level = do_level_max(mut s, level, below)?
+    }
+    (tuple, ty)
+}
+
+@derive(Copy)
+priv struct DoPair { fst: u64, fst_ty: u64, snd: u64, snd_ty: u64 }
+
+/// `getProdFields`.
+priv fn do_pair(mut s: State, tuple: u64, ty: u64) -> DoPair fails { ElabError } {
+    let t = if s.terms.at(s.terms.head(ty)) is .MVar { .. } { instantiate_mvars(mut s, ty)? } else { ty }
+    let args = s.terms.args(t)
+    let .Const { name, levels } = s.terms.at(s.terms.head(t)) else { fail .Unsupported("state tuple of a do block") }
+    if name != s.name("Prod") || args.len() != 2 { fail .Unsupported("state tuple of a do block") }
+    let us = s.terms.list_at(levels)
+    let fst = s.terms.apps(term_builtin(mut s, "Prod.fst", us)?, [args[0], args[1], tuple])
+    let snd = s.terms.apps(term_builtin(mut s, "Prod.snd", us)?, [args[0], args[1], tuple])
+    DoPair { fst, fst_ty: args[0], snd, snd_ty: args[1] }
+}
+
+/// `bindMutVarsFromTuple`: `let` variables `names` for the fields of the variable `x`.
+priv fn do_open_tuple(mut s: State, names: Vec<u64>, x: u64) -> Vec<u64> fails { ElabError } {
+    let lets: Vec<u64> = []
+    let tuple = x
+    let ty = infer_type(mut s, x)?
+    let .FVar { id } = s.terms.at(x) else { fail .Unsupported("state tuple of a do block") }
+    let rest = s.fvars[id].name
+    for i in 0..names.len() {
+        if i + 1 == names.len() { lets.push(do_push(mut s, names[i], ty, .Some(tuple), false)); break }
+        let p = do_pair(mut s, tuple, ty)?
+        lets.push(do_push(mut s, names[i], p.fst_ty, .Some(p.fst), false))
+        ty = p.snd_ty
+        if i + 2 == names.len() { tuple = p.snd; continue }
+        tuple = s.push_local(LocalDecl { name: rest, info: .Default, ty, value: .Some(p.snd) })
+        lets.push(tuple)
+    }
+    lets
+}
+
+// ------------------------------------------------------------ the monad
+
+/// `splitMonadApp?`.
+priv fn do_split(mut s: State, ty: u64) -> Option<(DoMonad, u64)> fails { ElabError } {
+    let .App { fun: m, arg } = s.terms.at(ty) else { return .None }
+    let sort = whnf(mut s, infer_type(mut s, arg)?, .SemiReducible)?
+    if !(s.terms.at(sort) is .Sort { .. }) { return .None }
+    let u = do_norm_level(mut s, do_level_of(mut s, arg)?)?
+    let v = do_norm_level(mut s, do_level_of(mut s, ty)?)?
+    .Some((DoMonad { m, u, v }, arg))
+}
+
+/// `extractMonadInfo`.
+priv fn do_monad(mut s: State, expected: Option<u64>, at: u64) -> (DoMonad, u64) fails { ElabError } {
+    let .Some(given) = expected else { return do_unknown_monad(mut s)? }
+    let ty = instantiate_mvars(mut s, given)?
+    loop {
+        s.tick()?
+        if do_split(mut s, ty)? is .Some(found) { return found }
+        let reduced = meta_whnf_core(mut s, ty, .SemiReducible, false)?
+        if reduced != ty { ty = reduced; continue }
+        if s.terms.at(s.terms.head(ty)) is .MVar { .. } { return do_unknown_monad(mut s)? }
+        ty = term_field_unfold(mut s, ty, .SemiReducible)? ?? (fail .Message {
+            text: "invalid `do` notation, expected type is not a monad application", pos: s.stx[at].start })
+    }
+}
+
+priv fn do_unknown_monad(mut s: State) -> (DoMonad, u64) fails { ElabError } {
+    let u = mk_level_mvar(mut s)?
+    let v = mk_level_mvar(mut s)?
+    let dom = do_type(mut s.terms, u)
+    let arrow = s.terms.mk(.Pi { name: 0, info: .Default, ty: dom, body: do_type(mut s.terms, v) })
+    let m = mk_mvar(mut s, arrow, .Natural, s.name("m"))?
+    let ty = mk_mvar(mut s, dom, .Natural, s.name("α"))?
+    (DoMonad { m, u, v }, ty)
+}
