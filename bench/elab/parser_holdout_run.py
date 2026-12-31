@@ -77,7 +77,7 @@ def compare_macro(cfg, mod, casepath, env, tmp):
 
 
 def inspect(cfg, mod, macro, env, tmp):
-    root = cfg.mathlib if mod.startswith('Mathlib.') else cfg.lean / 'src/lean'
+    root = cfg.mathlib if mod.split('.', 1)[0] == 'Mathlib' else cfg.lean / 'src/lean'
     source = root / (mod.replace('.','/')+'.lean')
     meta, path, cases = cached_oracle(cfg,mod,source,macro,env,tmp)
     row = dict(module=mod, **meta)
