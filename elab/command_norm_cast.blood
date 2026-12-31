@@ -1,0 +1,122 @@
+namespace loeb.elab
+
+/// Lean's coeExt for the imported coercion functions: the number of arguments of the coercion and
+/// the position of the value. The coercions of this file are the declarations with `@[coe]`.
+priv struct CommandCoes { images: u64 = 0, infos: Map<u64,(u64,u64)> = Map.new() }
+
+priv fn command_coe_image(mut s: State, mut img: ModuleImage) fails { ElabError } {
+    let root = module_root(img)?
+    let extensions = module_array(img,module_child(img,root,4)?)?
+    let ext_name = s.name("Lean.Meta.coeExt")
+    for i in 0..module_count(img,extensions) {
+        let pair = module_obj(img,module_item(img,extensions,i)?)?
+        if module_named(mut img,mut s.names,pair,0)? != ext_name { continue }
+        let entries = module_array(img,module_child(img,pair,1)?)?
+        for j in 0..module_count(img,entries) {
+            let (scope,entry) = module_scoped(mut img,mut s.names,module_item(img,entries,j)?)?
+            if scope != 0 { fail .Unsupported("scoped coercion") }
+            let info = module_obj(img,module_child(img,entry,1)?)?
+            s.tactics.coes.infos.insert(module_named(mut img,mut s.names,entry,0)?,(module_field_nat(img,info,0)?,module_field_nat(img,info,1)?))
+        }
+    }
+}
+
+/// getCoeFnInfo?.
+priv fn command_coe_info(mut s: State, name: u64) -> Option<(u64,u64)> fails { ElabError } {
+    while s.tactics.coes.images < s.modules.images.len() {
+        let i = s.tactics.coes.images
+        let img = std.Vec.replace(mut s.modules.images,i,ModuleImage {}) ?? (fail .Unsupported("invalid coercion image"))
+        defer s.modules.images[i] = move img
+        command_coe_image(mut s,mut img)?
+        s.tactics.coes.images += 1
+    }
+    if tactic_has_attr(mut s,"coe",name) {
+        let .Some(id) = find_const(mut s,name)? else { return .None }
+        let us = s.terms.list([s.terms.level(.Param(p)) for p in s.env.consts[id].params])
+        let infos = tactic_fun_info(mut s,s.terms.mk(.Const { name,levels: us }),.None)?
+        let .Some(i) = infos.find_index { p => p.info == .Default } else { fail .Message { text: "a coercion has no explicit arguments", pos: 0 } }
+        return .Some((i+1,i))
+    }
+    s.tactics.coes.infos.get_cloned(name)
+}
+
+/// The value under the coercion that `e` starts with, and the arguments after the coercion.
+priv fn command_coe_value(mut s: State, e: u64) -> Option<(u64,Vec<u64>)> fails { ElabError } {
+    let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return .None }
+    let .Some((size,at)) = command_coe_info(mut s,name)? else { return .None }
+    let args = s.terms.args(e)
+    if args.len() < size { return .None }
+    .Some((args[at],args.slice(size,args.len())))
+}
+
+priv fn command_head_coes(mut s: State, e: u64) -> u64 fails { ElabError } {
+    if command_coe_value(mut s,e)? is .Some(v) { command_head_coes(mut s,v.0)?+1 } else { 0 }
+}
+
+/// countCoes: all coercions in the parts that `simp` rewrites.
+priv fn command_count_coes(mut s: State, term: u64) -> u64 fails { ElabError } {
+    s.tick()?
+    let e = term
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    while s.terms.at(e) is .Lam { name,info,ty,body } {
+        let x = s.push_local(LocalDecl { name,info,ty })
+        e = s.terms.instantiate(body,[x])
+    }
+    if command_coe_value(mut s,e)? is .Some((value,rest)) {
+        let n = command_head_coes(mut s,value)?+1
+        for a in rest { n += command_count_coes(mut s,a)? }
+        return n
+    }
+    let args = s.terms.args(e)
+    if args.is_empty() { return 0 }
+    // getSimpArgs.
+    let fun = s.terms.head(e)
+    let infos = tactic_fun_info(mut s,fun,.None)?
+    let kinds = tactic_congr_kinds(mut s,fun,infos)?
+    let every = tactic_congr_build(mut s,fun,infos,kinds,true)?.is_none()
+    let n = 0u64
+    for i in 0..args.len() {
+        if every || (i < kinds.len() && kinds[i] == tactic_kind_eq()) { n += command_count_coes(mut s,args[i])? }
+    }
+    n
+}
+
+/// classifyType: whether the lemma is a `move` lemma. The other two labels make the same lemmas.
+priv fn command_cast_moves(mut s: State, ty: u64, pos: u64) -> bool fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let body = whnf(mut s,ty,.SemiReducible)?
+    while s.terms.at(body) is .Pi { name,info,ty: d,body: b } {
+        let x = s.push_local(LocalDecl { name,info,ty: d })
+        body = whnf(mut s,s.terms.instantiate(b,[x]),.SemiReducible)?
+    }
+    let sides: Vec<u64> = if tactic_app_of(mut s,body,"Eq",3) is .Some(a) { a.slice(1,3) } else {
+        tactic_app_of(mut s,body,"Iff",2) ?? (fail .Message { text: "Invalid `norm_cast` lemma: Expected an equality or iff", pos })
+    }
+    if command_count_coes(mut s,sides[0])? == 0 {
+        fail .Message { text: "Invalid `norm_cast` lemma: At least one coe function must appear in the left-hand side", pos }
+    }
+    let left = command_head_coes(mut s,sides[0])?
+    let right = command_head_coes(mut s,sides[1])?
+    if left == 1 {
+        if right != 0 { fail .Message { text: "Invalid `norm_cast` lemma: The right-hand side cannot start with a coe function", pos } }
+        return command_count_coes(mut s,sides[1])? != 0
+    }
+    if left > 1 && right >= left {
+        fail .Message { text: "Invalid `norm_cast` squash lemma: The right-hand side must have fewer coe functions in head position", pos }
+    }
+    false
+}
+
+/// `@[norm_cast]` puts the theorem into the simp sets of `push_cast` and `norm_cast`, which are not
+/// read natively. Their lemmas are declarations of the file.
+priv fn command_norm_cast(mut s: State, n: u64, a: u64) fails { ElabError } {
+    let .Some(id) = find_const(mut s,n)? else { fail .Message { text: "unknown declaration", pos: s.stx[a].start } }
+    let ty = s.env.consts[id].ty
+    if term_type_level(mut s,ty)? != 0 { fail .Message { text: "Invalid `norm_cast` lemma: Expected a proposition", pos: s.stx[a].start } }
+    // Lean reads the label as a string literal, which it never is, and so always infers it.
+    let moves = command_cast_moves(mut s,ty,s.stx[a].start)?
+    let _ = command_simp_lemmas(mut s,n,false)?
+    if moves { let _ = command_simp_lemmas(mut s,n,true)? }
+}
