@@ -68,6 +68,16 @@ def select(src, lib, mathlib, seed, exclude=()):
     return mods
 
 
+def run_measured(command, out, err):
+    """Run a command with its output in files; return its exit code and peak memory in MB."""
+    with out.open("wb") as o, err.open("wb") as e:
+        p = subprocess.Popen(command, stdout=o, stderr=e)
+        _, status, used = os.wait4(p.pid, 0)
+    p.returncode = os.waitstatus_to_exitcode(status)
+    unit = 2**20 if sys.platform == "darwin" else 2**10
+    return p.returncode, round(used.ru_maxrss/unit)
+
+
 def worker(task, stage):
     file, exe, mod = Path(task["source"]), task["exe"], task["module"]
     mathlib = Path(task["mathlib"]) if mod.startswith("Mathlib.") else None
@@ -83,11 +93,14 @@ def worker(task, stage):
     origins = [r for r in survey if r.get("origin")]
     ref = [r for r in survey if not r.get("origin")]
     stage.write_text("strict frontend")
-    p = subprocess.run(frontend(exe, file, mathlib), text=True, capture_output=True)
+    evidence, errors = stage.with_suffix(".jsonl"), stage.with_suffix(".err")
+    code, peak = run_measured(frontend(exe, file, mathlib), evidence, errors)
+    stage.with_suffix(".peak").write_text(str(peak))
+    stdout, stderr = evidence.read_text(), errors.read_text()
     from roots import failures
     from compare import lines, split_stream
     raw = file.read_bytes()
-    _, cmds = split_stream(list(lines(p.stdout)), file)
+    _, cmds = split_stream(list(lines(stdout)), file)
     events = [dict(line=raw[:c["start"]].count(b"\n")+1, start=c["start"],
                    name=n or c["name"] or "(unnamed command)", status=c["status"],
                    command=0, dependent=0, unvisited_suffix=0, blocked=0)
@@ -97,23 +110,21 @@ def worker(task, stage):
     # roots. Their weights stay zero until the entire comparison finishes.
     atomic(stage.with_suffix(".observed"), observed)
     if oracle_error:
-        return dict(status="harness error", diagnostic=oracle_error[-750:], exit=p.returncode,
+        return dict(status="harness error", diagnostic=oracle_error[-750:], exit=code,
                     roots=observed)
     stage.write_text("independent comparison")
-    evidence = stage.with_suffix(".jsonl")
-    evidence.write_text(p.stdout)
     commands = []
     r = report(file, exe, mathlib, evidence=evidence, reference=ref, command_log=commands)
-    root_analysis=analyze(file.read_bytes(),origins,ref,commands,r["declarations"],p.returncode)
-    crash = p.returncode not in (0, 1) or (p.returncode != 0 and (
-        not p.stdout.strip() or "trap" in p.stderr.lower() or "panic" in p.stderr.lower()))
+    root_analysis=analyze(file.read_bytes(),origins,ref,commands,r["declarations"],code)
+    crash = code not in (0, 1) or (code != 0 and (
+        not stdout.strip() or "trap" in stderr.lower() or "panic" in stderr.lower()))
     status = "crash" if crash else ("protocol error" if r["driver_error"] else "ok")
-    return dict(type_audit=r["type_audit"], roots=root_analysis, status=status, exit=p.returncode, diagnostic=(r["driver_error"] or p.stderr)[-750:],
+    return dict(type_audit=r["type_audit"], roots=root_analysis, status=status, exit=code, diagnostic=(r["driver_error"] or stderr)[-750:],
                 source=digest(file), oracle=digest(HERE/"DumpEnv.lean"),
                 unmatched=unmatched(r["declarations"]),
                 total=r["total"], counts=r["counts"], causes=r["declaration_causes"],
                 wrong_types=[x["name"] for x in r["declarations"] if x["result"]=="different type"],
-                complete=r["all_same"] and p.returncode==0, unnamed=r["unmatched_commands"][:1])
+                complete=r["all_same"] and code==0, unnamed=r["unmatched_commands"][:1])
 
 
 def run_one(task, directory):
@@ -159,6 +170,9 @@ def run_one(task, directory):
         observed=stage.with_suffix(".observed")
         if "roots" not in row and observed.exists():
             row["roots"]=json.loads(observed.read_text())
+        peak=stage.with_suffix(".peak")
+        if peak.exists():
+            row["peak_mb"]=int(peak.read_text())
     if CANCELLED.is_set():
         raise KeyboardInterrupt
     if "total" not in row:
@@ -168,7 +182,8 @@ def run_one(task, directory):
                    unverified=task["built_count"], wrong_types=[], causes=[], complete=False)
     row.update(module=task["module"], elapsed_s=round(time.monotonic()-start, 2))
     atomic(dest, row)
-    print(f"{row['module']} {row['status']}: {sum(row['counts'][k] for k in SAME_TERMS)}/{row['total']}", flush=True)
+    print(f"{row['module']} {row['status']}: {sum(row['counts'][k] for k in SAME_TERMS)}/{row['total']}"
+          f" {row['elapsed_s']:.0f} s {row.get('peak_mb', '?')} MB", flush=True)
     return row
 
 
