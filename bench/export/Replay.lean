@@ -77,7 +77,7 @@ recursor `T.rec` the kernel makes for every type is listed. -/
 def checkBlock (block : Name) (info : InductiveVal) (types : List InductiveType) : M Unit := do
   let s ← get
   let none : Array Name := #[]
-  let listed : Array Name := info.all.foldr (fun n cs => cs ++ (s.ctorsOf[n]? |>.getD none)) none
+  let listed : Array Name := info.all.foldr (fun n cs => (s.ctorsOf[n]? |>.getD none) ++ cs) none
   let stated : Array Name := (types.flatMap fun t => t.ctors.map (·.name)).toArray
   if listed.size != stated.size then
     throw s!"the `ctors` array of the block of `{block}` lists {listed.size} constructors, the types name {stated.size}"
@@ -86,7 +86,7 @@ def checkBlock (block : Name) (info : InductiveVal) (types : List InductiveType)
   for n in listed do
     if let some (.ctorInfo cv) := s.constants[n]? then
       if cv.isUnsafe then throw s!"the constructor `{n}` of the safe block of `{block}` is marked unsafe"
-  let recs : Array Name := info.all.foldr (fun n cs => cs ++ (s.recsOf[n]? |>.getD none)) none
+  let recs : Array Name := info.all.foldr (fun n cs => (s.recsOf[n]? |>.getD none) ++ cs) none
   for n in recs do
     if let some (.recInfo rv) := s.constants[n]? then
       if rv.isUnsafe then throw s!"the recursor `{n}` of the safe block of `{block}` is marked unsafe"
