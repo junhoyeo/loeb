@@ -265,7 +265,7 @@ syntax (name := loebBundle) "#loeb_bundle " ident+ : command
 /-- Each `DeclName` resolved against the current namespace and `open` declarations. -/
 private def resolveDeclNames (stx : Syntax) : CommandElabM (Array Name) := do
   let env ← getEnv
-  stx[1].getSepArgs.mapM fun arg => do
+  stx[1].getArgs.mapM fun arg => do
     let declName := arg.getId
     let found := (← resolveGlobalName declName).filterMap fun (n, projs) =>
       if projs.isEmpty && env.contains n then some n else none

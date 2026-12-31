@@ -400,6 +400,12 @@ run_cmd do
   | .ok lines => unless (headers lines).size == 256 && lines.back? == some "end" do throwError "{lines.size}"
   | .error msg => throwError msg
 
+run_cmd do
+  -- The command exports every name that it is given.
+  let roots := #[``trueIntro, ``polyId, ``eqTrans]
+  let names ← Loeb.Bundle.resolveDeclNames (← `(#loeb_bundle $(roots.map mkIdent)*))
+  unless names == roots do throwError "{names}"
+
 end Check
 
 /-- error: `propext` is an axiom (referenced by `LoebBundle.usesPropext`) -/
