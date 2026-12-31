@@ -1,0 +1,353 @@
+namespace loeb.rt
+
+// What the generated code of Lean's functions calls, see aot.md. Each function has the fast case
+// of one IR instruction in line; every other case goes to the code that the interpreter uses.
+
+/// Ids of translated functions, between the ids of the externs and those of the Lean host.
+priv const AOT_OP: u64 = 8192
+
+pub struct AotState {
+    /// Run Lean's code only in the interpreter, to compare the two.
+    pub off: bool = false,
+    /// Nested calls of translated functions after which the interpreter takes over: its frames are
+    /// in the heap. With a round trip through the interpreter a call takes up to 9 KB of stack, and
+    /// the kernel needs the rest of the 8 MB.
+    pub limit: u64 = 384,
+    ready: bool = false,
+    /// The translated functions that are running.
+    depth: u64 = 0,
+    names: Vec<u64> = [], index: Map<u64,u64> = Map.new(),
+    /// Where the parameter types of each function start in the table of the shapes.
+    shapes: Vec<u64> = [], shape_text: str = "",
+    /// The modules of the translated functions, see aot_module.blood, and the module of each function.
+    modules: Vec<AotModule> = [], module_of: Map<u64,u64> = Map.new(), homes: Vec<u64> = [],
+    /// For each name in `names`: its value when it is a constant, or one more than its extern.
+    values: Vec<Option<Value>> = [], externs: Vec<u64> = [],
+    /// For each name of the VM: one more than the arity in the high half and one more than the
+    /// position of the translation in the low half, or 0 when unknown.
+    entries: Vec<u64> = [],
+}
+
+priv fn aot_prepare(mut vm: Vm) {
+    vm.aot.ready = true
+    if AOT_COUNT == 0 { return }
+    vm.aot.names = aot_read_names(mut vm.ir.names,aot_names_text())
+    vm.aot.values = Vec.filled(vm.aot.names.len(),Option<Value>.None)
+    vm.aot.externs = Vec.filled(vm.aot.names.len(),0)
+    for k in 0..AOT_COUNT { vm.aot.index.insert(vm.aot.names[k],k) }
+    aot_read_modules(mut vm.aot,aot_modules_text())
+    for w in aot_homes_text().split(" ") { vm.aot.homes.push(std.num.parse_u64(w) ?? 0) }
+    vm.aot.shape_text = aot_shapes_text()
+    vm.aot.shapes.push(0)
+    for j in 0..vm.aot.shape_text.len() { if vm.aot.shape_text.byte(j) < 97 { vm.aot.shapes.push(j+1) } }
+}
+
+/// The names that `aot_spell` wrote, one on each line.
+priv fn aot_read_names(mut ns: loeb.elab.Names, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let bytes: [u8] = text
+    let name = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        let mark = bytes[i]
+        i += 1
+        if mark == 10 { out.push(name); name = 0; continue }
+        let from = i
+        while bytes[i] > 2 && bytes[i] != 10 { i += 1 }
+        if mark == 1 { name = ns.str(name,text[from..i].clone()) }
+        else {
+            let n = 0u64
+            for j in from..i { n = n*10+(bytes[j]-48).to_u64() }
+            name = ns.num(name,n)
+        }
+    }
+    out
+}
+
+/// Give a function its translation when it has the shape that the translation is from.
+priv fn aot_bind(mut vm: Vm, name: u64, mut d: IrDecl) {
+    if vm.aot.off || d.ext.is_some() || d.image == HEAP_IMAGE { return }
+    if !vm.aot.ready { aot_prepare(mut vm) }
+    let .Some(k) = vm.aot.index.get_cloned(name) else { return }
+    let at = vm.aot.shapes[k]
+    if vm.aot.shapes[k+1]-at-1 != d.types.len() { return }
+    for i in 0..d.types.len() { if vm.aot.shape_text.byte(at+i).to_u64() != 97+d.types[i] { return } }
+    if vm.aot.shape_text.byte(at+d.types.len()).to_u64() != 65+d.result { return }
+    if !aot_same_module(mut vm,vm.aot.homes[k],d.image) { return }
+    let original = native_original(mut vm,name)
+    vm.ir.decls.insert(original,IrDecl { params:d.params.clone(),types:d.types.clone(),result:d.result,body:d.body,image:d.image,ext:.None })
+    d.ext = .Some(AOT_OP+k)
+}
+
+priv fn aot_translated(ext: Option<u64>) -> bool { if ext is .Some(id) { id >= AOT_OP && id < LEAN_OP } else { false } }
+
+@inline
+priv fn aot_enter(mut vm: Vm) fails { RtError } {
+    if vm.fuel == 0 { fail .Timeout }
+    vm.fuel -= 1
+    vm.aot.depth += 1
+}
+
+/// The next round of a function that calls itself.
+@inline
+priv fn aot_again(mut vm: Vm) fails { RtError } {
+    if vm.fuel == 0 { fail .Timeout }
+    vm.fuel -= 1
+}
+
+/// Every cycle of calls asks this once: in `AotCode`, `aot_apply` or the interpreter.
+@inline
+priv fn aot_deep(vm: Vm) -> bool { vm.aot.depth >= vm.aot.limit }
+
+@inline
+priv fn aot_leave(mut vm: Vm) { vm.aot.depth = aot_wsub(vm.aot.depth,1) }
+
+/// The interpreter calls translated functions with this. A failure leaves frames without `aot_leave`.
+priv fn aot_from_interpreter(mut vm: Vm, i: u64, args: Vec<Value>) -> Value needs { AotCode } fails { RtError } {
+    let depth = vm.aot.depth
+    errdefer { vm.aot.depth = depth }
+    AotCode.run(mut vm,i,args)?
+}
+
+@inline
+priv fn aot_bits(v: Value) -> u64 fails { RtError } {
+    if v is .Bits { bits } { return bits }
+    fail .Panic
+}
+
+/// Whether an object is a constructor in the heap that has not been delayed.
+@inline
+priv fn aot_field(mut vm: Vm, v: Value, i: u64) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if v is .Ref { id } && id < vm.heap.len() && vm.heap[id].obj is .Ctor { fields, .. } && i < fields.len() { return fields[i] }
+    aot_field_slow(mut vm,v,i)?
+}
+
+@inline(never)
+priv fn aot_field_slow(mut vm: Vm, v: Value, i: u64) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    aot_force(mut vm,v)?
+    vm.field(v,i)?
+}
+
+/// Compute a delayed state before its first use.
+priv fn aot_force(mut vm: Vm, v: Value) needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if vm.delayed != 0 && delayed_slot(vm,v) is .Some(slot) {
+        let ev = Eval { action:.Force { slot } }
+        let _ = run_io(mut vm,mut ev)?
+    }
+}
+
+@inline
+priv fn aot_tag(mut vm: Vm, v: Value) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if v is .Tagged { n } { return n }
+    if v is .Ref { id } && id < vm.heap.len() && vm.heap[id].obj is .Ctor { tag, .. } { return tag }
+    aot_tag_slow(mut vm,v)?
+}
+
+@inline(never)
+priv fn aot_tag_slow(mut vm: Vm, v: Value) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    aot_force(mut vm,v)?
+    vm.tag(v)?
+}
+
+@inline
+priv fn aot_scalar(mut vm: Vm, v: Value, word: u64, byte: u64, width: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if v is .Ref { id } && id < vm.heap.len() && vm.heap[id].obj is .Ctor { fields,scalars, .. } && word == fields.len() && byte+width <= scalars.len() {
+        if width == 1 { return scalars[byte].to_u64() }
+        if width == 8 { return std.bytes.load_u64_le(scalars,byte) }
+        if width == 4 { return std.bytes.load_u32_le(scalars,byte).to_u64() }
+    }
+    aot_scalar_slow(mut vm,v,word,byte,width)?
+}
+
+@inline(never)
+priv fn aot_scalar_slow(mut vm: Vm, v: Value, word: u64, byte: u64, width: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    aot_force(mut vm,v)?
+    vm.scalar(v,word,byte,width)?
+}
+
+@inline
+priv fn aot_put_scalar(mut vm: Vm, v: Value, word: u64, byte: u64, width: u64, bits: u64) fails { RtError } { vm.put_scalar(v,word,byte,width,bits)? }
+
+@inline
+priv fn aot_ctor(mut vm: Vm, tag: u64, move fields: Vec<Value>, scalar_bytes: u64) -> Value {
+    vm.alloc(.Ctor { tag,fields:move fields,scalars:if scalar_bytes == 0 { [] } else { Vec.zeroed_u8(scalar_bytes) } })
+}
+
+@inline
+priv fn aot_pap(mut vm: Vm, name: u64, move captures: Vec<Value>) -> Value {
+    let fun = vm.aot.names[name]
+    vm.alloc(.Closure { fun,captures:move captures })
+}
+
+@inline(never)
+priv fn aot_string(mut vm: Vm, text: str) -> Value { vm.alloc(.String { text:text.clone() }) }
+
+@inline
+priv fn aot_inc(mut vm: Vm, v: Value, n: u64) fails { RtError } {
+    if v is .Ref { id } && id < vm.heap.len() {
+        let rc = vm.heap[id].rc
+        if rc == std.u64.MAX { return }
+        if rc == 0 || rc > 0xffffffffffff { fail .Panic }
+        vm.heap[id].rc = rc+n
+    }
+}
+
+@inline
+priv fn aot_dec(mut vm: Vm, v: Value, n: u64) fails { RtError } {
+    if v is .Ref { id } && id < vm.heap.len() {
+        let rc = vm.heap[id].rc
+        if rc == std.u64.MAX { return }
+        if rc > n { vm.heap[id].rc = rc-n; return }
+        if rc != n { fail .Panic }
+        vm.heap[id].rc = 1
+        aot_free(mut vm,v,id,16)?
+    }
+}
+
+@inline
+priv fn aot_shared(mut vm: Vm, v: Value) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if vm.delayed != 0 { aot_force(mut vm,v)? }
+    if vm.exclusive(v)? { 0 } else { 1 }
+}
+
+priv fn aot_reset(mut vm: Vm, v: Value, count: u64) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if aot_shared(mut vm,v)? != 0 { aot_dec(mut vm,v,1)?; return .Tagged(0) }
+    let id = vm.object_id(v)?
+    let .Ctor { tag,fields,scalars } = std.mem.replace(mut vm.heap[id].obj,Object.Dead) else { fail .Panic }
+    if count > fields.len() { fail .Panic }
+    // An object is never below itself, so releasing a field does not come back to it.
+    for i in 0..count {
+        let old = fields[i]
+        fields[i] = .Tagged(0)
+        aot_dec(mut vm,old,1)?
+    }
+    vm.heap[id].obj = .Ctor { tag,fields:move fields,scalars:move scalars }
+    v
+}
+
+priv fn aot_reuse(mut vm: Vm, v: Value, tag: u64, new_tag: u64, move fields: Vec<Value>, scalar_bytes: u64) -> Value fails { RtError } {
+    if v is .Tagged { .. } { return vm.ctor(tag,move fields,scalar_bytes)? }
+    if !vm.exclusive(v)? { fail .Panic }
+    let id = vm.object_id(v)?
+    let .Ctor { tag: old,fields: kept,scalars } = std.mem.replace(mut vm.heap[id].obj,Object.Dead) else { fail .Panic }
+    if fields.len() > kept.len() { fail .Panic }
+    for i in 0..fields.len() { kept[i] = fields[i] }
+    vm.heap[id].obj = .Ctor { tag:if new_tag == std.u64.MAX { old } else { new_tag },fields:move kept,scalars:move scalars }
+    v
+}
+
+priv fn aot_del(mut vm: Vm, v: Value) fails { RtError } {
+    if v is .Tagged { .. } { return }
+    let slot = vm.object_id(v)?
+    if !vm.exclusive(v)? { fail .Panic }
+    // The fields have moved out already.
+    vm.heap[slot] = Slot { rc:0,obj:.Dead }
+    vm.free.push(slot)
+}
+
+@inline
+priv fn aot_unbox(mut vm: Vm, ty: u64, v: Value) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if ty == 1 || ty == 2 || ty == 3 { return obj_bits(v)? }
+    aot_scalar(mut vm,v,0,0,scalar_width(ty)?)?
+}
+
+/// The value of a constant. An initializer can still replace it while the VM starts.
+@inline
+priv fn aot_const(mut vm: Vm, name: u64) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if vm.aot.values[name] is .Some(v) { return v }
+    aot_const_slow(mut vm,name)?
+}
+
+@inline(never)
+priv fn aot_const_slow(mut vm: Vm, name: u64) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let id = vm.aot.names[name]
+    let known = vm.constants.get_cloned(id)
+    let v = known ?? vm.call_io(id,[])?
+    if !vm.startup { vm.aot.values[name] = .Some(v) }
+    v
+}
+
+/// Call a function that has no translation, or an extern without code in line.
+priv fn aot_call(mut vm: Vm, name: u64, move args: Vec<Value>) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let fun = vm.aot.names[name]
+    let known = vm.aot.externs[name]
+    if known == 0 {
+        ir_decl(mut vm,fun)?
+        let .Some(d) = vm.ir.decls.get_view(fun) else { fail .Panic }
+        let id = d.ext ?? EXTERN_MISSING
+        known = if id >= DELAY_OP { EXTERN_MISSING } else { id+1 }
+        vm.aot.externs[name] = known
+    }
+    if known == EXTERN_MISSING { return vm.call_io(fun,move args)? }
+    vm.last_function = fun
+    delayed_effect(vm,known-1)?
+    let v = host_extern(mut vm,known-1,args)?
+    if vm.wake && !vm.waiting.is_empty() { wake_tasks(mut vm)? }
+    v
+}
+
+/// Call an extern without its erased arguments. The generator knows the declaration, so nothing is
+/// looked up again. `id` is below the ids of the Lean host.
+priv fn aot_extern(mut vm: Vm, id: u64, name: u64, args: Vec<Value>) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let group = id/256
+    if group != 8 && group != 9 && group != 16 && group != 17 && group != MATH_GROUP { return extern_dispatch(mut vm,id,args)? }
+    vm.last_function = vm.aot.names[name]
+    delayed_effect(vm,id)?
+    let v = host_extern(mut vm,id,args)?
+    if vm.wake && !vm.waiting.is_empty() { wake_tasks(mut vm)? }
+    v
+}
+
+priv fn aot_entry(mut vm: Vm, fun: u64) -> u64 fails { RtError } {
+    if fun < vm.aot.entries.len() && vm.aot.entries[fun] != 0 { return vm.aot.entries[fun] }
+    ir_decl(mut vm,fun)?
+    let .Some(d) = vm.ir.decls.get_view(fun) else { fail .Panic }
+    let id = d.ext ?? 0
+    let e = ((d.params.len()+1) << 32) | (if aot_translated(d.ext) { id-AOT_OP+1 } else { 0 })
+    // The file can declare its own functions again.
+    if d.image == HEAP_IMAGE { return e }
+    if fun >= vm.aot.entries.len() {
+        let more = std.num.max(fun+1,vm.ir.names.nodes.len())-vm.aot.entries.len()
+        vm.aot.entries.append_copy(Vec.filled(more,0u64))
+    }
+    vm.aot.entries[fun] = e
+    e
+}
+
+/// The IR instruction `ap`: consumes the closure and the arguments.
+priv fn aot_apply(mut vm: Vm, fnv: Value, move args: Vec<Value>) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let slot = vm.slot(fnv)?
+    let .Closure { fun,captures } = vm.heap[slot].obj else { fail .Panic }
+    let xs: Vec<Value> = Vec.with_capacity(captures.len()+args.len())
+    xs.append_copy(captures)
+    let own = xs.len()
+    let entry = aot_entry(mut vm,fun)?
+    for i in 0..own { aot_inc(mut vm,xs[i],1)? }
+    aot_dec(mut vm,fnv,1)?
+    xs.append_copy(args)
+    let arity = (entry >> 32)-1
+    if xs.len() < arity { return vm.alloc(.Closure { fun,captures:move xs }) }
+    let extra: Vec<Value> = []
+    if xs.len() > arity { extra = xs.slice(arity,xs.len()); xs.truncate(arity) }
+    let k = entry & 0xffffffff
+    let v = if k != 0 && !aot_deep(vm) { AotCode.run(mut vm,k-1,xs)? } else { vm.call_io(fun,move xs)? }
+    if extra.is_empty() { v } else { aot_apply(mut vm,v,move extra)? }
+}
+
+/// Release an object that has one owner. A long chain goes to `Vm.dec`, which has no recursion.
+priv fn aot_free(mut vm: Vm, v: Value, id: u64, depth: u64) fails { RtError } {
+    if depth == 0 || !(vm.heap[id].obj is .Ctor { .. }) { return vm.dec(v,1)? }
+    let obj = std.mem.replace(mut vm.heap[id].obj,Object.Dead)
+    vm.heap[id].rc = 0
+    let .Ctor { fields, .. } = move obj else { fail .Panic }
+    for c in fields {
+        if c is .Ref { id: child } && child < vm.heap.len() {
+            let rc = vm.heap[child].rc
+            if rc == std.u64.MAX { continue }
+            if rc > 1 { vm.heap[child].rc = rc-1 } else if rc == 1 { aot_free(mut vm,c,child,depth-1)? } else { fail .Panic }
+        }
+    }
+    vm.free.push(id)
+}
+
+pub fn Vm.aot_count(vm: Vm) -> u64 { let _ = vm.steps; AOT_COUNT }
