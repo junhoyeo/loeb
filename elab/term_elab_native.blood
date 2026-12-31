@@ -1,0 +1,111 @@
+namespace loeb.elab
+
+/// Native counterparts keyed by the registered elaborator declaration, as in KeyedDeclsAttribute.
+priv fn term_registered(mut s: State, stx: u64, expected: Option<u64>) -> Option<u64> fails { ElabError } {
+    let kind = s.stx_kind(stx)
+    let .Some(entries) = s.modules.extensions.term_handlers.get_view(kind) else { return .None }
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        let (scope,decl) = entries[i]
+        if scope != 0 && !s.scope.scoped.contains(scope) { continue }
+        let result = match s.names.show(decl) {
+            "Lean.Elab.Term._aux_Mathlib_Tactic_TypeStar___elabRules_Lean_Elab_Term_termSort*_1" => term_star_sort(mut s,false),
+            "Lean.Elab.Term._aux_Mathlib_Tactic_TypeStar___elabRules_Lean_Elab_Term_termType*_1" => term_star_sort(mut s,true),
+            "Mathlib.Meta.SetNotationForOrder.elabSubsetStx'" => term_subset_relation(mut s,stx,expected)?,
+            "Mathlib.Meta.elabSetBuilder" => term_set_builder(mut s,stx,expected)?,
+            _ => fail .Unsupported("registered term elaborator: ${s.names.show(decl)}"),
+        }
+        return .Some(result)
+    }
+    .None
+}
+
+priv fn term_star_sort(mut s: State, succ: bool) -> u64 {
+    let i = 1u64
+    let name = s.name("u_$i")
+    while s.terms_elab.level_names.contains(name) || s.scope.universes.contains(name) || s.scope.star_levels.contains(name) {
+        i += 1
+        name = s.name("u_$i")
+    }
+    // This arena stores names oldest first (Lean conses onto its newest-first list).
+    let _ = s.terms_elab.stars.insert(name)
+    s.terms_elab.level_names.push(name)
+    let u = s.terms.level(.Param { name })
+    if succ { u = s.terms.level(.Succ { of:u }) }
+    s.terms.mk(.Sort { level:u })
+}
+
+priv fn term_subset_relation(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let aux = term_const(mut s,s.name("Mathlib.Meta.SetNotationForOrder.SubsetElabAux"),[],stx)?
+    let expr = term_apply(mut s,aux,[s.stx_arg(stx,0),s.stx_arg(stx,2)],expected,false)?
+    let args = s.terms.args(expr)
+    if args.len() != 3 { fail .Unsupported("subset elaborator auxiliary arity") }
+    let alpha = instantiate_mvars(mut s,args[0])?
+    if s.terms.at(s.terms.head(alpha)) is .MVar { fail .Postpone }
+    let .Const { levels,.. } = s.terms.at(aux) else { fail .Unsupported("subset elaborator head") }
+    let us = s.terms.list_at(levels)
+    let marker = term_builtin(mut s,"UsesSetNotationForOrder",us)?
+    let order = term_attempt_instance(mut s,s.terms.apps(marker,[alpha]))?.is_some()
+    let cls = term_builtin(mut s,if order { "LE" } else { "HasSubset" },us)?
+    let inst = term_pending(mut s,s.terms.apps(cls,[alpha]),.Instance)?
+    let rel = term_builtin(mut s,if order { "LE.le" } else { "HasSubset.Subset" },us)?
+    s.terms.apps(rel,[alpha,inst,args[1],args[2]])
+}
+
+priv fn term_set_builder(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let ext = s.stx_arg(stx,1)
+    let name = s.stx_arg(s.stx_arg(ext,0),0)
+    if !(s.stx[name].node is .Ident) { fail .Unsupported("pattern set builder") }
+    let spec = s.stx_arg(ext,1)
+    let body = s.stx_arg(stx,3)
+    let ty = 0u64
+    if s.stx_arg(spec,0) != 0 {
+        if term_atom(s,s.stx_arg(spec,0)) == ":" { ty = s.stx_arg(spec,1) }
+        else { fail .Unsupported("set builder binder predicate") }
+    }
+    let lam = parser_mlam(mut s,[name],ty,body)
+    let of_pred = term_const(mut s,s.name("Set.ofPred"),[],stx)?
+    term_apply(mut s,of_pred,[lam],expected,false)?
+}
+
+priv fn term_calc(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let steps = s.stx_arg(stx,1)
+    let rest = term_children(s,s.stx_arg(steps,1))
+    let result: Option<(u64,u64)> = .None
+    let prev: Option<u64> = .None
+    let start = s.terms_elab.pending.len()
+    for i in 0..(rest.len()+1) {
+        let step = if i == 0 { s.stx_arg(steps,0) } else { rest[i-1] }
+        let expr = s.stx_arg(step,0)
+        let proof = if i == 0 { s.stx_arg(s.stx_arg(step,1),1) } else { s.stx_arg(step,2) }
+        let (val,ty) = if proof == 0 && i == 0 {
+            let lhs = elab_term(mut s,expr,.None)?
+            let dom = infer_type(mut s,lhs)?
+            let u = term_type_level(mut s,dom)?
+            let val = s.terms.apps(term_builtin(mut s,"Eq.refl",[u])?,[dom,lhs])
+            (val,infer_type(mut s,val)?)
+        } else {
+            let hole = expr
+            while term_kind(s,hole) != "Lean.Parser.Term.hole" && s.stx[hole].node is .Node { .. } { hole = s.stx_arg(hole,0) }
+            let added = prev.is_some() && term_kind(s,hole) == "Lean.Parser.Term.hole"
+            if added && prev is .Some(rhs) {
+                s.terms_elab.references.insert(hole,mk_mvar(mut s,infer_type(mut s,rhs)?,.Natural,0)?)
+            }
+            defer { if added { let _ = s.terms_elab.references.remove(hole) } }
+            let ty = elab_type(mut s,expr)?
+            let .Some((_,lhs,_)) = tactic_relation(s,ty) else { fail .Message {text:"calc step is not a relation",pos:s.stx[step].start} }
+            if prev is .Some(rhs) && !is_def_eq(mut s,lhs,rhs,.SemiReducible)? { fail .Message {text:"calc endpoints differ",pos:s.stx[step].start} }
+            (term_checked(mut s,proof,.Some(ty))?,ty)
+        }
+        let .Some((_,_,rhs)) = tactic_relation(s,ty) else { fail .Unsupported("calc relation") }
+        if result is .Some(pair) {
+            term_synthesis_loop(mut s,start,true,false)?
+            result = .Some(tactic_calc_trans(mut s,pair.0,pair.1,val,ty,step)?)
+        } else { result = .Some((val,ty)) }
+        prev = .Some(rhs)
+    }
+    term_synthesis_loop(mut s,start,true,false)?
+    let .Some((v,_)) = result else { fail .Unsupported("empty calc") }
+    if expected is .Some(e) { ensure_has_type(mut s,e,v,stx)? } else { v }
+}

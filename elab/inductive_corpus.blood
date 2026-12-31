@@ -22,6 +22,55 @@ priv fn induct_same_constant(a: ConstInfo, b: ConstInfo) -> bool {
     }
 }
 
+/// Intern the same expression DAG after erasing only binder names. Universe
+/// parameter names, binder info, let nondependency and all other fields remain.
+priv fn induct_alpha(mut ts: Terms,t: u64,mut cache: Map<u64,u64>) -> u64 {
+    if cache.get_cloned(t) is .Some(v) { return v }
+    let v = match ts.at(t) {
+        .App { fun,arg } => {
+            let f = induct_alpha(mut ts,fun,mut cache)
+            let a = induct_alpha(mut ts,arg,mut cache)
+            ts.mk(.App { fun:f,arg:a })
+        },
+        .Lam { info,ty,body,.. } | .Pi { info,ty,body,.. } => {
+            let a = induct_alpha(mut ts,ty,mut cache)
+            let b = induct_alpha(mut ts,body,mut cache)
+            if ts.at(t) is .Lam { .. } { ts.mk(.Lam { name:0,info,ty:a,body:b }) }
+            else { ts.mk(.Pi { name:0,info,ty:a,body:b }) }
+        },
+        .Let { ty,value,body,nondep,.. } => {
+            let d = induct_alpha(mut ts,ty,mut cache)
+            let a = induct_alpha(mut ts,value,mut cache)
+            let b = induct_alpha(mut ts,body,mut cache)
+            ts.mk(.Let { name:0,ty:d,value:a,body:b,nondep })
+        },
+        .Proj { strukt,index,value } => {
+            let a = induct_alpha(mut ts,value,mut cache)
+            ts.mk(.Proj { strukt,index,value:a })
+        },
+        _ => t,
+    }
+    cache.insert(t,v)
+    v
+}
+
+priv fn induct_alpha_info(mut ts: Terms,c: ConstInfo,mut cache: Map<u64,u64>) -> ConstInfo {
+    let ci = c.clone()
+    ci.ty = induct_alpha(mut ts,ci.ty,mut cache)
+    ci.kind = match ci.kind {
+        .Definition { value,height,abbreviation } => .Definition { value:induct_alpha(mut ts,value,mut cache),height,abbreviation },
+        .Theorem(v) => .Theorem(induct_alpha(mut ts,v,mut cache)),
+        .Opaque(v) => .Opaque(induct_alpha(mut ts,v,mut cache)),
+        .Recursor { all,nparams,nindices,nmotives,nminors,rules,k } => {
+            let rs = rules.clone()
+            for r in mut rs { r.rhs = induct_alpha(mut ts,r.rhs,mut cache) }
+            .Recursor { all:all.clone(),nparams,nindices,nmotives,nminors,rules:move rs,k }
+        },
+        _ => ci.kind.clone(),
+    }
+    ci
+}
+
 /// Focused differential driver: prior dependencies come from the real module;
 /// hide the target name and its descendants before elaborating each command.
 /// Arguments: module name, syntax dump, Lean library directory.
@@ -77,6 +126,7 @@ pub fn inductive_compare() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio 
         }
     }
     let different = false
+    let alpha_cache: Map<u64,u64> = Map.new()
     for top in cmds {
         s.fuel = 500000
         let cmd = top
@@ -98,26 +148,33 @@ pub fn inductive_compare() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio 
             if (try elab_command(mut s, cmd)) is .Err(e) { std.sys.Stdio.eprintln("scope: ${command_status(e)}") }
             continue
         }
-        if kind != "Lean.Parser.Command.declaration" && kind != "Lean.Parser.Command.mutual" { continue }
-        let target = command_decl_name(mut s, cmd)
+        let injective = kind == "Lean.Parser.Command.genInjectiveTheorems"
+        if !injective && kind != "Lean.Parser.Command.declaration" && kind != "Lean.Parser.Command.mutual" { continue }
+        let target = if injective { term_id(s,s.stx_arg(cmd,1)) ?? 0u64 } else { command_decl_name(mut s,cmd) }
         let trigger = triggers.remove(target)
         defer { if trigger is .Some(loc) { s.modules.constants.insert(target, loc) } }
         let d = s.stx_arg(cmd, 1)
         let dk = term_kind(s, d)
-        if kind != "Lean.Parser.Command.mutual" && dk != "Lean.Parser.Command.inductive" && dk != "Lean.Parser.Command.classInductive" && dk != "Lean.Parser.Command.structure" { continue }
+        if !injective && kind != "Lean.Parser.Command.mutual" && dk != "Lean.Parser.Command.inductive" && dk != "Lean.Parser.Command.classInductive" && dk != "Lean.Parser.Command.structure" { continue }
         let hidden: Vec<(u64, (u64, u64))> = []
         let loaded: Vec<(u64, u64)> = []
         if target != 0 {
             let group = descendants.get_cloned(target) ?? []
-            group.append_copy(owner_groups.get_cloned(target) ?? [])
+            if injective {
+                group = []
+                if (try find_const(mut s,target)) is .Ok(.Some(id)) && s.env.consts[id].kind is .Inductive { ctors,.. } {
+                    let cs = ctors.clone()
+                    for c in cs { group.push(s.names.str(c,"inj")); group.push(s.names.str(c,"injEq")) }
+                }
+            } else { group.append_copy(owner_groups.get_cloned(target) ?? []) }
             for n in group {
                 if s.modules.constants.remove(n) is .Some(loc) { hidden.push((n, loc)) }
                 if s.env.by_name.remove(n) is .Some(id) { loaded.push((n, id)) }
             }
         }
         let first = s.env.consts.len()
-        let result = try elab_command(mut s, cmd)
-        let name = s.names.show(target)
+        let result = if injective { try induct_gen_injective(mut s,target) } else { try elab_command(mut s,cmd) }
+        let name = if injective { "inj:${s.names.show(target)}" } else { s.names.show(target) }
         if result is .Err(e) {
             std.sys.Stdio.write_out("command\t$name\t${command_status(e)}\n")?
         } else {
@@ -131,7 +188,11 @@ pub fn inductive_compare() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio 
                 if r.constants.get_cloned(c.name) is .Some(loc) {
                     let ref = try module_constant(mut r.image, mut s.names, mut s.terms, loc, c.name)
                     status = match ref {
-                        .Ok(expected) => if induct_same_constant(c, expected) { "equal" } else { "different" },
+                        .Ok(expected) => if induct_same_constant(c,expected) { "equal" } else {
+                            let a = induct_alpha_info(mut s.terms,c,mut alpha_cache)
+                            let b = induct_alpha_info(mut s.terms,expected,mut alpha_cache)
+                            if induct_same_constant(a,b) { "binder names" } else { "different" }
+                        },
                         .Err(_) => "unreadable",
                     }
                 }
