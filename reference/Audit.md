@@ -125,7 +125,7 @@ substitutes for replaying the original proof.
 | Evaluation | Unsigned 64-bit naturals, 2,048 steps per evaluation, depth below 64, up to 16 reduction steps shown plus policy and outcome |
 | Type scan | 16,384 visits, path and application limits of 128, 64 findings plus an incomplete marker |
 | Comparison | 1,000,000 work units per pass, including incoming edges and text comparisons |
-| Replay | 256 declarations, 32 universe parameters, 128 combined nesting levels, 4,096 expanded nodes per declaration, 65,536 in total, 100,000 steps per kernel query |
+| Replay | 256 declarations, 32 universe parameters, 128 combined nesting levels, 4,096 expanded nodes per declaration, 65,536 in total, 1,000,000 steps per kernel query |
 
 These are not a sandbox. Use small files from a controlled build. The kernel
 has [known resource and compatibility limits](../README.md#limits).
