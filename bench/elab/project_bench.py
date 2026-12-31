@@ -39,12 +39,6 @@ def timed(run):
     return result, {"wall_s": round(wall, 2), "cpu_s": round(cpu, 2), "load": round(os.getloadavg()[0], 1)}
 
 
-def largest_mb():
-    """The resident memory of the largest process so far, mapped files included."""
-    size = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    return size // (1 << 20 if sys.platform == "darwin" else 1 << 10)
-
-
 def loeb(args, files, jobs):
     # The traces of a Mathlib from the cache do not have the hashes that Loeb compares.
     old = [] if args.package else ["--old"]
@@ -54,22 +48,22 @@ def loeb(args, files, jobs):
 
 
 def accept(args, files):
-    """The files that Loeb accepts. A file blocked by another one of the list gets a run without it."""
-    left, first = files, None
-    while True:
-        (code, out, err), usage = timed(lambda: loeb(args, left, args.find_jobs))
-        first = first or {**usage, "exit": code, "stderr": err}
-        good = [f for f in left if f"checked: {f}\n" in out]
-        blocked = [f for f in left if f"not checked: {f} depends on " in err]
-        print(f"{len(left)} files: {len(good)} accepted, {len(blocked)} blocked, {len(left)-len(good)-len(blocked)} not finished",
-              flush=True)
-        if not good and not blocked:
-            sys.exit(err[-2000:])
-        if len(good) == len(left):
-            return good, first
-        # When no file of the list failed, the cause is a module outside of it: a new run changes nothing.
-        keep = set(good) if len(good) + len(blocked) == len(left) else set(good) | set(blocked)
-        left = [f for f in left if f in keep]
+    """The files that Loeb accepts, each checked alone: in one run a failure blocks all that import the file."""
+    env = {**os.environ, "LOEB_RUNTIME_DIR": str(HERE.parent.parent / "runtime/compiled")}
+    old = [] if args.package else ["--old"]
+
+    def one(f):
+        try:
+            p = subprocess.run([args.loeb, "check", str(f), *old], capture_output=True, text=True, env=env, timeout=args.limit)
+        except subprocess.TimeoutExpired:
+            return f, None, f"over {args.limit} s"
+        return f, p.returncode, p.stderr.strip()
+    with ThreadPoolExecutor(args.find_jobs) as pool:
+        rows = list(pool.map(one, files))
+    good = [f for f, code, _ in rows if code == 0]
+    print(f"{len(files)} files, each alone: {len(good)} accepted, {sum(c == 1 for _, c, _ in rows)} rejected, "
+          f"{sum(c not in (0, 1) for _, c, _ in rows)} not finished", flush=True)
+    return good, {str(f): {"exit": code, "stderr": text[-300:]} for f, code, text in rows if code != 0}
 
 
 def writable(folder):
@@ -173,6 +167,9 @@ def main():
     ap.add_argument("--survey", action="store_true", help="the files of library-sample.json")
     ap.add_argument("--find-jobs", type=int, default=3, help="processes of the runs that find the accepted files: a "
                     "file that Loeb does not finish can need 5 GB")
+    ap.add_argument("--limit", type=int, default=60, help="seconds for a file in these runs")
+    ap.add_argument("--reuse", type=Path, help="take the files and the accepted ones from the output of an earlier run")
+    ap.add_argument("--find-only", action="store_true", help="stop after the accepted files are known")
     ap.add_argument("--jobs", type=int, nargs="+", default=[1, 4, 8, 16, 24])
     args = ap.parse_args()
     mathlib = args.mathlib.resolve()
@@ -189,8 +186,15 @@ def main():
     if args.package:
         copy, files, whole = package(args)
     files = list(dict.fromkeys(files))
-    accepted, first = accept(args, files)
-    print(f"largest process: {largest_mb()} MB", flush=True)
+    if args.reuse:
+        found = json.loads(args.reuse.read_text())
+        files, accepted, others = [Path(f) for f in found["files"]], [Path(f) for f in found["accepted"]], found["others"]
+    else:
+        accepted, others = accept(args, files)
+    if args.find_only or not accepted:
+        args.out.write_text(json.dumps({"files": [str(f) for f in files], "accepted": [str(f) for f in accepted],
+                                        "others": others}, indent=1) + "\n")
+        return
     needs = None if copy else order(accepted, roots)
     rows, outputs = [], []
     for jobs in args.jobs:
@@ -201,7 +205,7 @@ def main():
         print(rows[-1], flush=True)
     same = all(o == outputs[0] for o in outputs)
     print("output of Loeb is the same for every -j:", same)
-    args.out.write_text(json.dumps({"files": [str(f) for f in files], "accepted": [str(f) for f in accepted], "first": first, "whole_build": whole,
+    args.out.write_text(json.dumps({"files": [str(f) for f in files], "accepted": [str(f) for f in accepted], "others": others, "whole_build": whole,
                                     "rows": rows, "same_output": same}, indent=1) + "\n")
 
 
