@@ -15,7 +15,9 @@ Engines:
   public       the same with `--public`, which reads only the public parts of the imports. It is
                several times faster, but some constants cannot be read this way: repeat what is
                not complete with `--engine replay --redo OUT`.
-  probe        `lean_probe`: also checks again whatever the module depends on, and stops at the first failure.
+  probe        `lean_probe`: also checks again whatever the module depends on, and stops at the first
+               failure. The two above refuse a `mutual` inductive type ("cyclic declaration
+               dependency"), this one does not: use it for what they leave.
   leanchecker  Lean's own checker, for modules that are no prefix of another one.
 
 A limit counts CPU seconds, not wall seconds: the workers run with `nice` on a machine that others

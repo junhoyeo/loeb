@@ -26,7 +26,10 @@ def merge(passes: list[dict[str, dict]]) -> dict[str, dict]:
     rows: dict[str, dict] = {}
     for one in passes:
         for name, row in one.items():
-            rows[name] = {**row, "cpu_s": row["cpu_s"] + rows.get(name, {}).get("cpu_s", 0.0)}
+            before = rows.get(name, {})
+            # The probe counts unsafe and partial declarations as one; an earlier pass tells them apart.
+            skipped = {k: before[k] for k in ("skipped_unsafe", "skipped_partial") if k in before}
+            rows[name] = {**skipped, **row, "cpu_s": row["cpu_s"] + before.get("cpu_s", 0.0)}
     return rows
 
 
