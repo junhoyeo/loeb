@@ -1,33 +1,66 @@
 namespace loeb.elab
 
-priv struct TacticAlt { names: Vec<u64>, body: u64, explicit: bool = false }
-priv fn tactic_alts(s: State, opt: u64) -> Map<u64, TacticAlt> fails { ElabError } {
-    let table: Map<u64, TacticAlt> = Map.new()
+/// One left-hand side of an alternative. The wildcard has the name 0, and a missing right-hand side the body 0.
+priv struct TacticAlt { names: Vec<u64>, body: u64, explicit: bool = false, name: u64 = 0, stx: u64 = 0 }
+
+/// The alternatives in the order of the source, and the tactic that runs before them.
+priv struct TacticAlts { rows: Vec<TacticAlt> = [], pre: u64 = 0, present: bool = false }
+
+/// The goal of a constructor, and the alternative that covers it.
+@derive(Copy)
+priv struct TacticBranch { goal: u64, row: Option<u64> }
+
+priv fn tactic_alts(mut s: State, opt: u64) -> TacticAlts fails { ElabError } {
+    let out = TacticAlts {}
     let alts = s.stx_arg(opt, 0)
-    if alts == 0 { return table }
-    if tactic_arity(s, s.stx_arg(alts, 1)) != 0 { fail .Unsupported("elimination pre-tactic") }
+    if alts == 0 { return out }
+    out.present = true
+    out.pre = s.stx_arg(s.stx_arg(alts,1),0)
     let items = s.stx_arg(alts, 2)
     for i in 0..tactic_arity(s, items) {
         let item = s.stx_arg(items, i)
         let heads = s.stx_arg(item, 0)
-        let lhs = s.stx_arg(heads, 0)
-        let ctor = s.stx_arg(lhs, 1)
         let rhs = s.stx_arg(item, 1)
-        if tactic_arity(s, heads) != 1 || tactic_arity(s, rhs) != 2 {
-            fail .Unsupported("elimination alternative syntax")
+        for h in 0..tactic_arity(s,heads) {
+            let lhs = s.stx_arg(heads, h)
+            let ctor = s.stx_arg(lhs, 1)
+            let vars = s.stx_arg(lhs, 2)
+            let last = i+1 == tactic_arity(s,items) && h+1 == tactic_arity(s,heads)
+            let name = 0u64
+            if term_kind(s,ctor) == "Lean.Parser.Term.hole" {
+                if tactic_arity(s,vars) != 0 { fail tactic_err(s,lhs,"wildcard alternative with variables") }
+                if !last { fail tactic_err(s,lhs,"wildcard alternative is not the last one") }
+            } else {
+                let .Ident { name: n, .. } = s.stx[s.stx_arg(ctor,1)].node else { fail .Unsupported("elimination alternative syntax") }
+                name = tactic_case_name(s.names,n)
+                if out.rows.any({ r => r.name == name }) { fail tactic_err(s, lhs, "duplicate alternative") }
+            }
+            let names: Vec<u64> = []
+            for j in 0..tactic_arity(s,vars) {
+                let v = s.stx_arg(vars,j)
+                names.push(if term_kind(s,v) == "Lean.Parser.Term.hole" { 0u64 } else { term_id(s,v)? })
+            }
+            let explicit = name != 0 && tactic_arity(s,s.stx_arg(ctor,0)) != 0
+            out.rows.push(TacticAlt { names: move names, body: s.stx_arg(rhs, 1), explicit, name, stx: lhs })
         }
-        let id = s.stx_arg(ctor, 1)
-        let .Ident { name, .. } = s.stx[id].node else { fail .Unsupported("wildcard elimination alternative") }
-        if table.contains(name) { fail tactic_err(s, lhs, "duplicate alternative") }
-        let names: Vec<u64> = []
-        let vars = s.stx_arg(lhs, 2)
-        for j in 0..tactic_arity(s,vars) {
-            let v = s.stx_arg(vars,j)
-            names.push(if term_kind(s,v) == "Lean.Parser.Term.hole" { 0u64 } else { term_id(s,v)? })
-        }
-        table.insert(name, TacticAlt { names: move names, body: s.stx_arg(rhs, 1), explicit: tactic_arity(s,s.stx_arg(ctor,0)) != 0 })
     }
-    table
+    out
+}
+
+/// checkAltNames, for the constructors `names`.
+priv fn tactic_check_alts(s: State, alts: TacticAlts, names: Vec<u64>) fails { ElabError } {
+    for row in alts.rows {
+        if row.name != 0 && !names.contains(row.name) { fail tactic_err(s,row.stx,"unknown alternative") }
+    }
+}
+
+priv fn tactic_alt_for(alts: TacticAlts, name: u64) -> Option<u64> {
+    let wild = Option.None<u64>
+    for i in 0..alts.rows.len() {
+        if alts.rows[i].name == name { return .Some(i) }
+        if alts.rows[i].name == 0 { wild = .Some(i) }
+    }
+    wild
 }
 
 priv fn tactic_minor(mut s: State, mut f: TacticFrame, ctx: u64, parent: u64, ty: u64, count: u64,
@@ -122,33 +155,29 @@ priv fn tactic_elim(mut s: State, mut f: TacticFrame, goal: u64, stx: u64, cases
     app = s.terms.apps(app,[motive])
     if cases { app = s.terms.apps(app,targets) }
     let alts_node = s.stx_arg(stx, if cases { 3 } else { 4 })
-    let alts = tactic_alts(s, alts_node)?
-    let has_alts = tactic_arity(s, alts_node) != 0
-    let goals: Vec<u64> = []
-    let bodies: Vec<u64> = []
+    let alts = tactic_alts(mut s, alts_node)?
+    tactic_check_alts(s,alts,[s.names.str(0,s.names.last(shape.name)) for shape in shapes])?
+    let branches: Vec<TacticBranch> = []
     for shape in shapes {
         let ctor = shape.name
         let arg_ty = whnf(mut s, infer_type(mut s, app)?, .SemiReducible)?
         let .Pi { ty: minor_ty, .. } = s.terms.at(arg_ty) else { fail .Unsupported("eliminator minor type") }
-        let alt = alts.remove(s.names.str(0, s.names.last(ctor)))
+        let row = tactic_alt_for(alts,s.names.str(0,s.names.last(ctor)))
+        let alt = if row is .Some(i) { Option.Some(alts.rows[i].clone()) } else { Option.None<TacticAlt> }
         if !shape.proves_motive { fail .Unsupported("eliminator minor not proving motive") }
         let pair = tactic_minor(mut s,mut f,ctx,d.user,minor_ty,shape.fields,ctor,alt,gen,stx)?
         app = s.terms.apps(app, [pair.0])
         let sub = if cases { tactic_cases_unify(mut s,mut f,pair.1,targets.len(),stx)? } else { Option.Some(pair.1) }
         let .Some(next) = sub else {
-            if alt.is_some() { fail tactic_err(s,stx,"unreachable alternative") }
             continue
         }
-        if has_alts && alt.is_none() { fail tactic_err(s,stx,"missing alternative") }
-        goals.push(next)
-        if alt is .Some(a) { bodies.push(a.body) }
+        branches.push(TacticBranch { goal: next,row })
     }
-    if !alts.is_empty() { fail tactic_err(s, stx, "unknown alternative") }
     if cases {
         app = s.terms.apps(app,refls)
     } else { app = s.terms.apps(app,targets); app = s.terms.apps(app,gen) }
     tactic_assign(mut s, g, app, stx)?
-    tactic_elim_finish(mut s,mut f,move goals,bodies,has_alts)?
+    tactic_elim_finish(mut s,mut f,branches,alts,stx)?
 }
 
 /// The context without the targets and the hypotheses that depend on them, and these hypotheses.
@@ -194,15 +223,53 @@ priv fn tactic_elim_context(mut s: State, d: MVarDecl, targets: Vec<u64>, stx: u
     (ctx,move gen)
 }
 
-/// The goals of the alternatives, or the evaluation of their right-hand sides.
-priv fn tactic_elim_finish(mut s: State, mut f: TacticFrame, move goals: Vec<u64>, bodies: Vec<u64>, has_alts: bool) fails { ElabError } {
-    if !has_alts { tactic_replace(mut f, move goals); return }
+/// evalAlts: the alternatives run in the order of the source, then the goals without one.
+priv fn tactic_elim_finish(mut s: State, mut f: TacticFrame, branches: Vec<TacticBranch>, alts: TacticAlts, stx: u64) fails { ElabError } {
     let tail = f.goals.slice(1, f.goals.len())
-    for i in 0..goals.len() {
-        f.goals = [goals[i]]
-        tactic_eval(mut s, mut f, bodies[i])?
-        tactic_prune(s, mut f)?
-        tactic_done(s, f, bodies[i])?
+    let open: Vec<u64> = []
+    for i in 0..alts.rows.len() {
+        let row = alts.rows[i].clone()
+        let covered = false
+        for b in branches {
+            if b.row != .Some(i) { continue }
+            let goals = tactic_elim_pre(mut s,mut f,b.goal,alts.pre)?
+            if row.name != 0 && goals.is_empty() { fail tactic_err(s,row.stx,"alternative is not needed") }
+            covered = true
+            for g in goals { open.append_move(tactic_elim_body(mut s,mut f,g,row.body)?) }
+        }
+        if !covered { fail tactic_err(s,row.stx,if row.name == 0 { "wildcard alternative is not needed" } else { "unreachable alternative" }) }
     }
-    f.goals = move tail
+    for b in branches {
+        if b.row.is_some() { continue }
+        let goals = tactic_elim_pre(mut s,mut f,b.goal,alts.pre)?
+        if alts.present && !goals.is_empty() { fail tactic_err(s,stx,"missing alternative") }
+        open.append_move(move goals)
+    }
+    open.append_move(move tail)
+    f.goals = move open
+}
+
+/// applyPreTac
+priv fn tactic_elim_pre(mut s: State, mut f: TacticFrame, goal: u64, pre: u64) -> Vec<u64> fails { ElabError } {
+    f.goals = [goal]
+    if pre != 0 {
+        tactic_eval(mut s,mut f,pre)?
+        tactic_prune(s,mut f)?
+    }
+    std.mem.take(mut f.goals)
+}
+
+/// evalAlt: a hole leaves the goal to the user.
+priv fn tactic_elim_body(mut s: State, mut f: TacticFrame, goal: u64, body: u64) -> Vec<u64> fails { ElabError } {
+    let k = term_kind(s,body)
+    if body == 0 || k == "Lean.Parser.Term.hole" { return [goal] }
+    if k == "Lean.Parser.Term.syntheticHole" {
+        if s.stx[s.stx_arg(body,1)].node is .Ident { .. } { fail .Unsupported("named hole as an elimination alternative") }
+        return [goal]
+    }
+    f.goals = [goal]
+    tactic_eval(mut s, mut f, body)?
+    tactic_prune(s, mut f)?
+    tactic_done(s, f, body)?
+    []
 }
