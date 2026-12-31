@@ -1,0 +1,216 @@
+namespace loeb.elab
+
+// Where the modules of a Lake workspace are: what `lake env` and `lake build` compute from
+// `lakefile.toml` and `lake-manifest.json`. A `lakefile.lean` is a program, and Löb does not run
+// it: for such a package it assumes Lake's default folders.
+
+@derive(Copy, Eq)
+pub enum LakeGlobKind { One, Submodules, AndSubmodules }
+
+pub struct LakeGlob { name: str, kind: LakeGlobKind }
+
+pub struct LakeLib { src: str, roots: Vec<str>, globs: Vec<LakeGlob> }
+
+pub struct LakePackage {
+    name: str, dir: str,
+    /// The folder of its `.olean` files.
+    olean: str,
+    libs: Vec<LakeLib> = [],
+    /// The configuration is a `lakefile.lean`, or there is none.
+    assumed: bool = false,
+}
+
+/// The root package comes first, then the packages of the manifest in their order.
+pub struct LakeWorkspace { dir: str, packages: Vec<LakePackage> }
+
+pub struct LakeModule { name: str, source: str, olean: str, package: u64 }
+
+priv fn lake_error(what: str) -> CheckProjectError { .Unsupported { what:what.clone() } }
+
+/// Whether `name` is `prefix` or a submodule of it.
+priv fn lake_under(prefix: str, name: str) -> bool { name == prefix || name.starts_with("$prefix.") }
+
+priv fn LakeLib.builds(l: LakeLib, name: str) -> bool {
+    for g in l.globs { if lake_glob(g,name) { return true } }
+    for r in l.roots {
+        if !lake_under(r,name) { continue }
+        for g in l.globs { if lake_glob(g,r) { return true } }
+    }
+    false
+}
+
+priv fn lake_glob(g: LakeGlob, name: str) -> bool {
+    match g.kind {
+        .One => name == g.name,
+        .Submodules => name != g.name && lake_under(g.name,name),
+        .AndSubmodules => lake_under(g.name,name),
+    }
+}
+
+/// The module `name`, as Lake finds it: the first package that builds it, and in a package the
+/// last library that does. The source file need not exist.
+pub fn LakeWorkspace.module(w: LakeWorkspace, name: str) -> Option<LakeModule> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rel = name.replace(".","/")
+    for i in 0..w.packages.len() {
+        let p = w.packages[i]
+        let olean = std.path.join(p.olean,"$rel.olean")
+        let j = p.libs.len()
+        while j > 0 {
+            j -= 1
+            if p.libs[j].builds(name) { return .Some(LakeModule { name:name.clone(),source:std.path.join(p.libs[j].src,"$rel.lean"),olean,package:i }) }
+        }
+        if !p.assumed { continue }
+        let source = std.path.join(p.dir,"$rel.lean")
+        if std.sys.Fs.exists(source)? { return .Some(LakeModule { name:name.clone(),source,olean,package:i }) }
+    }
+    .None
+}
+
+/// The module of a source file, or nothing when no library of the workspace builds it.
+pub fn LakeWorkspace.module_of(w: LakeWorkspace, file: str) -> Option<LakeModule> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !file.ends_with(".lean") { return .None }
+    for p in w.packages {
+        let dirs: Vec<str> = [l.src.clone() for l in p.libs]
+        dirs.reverse()
+        if p.assumed { dirs.push(p.dir.clone()) }
+        for dir in dirs {
+            if !file.starts_with("$dir/") { continue }
+            let stem = file[dir.len()+1..file.len()-5].clone()
+            let name = stem.replace("/",".")
+            if w.module(name)? is .Some(m) && m.source == file { return .Some(m) }
+        }
+    }
+    .None
+}
+
+/// The folders of `lake env`'s `LEAN_PATH`, in its order.
+pub fn LakeWorkspace.roots(w: LakeWorkspace) -> Vec<str> {
+    let out: Vec<str> = [p.olean.clone() for p in w.packages]
+    out.reverse()
+    out
+}
+
+/// The workspace that a file in `start` belongs to: the nearest folder above it with a Lake
+/// configuration. A package in the folder `.lake/packages` of another workspace is a part of it.
+pub fn lake_workspace(start: str) -> Option<LakeWorkspace> needs { std.sys.Fs } fails { CheckProjectError,std.sys.IoError,std.Malformed } {
+    let dir = start.clone()
+    while !lake_is_root(dir)? {
+        let parent = std.path.parent(dir) ?? ""
+        if parent.is_empty() || parent == dir { return .None }
+        dir = move parent
+    }
+    if (try dir.find("/.lake/packages/")) is .Ok(at) {
+        let outer = dir[0..at].clone()
+        if std.sys.Fs.exists(std.path.join(outer,"lake-manifest.json"))? { dir = move outer }
+    }
+    .Some(lake_load(dir)?)
+}
+
+priv fn lake_is_root(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in ["lakefile.lean","lakefile.toml","lake-manifest.json"] { if std.sys.Fs.exists(std.path.join(dir,f))? { return true } }
+    false
+}
+
+priv fn lake_load(dir: str) -> LakeWorkspace needs { std.sys.Fs } fails { CheckProjectError,std.sys.IoError,std.Malformed } {
+    let (root,packages_dir) = lake_package("",dir,"lakefile")?
+    let manifest = std.path.join(dir,"lake-manifest.json")
+    let w = LakeWorkspace { dir:dir.clone(),packages:[move root] }
+    if !std.sys.Fs.exists(manifest)? { return w }
+    let doc = std.json.Value.parse_bytes(std.sys.Fs.read(manifest)?) ?? (fail lake_error("invalid Lake manifest: $manifest"))
+    lake_manifest_version(doc,manifest)?
+    // Only a configuration in Lean leaves the folder open. Then the manifest has it.
+    let folder = packages_dir ?? check_json_string(doc,"packagesDir") ?? ".lake/packages"
+    let .Some(items) = doc.get_view("packages") else { return w }
+    if !items.is_array() { fail lake_error("invalid Lake packages: $manifest") }
+    for i in 0..items.len() {
+        let .Some(pkg) = items.at_view(i) else { continue }
+        let name = check_json_string(pkg,"name") ?? (fail lake_error("Lake package without a name: $manifest"))
+        let config = check_json_string(pkg,"configFile") ?? "lakefile"
+        let stored = std.path.join(std.path.join(dir,folder),name)
+        let at = match check_json_string(pkg,"type") ?? "" {
+            "git" => std.path.join(stored,check_json_string(pkg,"subDir") ?? "."),
+            "path" => {
+                let copied = if pkg.get_view("copy") is .Some(c) { c.as_bool() ?? false } else { false }
+                if copied { stored.clone() } else { std.path.join(dir,check_json_string(pkg,"dir") ?? (fail lake_error("Lake path package without a folder: $name"))) }
+            },
+            _ => fail lake_error("unknown type of the Lake package $name"),
+        }
+        at = std.path.normalize(at)
+        if !std.sys.Fs.exists(at)? { fail lake_error("the folder of the Lake package $name is missing: $at") }
+        let (package,_) = lake_package(name,at,config)?
+        w.packages.push(move package)
+    }
+    w
+}
+
+/// Lake reads the versions 5 to 1.x.
+priv fn lake_manifest_version(doc: std.json.Value, file: str) fails { CheckProjectError } {
+    let v = doc.get_view("version")
+    if v is .Some(x) {
+        if x.as_u64() is .Some(n) { if n >= 5 { return } }
+        if x.as_str() is .Some(s) && (s.starts_with("1.") || (s.starts_with("0.") && !s.starts_with("0.0."))) { return }
+    }
+    fail lake_error("version of the Lake manifest $file")
+}
+
+/// A package and the `packagesDir` of its configuration, when that can be read.
+priv fn lake_package(name: str, dir: str, config: str) -> (LakePackage,Option<str>) needs { std.sys.Fs } fails { CheckProjectError,std.sys.IoError,std.Malformed } {
+    let file = std.path.join(dir,config)
+    if !config.ends_with(".lean") && !config.ends_with(".toml") {
+        // Lake prefers the Lean form when a package has both.
+        file = if std.sys.Fs.exists("$file.lean")? { "$file.lean" } else { "$file.toml" }
+    }
+    let standard = std.path.join(dir,".lake/build/lib/lean")
+    if !file.ends_with(".toml") || !std.sys.Fs.exists(file)? {
+        return (LakePackage { name:name.clone(),dir:dir.clone(),olean:standard,assumed:true },.None)
+    }
+    let doc = try { toml.parse(std.sys.Fs.read_text(file)?)? } catch {
+        toml.Error { line,col,msg,.. } => fail lake_error("$file:$line:$col: $msg"),
+        _ => ?,
+    }
+    let build = std.path.join(dir,lake_text(doc,"buildDir",".lake/build",file)?)
+    let src = std.path.join(dir,lake_text(doc,"srcDir",".",file)?)
+    let p = LakePackage { name:name.clone(),dir:dir.clone(),olean:std.path.normalize(std.path.join(build,lake_text(doc,"leanLibDir","lib/lean",file)?)) }
+    if doc.get("lean_lib") is .Some(tables) {
+        let .Array { items } = tables else { fail lake_error("lean_lib in $file") }
+        for t in items { p.libs.push(lake_lib(t,src,file)?) }
+    }
+    (p,.Some(lake_text(doc,"packagesDir",".lake/packages",file)?))
+}
+
+priv fn lake_lib(t: toml.Value, src: str, file: str) -> LakeLib fails { CheckProjectError } {
+    let name = lake_text(t,"name","",file)?
+    if name.is_empty() { fail lake_error("library without a name in $file") }
+    let roots = lake_texts(t,"roots",file)? ?? [name.clone()]
+    let globs: Vec<LakeGlob> = []
+    if lake_texts(t,"globs",file)? is .Some(texts) {
+        for g in texts {
+            let kind: LakeGlobKind = if g.ends_with(".+") { .Submodules } else if g.ends_with(".*") { .AndSubmodules } else { .One }
+            let base = if kind == .One { g.clone() } else { g[0..g.len()-2].clone() }
+            if base.is_empty() { fail lake_error("glob $g in $file") }
+            globs.push(LakeGlob { name:move base,kind })
+        }
+    } else { for r in roots { globs.push(LakeGlob { name:r.clone(),kind:.One }) } }
+    LakeLib { src:std.path.normalize(std.path.join(src,lake_text(t,"srcDir",".",file)?)),roots:move roots,globs:move globs }
+}
+
+priv fn lake_text(t: toml.Value, key: str, default: str, file: str) -> str fails { CheckProjectError } {
+    match t.get(key) {
+        .None => default.clone(),
+        .Some(.Str { v }) => v.clone(),
+        .Some(_) => fail lake_error("$key in $file"),
+    }
+}
+
+priv fn lake_texts(t: toml.Value, key: str, file: str) -> Option<Vec<str>> fails { CheckProjectError } {
+    match t.get(key) {
+        .None => .None,
+        .Some(.Str { v }) => .Some([v.clone()]),
+        .Some(.Array { items }) => {
+            let out: Vec<str> = []
+            for x in items { let .Str { v } = x else { fail lake_error("$key in $file") }; out.push(v.clone()) }
+            .Some(move out)
+        },
+        .Some(_) => fail lake_error("$key in $file"),
+    }
+}
