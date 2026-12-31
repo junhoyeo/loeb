@@ -1,10 +1,10 @@
 # Six-module integration benchmark
 
-**Strict: 2,707 / 5,020 (53.9%). With recovery: 3,299 / 5,020 (65.7%).**
-The 1,273 restored names earn no credit. These six files are tuning targets;
+**Strict: 2,747 / 5,020 (54.7%). With recovery: 3,305 / 5,020 (65.8%).**
+The 1,263 restored names earn no credit. These six files are tuning targets;
 see the separate [80-file library survey](library.md) for broader strict coverage.
 
-Integration base: `41fb32a4aed04914132a4bc115710bdb7cf56852`; Blood 0.0.28 release, Apple Clang 21, Lean 4.35.0.
+Integration base: `a3362de84aaff39bb89c5cc0b70377f4b5fd2ca8`; Blood 0.0.28 release, Apple Clang 21, Lean 4.35.0.
 The only frontend argument changed between modes was `--trust-olean`.
 Timed frontend evidence stable across the five runs per mode: yes.
 The [complete strict repair-priority CSV](strict-priorities.csv) includes generated siblings and transitive dependencies.
@@ -14,14 +14,16 @@ The [complete strict repair-priority CSV](strict-priorities.csv) includes genera
 | Base | Strict | With recovery |
 | --- | ---: | ---: |
 | `41fb32a4a` | 2,707 | 3,299 |
+| `8f52b4544` | 2,728 | 3,305 |
+| `a3362de84` | 2,747 | 3,305 |
 
 ## Source coverage
 
 
 | Module | Lean constants | Strict matched | With recovery matched | Difference | Restored names (no credit) |
 | --- | --- | --- | --- | --- | --- |
-| Init.Prelude | 2340 | 1437 (61.4%) | 1894 (80.9%) | +457 | 323 |
-| Init.Core | 1141 | 887 (77.7%) | 930 (81.5%) | +43 | 102 |
+| Init.Prelude | 2340 | 1456 (62.2%) | 1898 (81.1%) | +442 | 319 |
+| Init.Core | 1141 | 908 (79.6%) | 932 (81.7%) | +24 | 96 |
 | Mathlib.Basic.Logic.Basic | 365 | 124 (34.0%) | 153 (41.9%) | +29 | 139 |
 | Mathlib.Logic.Function.Basic | 376 | 129 (34.3%) | 154 (41.0%) | +25 | 166 |
 | Mathlib.Data.List.Basic | 505 | 55 (10.9%) | 74 (14.7%) | +19 | 365 |
@@ -31,8 +33,8 @@ Strict is the headline result. Both modes use the same source, binary, imports, 
 
 | Module (strict / recovery per cell) | Exact | Names only | Flags only | Names + flags | Checked different body | Different type | Unsupported | Error | Not reached |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Init.Prelude | 1065 / 1381 | 370 / 508 | 0 / 0 | 2 / 5 | 6 / 8 | 1 / 1 | 202 / 279 | 51 / 93 | 643 / 65 |
-| Init.Core | 601 / 613 | 286 / 317 | 0 / 0 | 0 / 0 | 10 / 10 | 8 / 8 | 66 / 84 | 25 / 32 | 145 / 77 |
+| Init.Prelude | 1072 / 1381 | 382 / 512 | 0 / 0 | 2 / 5 | 6 / 8 | 1 / 1 | 200 / 275 | 52 / 93 | 625 / 65 |
+| Init.Core | 601 / 613 | 307 / 319 | 0 / 0 | 0 / 0 | 10 / 10 | 8 / 8 | 44 / 78 | 27 / 34 | 144 / 79 |
 | Mathlib.Basic.Logic.Basic | 96 / 113 | 28 / 40 | 0 / 0 | 0 / 0 | 5 / 5 | 0 / 0 | 58 / 134 | 36 / 22 | 142 / 51 |
 | Mathlib.Logic.Function.Basic | 75 / 81 | 54 / 73 | 0 / 0 | 0 / 0 | 4 / 5 | 0 / 0 | 59 / 150 | 37 / 29 | 147 / 38 |
 | Mathlib.Data.List.Basic | 30 / 37 | 25 / 37 | 0 / 0 | 0 / 0 | 10 / 10 | 0 / 0 | 108 / 327 | 39 / 42 | 293 / 52 |
@@ -62,7 +64,7 @@ Lean's post-command environments identify exactly which local constants each com
 | 2152 | Nat.le_of_ble_eq_true | error: 85326: unknown identifier: le_of_ble_eq_true | 3 | 594 | 1 | 169 / 425 | Nat.decLe |
 | 2170 | Nat.not_le_of_not_ble_eq_true | unsupported: field receiver has no type namespace | 1 | 594 | 1 | 169 / 425 | Nat.decLe |
 | 2196 | Nat.decLe | unsupported: field receiver has no type namespace | 2 | 592 | 14 | 168 / 424 | Nat.decLt |
-| 2066 | Nat.le_trans | unsupported: constructor result index | 3 | 582 | 5 | 178 / 404 | Nat.lt_of_lt_of_le |
+| 2066 | Nat.le_trans | unsupported: inaccessible explicit index variable | 3 | 582 | 5 | 178 / 404 | Nat.lt_of_lt_of_le |
 | 2098 | Nat.pred_le_pred | unsupported: field receiver has no type namespace | 2 | 573 | 1 | 170 / 403 | Nat.le_of_succ_le_succ |
 | 2103 | Nat.le_of_succ_le_succ | error: 83301: unknown identifier: pred_le_pred | 1 | 572 | 6 | 169 / 403 | Nat.le_of_lt_succ |
 | 2214 | Nat.decLt | error: 87939: unknown identifier: decLe | 1 | 567 | 30 | 161 / 406 | Nat.div |
@@ -82,7 +84,6 @@ Lean's post-command environments identify exactly which local constants each com
 
 | Line | Failed command / representative constant | Strict diagnostic | Missing constants | Later affected | Direct | Reached / not reached | Example later dependent |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1621 | Lean.injEq_helper | unsupported: intro pattern | 2 | 19 | 19 | 19 / 0 | DoResultPR.pure.injEq |
 | 1539 | PSigma.eta | unsupported: proof-dependent substitution motive | 1 | 15 | 1 | 14 / 1 | Quot.indepCoherent |
 | 1823 | Quot.indepCoherent | unsupported: inherited or unresolved field | 1 | 14 | 2 | 13 / 1 | Quot.liftIndepPr1 |
 | 1829 | Quot.liftIndepPr1 | unsupported: inherited or unresolved field | 1 | 13 | 1 | 12 / 1 | Quot.rec |
@@ -102,6 +103,7 @@ Lean's post-command environments identify exactly which local constants each com
 | 2202 | _private.Init.Core.0.Quotient.rel_of_eq | unsupported: postponed elaboration | 1 | 3 | 1 | 2 / 1 | Quotient.exact |
 | 90 | Empty.elim | unsupported: under-applied eliminator | 1 | 2 | 2 | 0 / 2 | instDecidableEqEmpty |
 | 1395 | Subtype.instBEq | unsupported: lambda in generated instance name | 1 | 2 | 2 | 0 / 2 | Subtype.instReflBEq |
+| 1068 | Or.comm | unsupported: inherited or unresolved field | 1 | 2 | 1 | 1 / 1 | or_comm |
 
 **Mathlib.Basic.Logic.Basic** — top 20 by unique later affected declarations.
 
@@ -119,7 +121,7 @@ Lean's post-command environments identify exactly which local constants each com
 | 264 | of_not_not | error: 10946: unknown identifier: by_contra | 1 | 2 | 1 | 2 / 0 | Ne.dite_eq_left_iff |
 | 507 | heq_iff_exists_eq_cast | error: 20500: unknown identifier: eq_cast_iff_heq.mpr | 1 | 2 | 1 | 0 / 2 | _private.Mathlib.Basic.Logic.Basic.0.heq_iff_exists_cast_eq._simp_1_1 |
 | 741 | Iff.eq | unsupported: Batteries.Tactic.Alias.alias | 1 | 2 | 1 | 2 / 0 | if_ctx_congr |
-| 890 | dite_eq_iff | unsupported: Lean.Parser.Tactic.open | 3 | 2 | 1 | 2 / 0 | ite_eq_iff |
+| 890 | dite_eq_iff | unsupported: expected unhygienic identifier | 3 | 2 | 1 | 2 / 0 | ite_eq_iff |
 | 113 | _private.Mathlib.Basic.Logic.Basic.0.instSubsingletonSubtype_mathlib.match_1 | unsupported: generalizing elimination target | 2 | 1 | 1 | 1 / 0 | Subtype.subsingleton_iff |
 | 210 | dec_em' | unsupported: set_option linter.unusedDecidableInType | 1 | 1 | 1 | 1 / 0 | Decidable.ne_or_eq |
 | 215 | em' | error: 8877: unknown identifier: em | 1 | 1 | 1 | 1 / 0 | ne_or_eq |
@@ -207,7 +209,7 @@ Lean's post-command environments identify exactly which local constants each com
 
 Each named Lean constant contributes its first reported blocker or comparison failure once. The ranking shows the top 20 per file. Unreached constants have no individual diagnosis; their count and the first unmatched command failure are shown separately.
 
-**Init.Prelude**: 254 attributed; 643 not reached.
+**Init.Prelude**: 253 attributed; 625 not reached.
 
 | First observed cause | Declarations |
 | --- | --- |
@@ -218,7 +220,6 @@ Each named Lean constant contributes its first reported blocker or comparison fa
 | unsupported: missing builtin: Lean.Name.mkStr1 | 14 |
 | unsupported: inherited or unresolved field | 11 |
 | unsupported: dotted identifier expected type | 9 |
-| error: unknown identifier: instDecidableEqBitVec | 5 |
 | unsupported: declaration body syntax | 5 |
 | unsupported: Lean.Parser.Term.inferInstanceAs | 4 |
 | unsupported: inductive universe constraint | 4 |
@@ -229,22 +230,22 @@ Each named Lean constant contributes its first reported blocker or comparison fa
 | unsupported: attribute csimp | 3 |
 | unsupported: attribute never_extract | 3 |
 | unsupported: attribute tagged_return | 3 |
-| unsupported: constructor result index | 3 |
 | error: declaration metadata differs | 2 |
+| error: unknown identifier: le_of_succ_le_succ | 2 |
+| unsupported: attribute export | 2 |
 
-**Init.Core**: 99 attributed; 145 not reached.
+**Init.Core**: 79 attributed; 144 not reached.
 
 | First observed cause | Declarations |
 | --- | --- |
-| unsupported: missing builtin: Lean.injEq_helper | 19 |
 | unsupported: inherited or unresolved field | 16 |
 | different type | 8 |
 | error: inductive elimination target expected | 5 |
 | unsupported: postponed elaboration | 4 |
 | unsupported: stuck coercion: Eq | 4 |
+| error: unavailable local dependency or sorry: _private.Init.Core.0.And.symm.match_1_1 | 2 |
 | error: unknown identifier: not_eq_of_beq_eq_false | 2 |
 | unsupported: Lean.Parser.Term.letMVar | 2 |
-| unsupported: constructor result index | 2 |
 | unsupported: match_pattern result type | 2 |
 | unsupported: monad lift or missing coercion | 2 |
 | unsupported: proof-dependent substitution motive | 2 |
@@ -254,8 +255,9 @@ Each named Lean constant contributes its first reported blocker or comparison fa
 | error: type mismatch | 1 |
 | error: unavailable local dependency or sorry: Prod.map.match_1 | 1 |
 | error: unavailable local dependency or sorry: Subsingleton.elim | 1 |
-| error: unavailable local dependency or sorry: _private.Init.Core.0.And.symm.match_1_1 | 1 |
 | error: unavailable local dependency or sorry: _private.Init.Core.0.Exists.of_psigma_prop.match_1 | 1 |
+| error: unavailable local dependency or sorry: _private.Init.Core.0.Subtype.exists_of_subtype.match_1 | 1 |
+| error: unavailable local dependency or sorry: _private.Init.Core.0.Subtype.ext.match_1_1 | 1 |
 
 **Mathlib.Basic.Logic.Basic**: 94 attributed; 142 not reached.
 
@@ -264,7 +266,7 @@ Each named Lean constant contributes its first reported blocker or comparison fa
 | unsupported: stuck instance: Decidable | 11 |
 | unsupported: inherited or unresolved field | 10 |
 | unsupported: Lean.Parser.Tactic.grind | 9 |
-| unsupported: Lean.Parser.Tactic.open | 5 |
+| unsupported: expected unhygienic identifier | 5 |
 | error: unknown identifier: em | 4 |
 | unsupported: simp rule syntax | 4 |
 | unsupported: simproc: reduceCtorEq | 4 |
@@ -300,8 +302,8 @@ Each named Lean constant contributes its first reported blocker or comparison fa
 | unsupported: rewrite relation | 3 |
 | error: could not assign tactic goal | 2 |
 | error: unknown identifier: update_comp_eq_of_injective' | 2 |
-| unsupported: Lean.Parser.Tactic.open | 2 |
 | unsupported: Lean.Parser.Term.ellipsis | 2 |
+| unsupported: expected unhygienic identifier | 2 |
 | unsupported: unsolved universe constraints | 2 |
 | error: unavailable local dependency or sorry: _private.Mathlib.Logic.Function.Basic.0.Function.Injective.existsUnique_iff_exists.match_1 | 1 |
 | error: unavailable local dependency or sorry: _private.Mathlib.Logic.Function.Basic.0.Function.Injective2.eq_iff.match_1 | 1 |
@@ -329,8 +331,8 @@ Each named Lean constant contributes its first reported blocker or comparison fa
 | error: unknown identifier: map_leftInverse_iff | 2 |
 | error: unknown identifier: mem_dropLast_of_mem_of_ne_getLast | 2 |
 | unsupported: Lean.Parser.Tactic.lia | 2 |
-| unsupported: Lean.Parser.Tactic.open | 2 |
 | unsupported: Lean.Parser.Tactic.simpAll | 2 |
+| unsupported: choice | 2 |
 
 **Mathlib.Logic.Relation**: 79 attributed; 138 not reached.
 
@@ -359,15 +361,15 @@ Each named Lean constant contributes its first reported blocker or comparison fa
 
 The following are the 20 most frequent strict unsupported reasons per file (or all if fewer). Counts are command occurrences, including unnamed commands; they need not equal the number of unsupported constants.
 
-**Init.Prelude**: 68 × `field receiver has no type namespace`; 42 × `postponed elaboration`; 25 × `discriminant type reduction`; 19 × `auto-bound implicit local`; 14 × `inherited or unresolved field`; 14 × `missing builtin: Lean.Name.mkStr1`; 10 × `missing builtin: CoeT`; 9 × `dotted identifier expected type`; 5 × `Lean.Parser.Command.grindPattern`; 5 × `declaration body syntax`; 4 × `inductive universe constraint`; 4 × `Lean.Parser.Term.inferInstanceAs`; 3 × `attribute unbox`; 3 × `attribute never_extract`; 3 × `attribute csimp`; 3 × `batch attribute effects`; 3 × `constructor result index`; 3 × `stuck instance: DecidableRel`; 3 × `Lean.Parser.Term.letrec`; 3 × `attribute tagged_return`.
+**Init.Prelude**: 63 × `field receiver has no type namespace`; 42 × `postponed elaboration`; 25 × `discriminant type reduction`; 19 × `auto-bound implicit local`; 14 × `missing builtin: Lean.Name.mkStr1`; 12 × `inherited or unresolved field`; 10 × `missing builtin: CoeT`; 9 × `dotted identifier expected type`; 5 × `Lean.Parser.Command.grindPattern`; 5 × `declaration body syntax`; 4 × `inductive universe constraint`; 4 × `Lean.Parser.Term.inferInstanceAs`; 3 × `attribute unbox`; 3 × `attribute never_extract`; 3 × `attribute csimp`; 3 × `batch attribute effects`; 3 × `stuck instance: DecidableRel`; 3 × `Lean.Parser.Term.letrec`; 3 × `attribute tagged_return`; 2 × `attribute irreducible`.
 
-**Init.Core**: 18 × `inherited or unresolved field`; 4 × `stuck coercion: Eq`; 4 × `postponed elaboration`; 3 × `monad lift or missing coercion`; 3 × `lambda in generated instance name`; 2 × `under-applied eliminator`; 2 × `contradiction search for empty types and disequalities`; 2 × `match_pattern result type`; 2 × `proof-dependent substitution motive`; 2 × `Lean.Parser.Term.letMVar`; 2 × `constructor result index`; 2 × `stuck instance: BEq`; 2 × `constructor pattern arguments or result type`; 2 × `stuck instance: Setoid`; 1 × `attribute csimp`; 1 × `attribute unbox`; 1 × `expected inductive constructor`; 1 × `stuck coercion: nonconstant`; 1 × `Lean.Parser.Term.structInst`; 1 × `enclosing declaration name for matcher`.
+**Init.Core**: 18 × `inherited or unresolved field`; 4 × `stuck coercion: Eq`; 4 × `postponed elaboration`; 3 × `monad lift or missing coercion`; 3 × `lambda in generated instance name`; 2 × `under-applied eliminator`; 2 × `contradiction search for empty types and disequalities`; 2 × `match_pattern result type`; 2 × `proof-dependent substitution motive`; 2 × `Lean.Parser.Term.letMVar`; 2 × `stuck instance: BEq`; 2 × `constructor pattern arguments or result type`; 2 × `stuck instance: Setoid`; 1 × `attribute csimp`; 1 × `attribute unbox`; 1 × `expected inductive constructor`; 1 × `stuck coercion: nonconstant`; 1 × `Lean.Parser.Term.structInst`; 1 × `enclosing declaration name for matcher`; 1 × `auto-bound implicit local`.
 
-**Mathlib.Basic.Logic.Basic**: 23 × `Batteries.Tactic.Alias.alias`; 13 × `inherited or unresolved field`; 11 × `stuck instance: Decidable`; 9 × `Lean.Parser.Tactic.grind`; 6 × `Lean.Parser.Tactic.open`; 5 × `simp rule syntax`; 4 × `simproc: reduceCtorEq`; 3 × `Batteries.Util.LibraryNote.commandLibrary_note___`; 3 × `Lean.Parser.Term.letMVar`; 2 × `null`; 2 × `generalizing elimination target`; 2 × `Batteries.Tactic.Alias.aliasLR`; 2 × `proof-dependent substitution motive`; 1 × `stuck instance: Subsingleton`; 1 × `set_option linter.unusedDecidableInType`; 1 × `Lean.Parser.Term.inferInstanceAs`; 1 × `dotted identifier via alias`; 1 × `equation generation requires the owner's exposure in module mode`; 1 × `stuck term Lean.Parser.Term.subst at 19802: nonconstant`; 1 × `intro rfl`.
+**Mathlib.Basic.Logic.Basic**: 23 × `Batteries.Tactic.Alias.alias`; 13 × `inherited or unresolved field`; 11 × `stuck instance: Decidable`; 9 × `Lean.Parser.Tactic.grind`; 6 × `expected unhygienic identifier`; 5 × `simp rule syntax`; 4 × `simproc: reduceCtorEq`; 3 × `Batteries.Util.LibraryNote.commandLibrary_note___`; 3 × `Lean.Parser.Term.letMVar`; 2 × `null`; 2 × `generalizing elimination target`; 2 × `Batteries.Tactic.Alias.aliasLR`; 2 × `proof-dependent substitution motive`; 1 × `stuck instance: Subsingleton`; 1 × `set_option linter.unusedDecidableInType`; 1 × `Lean.Parser.Term.inferInstanceAs`; 1 × `dotted identifier via alias`; 1 × `equation generation requires the owner's exposure in module mode`; 1 × `stuck term Lean.Parser.Term.subst at 19802: nonconstant`; 1 × `intro rfl`.
 
-**Mathlib.Logic.Function.Basic**: 15 × `lambda in generated instance name`; 13 × `inherited or unresolved field`; 10 × `Lean.Parser.Tactic.grind`; 9 × `Lean.Parser.Term.cdot`; 6 × `postponed elaboration`; 4 × `missing inherited field or unresolved default`; 4 × `simp rule syntax`; 4 × `Lean.Parser.Tactic.classical`; 3 × `Lean.Parser.Term.letMVar`; 3 × `rewrite relation`; 3 × `Batteries.Tactic.Alias.alias`; 2 × `Lean.Parser.Term.ellipsis`; 2 × `simproc: reduceCtorEq`; 2 × `Lean.Parser.Tactic.open`; 2 × `unsolved universe constraints`; 1 × `Lean.Parser.Tactic.rwaAt`; 1 × `simp pattern indexing`; 1 × `stuck term Lean.Parser.Term.app at 15382: Eq`; 1 × `show without from`; 1 × `stuck coercion: nonconstant`.
+**Mathlib.Logic.Function.Basic**: 15 × `lambda in generated instance name`; 13 × `inherited or unresolved field`; 10 × `Lean.Parser.Tactic.grind`; 9 × `Lean.Parser.Term.cdot`; 6 × `postponed elaboration`; 4 × `missing inherited field or unresolved default`; 4 × `simp rule syntax`; 4 × `Lean.Parser.Tactic.classical`; 3 × `Lean.Parser.Term.letMVar`; 3 × `rewrite relation`; 3 × `Batteries.Tactic.Alias.alias`; 2 × `Lean.Parser.Term.ellipsis`; 2 × `simproc: reduceCtorEq`; 2 × `expected unhygienic identifier`; 2 × `unsolved universe constraints`; 1 × `Lean.Parser.Tactic.rwaAt`; 1 × `simp pattern indexing`; 1 × `stuck term Lean.Parser.Term.app at 15382: Eq`; 1 × `show without from`; 1 × `stuck coercion: nonconstant`.
 
-**Mathlib.Data.List.Basic**: 22 × `Lean.Parser.Tactic.grind`; 12 × `inherited or unresolved field`; 9 × `simp rule syntax`; 5 × `missing case requiring contradiction search`; 5 × `open structural functional`; 4 × `unassigned declaration metavariable`; 4 × `simproc: reduceCtorEq`; 4 × `contradiction search for empty types and disequalities`; 4 × `simproc: Nat.reduceLT`; 4 × `Mathlib.Tactic.tacticSimp_rw___`; 3 × `Batteries.Tactic.Alias.alias`; 3 × `elimination pre-tactic`; 3 × `Batteries.Tactic.tacticMap_tacs[_;]`; 2 × `stuck coercion: Eq`; 2 × `instance name with parent projection`; 2 × `Lean.Parser.Tactic.open`; 2 × `choice`; 2 × `Lean.Parser.Tactic.lia`; 2 × `Lean.Parser.Tactic.simpAll`; 2 × `postponed elaboration`.
+**Mathlib.Data.List.Basic**: 22 × `Lean.Parser.Tactic.grind`; 12 × `inherited or unresolved field`; 9 × `simp rule syntax`; 5 × `missing case requiring contradiction search`; 5 × `open structural functional`; 4 × `unassigned declaration metavariable`; 4 × `simproc: reduceCtorEq`; 4 × `contradiction search for empty types and disequalities`; 4 × `simproc: Nat.reduceLT`; 4 × `Mathlib.Tactic.tacticSimp_rw___`; 3 × `Batteries.Tactic.Alias.alias`; 3 × `elimination pre-tactic`; 3 × `Batteries.Tactic.tacticMap_tacs[_;]`; 2 × `stuck coercion: Eq`; 2 × `instance name with parent projection`; 2 × `expected unhygienic identifier`; 2 × `choice`; 2 × `Lean.Parser.Tactic.lia`; 2 × `Lean.Parser.Tactic.simpAll`; 2 × `postponed elaboration`.
 
 **Mathlib.Logic.Relation**: 22 × `postponed elaboration`; 18 × `Batteries.Tactic.Alias.alias`; 11 × `Lean.Parser.Tactic.grind`; 7 × `stuck instance: LE`; 5 × `inherited or unresolved field`; 5 × `unfold equation theorem`; 3 × `Lean.Parser.Term.ellipsis`; 3 × `missing inherited field or unresolved default`; 3 × `simproc: reduceCtorEq`; 3 × `unassigned declaration metavariable`; 3 × `elimination alternative syntax`; 1 × `lambda in generated instance name`; 1 × `explicit mode for non-identifier`; 1 × `structure field equations, where or private declaration`; 1 × `Lean.Parser.Term.inferInstanceAs`; 1 × `overloaded name or field notation`; 1 × `Mathlib.Tactic.useSyntax`; 1 × `elimination pre-tactic`; 1 × `generalized field receiver type`; 1 × `stuck coercion: nonconstant`.
 
@@ -378,23 +380,23 @@ Five fresh processes per file for each of Lean, strict Löb, and recovery Löb, 
 
 | Module | Matched strict / recovery / total | Lean CPU / wall | Strict CPU / wall | Recovery CPU / wall | 1m load before → after | Comparable |
 | --- | --- | --- | --- | --- | --- | --- |
-| Init.Prelude | 1437 / 1894 / 2340 | 2463 / 1505 | 164 / 199 | 271 / 344 | 179.7 → 173.4 | no |
-| Init.Core | 887 / 930 / 1141 | 1714 / 1320 | 173 / 268 | 190 / 262 | 169.4 → 169.0 | no |
-| Mathlib.Basic.Logic.Basic | 124 / 153 / 365 | 2029 / 1571 | 435 / 691 | 448 / 578 | 164.1 → 158.9 | no |
-| Mathlib.Logic.Function.Basic | 129 / 154 / 376 | 2456 / 2368 | 463 / 1028 | 513 / 1676 | 158.4 → 174.9 | no |
-| Mathlib.Data.List.Basic | 55 / 74 / 505 | 4772 / 3782 | 806 / 1474 | 895 / 1636 | 210.2 → 235.2 | no |
-| Mathlib.Logic.Relation | 75 / 94 / 293 | 2292 / 1595 | 369 / 407 | 444 / 487 | 228.3 → 216.7 | no |
+| Init.Prelude | 1456 / 1898 / 2340 | 2800 / 3707 | 274 / 997 | 407 / 1430 | 186.5 → 188.6 | no |
+| Init.Core | 908 / 932 / 1141 | 1910 / 3226 | 225 / 1242 | 284 / 1886 | 184.0 → 197.0 | no |
+| Mathlib.Basic.Logic.Basic | 124 / 153 / 365 | 2144 / 1670 | 438 / 746 | 444 / 579 | 208.4 → 188.6 | no |
+| Mathlib.Logic.Function.Basic | 129 / 154 / 376 | 2523 / 2566 | 493 / 1248 | 550 / 1548 | 185.2 → 189.3 | no |
+| Mathlib.Data.List.Basic | 55 / 74 / 505 | 5130 / 3841 | 829 / 1277 | 939 / 1285 | 185.2 → 174.8 | no |
+| Mathlib.Logic.Relation | 75 / 94 / 293 | 2605 / 2530 | 422 / 750 | 509 / 710 | 173.4 → 171.7 | no |
 
 Lean phase values are from a separate instrumented run; Löb phases are medians of sums reported during the timed runs. Events may overlap or be nested; they do not sum to CPU or wall time. A dash means the phase was not reported. Earlier drivers charged failed imports to elaboration.
 
 | Module | Lean import / parse / elaborate / kernel | Strict import / parse / elaborate / kernel | Recovery import / parse / elaborate / kernel |
 | --- | --- | --- | --- |
-| Init.Prelude | 0.95 / 108 / 1020 / 233 | 0.22 / 19 / 82 / 38 | 0.22 / 23 / 137 / 69 |
-| Init.Core | 12 / 95 / 846 / 174 | 11 / 17 / 89 / 46 | 11 / 16 / 104 / 47 |
-| Mathlib.Basic.Logic.Basic | 1040 / 75 / 600 / 77 | 301 / 24 / 175 / 12 | 309 / 16 / 136 / 16 |
-| Mathlib.Logic.Function.Basic | 938 / 173 / 1470 / 156 | 411 / 40 / 218 / 15 | 435 / 87 / 295 / 42 |
-| Mathlib.Data.List.Basic | 1140 / 60 / 1190 / 568 | 677 / 28 / 351 / 33 | 554 / 25 / 349 / 78 |
-| Mathlib.Logic.Relation | 599 / 42 / 444 / 94 | 292 / 9.14 / 65 / 6.07 | 273 / 11 / 113 / 23 |
+| Init.Prelude | 1.26 / 206 / 2180 / 433 | 0.23 / 73 / 240 / 85 | 0.27 / 85 / 380 / 169 |
+| Init.Core | 79 / 157 / 2480 / 237 | 14 / 44 / 244 / 77 | 11 / 105 / 356 / 142 |
+| Mathlib.Basic.Logic.Basic | 665 / 53 / 559 / 79 | 302 / 29 / 172 / 17 | 270 / 20 / 136 / 16 |
+| Mathlib.Logic.Function.Basic | 1320 / 136 / 1100 / 147 | 563 / 58 / 217 / 27 | 571 / 60 / 337 / 53 |
+| Mathlib.Data.List.Basic | 963 / 56 / 817 / 449 | 566 / 33 / 425 / 23 | 501 / 34 / 385 / 84 |
+| Mathlib.Logic.Relation | 1620 / 83 / 644 / 165 | 380 / 20 / 125 / 8.83 | 368 / 25 / 194 / 33 |
 
 ## What Lean executes in Mathlib
 
@@ -412,10 +414,10 @@ Known code is a lower bound on observed Lean implementation use, not the fractio
 
 | Module | Interpretation / linting (ms) | Top tactic execution kinds (ms) | Top linter/extension-related interpreted routine (ms) |
 | --- | --- | --- | --- |
-| Mathlib.Basic.Logic.Basic | 1050 / 187 | grind 13, refine 12, simp 12 | `_private.Mathlib.Tactic.Linter.UnusedTactic.0.Mathlib.Linter.UnusedTactic.unusedTacticLinter._lam_0._boxed` 146 |
-| Mathlib.Logic.Function.Basic | 1810 / 375 | exact 41, grind 41, simp 41 | `_private.Mathlib.Tactic.Linter.UnusedTactic.0.Mathlib.Linter.UnusedTactic.unusedTacticLinter._lam_0._boxed` 237 |
-| Mathlib.Data.List.Basic | 2140 / 198 | grind 119, simp 113, induction 90 | `_private.Mathlib.Tactic.Linter.UnusedTactic.0.Mathlib.Linter.UnusedTactic.unusedTacticLinter._lam_0._boxed` 221 |
-| Mathlib.Logic.Relation | 760 / 102 | grind 45, exact 30, induction 14 | `_private.Mathlib.Tactic.Linter.UnusedTactic.0.Mathlib.Linter.UnusedTactic.unusedTacticLinter._lam_0._boxed` 107 |
+| Mathlib.Basic.Logic.Basic | 1940 / 168 | refine 17, simp 14, grind 12 | `_private.Mathlib.Tactic.Linter.UnusedTactic.0.Mathlib.Linter.UnusedTactic.unusedTacticLinter._lam_0._boxed` 339 |
+| Mathlib.Logic.Function.Basic | 1250 / 216 | refine 38, simp 28, exact 18 | `_private.Mathlib.Tactic.Linter.UnusedTactic.0.Mathlib.Linter.UnusedTactic.unusedTacticLinter._lam_0._boxed` 164 |
+| Mathlib.Data.List.Basic | 1930 / 196 | grind 108, simp 69, exact 39 | `_private.Mathlib.Tactic.Linter.UnusedTactic.0.Mathlib.Linter.UnusedTactic.unusedTacticLinter._lam_0._boxed` 229 |
+| Mathlib.Logic.Relation | 1440 / 173 | grind 56, exact 49, induction 15 | `_private.Mathlib.Tactic.Linter.UnusedTactic.0.Mathlib.Linter.UnusedTactic.unusedTacticLinter._lam_0._boxed` 203 |
 
 Routine times sum profiler events with the same name. The extension column selects interpreted names containing Ext, Linter, lint or tacticAnalysis; it is not an exhaustive measure of extension costs.
 
