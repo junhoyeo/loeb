@@ -108,23 +108,23 @@ unsupported tactic, not a missing observation.
 
 | Tactic | Calls | Equal | Unsupported | Different | Unavailable |
 |---|---:|---:|---:|---:|---:|
-| simp | 192 | 165 | 20 | 7 | 0 |
-| rcases | 14 | 11 | 2 | 1 | 0 |
-| refine | 89 | 73 | 10 | 6 | 0 |
-| cases | 28 | 18 | 8 | 2 | 0 |
-| rw | 76 | 68 | 6 | 2 | 0 |
-| exact | 130 | 115 | 13 | 2 | 0 |
+| simp | 192 | 174 | 12 | 6 | 0 |
+| rcases | 14 | 12 | 2 | 0 | 0 |
+| refine | 89 | 73 | 9 | 7 | 0 |
+| cases | 28 | 20 | 8 | 0 | 0 |
+| rw | 76 | 71 | 5 | 0 | 0 |
+| exact | 130 | 117 | 13 | 0 | 0 |
 | constructor | 8 | 8 | 0 | 0 | 0 |
-| induction | 53 | 20 | 22 | 11 | 0 |
+| induction | 53 | 27 | 20 | 6 | 0 |
 | split | 0 | 0 | 0 | 0 | 0 |
-| **Total** | **590** | **478** | **81** | **31** | **0** |
+| **Total** | **590** | **502** | **69** | **19** | **0** |
 
-This four-module panel is a regression test. The [80-file library draw](tactic_library.md)
-is the primary measure. On the panel, differences fell from 72 to 31. Equal includes nine
-matched rejections independently reproduced in Lean (one simp, eight rewrite attempts).
-Of the seven discrepant simp events, four reject where Lean succeeds and three return
-different goals. The latter are event 49 in Logic.Function.Basic (proof embedded in a cast)
-and events 56 and 215 in Data.List.Basic (goals Lean closed).
+The four-module panel is a regression test; the [80-file library draw](tactic_library.md)
+is the primary measure. At `c197c19`, 502 calls matched Lean, up from 478. No successful
+`rw` or `rcases` replay returned a different goal. The 19 remaining differences are six
+`simp`, seven `refine`, and six `induction` calls. Of the six `simp` differences, two return
+a different goal (Function event 49 and List event 56); the other four reject where Lean succeeds.
+List event 215 now closes through smart unfolding of the registered definition.
 
 [Per-event results](tactic_replay_results.json) give the event id, module, byte span and reason.
 The [runtime handoff](tactic_runtime.json) lists the actual external handler names and per-module
