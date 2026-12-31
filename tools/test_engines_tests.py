@@ -9,7 +9,8 @@ def report(engine, choices, **changes):
     refused = sum(bool(why) for _, why in choices)
     ran = len(choices)-refused
     return dict(dict(requested_engine=engine, picked=len(choices), executed=ran, passed=ran, failed=0, skipped=0,
-                     omitted=0, refused=refused,
+                     omitted=0, refused=refused, ok=not refused, exit_code=2 if refused else 0,
+                     process_exit=2 if refused else 0,
                      choices=[dict(path=p, name=p, refusal=why) for p, why in choices]), **changes)
 
 
@@ -28,6 +29,20 @@ class Engines(unittest.TestCase):
             files = ["kernel/a.blood", path]
             problems, host = judge(report("vm", [(files[0], ""), (path, REASON)]), report("native", [(f, "") for f in files]))
             self.assertEqual((len(problems), dict(host)), (0, {folder: 1}) if folder else (1, {}), path)
+
+    def test_bloods_own_verdict_counts(self):
+        for vm, native in [
+                (VM, dict(NATIVE, ok=False)),
+                (VM, dict(NATIVE, exit_code=1)),
+                (VM, dict(NATIVE, process_exit=1)),
+                (VM, {k: v for k, v in NATIVE.items() if k != "ok"}),
+                (dict(VM, exit_code=1), NATIVE),
+                (dict(VM, process_exit=-9), NATIVE),
+                (dict(VM, ok=True, exit_code=0, process_exit=0), NATIVE)]:
+            self.assertEqual(len(judge(vm, native)[0]), 1)
+        clean = report("vm", [(f, "") for f in FILES])
+        self.assertEqual(judge(clean, NATIVE)[0], [])
+        self.assertEqual(len(judge(dict(clean, ok=False, exit_code=2, process_exit=2), NATIVE)[0]), 1)
 
     def test_failures(self):
         lost = copy.deepcopy(NATIVE)

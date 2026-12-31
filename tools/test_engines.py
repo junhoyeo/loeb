@@ -17,7 +17,7 @@ def run(blood, engine, timeout):
     p = subprocess.run([blood, "test", "--engine", engine, "--timeout", str(timeout), "--json"],
                        text=True, stdout=subprocess.PIPE)
     try:
-        return json.loads(p.stdout)
+        return dict(json.loads(p.stdout), process_exit=p.returncode)
     except ValueError:
         raise SystemExit(f"{engine}: no report, exit {p.returncode}: {p.stdout[-2000:]}")
 
@@ -40,6 +40,10 @@ def judge(vm, native):
                           ("passed", r["picked"]-refused), ("executed", r["picked"]-refused)):
             if r[key] != want:
                 problems.append(f"{name}: {key} is {r[key]}, expected {want}")
+        # Blood's own verdict: ok and 0, or not ok and 2 when its only complaint is a refusal.
+        verdict = r.get("ok"), r.get("exit_code"), r.get("process_exit")
+        if verdict != ((False, 2, 2) if refused else (True, 0, 0)):
+            problems.append(f"{name}: Blood ends with ok, exit_code, exit = {verdict} and {refused} refused tests")
     problems += [f"native refuses {p}: {n}: {why}" for (p, n), why in b.items() if why]
     problems += [f"on one engine only: {p}: {n}" for p, n in sorted(a.keys() ^ b.keys())]
     host = Counter()
