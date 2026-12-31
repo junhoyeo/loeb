@@ -107,3 +107,27 @@ Lean 4.35.0, all command contexts, including synthetic syntax. Columns are Prelu
 | `«term∅»` | `«_aux_Init_Core___macroRules_term∅_1»` | `Init.Core:581` | notation | 0 | 1 | 0 | 0 | 0 | 0 | 1 |
 
 **Total: 7068** across 101 kind/handler pairs. Source locations are declaration ranges from the six modules plus Lean imported with server/private data. A macro_rules declaration can have several clauses; the source form is distinct from executable support in Löb.
+
+**One-step replay.** For each invocation, run the registered handler again on its real input in Lean and in Löb. Both start with the same quotation context (the main module) and next scope (2). Selecting the recorded handler matters: for example, the tactic evaluator can backtrack among three different `rfl` rules. No expected expansion is supplied to Löb. The comparison covers syntax kinds, arity, atoms, raw identifier spelling, and full printed identifier names including macro scopes; it does not compare SourceInfo, pre-resolution metadata, or subsequent tactic success.
+
+| Module | Matching one-step outputs |
+|---|---:|
+| Init.Prelude | 1,090 / 1,090 |
+| Init.Core | 1,357 / 1,357 |
+| Mathlib.Basic.Logic.Basic | 1,512 / 1,512 |
+| Mathlib.Logic.Function.Basic | 1,222 / 1,222 |
+| Mathlib.Data.List.Basic | 1,315 / 1,315 |
+| Mathlib.Logic.Relation | 572 / 572 |
+
+No scope renaming was necessary in this controlled replay. This does not establish that an independently running elaborator has already consumed the same number of scopes. The command driver can bracket work with `parser_enter_quot_context` and `parser_leave_quot_context`; `parser_command_hint` takes the trimmed command text and `parser_declaration_hint` takes the declaration name.
+
+To reproduce, with the built Mathlib on LEAN_PATH:
+
+```sh
+blood build --dev loeb.elab.macro_replay.main -o /tmp/loeb-macro-replay
+elan run leanprover/lean4:v4.35.0 lean --run bench/elab/parser_macro_inventory.lean "$SOURCE" "$MODULE" /tmp/macro-cases.jsonl
+python3 bench/elab/parser_macro_compare.py "$MODULE" /tmp/macro-cases.jsonl \
+  --runner /tmp/loeb-macro-replay --search "$LEAN_PATH:$(elan run leanprover/lean4:v4.35.0 lean --print-prefix)/lib/lean"
+```
+
+**Scope of the inventory.** Lean's own `liftMacroM` notes that recursive calls to `expandMacro?` inside a macro are not recorded in InfoTrees. These are counts of observable expansion events, not a global invocation counter. Neither term-mode nor tactic-mode `calc` appeared as a registered macro here: Lean 4.35 implements them as a term elaborator and tactic elaborator, respectively.
