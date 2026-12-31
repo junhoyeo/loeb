@@ -173,6 +173,18 @@ def damaged(folder, loeb):
     return failed
 
 
+def several(folder, loeb, lib):
+    """Several files are checked in processes of their own, which have to know about `--deep`."""
+    failed = []
+    for deep in [[], ["--deep"]]:
+        status, out = run([loeb, "check", "UseUncheckedTheorem.lean", "Standard.lean", "--search", ".", "--search", lib, *deep], folder)
+        good = "checked: Standard.lean" in out and ("rejected by the kernel: Unchecked.t" in out) == bool(deep)
+        if status != len(deep) or not good:
+            failed.append(f"several files {deep}")
+            print(f"several files {deep}: exit {status}\n{out}")
+    return failed
+
+
 def public_view(folder, replay, lib):
     """`--public` takes each import below a module as it is, and says which ones."""
     failed = []
@@ -210,10 +222,10 @@ def main():
                 if code not in expected or any(x not in out for x in want) or any(x in out for x in gone):
                     failed.append(name)
                     print(f"{name} {deep}: exit {code}\n{out}")
-        failed += public_view(folder, replay, lib) + mixed(folder, loeb, replay, lib) + damaged(folder, loeb)
+        failed += several(folder, loeb, lib) + public_view(folder, replay, lib) + mixed(folder, loeb, replay, lib) + damaged(folder, loeb)
     if failed:
         sys.exit(f"failed: {failed}")
-    print(f"ok: {len(FILES)} files, each with and without --deep, {len(MIXED)} mixed modules, damaged ones and the public view")
+    print(f"ok: {len(FILES)} files, each with and without --deep, {len(MIXED)} mixed modules, damaged ones, several files and the public view")
 
 
 if __name__ == "__main__":
