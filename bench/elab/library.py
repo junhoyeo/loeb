@@ -172,6 +172,15 @@ def run_one(task, directory):
     return row
 
 
+def runtime_bundle():
+    """Digests of the compiled tactics the driver loads: LOEB_RUNTIME_DIR, or runtime/compiled of the working directory."""
+    directory = Path(os.environ.get("LOEB_RUNTIME_DIR", "runtime/compiled"))
+    found = {p.name: digest(p) for p in sorted(directory.glob("*.olean"))}
+    if not found:
+        raise SystemExit(f"no compiled runtime in {directory}: run from the checkout the driver was built from")
+    return found
+
+
 def interrupt(*_):
     raise KeyboardInterrupt
 
@@ -232,6 +241,7 @@ def main():
              mathlib=subprocess.check_output(["git","-C",args.mathlib,"rev-parse","HEAD"],text=True).strip(),
              search=os.environ.get("LEAN_PATH",""), protocol=3,
              roots=[digest(HERE/name) for name in ("roots.py","library_roots.py","blockers.py")],
+             runtime=runtime_bundle(),
              oracle=digest(HERE/"DumpEnv.lean"), comparator=digest(HERE/"compare.py"), limit_s=args.limit)
     directory=args.out
     directory.mkdir(parents=True,exist_ok=True)
