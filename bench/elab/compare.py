@@ -15,6 +15,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 LEAN = ["elan", "run", "leanprover/lean4:v4.35.0", "lean"]
+# The leanOptions of Mathlib's lakefile that change terms; DumpEnv.lean sets the same ones.
+MATHLIB_OPTIONS = ["-DautoImplicit=false", "-DmaxSynthPendingDepth=3"]
 DUMP = [*LEAN, "--run", str(HERE / "DumpEnv.lean")]
 EXACT = "same term"
 RENAMED = "same term, other binder names"

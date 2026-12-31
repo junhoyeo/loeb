@@ -4,12 +4,18 @@ import Lean
 Only local names are searched; imported environments are never enumerated. -/
 open Lean Elab
 
+/-- The `leanOptions` of a package that change terms. Keep in step with DumpEnv.lean. -/
+def packageOptions (mod : Name) : Options :=
+  if mod.getRoot == `Mathlib then
+    ({} : Options).setBool `autoImplicit false |>.set `maxSynthPendingDepth 3
+  else {}
+
 unsafe def main (args : List String) : IO Unit := do
   let [path, mod] := args | throw <| IO.userError "usage: CommandOrigins.lean FILE MODULE"
   enableInitializersExecution
   initSearchPath (← findSysroot)
   let ictx := Parser.mkInputContext (← IO.FS.readFile path) path
-  let opts := ({} : Options).setBool `Elab.async true
+  let opts := (packageOptions mod.toName).setBool `Elab.async true
   let (header, ps, msgs) ← Parser.parseHeader ictx
   let (base, msgs) ← processHeader header opts msgs ictx (mainModule := mod.toName)
   let s ← IO.withStdout (← IO.getStderr) <|

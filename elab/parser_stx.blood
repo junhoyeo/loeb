@@ -1,0 +1,218 @@
+namespace loeb.elab
+
+// Lean.Elab.Term.toParserDescr: a `syntax` command becomes the same descriptor that
+// its compiled module would contain, so local and imported syntax share one parser.
+
+/// A descriptor and the number of nodes that it adds to the syntax stack.
+@derive(Copy)
+priv struct ParserStx { id: u64, size: u64 }
+
+priv struct ParserStxCtx { cat: u64, lhs: Option<u64> = .None, tokens: Vec<str> = [] }
+
+priv fn parser_stx_push(mut s: State, size: u64, move d: ModuleDescr) -> ParserStx {
+    s.modules.extensions.descriptors.push(move d)
+    ParserStx {id:s.modules.extensions.descriptors.len()-1,size}
+}
+
+priv fn parser_stx_single(mut s: State, x: ParserStx) -> u64 {
+    if x.size == 1 { x.id } else { parser_stx_push(mut s,1,.Unary {name:s.name("group"),arg:x.id}).id }
+}
+
+/// String literals keep their spaces in the descriptor; the parser trims them.
+priv fn parser_stx_symbol(mut s: State, stx: u64, mut ctx: ParserStxCtx, reserved: bool) -> ParserStx fails { ElabError } {
+    let text = parser_symbol(s,stx)?
+    if !reserved { return parser_stx_push(mut s,1,.NonReserved {text,ident:false}) }
+    ctx.tokens.push(text.clone())
+    parser_stx_push(mut s,1,.Symbol(text))
+}
+
+priv fn parser_stx_seq(mut s: State, items: Vec<u64>, mut ctx: ParserStxCtx, first: bool) -> ParserStx fails { ElabError } {
+    if items.is_empty() { fail .Unsupported("empty syntax production") }
+    let start = 0u64
+    if first && s.stx_kind(items[0]) == s.name("Lean.Parser.Syntax.cat") && parser_ident_id(s,s.stx_arg(items[0],0))? == ctx.cat {
+        if ctx.lhs.is_some() || items.len() == 1 { fail .Message {text:"invalid atomic left recursive syntax",pos:s.stx[items[0]].start} }
+        ctx.lhs = .Some(parser_precedence(mut s,s.stx_arg(items[0],1),0)?)
+        start = 1
+    }
+    let out = parser_stx_descr(mut s,items[start],mut ctx,first && start == 0)?
+    for i in start+1..items.len() {
+        let next = parser_stx_descr(mut s,items[i],mut ctx,false)?
+        out = parser_stx_push(mut s,out.size+next.size,.Binary {name:s.name("andthen"),left:out.id,right:next.id})
+    }
+    out
+}
+
+/// The parser aliases that do not add exactly one node: .None is the sum of the arguments.
+priv fn parser_stx_alias_size(name: str) -> Option<u64> {
+    match name {
+        "ppHardSpace" | "ppSpace" | "ppLine" | "ppAllowUngrouped" | "ppHardLineUnlessUngrouped" | "ws" | "noWs" |
+        "linebreak" | "colGt" | "colGe" | "colEq" | "lineEq" | "lookahead" => .Some(0),
+        "ppGroup" | "ppRealGroup" | "ppRealFill" | "ppIndent" | "ppDedent" | "ppDedentIfGrouped" | "atomic" |
+        "withPosition" | "withoutPosition" | "withoutForbidden" | "andthen" => .None,
+        _ => .Some(1),
+    }
+}
+
+priv fn parser_stx_alias(mut s: State, name: u64, args: Vec<u64>, mut ctx: ParserStxCtx) -> ParserStx fails { ElabError } {
+    let label = s.names.show(name)
+    let size = parser_stx_alias_size(label)
+    let xs: Vec<ParserStx> = []
+    for arg in args {
+        let items = parser_args(s,arg)
+        let x = parser_stx_seq(mut s,items,mut ctx,false)?
+        if label == "orelse" && items.len() == 1 {
+            let kind = s.names.show(s.stx_kind(items[0]))
+            if kind == "Lean.Parser.Syntax.atom" || kind == "Lean.Parser.Syntax.nonReserved" {
+                let lit = if kind == "Lean.Parser.Syntax.atom" { items[0] } else { s.stx_arg(items[0],1) }
+                let text = term_unquote(parser_text(s,lit),false)?
+                x = parser_stx_push(mut s,1,.Antiquot {label:text.clone(),kind:s.names.str(s.name("token"),text),body:x.id})
+            }
+        }
+        // stackSz? := none and autoGroupArgs := false leave the arguments as they are.
+        if size.is_some() && label != "optional" && label != "group" && label != "patternIgnore" { x = ParserStx {id:parser_stx_single(mut s,x),size:1} }
+        xs.push(x)
+    }
+    let sum = 0u64
+    for x in xs { sum += x.size }
+    let n = size ?? sum
+    match xs.len() {
+        0 => parser_stx_push(mut s,n,.Const(name)),
+        1 => parser_stx_push(mut s,n,.Unary {name,arg:xs[0].id}),
+        2 => parser_stx_push(mut s,n,.Binary {name,left:xs[0].id,right:xs[1].id}),
+        _ => fail .Unsupported("parser alias arity"),
+    }
+}
+
+/// resolveParserName for a category, a declaration or an alias without arguments.
+priv fn parser_stx_name(mut s: State, stx: u64, mut ctx: ParserStxCtx, first: bool) -> ParserStx fails { ElabError } {
+    let name = parser_ident_id(s,s.stx_arg(stx,0))?
+    if s.parser.registry.cats.contains(name) {
+        if first && name == ctx.cat { fail .Message {text:"invalid atomic left recursive syntax",pos:s.stx[stx].start} }
+        return parser_stx_push(mut s,1,.Category {name,prec:parser_precedence(mut s,s.stx_arg(stx,1),0)?})
+    }
+    let ns = s.scope.curr_namespace
+    loop {
+        let decl = s.names.append(ns,name)
+        if s.parser.registry.abbreviations.contains(decl) { return parser_stx_push(mut s,1,.Parser(decl)) }
+        if ns == 0 { break }
+        ns = s.names.parent(ns)
+    }
+    for choice in resolve_global(mut s,name)? {
+        if choice.1 != 0 { continue }
+        if s.modules.extensions.descr_by_name.contains(choice.0) || parser_builtin_ref(s,choice.0).is_some() {
+            return parser_stx_push(mut s,1,.Parser(choice.0))
+        }
+    }
+    parser_stx_alias(mut s,name,[],mut ctx)?
+}
+
+priv fn parser_stx_call(mut s: State, name: str, arg: u64) -> u64 {
+    let id = parser_mid(mut s,s.name(name),name,[],0)
+    parser_mnode(mut s,"Lean.Parser.Syntax.unary",[id,parser_matom(mut s,"(",0),parser_mnode(mut s,"null",[arg]),parser_matom(mut s,")",0)])
+}
+
+/// The operators of the `stx` category are macros over the aliases.
+priv fn parser_stx_expand(mut s: State, stx: u64) -> u64 fails { ElabError } {
+    let kind = s.names.show(s.stx_kind(stx))
+    let arg = s.stx_arg(stx,0)
+    match kind {
+        "stx_?" => parser_stx_call(mut s,"optional",arg),
+        "stx_*" => parser_stx_call(mut s,"many",arg),
+        "stx_+" => parser_stx_call(mut s,"many1",arg),
+        "stx!_" => parser_stx_call(mut s,"notFollowedBy",s.stx_arg(stx,1)),
+        "stx_<|>_" => {
+            let id = parser_mid(mut s,s.name("orelse"),"orelse",[],0)
+            let right = parser_mnode(mut s,"null",[s.stx_arg(stx,2)])
+            parser_mnode(mut s,"Lean.Parser.Syntax.binary",[id,parser_matom(mut s,"(",0),parser_mnode(mut s,"null",[arg]),parser_matom(mut s,",",0),right,parser_matom(mut s,")",0)])
+        },
+        "stx_,*" | "stx_,+" | "stx_,*,?" | "stx_,+,?" => {
+            let one = kind.starts_with("stx_,+")
+            let comma = parser_matom(mut s,",",0)
+            let tail: Vec<u64> = if kind.ends_with("?") { [comma,parser_matom(mut s,"allowTrailingSep",0)] } else { [] }
+            let sep = parser_mnode(mut s,"str",[parser_matom(mut s,"\",\"",0)])
+            let psep = parser_mnode(mut s,"Lean.Parser.Syntax.atom",[parser_mnode(mut s,"str",[parser_matom(mut s,"\", \"",0)])])
+            parser_mnode(mut s,if one { "Lean.Parser.Syntax.sepBy1" } else { "Lean.Parser.Syntax.sepBy" },[parser_matom(mut s,if one { "sepBy1(" } else { "sepBy(" },0),
+                parser_mnode(mut s,"null",[arg]),comma,sep,parser_mnode(mut s,"null",[comma,parser_mnode(mut s,"null",[psep])]),
+                parser_mnode(mut s,"null",move tail),parser_matom(mut s,")",0)])
+        },
+        _ => {
+            if kind.starts_with("Lean.Parser.") || kind == "str" { return stx }
+            expand_macro(mut s,stx)? ?? fail ElabError.Unsupported("syntax item $kind")
+        },
+    }
+}
+
+priv fn parser_stx_descr(mut s: State, item: u64, mut ctx: ParserStxCtx, first: bool) -> ParserStx fails { ElabError } {
+    let stx = parser_stx_expand(mut s,item)?
+    let kind = s.names.show(s.stx_kind(stx))
+    match kind {
+        "str" | "Lean.Parser.Syntax.atom" => parser_stx_symbol(mut s,stx,mut ctx,!(first && s.parser.registry.nonreserved_heads.contains(ctx.cat)))?,
+        "Lean.Parser.Syntax.nonReserved" => parser_stx_symbol(mut s,s.stx_arg(stx,1),mut ctx,false)?,
+        "Lean.Parser.Syntax.unicodeAtom" => {
+            let text = parser_symbol(s,s.stx_arg(stx,1))?; let ascii = parser_symbol(s,s.stx_arg(stx,3))?
+            ctx.tokens.push(text.clone()); ctx.tokens.push(ascii.clone())
+            parser_stx_push(mut s,1,.Unicode {text,ascii,preserve:s.stx_arg(s.stx_arg(stx,4),0) != 0})
+        },
+        "Lean.Parser.Syntax.paren" => parser_stx_seq(mut s,parser_args(s,s.stx_arg(stx,1)),mut ctx,first)?,
+        "Lean.Parser.Syntax.cat" => parser_stx_name(mut s,stx,mut ctx,first)?,
+        "Lean.Parser.Syntax.unary" => parser_stx_alias(mut s,parser_ident_id(s,s.stx_arg(stx,0))?,[s.stx_arg(stx,2)],mut ctx)?,
+        "Lean.Parser.Syntax.binary" => parser_stx_alias(mut s,parser_ident_id(s,s.stx_arg(stx,0))?,[s.stx_arg(stx,2),s.stx_arg(stx,4)],mut ctx)?,
+        "Lean.Parser.Syntax.sepBy" | "Lean.Parser.Syntax.sepBy1" => {
+            let elem = parser_stx_single(mut s,parser_stx_seq(mut s,parser_args(s,s.stx_arg(stx,1)),mut ctx,false)?)
+            let custom = s.stx_arg(s.stx_arg(stx,4),1)
+            let sep = if custom == 0 { parser_stx_symbol(mut s,s.stx_arg(stx,3),mut ctx,true)?.id }
+                else { parser_stx_single(mut s,parser_stx_seq(mut s,parser_args(s,custom),mut ctx,false)?) }
+            parser_stx_push(mut s,1,.SepBy {nonempty:kind.ends_with("1"),elem,separator:term_unquote(parser_text(s,s.stx_arg(stx,3)),false)?,sep_parser:sep,
+                trailing:s.stx_arg(s.stx_arg(stx,5),0) != 0})
+        },
+        _ => fail .Unsupported("syntax item $kind"),
+    }
+}
+
+/// expandMacroArg: a `macro` argument without a name is grouped unless its pattern has a shape.
+priv fn parser_stx_macro_arg(mut s: State, stx: u64, named: bool) -> u64 fails { ElabError } {
+    let item = parser_stx_expand(mut s,stx)?
+    let kind = s.names.show(s.stx_kind(item))
+    if named || kind == "Lean.Parser.Syntax.atom" || kind == "Lean.Parser.Syntax.nonReserved" { return item }
+    let single = parser_args(s,s.stx_arg(item,if kind == "Lean.Parser.Syntax.unary" { 2 } else { 1 })).len() == 1
+    if single && (kind == "Lean.Parser.Syntax.sepBy" || kind == "Lean.Parser.Syntax.sepBy1") { return item }
+    if single && kind == "Lean.Parser.Syntax.unary" {
+        let f = parser_text(s,s.stx_arg(item,0))
+        if f == "optional" || f == "many" || f == "many1" { return item }
+        let inner = s.stx_arg(s.stx_arg(item,2),0)
+        if f == "interpolatedStr" && parser_text(s,s.stx_arg(inner,0)) == "term" { return item }
+        if f == "withPosition" { return parser_stx_call(mut s,f,parser_stx_macro_arg(mut s,inner,false)?) }
+    }
+    parser_stx_call(mut s,"group",item)
+}
+
+/// mkNameFromParserSyntax, without the category.
+priv fn parser_stx_label(s: State, stx: u64, mut out: str) fails { ElabError } {
+    let k = s.names.show(s.stx_kind(stx))
+    if k == "str" {
+        let text = term_unquote(parser_text(s,stx),false)?
+        out.push(parser_capitalize(text.trim().replace(" ","_").replace("\n","_").replace("\t","_")))
+    } else if k == "Lean.Parser.Syntax.cat" { out.push("_") }
+    else if k == "Lean.Parser.Syntax.unicodeAtom" { parser_stx_label(s,s.stx_arg(stx,1),mut out)? }
+    else { for arg in parser_args(s,stx) { parser_stx_label(s,arg,mut out)? } }
+}
+
+priv fn parser_stx_atom_like(s: State, stx: u64) -> bool {
+    let k = s.names.show(s.stx_kind(stx))
+    if k == "Lean.Parser.Syntax.paren" {
+        let items = parser_args(s,s.stx_arg(stx,1))
+        return !items.is_empty() && parser_stx_atom_like(s,items[0]) && parser_stx_atom_like(s,items[items.len()-1])
+    }
+    k == "Lean.Parser.Syntax.atom" || k == "str"
+}
+
+priv fn parser_stx_abbreviation(mut s: State, args: Vec<u64>) fails { ElabError } {
+    let short = parser_ident_id(s,args[3])?
+    let kind = s.names.append(s.scope.curr_namespace,short)
+    let ctx = ParserStxCtx {cat:0}
+    let body = parser_stx_seq(mut s,parser_args(s,args[5]),mut ctx,true)?
+    let root = parser_stx_push(mut s,1,.Antiquot {label:s.names.show(short),kind,body:body.id})
+    s.modules.extensions.descr_by_name.insert(kind,(true,root.id))
+    s.parser.registry.abbreviations.insert(kind,parser_descr_code(mut s,root.id,0)?)
+    for token in ctx.tokens { parser_add_token(mut s,token) }
+}
