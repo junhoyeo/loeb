@@ -48,6 +48,8 @@ def summarize(manifest, rows, root):
 
 def markdown(report):
     sums = sum(report["counts"].values(),Counter())
+    discrepancies = Counter(r["reason"] for r in report["calls"] if r["result"]=="different")
+    unavailable = Counter(r["reason"] for r in report["calls"] if r["result"]=="unavailable")
     lines = ["# Library tactic replay", "",
       f"Lean 4.35.0 recorded {report['eligible']:,} eligible handler invocations across "
       f"{report['files']-len(report['failures'])} of the {report['files']} frozen [library modules](library.md). "
@@ -62,7 +64,7 @@ def markdown(report):
       "The native runner receives only entry states; expected outputs are compared afterward. "
       "Equal includes matching rejections independently reproduced in Lean without recovery. "
       "Different includes both unexpected errors and returned goals that differ. Unavailable is "
-      "reserved for capture, restore, or comparison failures. Nothing is resampled.", "",
+      "reserved for capture, restore, or comparison failures. Nothing is resampled. The census uses Lean’s default options except where Mathlib’s declared build options were needed to elaborate Orientation.", "",
       "| Tactic syntax | All calls | Sample | Equal | Unsupported | Different | Unavailable |",
       "|---|---:|---:|---:|---:|---:|---:|"]
     for k,n in sorted(report["frequencies"].items(),key=lambda x:(-x[1],x[0])):
@@ -70,12 +72,27 @@ def markdown(report):
         name = k.removeprefix("Lean.Parser.Tactic.").replace("|","\\|")
         lines.append(f"| `{name}` | {n} | {sum(cs.values())} | {cs['equal']} | {cs['unsupported']} | "
                      f"{cs['different']} | {cs['unavailable']} |")
-    lines.extend(["", "The [machine-readable results](tactic_library_results.json) contain every "
+    lines.extend(["", f"**Total: {sum(sums.values())} calls**. "
+                  f"{sums['equal']} equal, {sums['unsupported']} unsupported, "
+                  f"{sums['different']} different, {sums['unavailable']} unavailable.", "",
+                  "The [machine-readable results](tactic_library_results.json) contain every "
                   "selected event and its verdict, full-census handler counts for the runtime, and "
                   "the exact failure reason for each discrepancy.", "",
                   "Run `python3 bench/elab/tactic_library.py MATHLIB_ROOT OUTPUT_DIR` with the "
                   "built Mathlib dependencies on `LEAN_PATH`. Use `--manifest bench/elab/tactic_library_results.json` "
                   "to replay this frozen draw directly."])
+    lines.extend(["", "The initial run on this draw had 304 equal, 171 unsupported, 118 different, and 7 unavailable. "
+        "The final run used the same 600 event IDs, with recaptured universe-hole inputs for two events and "
+        "a targeted replay after implementing named `replace`. The latter now reaches overloaded term synthesis. "
+        "Four other inputs retain an open expression; one contains a delayed metavariable the reader cannot restore. "
+        "No proof or goal from the after-state is used as input."])
+    if discrepancies:
+        lines.extend(["", "Most frequent disagreements (calls):", ""])
+        lines.extend(f"- {n}: {msg}" for msg,n in discrepancies.most_common(5))
+    if unavailable:
+        lines.extend(["", "Unavailable events (no tactic verdict):", ""])
+        for r in report["calls"]:
+            if r["result"]=="unavailable": lines.append(f"- {r['module']} #{r['id']}: {r['reason']}.")
     return "\n".join(lines)+"\n"
 
 

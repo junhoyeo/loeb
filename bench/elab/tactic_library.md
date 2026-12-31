@@ -1,37 +1,37 @@
 # Library tactic replay
 
-Lean 4.35.0 recorded 16,068 eligible handler invocations across 80 of the 80 frozen [library modules](library.md). The 600-call sample covers all 154 observed syntax kinds. 304 matched, 171 returned Unsupported, 118 differed, and 7 could not be compared.
+Lean 4.35.0 recorded 16,068 eligible handler invocations across 80 of the 80 frozen [library modules](library.md). The 600-call sample covers all 154 observed syntax kinds. 349 matched, 168 returned Unsupported, 78 differed, and 5 could not be compared.
 
 Each syntax kind receives one sample place. Remaining places are allocated in proportion to call frequency by the highest-averages method. Within each kind, SHA-256 ranks `270031:module:event-id`. Generated calls and macro expansions are eligible, including children of other sampled calls. Structural sequence containers are excluded. This is a coverage benchmark, not a uniform estimate of all Mathlib proofs.
 
-The native runner receives only entry states; expected outputs are compared afterward. Equal includes matching rejections independently reproduced in Lean without recovery. Different includes both unexpected errors and returned goals that differ. Unavailable is reserved for capture, restore, or comparison failures. Nothing is resampled.
+The native runner receives only entry states; expected outputs are compared afterward. Equal includes matching rejections independently reproduced in Lean without recovery. Different includes both unexpected errors and returned goals that differ. Unavailable is reserved for capture, restore, or comparison failures. Nothing is resampled. The census uses Lean’s default options except where Mathlib’s declared build options were needed to elaborate Orientation.
 
 | Tactic syntax | All calls | Sample | Equal | Unsupported | Different | Unavailable |
 |---|---:|---:|---:|---:|---:|---:|
-| `paren` | 2438 | 82 | 44 | 13 | 24 | 1 |
+| `paren` | 2438 | 82 | 55 | 13 | 13 | 1 |
 | `withAnnotateState` | 883 | 29 | 24 | 2 | 3 | 0 |
 | `tacticRfl` | 858 | 29 | 4 | 0 | 25 | 0 |
 | `first` | 831 | 28 | 24 | 3 | 1 | 0 |
-| `simp` | 815 | 27 | 13 | 11 | 3 | 0 |
-| `withReducible` | 756 | 25 | 8 | 4 | 12 | 1 |
+| `simp` | 815 | 27 | 14 | 10 | 3 | 0 |
+| `withReducible` | 756 | 25 | 19 | 4 | 1 | 1 |
 | `tacticTry_` | 738 | 25 | 22 | 2 | 0 | 1 |
-| `rewriteSeq` | 727 | 24 | 18 | 0 | 5 | 1 |
+| `rewriteSeq` | 727 | 24 | 16 | 3 | 4 | 1 |
 | `rwSeq` | 678 | 22 | 17 | 2 | 3 | 0 |
 | `skip` | 624 | 21 | 21 | 0 | 0 | 0 |
 | `refine` | 597 | 20 | 14 | 4 | 2 | 0 |
-| `exact` | 539 | 18 | 14 | 2 | 1 | 1 |
-| `applyRfl` | 535 | 18 | 0 | 1 | 17 | 0 |
+| `exact` | 539 | 18 | 15 | 2 | 1 | 0 |
+| `applyRfl` | 535 | 18 | 15 | 1 | 2 | 0 |
 | `focus` | 449 | 15 | 8 | 6 | 1 | 0 |
-| `Lean.cdot` | 421 | 14 | 5 | 8 | 1 | 0 |
+| `Lean.cdot` | 421 | 14 | 6 | 7 | 1 | 0 |
 | `eqRefl` | 272 | 9 | 8 | 0 | 1 | 0 |
-| `apply` | 261 | 8 | 3 | 0 | 5 | 0 |
-| `tacticHave__` | 261 | 8 | 5 | 2 | 1 | 0 |
+| `apply` | 261 | 8 | 6 | 0 | 2 | 0 |
+| `tacticHave__` | 261 | 8 | 5 | 1 | 2 | 0 |
 | `rotateRight` | 243 | 8 | 8 | 0 | 0 | 0 |
 | `tacticRefine_lift_` | 243 | 8 | 4 | 3 | 1 | 0 |
 | `allGoals` | 193 | 6 | 5 | 1 | 0 | 0 |
-| `assumption` | 142 | 4 | 2 | 0 | 2 | 0 |
+| `assumption` | 142 | 4 | 4 | 0 | 0 | 0 |
 | `intro` | 142 | 4 | 3 | 1 | 0 | 0 |
-| `simpa` | 137 | 4 | 1 | 3 | 0 | 0 |
+| `simpa` | 137 | 4 | 1 | 2 | 1 | 0 |
 | `«tactic_<;>_»` | 128 | 4 | 1 | 3 | 0 | 0 |
 | `obtain` | 102 | 3 | 0 | 2 | 1 | 0 |
 | `cases` | 101 | 3 | 3 | 0 | 0 | 0 |
@@ -46,15 +46,15 @@ The native runner receives only entry states; expected outputs are compared afte
 | `intros` | 53 | 1 | 1 | 0 | 0 | 0 |
 | `«tacticBy_cases_:_»` | 47 | 1 | 0 | 0 | 1 | 0 |
 | `Lean.Elab.Tactic.Ext.ext` | 45 | 1 | 1 | 0 | 0 | 0 |
-| `simpAll` | 45 | 1 | 0 | 1 | 0 | 0 |
+| `simpAll` | 45 | 1 | 1 | 0 | 0 | 0 |
 | `grind` | 44 | 1 | 0 | 1 | 0 | 0 |
 | `open` | 44 | 1 | 1 | 0 | 0 | 0 |
 | `rwa` | 39 | 1 | 1 | 0 | 0 | 0 |
 | `induction` | 38 | 1 | 0 | 1 | 0 | 0 |
 | `Mathlib.Tactic.tacticSimp_rw___` | 38 | 1 | 0 | 1 | 0 | 0 |
-| `done` | 35 | 1 | 0 | 0 | 0 | 1 |
+| `done` | 35 | 1 | 0 | 0 | 1 | 0 |
 | `nativeDecide` | 34 | 1 | 0 | 1 | 0 | 0 |
-| `congr` | 32 | 1 | 0 | 1 | 0 | 0 |
+| `congr` | 32 | 1 | 1 | 0 | 0 | 0 |
 | `split` | 30 | 1 | 0 | 0 | 1 | 0 |
 | `Conv.convSeq` | 29 | 1 | 0 | 1 | 0 | 0 |
 | `Conv.convSeq1Indented` | 29 | 1 | 0 | 1 | 0 | 0 |
@@ -163,6 +163,26 @@ The native runner receives only entry states; expected outputs are compared afte
 | `Mathlib.Tactic.normNum` | 1 | 1 | 0 | 1 | 0 | 0 |
 | `tacticSimp_wf` | 1 | 1 | 0 | 1 | 0 | 0 |
 
+**Total: 600 calls**. 349 equal, 168 unsupported, 78 different, 5 unavailable.
+
 The [machine-readable results](tactic_library_results.json) contain every selected event and its verdict, full-census handler counts for the runtime, and the exact failure reason for each discrepancy.
 
 Run `python3 bench/elab/tactic_library.py MATHLIB_ROOT OUTPUT_DIR` with the built Mathlib dependencies on `LEAN_PATH`. Use `--manifest bench/elab/tactic_library_results.json` to replay this frozen draw directly.
+
+The initial run on this draw had 304 equal, 171 unsupported, 118 different, and 7 unavailable. The final run used the same 600 event IDs, with recaptured universe-hole inputs for two events and a targeted replay after implementing named `replace`. The latter now reaches overloaded term synthesis. Four other inputs retain an open expression; one contains a delayed metavariable the reader cannot restore. No proof or goal from the after-state is used as input.
+
+Most frequent disagreements (calls):
+
+- 15: remaining goals differ
+- 14: Lean rejected: reflexivity; Blood: error: 0: type mismatch
+- 14: error: 0: rewrite pattern not found
+- 12: error: 0: type mismatch
+- 7: error: 0: application conclusion does not unify with target
+
+Unavailable events (no tactic verdict):
+
+- Init.Data.Nat.Div.Lemmas #601: error: 8864: malformed compacted Lean object.
+- Init.Data.Nat.Div.Lemmas #606: error: 8200: malformed compacted Lean object.
+- Mathlib.Combinatorics.Matroid.Closure #789: error: 4208: malformed compacted Lean object.
+- Mathlib.MeasureTheory.Measure.Continuity #17: error: 19024: malformed compacted Lean object.
+- Std.Tactic.BVDecide.Bitblast.BVExpr.Circuit.Lemmas #174: unsupported: delayed metavariable in replay input.

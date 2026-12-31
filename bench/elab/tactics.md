@@ -141,6 +141,8 @@ builtin. `grind` is in core but is assigned to the runtime.
 | `Nat.reduceLT/GT/LE/GE`, `Int.reduceLT/GT/LE/GE` | BuiltinSimprocs/Nat.lean, Int.lean | Literal comparisons, respecting the matched operator; symbolic operands continue. |
 | `Nat.reduceAdd/Sub/Mul/Div/Mod` | BuiltinSimprocs/Nat.lean | Literal operations, with unbounded arithmetic. |
 | `Fin.reduceFinMk` | BuiltinSimprocs/Fin.lean | Literal positive bounds produce Lean's `OfNat` representation; unsupported computed bounds are reported. |
+| `USize.reduceToNat` | BuiltinSimprocs/UInt.lean | Recognized USize literals below 2³² reduce with Lean’s bound proof. |
+| `Array.reduceGetElem` | BuiltinSimprocs/Array.lean | In-bounds literal indexing on `List.toArray` of a constructor list. |
 | `List.reduceReplicate` | BuiltinSimprocs/List.lean | Literal lengths build list constructors; nonliteral lengths continue. |
 | `BitVec.reduceCast` | BuiltinSimprocs/BitVec.lean | Rejects the matching literal case as unsupported; mismatched heads and nonliteral shapes continue. |
 
