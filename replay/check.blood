@@ -1,0 +1,79 @@
+namespace loeb.replay
+
+/// What the kernel said about one declaration.
+@derive(Eq)
+pub enum Verdict {
+    Accepted,
+    /// The kernel refused the declaration: Lean's kernel refuses it too.
+    Rejected { error: loeb.Error },
+    /// Löb cannot check this declaration: `what` names the reason.
+    Unsupported { what: str },
+    /// `unsafe` or `partial`: Lean's kernel does not check these.
+    Skipped { why: str },
+}
+
+/// The kind of a declaration as the output names it.
+pub fn kind_of(c: loeb.elab.ConstInfo) -> str {
+    match c.kind {
+        .Axiom => "axiom",
+        .Definition { .. } => "definition",
+        .Theorem { .. } => "theorem",
+        .Opaque { .. } => "opaque",
+        .Quot => "quot",
+        .Inductive { .. } => "inductive",
+        .Constructor { .. } => "constructor",
+        .Recursor { .. } => "recursor",
+    }
+}
+
+/// A failure of the bridge. The kernel's fuel and depth limits are not a verdict, and a term
+/// that lowering cannot build is not the declaration's fault.
+pub fn classify(e: loeb.elab.ElabError) -> Verdict {
+    match e {
+        .Unsupported(what) => .Unsupported { what: what.clone() },
+        .Kernel { error: .OutOfFuel, .. } => .Unsupported { what: "kernel budget or depth exhausted" },
+        .Kernel { error: .BadTerm, .. } => .Unsupported { what: "lowering: BadTerm" },
+        .Kernel { error: .UnknownConstant, .. } => .Unsupported { what: "lowering: UnknownConstant" },
+        .Kernel { error, .. } => .Rejected { error },
+        .Message { text, pos } => .Unsupported { what: "error at $pos: $text" },
+        .Postpone | .Timeout => .Unsupported { what: "elaborator state" },
+    }
+}
+
+/// Admit one constant of the order through the bridge. `failed` says what became of the
+/// constants before it. An imported theorem or opaque declaration is admitted as an axiom of
+/// its type unless `deep`: the kernel then trusts it, as the kernel of Lean trusts an import.
+priv fn admit(mut b: loeb.elab.Bridge, mut s: loeb.elab.State, g: Graph, failed: Map<u64,str>, name: u64, own: bool, deep: bool) -> Verdict {
+    if g.unreadable.get_view(name) is .Some(why) { return .Unsupported { what: why.to_owned() } }
+    if g.skipped.get_view(name) is .Some(why) { return .Skipped { why: why.to_owned() } }
+    if g.deps.get_view(name) is .Some(ds) {
+        for d in ds {
+            let shown = s.names.show(d)
+            if g.unreadable.get_view(d) is .Some(why) { return .Unsupported { what: "depends on $shown: $why" } }
+            if g.skipped.get_view(d) is .Some(why) { return .Unsupported { what: "depends on $shown, which is $why" } }
+            if failed.get_view(d) is .Some(why) { return .Unsupported { what: "depends on $shown, which was $why" } }
+        }
+    }
+    let .Some(id) = s.env.by_name.get_cloned(name) else { return .Unsupported { what: "not decoded" } }
+    let c: loeb.elab.ConstInfo = s.env.consts[id]
+    let trusted = !own && !deep && (c.kind is .Theorem { .. } | .Opaque { .. })
+    let result = try {
+        if c.kind is .Inductive { .. } | .Constructor { .. } | .Recursor { .. } | .Quot {
+            // The kernel makes a block, the quotient group or an inductive block with its
+            // constructors and recursors, at its first declaration.
+            let visiting: Set<u64> = Set.new()
+            loeb.elab.command_admit_tree(mut b, mut s, id, mut visiting)?
+            if !b.admitted.contains(id) { fail loeb.elab.ElabError.Unsupported("generated declaration that the kernel did not make") }
+        } else if trusted { b.admit_trusted(s, id)? } else { b.admit(s, id)? }
+    }
+    match result { .Ok(()) => .Accepted, .Err(e) => classify(e) }
+}
+
+/// The failures that a later constant mentions.
+pub fn failure_text(v: Verdict) -> str {
+    match v {
+        .Accepted | .Skipped { .. } => "",
+        .Rejected { error } => "rejected: $error",
+        .Unsupported { what } => "unsupported: $what",
+    }
+}

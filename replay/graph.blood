@@ -1,0 +1,223 @@
+namespace loeb.replay
+
+/// One line of text for an error of the elaborator, as `loeb-elab` reports it.
+pub fn describe(e: loeb.elab.ElabError) -> str {
+    match e {
+        .Unsupported(what) => "unsupported: $what",
+        .Message { text, pos } => "error: $pos: $text",
+        .Kernel { error, name } => "error: kernel rejected $name: $error",
+        .Postpone => "unsupported: postponed elaboration",
+        .Timeout => "unsupported: heartbeat limit",
+    }
+}
+
+/// The constants to admit: those of the module and the imports they need, dependencies first.
+pub struct Graph {
+    /// The constants of the module, in the order of the `.olean` file.
+    own: Vec<u64> = [],
+    own_set: Set<u64> = Set.new(),
+    /// Every constant to admit, the module's and the needed imports, each after the ones it uses.
+    order: Vec<u64> = [],
+    order_set: Set<u64> = Set.new(),
+    /// `unsafe` and `partial` declarations: counted, not checked.
+    skipped: Map<u64, str> = Map.new(),
+    /// Constants that could not be read, and why.
+    unreadable: Map<u64, str> = Map.new(),
+    /// The constants each one uses directly. An inductive type lists those of its constructors.
+    deps: Map<u64, Vec<u64>> = Map.new(),
+    /// Every axiom that the module's constants depend on, in admission order.
+    axioms: Vec<u64> = [],
+    /// The axioms each constant depends on, directly or through what it uses: one bit per
+    /// axiom of `axioms`.
+    axioms_used: Map<u64, Vec<u64>> = Map.new(),
+}
+
+priv struct Frame { name: u64, deps: Vec<u64> = [], next: u64 = 0 }
+
+/// `StrLit` expands to `String.ofList [Char.ofNat n, ...]`: the kernel needs these declarations
+/// before it can compare a string literal, and a `Nat` literal needs `Nat`.
+priv fn literal_uses(mut s: loeb.elab.State, mut names: Set<u64>, nat: bool, string: bool) {
+    if nat { let _ = names.insert(s.name("Nat")) }
+    if string {
+        for n in ["String", "String.ofList", "Char", "Char.ofNat", "List", "List.nil", "List.cons", "Nat"] {
+            let _ = names.insert(s.name(n))
+        }
+    }
+}
+
+/// The constants that the terms mention, and whether they hold a `Nat` or a `String` literal.
+priv fn term_uses(ts: loeb.elab.Terms, roots: Vec<u64>, mut names: Set<u64>) -> (bool, bool) {
+    let seen: Set<u64> = Set.new()
+    let todo: Vec<u64> = roots.clone()
+    let nat = false
+    let string = false
+    while !todo.is_empty() {
+        let t = todo.pop() ?? 0
+        if !seen.insert(t) { continue }
+        match ts.at(t) {
+            .Const { name, .. } => { let _ = names.insert(name) },
+            .App { fun, arg } => { todo.push(fun); todo.push(arg) },
+            .Lam { ty, body, .. } | .Pi { ty, body, .. } => { todo.push(ty); todo.push(body) },
+            .Let { ty, value, body, .. } => { todo.push(ty); todo.push(value); todo.push(body) },
+            .Proj { strukt, value, .. } => { let _ = names.insert(strukt); todo.push(value) },
+            .NatLit { .. } => nat = true,
+            .StrLit { .. } => string = true,
+            .BVar { .. } | .FVar { .. } | .MVar { .. } | .Sort { .. } => (),
+        }
+    }
+    (nat, string)
+}
+
+/// The constants that `c` uses, sorted. An inductive type lists what its constructors use, so
+/// that the kernel admits the whole block, recursors included, at the type. A recursor needs
+/// only the first type of its block.
+priv fn uses(mut s: loeb.elab.State, c: loeb.elab.ConstInfo) -> Vec<u64> fails { loeb.elab.ElabError } {
+    let names: Set<u64> = Set.new()
+    let roots: Vec<u64> = [c.ty]
+    match c.kind {
+        .Definition { value, .. } | .Theorem { value } | .Opaque { value } => roots.push(value),
+        .Inductive { all, .. } => {
+            if all.is_empty() { return Vec.new<u64>() }
+            if all[0] != c.name {
+                let first: Vec<u64> = [all[0]]
+                return first
+            }
+            for t in all {
+                let .Some(tid) = loeb.elab.find_const(mut s, t)? else { continue }
+                let .Inductive { ctors, .. } = s.env.consts[tid].kind.clone() else { continue }
+                for ctor in ctors {
+                    let .Some(cid) = loeb.elab.find_const(mut s, ctor)? else { continue }
+                    roots.push(s.env.consts[cid].ty)
+                }
+            }
+        },
+        .Constructor { induct, .. } => { let _ = names.insert(induct) },
+        .Recursor { all, .. } => {
+            // The block is admitted at its first type; the recursors of a nested declaration
+            // use each other in their rules.
+            if !all.is_empty() { let _ = names.insert(all[0]) }
+        },
+        .Quot => { let _ = names.insert(s.name("Eq")) },
+        .Axiom => (),
+    }
+    let (nat, string) = term_uses(s.terms, roots, mut names)
+    literal_uses(mut s, mut names, nat, string)
+    let _ = names.remove(c.name)
+    let out = names.items_view().to_vec()
+    out.sort()
+    out
+}
+
+/// Read `name` and what it uses, and so on. A constant that cannot be read is remembered with
+/// its reason; an `unsafe` or `partial` one is not read further.
+priv fn decode(mut g: Graph, mut s: loeb.elab.State, name: u64) {
+    let todo: Vec<u64> = [name]
+    while !todo.is_empty() {
+        let n = todo.pop() ?? name
+        if g.deps.contains(n) || g.unreadable.contains(n) || g.skipped.contains(n) { continue }
+        let found = try { loeb.elab.find_const(mut s, n)? }
+        if found is .Err(e) { g.unreadable.insert(n, describe(e)); continue }
+        let .Ok(.Some(id)) = found else { g.unreadable.insert(n, "not in the module or its imports"); continue }
+        if s.env.consts[id].safety != .Safe {
+            g.skipped.insert(n, if s.env.consts[id].safety is .Unsafe { "unsafe" } else { "partial" })
+            continue
+        }
+        let c = s.env.consts[id].clone()
+        let deps = try { uses(mut s, c)? }
+        if deps is .Err(e) { g.unreadable.insert(n, describe(e)); continue }
+        let .Ok(ds) = deps else { continue }
+        for d in ds { todo.push(d) }
+        g.deps.insert(n, move ds)
+        // The kernel makes the recursors of the block; bridge.blood reads their stored types.
+        // The kernel adds the quotient group at once; bridge.blood reads each of its four.
+        if c.kind is .Quot {
+            for q in ["Quot", "Quot.mk", "Quot.lift", "Quot.ind"] {
+                let q = s.name(q)
+                if s.modules.constants.contains(q) { todo.push(q) }
+            }
+        }
+        if c.kind is .Inductive { all, nested, .. } && all[0] == n {
+            for t in all {
+                let rec = s.names.str(t, "rec")
+                if s.env.by_name.contains(t) || s.modules.constants.contains(t) { todo.push(rec) }
+            }
+            if nested {
+                for i in 1..64 {
+                    let rec = s.names.str(n, "rec_$i")
+                    if s.modules.constants.contains(rec) { todo.push(rec) } else { break }
+                }
+            }
+        }
+    }
+}
+
+/// Put `name` into the order after everything it uses. A cycle marks its member unreadable.
+priv fn place(mut g: Graph, mut mark: Map<u64,u8>, name: u64) {
+    if g.unreadable.contains(name) || g.skipped.contains(name) || mark.contains(name) { return }
+    let stack: Vec<Frame> = [Frame { name, deps: g.deps.get_cloned(name) ?? Vec.new<u64>() }]
+    mark.insert(name, 1)
+    while !stack.is_empty() {
+        let last = stack.len()-1
+        let next = stack[last].next
+        let count = stack[last].deps.len()
+        if next < count {
+            stack[last].next += 1
+            let d = stack[last].deps[next]
+            if g.unreadable.contains(d) || g.skipped.contains(d) { continue }
+            let m = mark.get_view(d) ?? 0
+            if m == 0 {
+                mark.insert(d, 1)
+                stack.push(Frame { name: d, deps: g.deps.get_cloned(d) ?? Vec.new<u64>() })
+            } else if m == 1 { g.unreadable.insert(d, "cyclic declaration dependency") }
+            continue
+        }
+        let n = stack[last].name
+        stack.truncate(last)
+        mark.insert(n, 2)
+        if !g.unreadable.contains(n) { g.order.push(n); let _ = g.order_set.insert(n) }
+    }
+}
+
+/// The axioms that each constant of the order depends on.
+priv fn axiom_sets(mut g: Graph, s: loeb.elab.State) {
+    for n in g.order {
+        let .Some(id) = s.env.by_name.get_cloned(n) else { continue }
+        if s.env.consts[id].kind is .Axiom && !g.axioms.contains(n) { g.axioms.push(n) }
+    }
+    let words = g.axioms.len()/64 + 1
+    for n in g.order {
+        let bits = Vec.filled(words, 0u64)
+        if (g.axioms.find_index { a => a == n }) is .Some(i) { bits[i/64] = bits[i/64] | (1u64 << (i%64)) }
+        if g.deps.get_view(n) is .Some(ds) {
+            for d in ds {
+                if g.axioms_used.get_view(d) is .Some(db) { for w in 0..words { bits[w] = bits[w] | db[w] } }
+            }
+        }
+        g.axioms_used.insert(n, move bits)
+    }
+}
+
+/// Read the module's constants and the imports they need, and order them for admission.
+pub fn Graph.build(mut s: loeb.elab.State, target: u64) -> Graph {
+    let g = Graph {}
+    for n in s.modules.constants.keys_view() {
+        if (s.modules.constants.get_view(n) ?? (0, 0)).0 == target { g.own.push(n); let _ = g.own_set.insert(n) }
+    }
+    let own = g.own.clone()
+    for n in own { decode(mut g, mut s, n) }
+    let mark: Map<u64,u8> = Map.new()
+    for n in own { place(mut g, mut mark, n) }
+    axiom_sets(mut g, s)
+    g
+}
+
+/// The names of the axioms that `name` depends on.
+pub fn Graph.axioms_of(g: Graph, ns: loeb.elab.Names, name: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.axioms_used.get_view(name) is .Some(bits) {
+        for i in 0..g.axioms.len() {
+            if bits[i/64] & (1u64 << (i%64)) != 0 { out.push(ns.show(g.axioms[i])) }
+        }
+    }
+    out
+}
