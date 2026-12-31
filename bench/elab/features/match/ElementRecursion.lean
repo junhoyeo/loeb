@@ -30,3 +30,11 @@ def T.withLet : T → Nat
     k + (us.map fun t => t.withLet).sum
 termination_by t => t
 decreasing_by exact lt _ _ _ (by assumption)
+/-- The conditional inside keeps the proof `h` as it is: the preprocessing uses no `@[congr]` theorem. -/
+def below (n i e : Nat) : Nat :=
+  if h : i < n then
+    let k := (⟨i, h⟩ : Fin n)
+    if k.val = 3 then below n (i + 1) e else e
+  else e
+termination_by n - i
+decreasing_by exact Nat.sub_succ_lt_self _ _ h
