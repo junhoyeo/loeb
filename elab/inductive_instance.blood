@@ -1,0 +1,701 @@
+namespace loeb.elab
+
+// Lean.Elab.Term.StructInst for terms: the flat constructor is applied field by field, in its
+// order, and then compacted by eta. Structure instances in patterns belong to `match`.
+
+@derive(Copy)
+priv enum InductLhs { Name { ref: u64, name: u64 }, Index { ref: u64, at: u64 }, Array { ref: u64 } }
+
+/// One field assignment of the syntax. `parent` is not 0 when the field is a parent projection.
+priv struct InductAssign { ref: u64, lhs: Vec<InductLhs>, rhs: u64, parent: u64 = 0 }
+
+@derive(Copy)
+priv struct InductOrigin { fvar: u64, strukt: u64 }
+
+/// Lean's ExpandedFieldVal. The fields of one `toParent := v` share the group and so its value.
+priv enum InductGiven {
+    Term { stx: u64 },
+    Parent { group: u64, stx: u64, parent: u64 },
+    Source { fvar: u64 },
+    Nested { fields: Vec<InductAssign>, sources: Vec<InductOrigin> },
+}
+
+/// A field without a value that a default can still give. An explicit field is `required`: it is
+/// an error when only unification has found its value.
+@derive(Copy)
+priv struct InductOpen { field: u64, ty: u64, required: bool }
+
+priv struct InductBuild {
+    stx: u64, name: u64, ty: u64, levels: u64, params: Vec<u64>, flat: u64, rest: u64, start: u64,
+    fam: InductFamily, order: Vec<u64>, given: Map<u64, InductGiven>,
+    values: Map<u64, u64> = Map.new(), args: Vec<u64> = [], insts: Vec<PendingTerm> = [],
+    groups: Map<u64, u64> = Map.new(), lets: Vec<u64> = [], open: Vec<InductOpen> = [],
+}
+
+priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let ann = s.stx_arg(s.stx_arg(stx, 4), 1)
+    if ann != 0 {
+        let ty = elab_type(mut s, ann)?
+        let t = induct_instance_at(mut s, stx, .Some(ty))?
+        return ensure_has_type(mut s, ty, t, stx)?
+    }
+    induct_instance_at(mut s, stx, expected)?
+}
+
+/// The sources that are not local variables become `let __src := e; ..` first.
+priv fn induct_instance_at(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let start = s.terms_elab.pending.len()
+    let sources: Vec<InductOrigin> = []
+    let lets: Vec<u64> = []
+    let list = term_children(s, s.stx_arg(s.stx_arg(stx, 1), 0))
+    let i: u64 = 0
+    while i < list.len() {
+        let e = elab_term(mut s, list[i], .None)?
+        let ty = whnf(mut s, infer_type(mut s, e)?, .SemiReducible)?
+        let fvar = if s.terms.at(e) is .FVar(_) { e } else {
+            let x = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s, "__src"), info: .Default,
+                ty: instantiate_mvars(mut s, infer_type(mut s, e)?)?, value: .Some(e), hidden: true })
+            lets.push(x)
+            x
+        }
+        let head = s.terms.at(s.terms.head(ty))
+        if head is .MVar { .. } { fail .Postpone }
+        let .Const { name, .. } = head else { fail command_fail(s, list[i], "structure instance source is not a structure") }
+        if !s.env.structures.contains(name) { fail command_fail(s, list[i], "structure instance source is not a structure") }
+        sources.push(InductOrigin { fvar, strukt: name })
+        i += 2
+    }
+    let body = if induct_modify_field(s, stx)? is .Some(field) {
+        if sources.len() != 1 { fail command_fail(s, stx, "array update notation needs exactly one source") }
+        induct_modify(mut s, stx, field, sources[0].fvar, expected)?
+    } else { induct_build(mut s, stx, sources, expected)? }
+    if lets.is_empty() { return body }
+    term_synthesis_loop(mut s, start, true, false)?
+    induct_bind_lets(mut s, lets, body, false)?
+}
+
+/// Bind the variables of sources. Lean makes `let` and its cleanup turns a `let` whose value
+/// the type of the body does not need into `have`; the kernel does not see the difference.
+priv fn induct_bind_lets(mut s: State, lets: Vec<u64>, t: u64, used_only: bool) -> u64 fails { ElabError } {
+    let e = instantiate_mvars(mut s, t)?
+    let i = lets.len()
+    while i > 0 {
+        i -= 1
+        let d = induct_decl(s, lets[i])?
+        let .Some(v) = d.value else { fail .Unsupported("structure instance source without a value") }
+        e = meta_revert_deps(mut s, lets[i], [lets[i]], e)?
+        let body = s.terms.abstract_over(e, [lets[i]])
+        if used_only && body == e { continue }
+        let ty = instantiate_mvars(mut s, d.ty)?
+        let value = instantiate_mvars(mut s, v)?
+        e = s.terms.mk(.Let { name: d.name, ty, value, body, nondep: !s.terms.facts[body].mvar })
+    }
+    e
+}
+
+/// getStructName: the expected type decides, else the first source.
+priv fn induct_target(mut s: State, stx: u64, sources: Vec<InductOrigin>, expected: Option<u64>) -> (u64, Option<u64>) fails { ElabError } {
+    if expected is .Some(e) {
+        let ty = whnf(mut s, e, .SemiReducible)?
+        let head = s.terms.at(s.terms.head(ty))
+        if head is .Const { name, .. } {
+            if s.env.structures.contains(name) { return (name, .Some(ty)) }
+            fail command_fail(s, stx, "structure instance: the expected type is not a structure")
+        }
+        if sources.is_empty() && head is .MVar { .. } { fail .Postpone }
+    } else if sources.is_empty() { fail .Postpone }
+    if sources.is_empty() { fail command_fail(s, stx, "structure instance: the expected type is not a structure") }
+    (sources[0].strukt, .None)
+}
+
+priv fn induct_build(mut s: State, stx: u64, sources: Vec<InductOrigin>, expected: Option<u64>) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let start = s.terms_elab.pending.len()
+    let (name, target) = induct_target(mut s, stx, sources, expected)?
+    let b = induct_header(mut s, stx, name, target, start)?
+    let views: Vec<InductAssign> = []
+    let list = term_children(s, s.stx_arg(s.stx_arg(stx, 2), 0))
+    let i: u64 = 0
+    while i < list.len() { views.push(induct_assign(mut s, list[i])?); i += 2 }
+    induct_expand(mut s, mut b, views)?
+    induct_add_sources(s, mut b, sources)?
+    induct_parent_instances(mut s, mut b)?
+    while s.terms.at(b.rest) is .Pi { name: field, ty: dom, info, body } {
+        let ty = meta_instantiate_beta(mut s.terms, dom, b.args)
+        let value = induct_field_value(mut s, mut b, field, ty, info)?
+        b.values.insert(field, value)
+        b.args.push(value)
+        b.rest = body
+    }
+    let applied = meta_beta_apps(mut s.terms, b.flat, b.args)
+    for p in b.insts { s.terms_elab.pending.push(p) }
+    term_synth_app_instances(mut s, b.insts, false)?
+    induct_defaults_solve(mut s, mut b)?
+    let result = induct_bind_lets(mut s, b.lets, induct_eta_reduce(mut s, b.fam, applied)?, true)?
+    s.ctx = ctx
+    term_synthesis_loop(mut s, start, true, false)?
+    result
+}
+
+/// mkCtorHeader: the flat constructor at fresh parameters, unified with the expected type.
+priv fn induct_header(mut s: State, stx: u64, name: u64, target: Option<u64>, start: u64) -> InductBuild fails { ElabError } {
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("unavailable structure") }
+    let .Inductive { ctors, nparams, .. } = s.env.consts[id].kind else { fail .Unsupported("structure is not inductive") }
+    if ctors.len() != 1 { fail .Unsupported("structure constructor") }
+    let ctor = ctors[0]
+    if (find_const(mut s, ctor)?).is_none() { fail command_fail(s, stx, "the constructor of the structure is private") }
+    let .Some(fid) = find_const(mut s, s.names.str(ctor, "_flat_ctor"))? else { fail .Unsupported("missing flat structure constructor") }
+    let c = s.env.consts[fid].clone()
+    let .Definition { value, .. } = c.kind else { fail .Unsupported("opaque flat structure constructor") }
+    let us = mk_level_mvars(mut s, c.params.len())?
+    let levels = s.terms.list(us.clone())
+    let ty = s.terms.instantiate_params(c.ty, c.params, us)
+    let flat = s.terms.instantiate_params(value, c.params, us)
+    let params: Vec<u64> = []
+    let insts: Vec<PendingTerm> = []
+    for _ in 0..nparams {
+        let .Pi { ty: dom, info, body, .. } = s.terms.at(ty) else { fail .Unsupported("flat constructor parameters") }
+        let d = meta_instantiate_beta(mut s.terms, dom, params)
+        params.push(if info == .InstImplicit { term_app_instance(mut s, d, mut insts)? } else { mk_mvar(mut s, d, .Natural, 0)? })
+        ty = body
+    }
+    ty = meta_instantiate_beta(mut s.terms, ty, params)
+    let strukt = s.terms.apps(s.terms.mk(.Const { name, levels }), params)
+    if target is .Some(t) { let _ = is_def_eq(mut s, t, strukt, .SemiReducible)? }
+    term_synth_app_instances(mut s, insts, false)?
+    let memo: Map<u64, Vec<u64>> = Map.new()
+    let seen: Set<u64> = Set.new()
+    let order = term_parent_order(s, name, mut memo, mut seen)?
+    InductBuild { stx, name, ty: strukt, levels, params: params.clone(), flat: meta_beta_apps(mut s.terms, flat, params),
+        rest: ty, start, fam: induct_family(mut s, order)?, order, given: Map.new() }
+}
+
+// ------------------------------------------------------------ syntax of the fields
+
+/// mkStructView for one field, after expandStructInstField.
+priv fn induct_assign(mut s: State, field: u64) -> InductAssign fails { ElabError } {
+    let lval = s.stx_arg(field, 0)
+    let lhs: Vec<InductLhs> = []
+    let first = s.stx_arg(lval, 0)
+    induct_lhs(mut s, first, mut lhs)?
+    let rest = term_children(s, s.stx_arg(lval, 1))
+    for part in rest {
+        induct_lhs(mut s, if term_kind(s, part) == "Lean.Parser.Term.structInstArrayRef" { part } else { s.stx_arg(part, 1) }, mut lhs)?
+    }
+    let abbreviated = s.stx_arg(s.stx_arg(field, 1), 2) == 0
+    if abbreviated && (!rest.is_empty() || !(s.stx[first].node is .Ident { .. })) {
+        fail command_fail(s, field, "a field abbreviation must be an identifier")
+    }
+    InductAssign { ref: field, lhs, rhs: induct_field_rhs(mut s, field, first)? }
+}
+
+priv fn induct_lhs(mut s: State, part: u64, mut out: Vec<InductLhs>) fails { ElabError } {
+    let kind = term_kind(s, part)
+    if kind == "Lean.Parser.Term.structInstArrayRef" { out.push(.Array { ref: part }); return }
+    if kind == "fieldIdx" || kind == "num" {
+        out.push(.Index { ref: part, at: std.num.parse_u64(term_nat_digits(s, part)?) ?? (fail .Unsupported("field index")) })
+        return
+    }
+    for name in term_field_components(mut s, term_id(s, part)?)? { out.push(.Name { ref: part, name }) }
+}
+
+/// normalizeField: the head of the left side becomes a field of the structure, or a whole parent.
+priv fn induct_normal_assign(mut s: State, strukt: u64, move v: InductAssign) -> InductAssign fails { ElabError } {
+    let base = strukt
+    loop {
+        let .Some(si) = s.env.structures.get_view(base) else { fail .Unsupported("structure metadata") }
+        let (ref, name) = match v.lhs[0] {
+            .Array { ref } => fail command_fail(s, ref, "array update cannot be mixed with fields"),
+            .Index { ref, at } => {
+                if at == 0 || at > si.fields.len() { fail command_fail(s, ref, "invalid field index") }
+                (ref, si.fields[at - 1])
+            },
+            .Name { ref, name } => (ref, name),
+        }
+        let seen: Set<u64> = Set.new()
+        if induct_named_parent(s, base, name, mut seen) is .Some(parent) {
+            if v.lhs.len() == 1 { v.parent = parent; v.lhs = [InductLhs.Name { ref, name }]; return v }
+            v.lhs = v.lhs.slice(1, v.lhs.len())
+            base = parent
+            continue
+        }
+        if induct_field_path(s, base, name).is_none() { fail command_fail(s, ref, "not a field of the structure: ${s.names.show(name)}") }
+        let rest = v.lhs.slice(1, v.lhs.len())
+        v.lhs = [InductLhs.Name { ref, name }]
+        v.lhs.append_move(move rest)
+        return v
+    }
+}
+
+/// expandFields.
+priv fn induct_expand(mut s: State, mut b: InductBuild, views: Vec<InductAssign>) fails { ElabError } {
+    for i in 0..views.len() {
+        let v = induct_normal_assign(mut s, b.name, views[i].clone())?
+        let .Name { ref, name } = v.lhs[0] else { fail .Unsupported("structure instance field") }
+        if v.parent != 0 {
+            let fields: Vec<u64> = []
+            induct_flat_fields(s, v.parent, mut fields)?
+            for f in fields {
+                if b.given.contains(f) { fail command_fail(s, ref, "field already specified: ${s.names.show(f)}") }
+                b.given.insert(f, .Parent { group: i, stx: v.rhs, parent: v.parent })
+            }
+            continue
+        }
+        let rest = v.lhs.slice(1, v.lhs.len())
+        let old = b.given.remove(name)
+        if rest.is_empty() {
+            if old.is_some() { fail command_fail(s, ref, "field already specified: ${s.names.show(name)}") }
+            b.given.insert(name, .Term { stx: v.rhs })
+            continue
+        }
+        let nested: Vec<InductAssign> = match old {
+            .None => [],
+            .Some(.Nested { fields, .. }) => fields.clone(),
+            .Some(_) => fail command_fail(s, ref, "field already specified: ${s.names.show(name)}"),
+        }
+        nested.push(InductAssign { ref: v.ref, lhs: rest, rhs: v.rhs })
+        b.given.insert(name, .Nested { fields: nested, sources: [] })
+    }
+}
+
+/// addSourceFields: a missing field comes from the first source that has it.
+priv fn induct_add_sources(s: State, mut b: InductBuild, sources: Vec<InductOrigin>) fails { ElabError } {
+    if sources.is_empty() { return }
+    let own: Vec<u64> = []
+    induct_flat_fields(s, b.name, mut own)?
+    for src in sources {
+        let fields: Vec<u64> = []
+        induct_flat_fields(s, src.strukt, mut fields)?
+        for f in fields {
+            if !own.contains(f) { continue }
+            match b.given.remove(f) {
+                .None => b.given.insert(f, .Source { fvar: src.fvar }),
+                .Some(.Nested { fields: nested, sources: old }) => {
+                    let all = old.clone()
+                    all.push(src)
+                    b.given.insert(f, .Nested { fields: nested.clone(), sources: all })
+                },
+                .Some(v) => b.given.insert(f, v.clone()),
+            }
+        }
+    }
+}
+
+/// getStructureFieldsFlattened without the subobject fields.
+priv fn induct_flat_fields(s: State, name: u64, mut out: Vec<u64>) fails { ElabError } {
+    let .Some(si) = s.env.structures.get_view(name) else { fail .Unsupported("structure metadata") }
+    for f in si.fields {
+        if si.subobjects.get_cloned(f) is .Some(parent) { induct_flat_fields(s, parent, mut out)? } else { out.push(f) }
+    }
+}
+
+// ------------------------------------------------------------ values of the fields
+
+priv fn induct_field_value(mut s: State, mut b: InductBuild, field: u64, dom: u64, info: BinderInfo) -> u64 fails { ElabError } {
+    if b.values.get_cloned(field) is .Some(v) {
+        if !is_def_eq(mut s, dom, infer_type(mut s, v)?, .SemiReducible)? {
+            fail .Message { text: "field ${s.names.show(field)} inferred from a parent class has another type", pos: s.stx[b.stx].start }
+        }
+        return v
+    }
+    let ty = term_arg_domain(mut s, dom)
+    match b.given.remove(field) {
+        .Some(.Term { stx }) => return induct_elab_field(mut s, b.fam, stx, ty)?,
+        .Some(.Nested { fields, sources }) => {
+            let stx = induct_nested_stx(mut s, b.stx, field, fields, sources)?
+            return induct_elab_field(mut s, b.fam, stx, ty)?
+        },
+        .Some(.Source { fvar }) => {
+            let v = induct_project(mut s, fvar, field)?
+            return ensure_has_type(mut s, ty, v, b.stx)?
+        },
+        .Some(.Parent { group, stx, parent }) => {
+            let x = induct_parent_value(mut s, mut b, group, stx, parent)?
+            let v = induct_project(mut s, x, field)?
+            if !is_def_eq(mut s, infer_type(mut s, v)?, ty, .SemiReducible)? {
+                fail .Message { text: "field ${s.names.show(field)} of the parent has another type", pos: s.stx[stx].start }
+            }
+            return v
+        },
+        .None => {},
+    }
+    let clean = induct_normalize(mut s, b.fam, ty)?
+    if info == .InstImplicit {
+        let goal = mk_mvar(mut s, clean, .Synthetic, 0)?
+        b.insts.push(PendingTerm { goal, ctx: s.ctx, ty: clean, problem: .Instance })
+        return goal
+    }
+    let (auto, arg) = term_default(s.terms, dom, s.name("optParam"), s.name("autoParam"))
+    if auto && arg is .Some(tactic) { return term_auto_arg(mut s, clean, tactic)? }
+    b.open.push(InductOpen { field, ty, required: info == .Default })
+    mk_mvar(mut s, clean, .Natural, 0)?
+}
+
+priv fn induct_elab_field(mut s: State, fam: InductFamily, stx: u64, ty: u64) -> u64 fails { ElabError } {
+    let clean = induct_normalize(mut s, fam, ty)?
+    try { term_checked(mut s, stx, .Some(clean))? } catch {
+        ElabError.Postpone => term_pending(mut s, clean, .Postponed { stx })?,
+        _ => ?,
+    }
+}
+
+/// The variable that holds the value of `toParent := v`. The value is elaborated once.
+priv fn induct_parent_value(mut s: State, mut b: InductBuild, group: u64, stx: u64, parent: u64) -> u64 fails { ElabError } {
+    if b.groups.get_cloned(group) is .Some(x) { return x }
+    let ty = if induct_parent_type(mut s, b, parent)? is .Some(t) { t } else { induct_fresh_parent_type(mut s, parent)? }
+    let v = try { term_checked(mut s, stx, .Some(ty))? } catch {
+        ElabError.Postpone => term_pending(mut s, ty, .Postponed { stx })?,
+        _ => ?,
+    }
+    v = instantiate_mvars(mut s, v)?
+    let x = if s.terms.at(v) is .FVar(_) { v } else {
+        let name = term_fresh_binder_name(mut s, "__${s.names.last(parent)}")
+        let bound = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(v), hidden: true })
+        b.lets.push(bound)
+        bound
+    }
+    b.groups.insert(group, x)
+    x
+}
+
+/// A parent whose type cannot be computed: its value has to determine the parameters.
+priv fn induct_fresh_parent_type(mut s: State, parent: u64) -> u64 fails { ElabError } {
+    let app = term_const(mut s, parent, [], 0)?
+    let ty = infer_type(mut s, app)?
+    loop {
+        let .Pi { ty: d, info, body, .. } = s.terms.at(whnf(mut s, ty, .SemiReducible)?) else { break app }
+        let x = mk_mvar(mut s, d, if info == .InstImplicit { MVarKind.Synthetic } else { MVarKind.Natural }, 0)?
+        app = s.terms.apps(app, [x])
+        ty = s.terms.instantiate(body, [x])
+    }
+}
+
+/// getParentStructType?: `None` when the type depends on a field without a value.
+priv fn induct_parent_type(mut s: State, b: InductBuild, parent: u64) -> Option<u64> fails { ElabError } {
+    let .Some(path) = induct_base_path(s, b.name, parent) else { return .None }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let obj = induct_local(mut s, s.name("self"), b.ty, .Default)
+    let value = obj
+    for proj in path { value = induct_apply_proj(mut s, value, proj)? }
+    let ty = induct_normalize(mut s, b.fam, whnf(mut s, infer_type(mut s, value)?, .SemiReducible)?)?
+    let cache: Map<u64, u64> = Map.new()
+    ty = induct_self_projs(mut s, b, obj, instantiate_mvars(mut s, ty)?, mut cache)?
+    ty = induct_normalize(mut s, b.fam, ty)?
+    if s.terms.abstract_over(ty, [obj]) != ty { .None } else { .Some(ty) }
+}
+
+priv fn induct_apply_proj(mut s: State, value: u64, proj: u64) -> u64 fails { ElabError } {
+    let ty = whnf(mut s, infer_type(mut s, value)?, .SemiReducible)?
+    let .Const { levels, .. } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("structure projection receiver") }
+    let f = s.terms.mk(.Const { name: proj, levels })
+    s.terms.apps(s.terms.apps(f, s.terms.args(ty)), [value])
+}
+
+/// Lean.Meta.mkProjection.
+priv fn induct_project(mut s: State, base: u64, field: u64) -> u64 fails { ElabError } {
+    let ty = whnf(mut s, infer_type(mut s, base)?, .SemiReducible)?
+    let .Const { name, .. } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("projection from a term that is not a structure") }
+    let .Some(path) = induct_field_path(s, name, field) else { fail .Unsupported("structure projection path") }
+    let value = base
+    for proj in path { value = induct_apply_proj(mut s, value, proj)? }
+    value
+}
+
+/// reduceSelfProjs: a parent of `self` with all its fields known becomes its flat constructor.
+priv fn induct_self_projs(mut s: State, b: InductBuild, obj: u64, t: u64, mut cache: Map<u64, u64>) -> u64 fails { ElabError } {
+    if s.terms.abstract_over(t, [obj]) == t { return t }
+    if cache.get_cloned(t) is .Some(v) { return v }
+    if induct_parent_of(s, b, obj, t) is .Some(parent) {
+        let r = induct_known_parent(mut s, b, parent, t)?
+        if r is .Some(e) { return induct_self_projs(mut s, b, obj, e, mut cache)? }
+        return t
+    }
+    let r = match s.terms.at(t) {
+        .App { .. } => {
+            let args = s.terms.args(t)
+            let f = induct_self_projs(mut s, b, obj, s.terms.head(t), mut cache)?
+            for a in mut args { a = induct_self_projs(mut s, b, obj, a, mut cache)? }
+            s.terms.apps(f, args)
+        },
+        .Lam { name, info, ty, body } => {
+            let d = induct_self_projs(mut s, b, obj, ty, mut cache)?
+            let e = induct_self_projs(mut s, b, obj, body, mut cache)?
+            s.terms.mk(.Lam { name, info, ty: d, body: e })
+        },
+        .Pi { name, info, ty, body } => {
+            let d = induct_self_projs(mut s, b, obj, ty, mut cache)?
+            let e = induct_self_projs(mut s, b, obj, body, mut cache)?
+            s.terms.mk(.Pi { name, info, ty: d, body: e })
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let d = induct_self_projs(mut s, b, obj, ty, mut cache)?
+            let v = induct_self_projs(mut s, b, obj, value, mut cache)?
+            let e = induct_self_projs(mut s, b, obj, body, mut cache)?
+            s.terms.mk(.Let { name, ty: d, value: v, body: e, nondep })
+        },
+        .Proj { strukt, index, value } => {
+            let v = induct_self_projs(mut s, b, obj, value, mut cache)?
+            s.terms.mk(.Proj { strukt, index, value: v })
+        },
+        _ => t,
+    }
+    cache.insert(t, r)
+    r
+}
+
+/// The parent structure of `t` when it is a chain of subobject projections from `obj`.
+priv fn induct_parent_of(s: State, b: InductBuild, obj: u64, t: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let e = t
+    while s.terms.at(e) is .App { arg, .. } {
+        let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { break }
+        let .Some(p) = s.env.projections.get_cloned(name) else { break }
+        if !b.fam.names.contains(p.strukt) || s.terms.args(e).len() != p.nparams + 1 { break }
+        let .Some(si) = s.env.structures.get_view(p.strukt) else { break }
+        if p.index >= si.fields.len() { break }
+        let .Some(parent) = si.subobjects.get_cloned(si.fields[p.index]) else { break }
+        if found.is_none() { found = .Some(parent) }
+        e = arg
+    }
+    if e == obj { found } else { .None }
+}
+
+priv fn induct_known_parent(mut s: State, b: InductBuild, parent: u64, t: u64) -> Option<u64> fails { ElabError } {
+    let fields: Vec<u64> = []
+    induct_flat_fields(s, parent, mut fields)?
+    let args: Vec<u64> = []
+    for f in fields { args.push(b.values.get_cloned(f) ?? (return .None)) }
+    let ty = whnf(mut s, infer_type(mut s, t)?, .SemiReducible)?
+    let .Const { name, levels } = s.terms.at(s.terms.head(ty)) else { return .None }
+    let .Some(id) = find_const(mut s, name)? else { return .None }
+    let .Inductive { ctors, nparams, .. } = s.env.consts[id].kind else { return .None }
+    let params = s.terms.args(ty)
+    if ctors.len() != 1 || params.len() != nparams { return .None }
+    let .Some(fid) = find_const(mut s, s.names.str(ctors[0], "_flat_ctor"))? else { return .None }
+    let c = s.env.consts[fid].clone()
+    let .Definition { value, .. } = c.kind else { return .None }
+    for p in mut params { p = induct_normalize(mut s, b.fam, p)? }
+    let flat = s.terms.instantiate_params(value, c.params, s.terms.list_at(levels))
+    .Some(meta_beta_apps(mut s.terms, meta_beta_apps(mut s.terms, flat, params), args))
+}
+
+/// `{ @src.field with rest := v, .. }` for the assignments `field.rest := v`.
+priv fn induct_nested_stx(mut s: State, stx: u64, field: u64, fields: Vec<InductAssign>, sources: Vec<InductOrigin>) -> u64 fails { ElabError } {
+    let from: Vec<u64> = []
+    for src in sources {
+        let e = induct_project(mut s, src.fvar, field)?
+        if !from.is_empty() { from.push(parser_matom(mut s, ",", stx)) }
+        from.push(term_ref(mut s, stx, e))
+    }
+    let head = if from.is_empty() { parser_mnode(mut s, "null", []) } else {
+        let list = parser_mnode(mut s, "null", move from)
+        parser_mnode(mut s, "null", [list, parser_matom(mut s, "with", stx)])
+    }
+    let items: Vec<u64> = []
+    for v in fields {
+        if !items.is_empty() { items.push(parser_matom(mut s, ",", v.ref)) }
+        let first: u64 = 0
+        let rest: Vec<u64> = []
+        for i in 0..v.lhs.len() {
+            let part = match v.lhs[i] {
+                .Name { ref, name } => parser_mid(mut s, name, s.names.show(name), [], ref),
+                .Index { ref, .. } | .Array { ref } => ref,
+            }
+            if i == 0 { first = part }
+            else if v.lhs[i] is .Array { .. } { rest.push(part) }
+            else { rest.push(parser_mnode(mut s, "group", [parser_matom(mut s, ".", v.ref), part])) }
+        }
+        let lval = parser_mnode(mut s, "Lean.Parser.Term.structInstLVal", [first, parser_mnode(mut s, "null", move rest)])
+        let none = parser_mnode(mut s, "null", [])
+        let def = parser_mnode(mut s, "Lean.Parser.Term.structInstFieldDef", [parser_matom(mut s, ":=", v.ref), none, v.rhs])
+        items.push(parser_mnode(mut s, "Lean.Parser.Term.structInstField", [lval, parser_mnode(mut s, "null", [none, none, def])]))
+    }
+    let body = parser_mnode(mut s, "Lean.Parser.Term.structInstFields", [parser_mnode(mut s, "null", move items)])
+    parser_mnode(mut s, "Lean.Parser.Term.structInst", [parser_matom(mut s, "{", stx), head, body, s.stx_arg(stx, 3),
+        parser_mnode(mut s, "null", []), parser_matom(mut s, "}", stx)])
+}
+
+// ------------------------------------------------------------ defaults
+
+/// getEffectiveDefaultFnForField?.
+priv fn induct_default_fn(mut s: State, name: u64, field: u64) -> Option<u64> fails { ElabError } {
+    let proj = s.names.append(name, field)
+    if s.env.structures.get_view(name) is .Some(si) && si.field_projections.get_cloned(field) is .Some(p) { proj = p }
+    if find_const(mut s, s.names.str(proj, "_default"))? is .Some(id) { return .Some(id) }
+    find_const(mut s, s.names.str(proj, "_inherited_default"))?
+}
+
+priv fn induct_default_value(mut s: State, name: u64, field: u64, levels: u64, params: Vec<u64>, values: Map<u64, u64>)
+    -> Option<(Set<u64>, u64)> fails { ElabError } {
+    let .Some(id) = induct_default_fn(mut s, name, field)? else { return .None }
+    induct_apply_default(mut s, id, .Some(levels), params, values)?
+}
+
+/// instantiateStructDefaultValueFn?: the value and the fields that it uses. Without levels, the
+/// types of the arguments determine them.
+priv fn induct_apply_default(mut s: State, id: u64, levels: Option<u64>, params: Vec<u64>, values: Map<u64, u64>)
+    -> Option<(Set<u64>, u64)> fails { ElabError } {
+    let d = s.env.consts[id].clone()
+    let .Definition { value, .. } = d.kind else { fail .Unsupported("opaque structure default") }
+    let us = if levels is .Some(list) { s.terms.list_at(list) } else { mk_level_mvars(mut s, d.params.len())? }
+    let body = s.terms.instantiate_params(value, d.params, us)
+    for p in params {
+        let .Lam { ty, body: b, .. } = s.terms.at(body) else { return .None }
+        if levels.is_none() && !is_def_eq(mut s, infer_type(mut s, p)?, ty, .SemiReducible)? { return .None }
+        body = s.terms.instantiate(b, [p])
+    }
+    let used: Set<u64> = Set.new()
+    while s.terms.at(body) is .Lam { name: f, ty, body: b, .. } {
+        let .Some(v) = values.get_cloned(f) else { return .None }
+        if !is_def_eq(mut s, infer_type(mut s, v)?, ty, .SemiReducible)? { return .None }
+        let _ = used.insert(f)
+        body = s.terms.instantiate(b, [v])
+    }
+    let args = s.terms.args(body)
+    if args.len() == 2 && s.terms.at(s.terms.head(body)) is .Const { name: h, .. } && h == s.name("id") { body = args[1] }
+    .Some((move used, body))
+}
+
+priv struct InductDefault { field: u64, ty: u64, required: bool, value: Option<u64> = .None, needs: Set<u64> = Set.new() }
+
+priv fn induct_unsolved(mut s: State, b: InductBuild, field: u64) -> Option<u64> fails { ElabError } {
+    let .Some(v) = b.values.get_cloned(field) else { return .None }
+    let e = instantiate_mvars(mut s, v)?
+    if s.terms.at(e) is .MVar { .. } { .Some(e) } else { .None }
+}
+
+/// synthOptParamFields. An assignment can fail until another field has its value, so this repeats
+/// as long as something changes.
+priv fn induct_defaults_solve(mut s: State, mut b: InductBuild) fails { ElabError } {
+    if b.open.is_empty() { return }
+    term_synthesis_loop(mut s, b.start, true, false)?
+    let todo: Vec<InductDefault> = []
+    let left: Set<u64> = Set.new()
+    for o in b.open {
+        if !o.required && (induct_unsolved(mut s, b, o.field)?).is_none() { continue }
+        let d = InductDefault { field: o.field, ty: o.ty, required: o.required }
+        if induct_default_value(mut s, b.name, o.field, b.levels, b.params, b.values)? is .Some((needs, v)) {
+            d.value = .Some(v)
+            d.needs = needs.clone()
+        }
+        let _ = left.insert(o.field)
+        todo.push(move d)
+    }
+    while !left.is_empty() {
+        let ready: Vec<u64> = []
+        for i in 0..todo.len() {
+            if todo[i].value.is_some() && !(todo[i].needs.items_view().any { f => left.contains(f) }) { ready.push(i) }
+        }
+        let done: Vec<u64> = []
+        for i in ready {
+            let .Some(v) = todo[i].value else { continue }
+            if induct_unsolved(mut s, b, todo[i].field)? is .Some(goal) {
+                if !is_def_eq(mut s, todo[i].ty, infer_type(mut s, v)?, .SemiReducible)? { continue }
+                if assign(mut s, goal, v)? { done.push(todo[i].field) }
+            } else {
+                if todo[i].required { todo[i].value = .None }
+                done.push(todo[i].field)
+            }
+        }
+        if done.is_empty() {
+            if s.stx_arg(s.stx_arg(s.stx_arg(b.stx, 3), 0), 0) != 0 { return }
+            let missing: Vec<str> = []
+            for d in todo { if d.value.is_none() { missing.push(s.names.show(d.field)) } }
+            if missing.is_empty() { for d in todo { missing.push(s.names.show(d.field)) } }
+            fail command_fail(s, b.stx, "fields missing: ${std.text.join(missing, ", ")}")
+        }
+        for f in done { let _ = left.remove(f) }
+        todo.retain { d => d.value.is_none() || !done.contains(d.field) }
+    }
+}
+
+// ------------------------------------------------------------ instances of the parents
+
+/// addParentInstanceFields: an instance of a parent class gives all its fields or none.
+priv fn induct_parent_instances(mut s: State, mut b: InductBuild) fails { ElabError } {
+    let fields: Vec<u64> = []
+    induct_flat_fields(s, b.name, mut fields)?
+    let allowed: Set<u64> = Set.new()
+    for f in fields { if !b.given.contains(f) { let _ = allowed.insert(f) } }
+    if allowed.is_empty() { return }
+    let remaining = allowed.clone()
+    let work: Vec<u64> = []
+    for i in 1..b.order.len() { if s.env.classes.contains(b.order[i]) { work.push(b.order[i]) } }
+    work.reverse()
+    let deferred: Vec<u64> = []
+    while !work.is_empty() {
+        let parent = work.pop() ?? (break)
+        let own: Vec<u64> = []
+        induct_flat_fields(s, parent, mut own)?
+        if !(own.any { f => remaining.contains(f) }) || !(own.all { f => allowed.contains(f) }) { continue }
+        let .Some(ty) = induct_parent_type(mut s, b, parent)? else { deferred.push(parent); continue }
+        let found = try { synth_instance(mut s, ty)? } catch { ElabError.Postpone => { deferred.push(parent); continue }, _ => ? }
+        let .Some(inst) = found else { continue }
+        let mark = save(mut s)?
+        let before = b.values.clone()
+        if !(try { induct_add_instance(mut s, mut b, inst, own)? } catch { ElabError.Message { .. } | ElabError.Postpone => false, _ => ? }) {
+            restore(mut s, mark)?
+            b.values = move before
+            continue
+        }
+        for f in own { let _ = remaining.remove(f) }
+        while !deferred.is_empty() { work.push(deferred.pop() ?? (break)) }
+    }
+}
+
+priv fn induct_add_instance(mut s: State, mut b: InductBuild, inst: u64, fields: Vec<u64>) -> bool fails { ElabError } {
+    for f in fields {
+        let v = induct_normalize(mut s, b.fam, induct_project(mut s, inst, f)?)?
+        if b.values.get_cloned(f) is .Some(old) {
+            if !is_def_eq(mut s, infer_type(mut s, v)?, infer_type(mut s, old)?, .SemiReducible)? { return false }
+            if !is_def_eq(mut s, v, old, .SemiReducible)? { return false }
+        } else { b.values.insert(f, v) }
+    }
+    true
+}
+
+// ------------------------------------------------------------ array update
+
+/// isModifyOp?: the only field when it updates an array element.
+priv fn induct_modify_field(s: State, stx: u64) -> Option<u64> fails { ElabError } {
+    let list = term_children(s, s.stx_arg(s.stx_arg(stx, 2), 0))
+    let i: u64 = 0
+    while i < list.len() {
+        if term_kind(s, s.stx_arg(s.stx_arg(list[i], 0), 0)) == "Lean.Parser.Term.structInstArrayRef" {
+            if list.len() > 2 { fail command_fail(s, list[i], "an array update must be the only field") }
+            return .Some(list[i])
+        }
+        i += 2
+    }
+    .None
+}
+
+/// elabModifyOp: `{ a with [i] := v }` is `a.modifyOp (idx := i) (fun s => v)`.
+priv fn induct_modify(mut s: State, stx: u64, field: u64, source: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    if s.stx_arg(s.stx_arg(s.stx_arg(stx, 3), 0), 0) != 0 { fail command_fail(s, stx, "an array update does not support `..`") }
+    let lval = s.stx_arg(field, 0)
+    let rest = term_children(s, s.stx_arg(lval, 1))
+    let name = s.name("s")
+    let binder = parser_macro_ident(mut s, name, "s", stx)
+    let value = if rest.is_empty() { induct_field_rhs(mut s, field, 0)? } else {
+        let first = if term_kind(s, rest[0]) == "Lean.Parser.Term.structInstArrayRef" { rest[0] } else { s.stx_arg(rest[0], 1) }
+        let tail = parser_mnode(mut s, "null", rest.slice(1, rest.len()))
+        let target = parser_mnode(mut s, "Lean.Parser.Term.structInstLVal", [first, tail])
+        let next = parser_mnode(mut s, "Lean.Parser.Term.structInstField", [target, s.stx_arg(field, 1)])
+        let from = parser_mnode(mut s, "null", [parser_mnode(mut s, "null", [binder]), parser_matom(mut s, "with", stx)])
+        let fields = parser_mnode(mut s, "Lean.Parser.Term.structInstFields", [parser_mnode(mut s, "null", [next])])
+        parser_mnode(mut s, "Lean.Parser.Term.structInst", [parser_matom(mut s, "{", stx), from, fields, s.stx_arg(stx, 3),
+            s.stx_arg(stx, 4), parser_matom(mut s, "}", stx)])
+    }
+    let modify = parser_mid(mut s, s.name("modifyOp"), "modifyOp", [], stx)
+    let f = parser_mnode(mut s, "Lean.Parser.Term.proj", [term_ref(mut s, stx, source), parser_matom(mut s, ".", stx), modify])
+    let key = parser_mid(mut s, s.name("idx"), "idx", [], stx)
+    let idx = parser_mnode(mut s, "Lean.Parser.Term.namedArgument", [parser_matom(mut s, "(", stx), key, parser_matom(mut s, ":=", stx),
+        s.stx_arg(s.stx_arg(lval, 0), 1), parser_matom(mut s, ")", stx)])
+    let app = parser_mapp(mut s, f, [idx, parser_mlam(mut s, [binder], 0, value)])
+    elab_term(mut s, app, expected)?
+}
