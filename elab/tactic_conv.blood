@@ -1,0 +1,311 @@
+namespace loeb.elab
+
+// Lean.Elab.Tactic.Conv.Basic. Terms have no metadata here, so `TacticState.conv_goals` has the
+// goals that Lean marks with mkLHSGoal. The mark decides where Lean adds an `id`.
+
+priv fn conv_marked(s: State, g: u64) -> bool {
+    s.terms.at(g) is .MVar { id } && s.tactics.conv_goals.contains(id)
+}
+
+priv fn conv_mark(mut s: State, g: u64) fails { ElabError } {
+    let id = tactic_id(s,g)?
+    let _ = s.tactics.conv_goals.insert(id)
+}
+
+/// The main goal, with its context in use. The caller restores `s.ctx`.
+priv fn conv_main(mut s: State, f: TacticFrame, stx: u64) -> u64 fails { ElabError } {
+    let g = tactic_main(s,f,stx)?
+    s.ctx = s.mvars[tactic_id(s,g)?].ctx
+    g
+}
+
+/// getLhsRhsCore
+priv fn conv_sides(mut s: State, g: u64, stx: u64) -> (u64,u64) fails { ElabError } {
+    let ty = s.mvars[tactic_id(s,g)?].ty
+    let .Some((_,lhs,rhs)) = tactic_match_eq(mut s,ty)? else { fail tactic_err(s,stx,"invalid conv goal") }
+    (lhs,rhs)
+}
+
+/// mkEq
+priv fn conv_eq(mut s: State, a: u64, b: u64) -> u64 fails { ElabError } {
+    match_eq(mut s,infer_type(mut s,a)?,a,.Some(b))?
+}
+
+/// mkConvGoalFor: the open right side and the goal.
+priv fn conv_goal_for(mut s: State, lhs: u64, tag: u64) -> (u64,u64) fails { ElabError } {
+    let rhs = mk_mvar(mut s,infer_type(mut s,lhs)?,.Natural,0)?
+    let goal = mk_mvar(mut s,conv_eq(mut s,lhs,rhs)?,.SyntheticOpaque,tag)?
+    conv_mark(mut s,goal)?
+    (rhs,goal)
+}
+
+/// replaceTargetDefEq, for a new target with or without the mark of a conv goal.
+priv fn conv_retarget(mut s: State, g: u64, ty: u64, marked: bool, stx: u64) -> u64 fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let same = conv_marked(s,g) == marked
+    if d.ty == ty && same { return g }
+    let target = instantiate_mvars(mut s,d.ty)?
+    let next = instantiate_mvars(mut s,ty)?
+    if target == next && same { return g }
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    let sub = mk_mvar(mut s,next,.SyntheticOpaque,d.user)?
+    if marked { conv_mark(mut s,sub)? }
+    tactic_assign(mut s,g,tactic_hint(mut s,sub,target)?,stx)?
+    sub
+}
+
+/// markAsConvGoal
+priv fn conv_annotate(mut s: State, g: u64, stx: u64) -> u64 fails { ElabError } {
+    if conv_marked(s,g) { return g }
+    let ty = s.mvars[tactic_id(s,g)?].ty
+    if tactic_app_of(mut s,ty,"Eq",3).is_none() { ty = whnf(mut s,ty,.SemiReducible)? }
+    conv_retarget(mut s,g,ty,true,stx)?
+}
+
+/// updateLhs: `h` proves that the left side equals `lhs`.
+priv fn conv_update_lhs(mut s: State, g: u64, lhs: u64, h: u64, stx: u64) -> u64 fails { ElabError } {
+    let (_,rhs) = conv_sides(mut s,g,stx)?
+    let sub = mk_mvar(mut s,conv_eq(mut s,lhs,rhs)?,.SyntheticOpaque,s.mvars[tactic_id(s,g)?].user)?
+    conv_mark(mut s,sub)?
+    tactic_assign(mut s,g,tactic_mk_trans(mut s,h,sub)?,stx)?
+    sub
+}
+
+/// changeLhs
+priv fn conv_change_lhs(mut s: State, g: u64, lhs: u64, stx: u64) -> u64 fails { ElabError } {
+    let (_,rhs) = conv_sides(mut s,g,stx)?
+    conv_retarget(mut s,g,conv_eq(mut s,lhs,rhs)?,true,stx)?
+}
+
+/// applySimpResult
+priv fn conv_apply_step(mut s: State, g: u64, r: TacticSimpStep, stx: u64) -> u64 fails { ElabError } {
+    if r.proof is .Some(h) { conv_update_lhs(mut s,g,r.expr,h,stx)? } else { conv_change_lhs(mut s,g,r.expr,stx)? }
+}
+
+// ------------------------------------------------------------ blocks
+
+/// convert: run `code` on `lhs`; the result is the new term and the proof that it is equal.
+priv fn conv_convert(mut s: State, f: TacticFrame, lhs: u64, code: u64, stx: u64) -> (u64,u64) fails { ElabError } {
+    let (rhs,goal) = conv_goal_for(mut s,lhs,0)?
+    let inner = TacticFrame { transparency: f.transparency,goals: [goal] }
+    tactic_eval(mut s,mut inner,code)?
+    for g in inner.goals.clone() {
+        if s.mvars[tactic_id(s,g)?].value.is_none() { conv_close(mut s,g,stx)? }
+    }
+    tactic_prune(s,mut inner)?
+    tactic_done(s,inner,stx)?
+    tactic_close(mut s,mut inner,stx)?
+    (instantiate_mvars(mut s,rhs)?,instantiate_mvars(mut s,goal)?)
+}
+
+/// `mvarId.refl <|> mvarId.inferInstance <|> pure ()`
+priv fn conv_close(mut s: State, g: u64, stx: u64) fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let d = s.mvars[tactic_id(s,g)?]
+    s.ctx = d.ctx
+    let point = save(mut s)?
+    try {
+        let ty = whnf(mut s,d.ty,.SemiReducible)?
+        if tactic_app_of(mut s,ty,"Eq",3) is .Some(a) && s.terms.at(s.terms.head(ty)) is .Const { levels, .. } {
+            let lhs = instantiate_mvars(mut s,a[1])?
+            if is_def_eq(mut s,lhs,instantiate_mvars(mut s,a[2])?,.SemiReducible)? {
+                tactic_assign(mut s,g,tactic_constant_app(mut s,"Eq.refl",s.terms.list_at(levels),[a[0],lhs])?,stx)?
+                return
+            }
+        }
+    } catch { ElabError.Message { .. } => {}, _ => ? }
+    restore(mut s,point)?
+    try {
+        if synth_instance(mut s,instantiate_mvars(mut s,d.ty)?)? is .Some(v) { tactic_assign(mut s,g,v,stx)? }
+    } catch { ElabError.Message { .. } => restore(mut s,point)?, _ => ? }
+}
+
+/// evalSepByIndentConv
+priv fn conv_seq(mut s: State, mut f: TacticFrame, list: u64) fails { ElabError } {
+    let i = 0u64
+    while i < tactic_arity(s,list) {
+        let step = s.stx_arg(list,i)
+        tactic_eval(mut s,mut f,step)?
+        // The elaborators of other modules call changeLhs and updateLhs too, but as compiled code.
+        if !term_kind(s,step).starts_with("Lean.Parser.Tactic.Conv.") {
+            tactic_prune(s,mut f)?
+            for g in f.goals { if !conv_marked(s,g) && conv_has_open_rhs(mut s,g)? { conv_mark(mut s,g)? } }
+        }
+        i += 2
+    }
+}
+
+/// evalConvSeqBracketed: `all_goals (try with_reducible rfl)` has to close what the block leaves.
+priv fn conv_bracketed(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let g = tactic_main(s,f,stx)?
+    let tail = f.goals.slice(1,f.goals.len())
+    f.goals = [g]
+    conv_seq(mut s,mut f,s.stx_arg(stx,1))?
+    tactic_prune(s,mut f)?
+    let open: Vec<u64> = []
+    for g in std.mem.take(mut f.goals) {
+        f.goals = [g]
+        tactic_try_rfl(mut s,mut f,stx)?
+        tactic_prune(s,mut f)?
+        open.append_move(std.mem.take(mut f.goals))
+    }
+    f.goals = move open
+    tactic_done(s,f,stx)?
+    f.goals = move tail
+}
+
+/// `try with_reducible rfl`
+priv fn tactic_try_rfl(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let rfl = s.stx_node(s.name("Lean.Parser.Tactic.tacticRfl"),[],s.stx[stx].end,s.stx[stx].end)
+    let old = f.transparency
+    defer f.transparency = old
+    f.transparency = .Reducible
+    let _ = tactic_attempt(mut s,mut f,rfl)?
+}
+
+priv fn conv_has_open_rhs(mut s: State, g: u64) -> bool fails { ElabError } {
+    let ty = s.mvars[tactic_id(s,g)?].ty
+    tactic_match_eq(mut s,ty)? is .Some((_,_,rhs)) && s.terms.at(s.terms.head(rhs)) is .MVar
+}
+
+/// remarkAsConvGoal
+priv fn conv_remark(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    tactic_prune(s,mut f)?
+    let old = s.ctx
+    defer s.ctx = old
+    let out: Vec<u64> = []
+    for g in f.goals {
+        s.ctx = s.mvars[tactic_id(s,g)?].ctx
+        out.push(if conv_has_open_rhs(mut s,g)? { conv_annotate(mut s,g,stx)? } else { g })
+    }
+    f.goals = move out
+}
+
+/// evalNestedTactic
+priv fn conv_nested(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let g = tactic_main(s,f,stx)?
+    let tail = f.goals.slice(1,f.goals.len())
+    if conv_marked(s,g) { g = conv_retarget(mut s,g,s.mvars[tactic_id(s,g)?].ty,false,stx)? }
+    f.goals = [g]
+    tactic_eval(mut s,mut f,s.stx_arg(stx,2))?
+    conv_remark(mut s,mut f,stx)?
+    f.goals.append_move(move tail)
+}
+
+/// evalNestedTacticCore. A tactic that is not one of the conv macros can keep the mark of the old
+/// goal on a new one or drop it with a reduction, which the terms do not tell.
+priv fn conv_nested_core(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let before = f.goals.clone()
+    tactic_eval(mut s,mut f,s.stx_arg(stx,2))?
+    tactic_prune(s,mut f)?
+    for g in f.goals {
+        if !before.contains(g) && !conv_marked(s,g) && conv_has_open_rhs(mut s,g)? { fail .Unsupported("new goal of tactic' in conv") }
+    }
+    conv_remark(mut s,mut f,stx)?
+}
+
+// ------------------------------------------------------------ evaluation
+
+/// evalConv
+priv fn tactic_conv(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let g = conv_main(mut s,f,stx)?
+    let code = s.stx_arg(stx,4)
+    let inside = s.stx_arg(stx,2)
+    if tactic_arity(s,inside) != 0 {
+        let start = s.stx[inside].start
+        let end = s.stx[code].end
+        let pattern = s.stx_node(s.name("Lean.Parser.Tactic.Conv.pattern"),[0,s.stx_arg(inside,1),s.stx_arg(inside,2)],start,s.stx[inside].end)
+        let paren = s.stx_node(s.name("Lean.Parser.Tactic.Conv.paren"),[0,code,0],s.stx[code].start,end)
+        let list = s.stx_node(s.name("null"),[pattern,0,paren],start,end)
+        code = s.stx_node(s.name("Lean.Parser.Tactic.Conv.convSeq1Indented"),[list],start,end)
+    }
+    let at = s.stx_arg(stx,1)
+    if tactic_arity(s,at) == 0 {
+        let target = instantiate_mvars(mut s,s.mvars[tactic_id(s,g)?].ty)?
+        let (expr,h) = conv_convert(mut s,f,target,code,stx)?
+        tactic_replace(mut f,[tactic_simp_retarget(mut s,g,target,TacticSimpStep { expr,proof: .Some(h) },stx)?])
+        return tactic_try_rfl(mut s,mut f,stx)?
+    }
+    let name = s.stx_arg(at,1)
+    let .Some(x) = term_local(mut s,term_id(s,name)?) else { fail tactic_err(s,name,"unknown local declaration") }
+    let .FVar { id } = s.terms.at(x) else { fail tactic_err(s,name,"unknown local declaration") }
+    let (ty,h) = conv_convert(mut s,f,s.fvars[id].ty,code,stx)?
+    // mkEqMP reads both sides from the type of the proof.
+    let (sort,a,b) = tactic_proof_eq(mut s,h)?
+    let .Sort { level } = s.terms.at(whnf(mut s,sort,.SemiReducible)?) else { fail .Unsupported("conv hypothesis sort") }
+    let value = tactic_constant_app(mut s,"Eq.mp",[level],[a,b,h,x])?
+    tactic_replace(mut f,[tactic_replace_local(mut s,mut f,g,id,ty,value,false,stx)?])
+}
+
+/// The builtin elaborators of `conv` and of the conv tactics. `kind` is the last part of the name.
+priv fn conv_eval(mut s: State, mut f: TacticFrame, stx: u64, kind: str) fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let body = s.stx_arg(stx,1)
+    match kind {
+        "conv" => return tactic_conv(mut s,mut f,stx)?,
+        "convSeq" => return tactic_eval(mut s,mut f,s.stx_arg(stx,0))?,
+        "convSeq1Indented" => return conv_seq(mut s,mut f,s.stx_arg(stx,0))?,
+        "convSeqBracketed" => return conv_bracketed(mut s,mut f,stx)?,
+        "nestedConv" => return conv_bracketed(mut s,mut f,s.stx_arg(stx,0))?,
+        "paren" => return tactic_eval(mut s,mut f,body)?,
+        "convTactic" | "withAnnotateState" => return tactic_eval(mut s,mut f,s.stx_arg(stx,2))?,
+        "nestedTactic" => return conv_nested(mut s,mut f,stx)?,
+        "nestedTacticCore" => return conv_nested_core(mut s,mut f,stx)?,
+        "skip" => return,
+        "first" => {
+            let n = tactic_arity(s,body)
+            for i in 0..n {
+                let alt = s.stx_arg(s.stx_arg(body,i),1)
+                if i+1 == n { return tactic_eval(mut s,mut f,alt)? }
+                if tactic_attempt(mut s,mut f,alt)? { return }
+            }
+            return
+        },
+        "ext" => {
+            if tactic_arity(s,body) == 0 { return conv_ext(mut s,mut f,0,stx)? }
+            for id in command_args(s,body) { conv_ext(mut s,mut f,id,stx)? }
+            return
+        },
+        "enter" => return conv_enter(mut s,mut f,stx)?,
+        "unfold" => {
+            for id in command_args(s,body) { conv_unfold(mut s,mut f,id)? }
+            return
+        },
+        "rewrite" => return conv_rewrite(mut s,mut f,stx)?,
+        _ => {},
+    }
+    let g = conv_main(mut s,f,stx)?
+    let lhs = conv_sides(mut s,g,stx)?.0
+    let goals: Vec<u64> = match kind {
+        "convConvSeq" => {
+            let (expr,h) = conv_convert(mut s,f,lhs,s.stx_arg(s.stx_arg(stx,2),0),stx)?
+            [conv_update_lhs(mut s,g,expr,h,stx)?]
+        },
+        "whnf" => [conv_change_lhs(mut s,g,whnf(mut s,lhs,.SemiReducible)?,stx)?],
+        "reduce" => [conv_change_lhs(mut s,g,reduce(mut s,instantiate_mvars(mut s,lhs)?,.SemiReducible)?,stx)?],
+        "congr" => conv_congr(mut s,g,stx)?,
+        "lhs" => conv_arg(mut s,g,-2,false,stx)?,
+        "rhs" => conv_arg(mut s,g,-1,false,stx)?,
+        "arg" => {
+            let digits = std.num.parse_u64(term_nat_digits(s,s.stx_arg(body,2))?) ?? (fail tactic_err(s,stx,"argument index is out of bounds"))
+            if digits > 1000000 { fail tactic_err(s,stx,"argument index is out of bounds") }
+            let i = digits.to_i64()
+            conv_arg(mut s,g,if tactic_arity(s,s.stx_arg(body,1)) == 0 { i } else { -i },tactic_arity(s,s.stx_arg(body,0)) != 0,stx)?
+        },
+        "fun" => [conv_fun(mut s,g,stx)?],
+        "change" => [conv_change_lhs(mut s,g,conv_change(mut s,lhs,body,stx)?,stx)?],
+        "delta" => [conv_change_lhs(mut s,g,conv_delta(mut s,lhs,body)?,stx)?],
+        "simp" | "dsimp" => {
+            let set = tactic_simp_context(mut s,stx,kind)?
+            [conv_apply_step(mut s,g,tactic_simp_run(mut s,instantiate_mvars(mut s,lhs)?,mut set)?,stx)?]
+        },
+        "pattern" => conv_pattern(mut s,g,stx)?,
+        "clear" => [conv_clear(mut s,g,body,stx)?],
+        _ => fail .Unsupported("Lean.Parser.Tactic.Conv.$kind"),
+    }
+    tactic_replace(mut f,move goals)
+}
