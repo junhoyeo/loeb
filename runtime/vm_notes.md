@@ -78,3 +78,16 @@ These follow from the code, and are not tested:
 * No table was shown to be unused. Which extensions `omega`, `grind` and the other compiled elaborators read is not measured.
 
 A linked step in `ir.linked` saves the map lookup of `ir_step` for straight-line code. On `Reject.lean` it took the user time from 8.8 and 8.5 s to 7.3 and 7.7 s, two runs each.
+
+### Native parts of the import
+
+`projects_native.blood` replaces four compiled functions: the two loops of `finalizeImport` that fill `const2ModIdx` and the constant map, the shift of `Array.insertIdx`, and `Name.quickCmp`. A function is replaced only when its declaration has the expected types. Known constants, maps that grow and shared objects go to Lean's own code.
+
+`loeb.env_check.main ROOTS MODULE` imports a module with and without them and compares the sessions: constants, module indices, extension states and the global references. `IO.stdGenRef` is left out, because Lean seeds it from random bytes. A comparison holds two sessions; the one for `Mathlib.Order.Basic` needs 16 GB.
+
+| Module | Steps, Lean's code | Steps, native | Objects compared | Result |
+| --- | ---: | ---: | ---: | --- |
+| `Init` | 120,390,974 | 90,053,716 | 11,862,463 | equal |
+| `Mathlib.Order.Basic` | 250,956,532 | 146,303,349 | 36,799,382 | equal |
+
+The steps include the initializers.
