@@ -117,8 +117,11 @@ differential: differential-lean benchmark
 		--out .build/differential --seed 1 --mutants-per-bundle 20
 
 # Deep, huge and malformed exports must end with an answer: exit status 0 or 1, within
-# 60 s and 2 GB.
+# 60 s and 2 GB. A kernel that ran out of fuel, at any budget, must be as good as a new one.
 hostile: build
+	$(BLOOD) build loeb.budgets.main -o .build/budgets
+	gzip -dc bench/hostile/budgets.ndjson.gz > .build/budgets.ndjson
+	.build/budgets .build/budgets.ndjson Budgets.
 	python3 bench/hostile/hostile.py --loeb .build/loeb
 
 # The dependency closure of each selected Mathlib theorem and of 189 declarations of Lean
