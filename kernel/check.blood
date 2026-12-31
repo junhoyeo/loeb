@@ -8,8 +8,10 @@ namespace loeb
 // binder names, `mdata` and metavariables, which no term has here, and the unsafe and partial
 // declarations, which a reader refuses.
 
-/// The type checker recurses on the stack of the host. Lean stops a deep recursion too.
-priv const MAX_DEPTH: u64 = 6000
+/// The type checker recurses on the stack of the host, and Lean stops a deep recursion too. The
+/// walks over terms (`replace`) do not. On a stack of 8 MiB, the usual size, simple calls
+/// overflow at about 30,000. The deepest check in the core library and `Std` of Lean has 2,069.
+priv const MAX_DEPTH: u64 = 10000
 
 priv fn enter(mut k: Kernel) fails { Error } {
     if k.depth >= MAX_DEPTH { fail .OutOfFuel }
@@ -57,13 +59,18 @@ priv fn check_level(k: Kernel, level: u64) fails { Error } {
     if k.arity is .Some(n) && k.level_facts[level].bound > n { fail .BadLevel }
 }
 
+/// The key of `e` in `Kernel.checked`: a full check answers for the levels in scope only.
+priv fn scoped_key(k: Kernel, e: u64) -> u64 { pair_key(if k.arity is .Some(n) { n + 1 } else { 0 }, e) }
+
 /// Lean's `infer_type_core`. Conversion infers types of terms that were checked, or that
 /// reduction made from checked terms, with `infer_only`. The full check can fail on those,
 /// because level equality is incomplete and a reduct can need an equality it does not prove.
 priv fn infer_type_core(mut k: Kernel, e: u64, infer_only: bool) -> u64 fails { Error } {
-    // A full check answers for the levels in scope only.
-    let key = pair_key(if k.arity is .Some(n) { n + 1 } else { 0 }, e)
-    let cached = if infer_only { cache_get(k.inferred, e) } else { cache_get(k.checked, key) }
+    // A loop over binders or arguments can go on with answers from the cache alone. This comes
+    // first, because a walk without fuel leaves variables loose.
+    fuel_left(k)?
+    if loose_range(k, e) != 0 { fail .UnboundVariable }
+    let cached = if infer_only { cache_get(k.inferred, e) } else { cache_get(k.checked, scoped_key(k, e)) }
     if cached is .Some(ty) { return ty }
     tick(mut k)?
     enter(mut k)?
@@ -78,8 +85,7 @@ priv fn infer_type_core(mut k: Kernel, e: u64, infer_only: bool) -> u64 fails { 
         .Const { id, levels } => infer_constant(mut k, id, levels, infer_only)?,
         .Lam { .. } => infer_lambda(mut k, e, infer_only)?,
         .Pi { .. } => infer_pi(mut k, e, infer_only)?,
-        .App { fun, arg } =>
-            if infer_only { infer_app(mut k, e)? } else { check_app(mut k, fun, arg)? },
+        .App { .. } => if infer_only { infer_app(mut k, e)? } else { check_spine(mut k, e)? },
         .Let { .. } => infer_let(mut k, e, infer_only)?,
         .Proj { strukt, index, value } => infer_proj(mut k, strukt, index, value, infer_only)?,
         .NatLit(id) => {
@@ -87,11 +93,9 @@ priv fn infer_type_core(mut k: Kernel, e: u64, infer_only: bool) -> u64 fails { 
             literal_type(mut k, .Nat)?
         },
         .StrLit(_) => literal_type(mut k, .String)?,
-        // Lean refuses a term with a loose variable at once. A full check visits every subterm,
-        // so it ends here too.
         .Var(_) => fail .UnboundVariable,
     }
-    if infer_only { cache_put(mut k.inferred, e, ty) } else { cache_put(mut k.checked, key, ty) }
+    if infer_only { cache_put(mut k.inferred, e, ty) } else { cache_put(mut k.checked, scoped_key(k, e), ty) }
     ty
 }
 
@@ -154,9 +158,33 @@ priv fn infer_pi(mut k: Kernel, e: u64, infer_only: bool) -> u64 fails { Error }
     mk(mut k, .Sort(r))
 }
 
-/// Lean's `infer_app` with a full check.
-priv fn check_app(mut k: Kernel, fun: u64, arg: u64) -> u64 fails { Error } {
-    let fun_ty = infer_type_core(mut k, fun, false)?
+/// Lean's `infer_app` with a full check. Lean calls itself for the function; this loop over the
+/// functions of the spine, each with its result in the cache, needs no stack for a constructor
+/// with thousands of fields.
+priv fn check_spine(mut k: Kernel, e: u64) -> u64 fails { Error } {
+    let apps: Vec<u64> = []
+    let cur = e
+    while k.nodes[cur] is .App { fun, .. } {
+        if cur != e && cache_get(k.checked, scoped_key(k, cur)).is_some() { break }
+        apps.push(cur)
+        cur = fun
+    }
+    let ty = infer_type_core(mut k, cur, false)?
+    let i = apps.len()
+    while i > 0 {
+        i -= 1
+        let .App { arg, .. } = k.nodes[apps[i]] else { fail .BadTerm }
+        ty = check_app(mut k, ty, arg)?
+        if i > 0 {
+            tick(mut k)?
+            cache_put(mut k.checked, scoped_key(k, apps[i]), ty)
+        }
+    }
+    ty
+}
+
+/// The type of an application of a function of type `fun_ty` to `arg`.
+priv fn check_app(mut k: Kernel, fun_ty: u64, arg: u64) -> u64 fails { Error } {
     let pi = tc_ensure_pi(mut k, fun_ty)?
     let actual = infer_type_core(mut k, arg, false)?
     let .Pi { domain, body } = k.nodes[pi] else { fail .ExpectedFunction }
