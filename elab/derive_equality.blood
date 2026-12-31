@@ -10,11 +10,11 @@ priv fn derive_equality(mut s: State, target: u64, decidable: bool) -> Vec<u64> 
     let defs: Vec<u64> = []
     for i in 0..ctx.types.len() {
         let t = ctx.types[i]
-        // deriving.beq.linear_construction_threshold, deriving.decEq.linear_construction_threshold
-        if t.ctors.len() >= 10 { fail .Unsupported("deriving $class through casesOnSameCtor") }
+        let option = if decidable { "decEq" } else { "beq" }
+        let linear = derive_is_linear(mut s, option, t)
         let h = derive_header(mut s, class, 2, t)?
-        let rows = if decidable { derive_dec_eq_rows(mut s, ctx, t)? } else { derive_beq_rows(mut s, ctx.aux_names[i], t)? }
-        let body = derive_matrix(mut s, h, t, rows)?
+        let rows = if decidable { derive_dec_eq_rows(mut s, ctx, t, linear)? } else { derive_beq_rows(mut s, ctx.aux_names[i], t, linear)? }
+        let body = if linear { derive_linear(mut s, option, h, t, rows)? } else { derive_matrix(mut s, h, t, rows)? }
         let partial = ctx.use_partial && !decidable
         if partial { body = derive_local_instances(mut s, ctx, class, h.arg_names, body)? }
         let ty = if !decidable { derive_global(mut s, "Bool") } else {
@@ -26,6 +26,19 @@ priv fn derive_equality(mut s: State, target: u64, decidable: bool) -> Vec<u64> 
     let cmds: Vec<u64> = [derive_mutual(mut s, move defs)]
     cmds.append_move(derive_instance_cmds(mut s, ctx, class, [target], !decidable)?)
     cmds
+}
+
+/// `mkDecEqEnum`
+priv fn derive_enum_dec_eq(mut s: State, t: DeriveType) -> Vec<u64> fails { ElabError } {
+    if !t.params.is_empty() { fail .Unsupported("deriving DecidableEq for a universe polymorphic enumeration") }
+    induct_enum_of_nat(mut s, t)?
+    let ty = induct_ctor_spelling(mut s, t.name)?
+    let code = "instance : DecidableEq $ty := fun x y => if h : x.ctorIdx = y.ctorIdx then
+  isTrue (by first | have aux := congrArg $ty.ofNat h; rw [$ty.ofNat_ctorIdx, $ty.ofNat_ctorIdx] at aux; assumption | rfl)
+  else isFalse fun h => by subst h; contradiction"
+    let .Some((cmd, end)) = parse_command(mut s, code, 0)? else { fail .Unsupported("empty deriving command") }
+    if end < code.len() { fail .Unsupported("deriving command syntax") }
+    [cmd]
 }
 
 /// `match indices, x, y with rows`
@@ -40,17 +53,21 @@ priv fn derive_matrix(mut s: State, h: DeriveHeader, t: DeriveType, rows: Vec<st
         derive_atom(mut s, "with"), alts])
 }
 
-priv struct DeriveSides { left: str, right: str, compared: Vec<u64> }
+priv struct DeriveSides { left: str, right: str, compared: Vec<u64>, shared: Vec<bool> }
 
 /// The two patterns `@Ctor _ a₀ ...` and `@Ctor _ b₀ ...`. A field that the result type fixes is
-/// inaccessible on the right, and is not compared.
-priv fn derive_sides(mut s: State, c: DeriveCtor) -> DeriveSides fails { ElabError } {
+/// inaccessible on the right, and is not compared. The linear construction only looks for the field
+/// in the result type itself.
+priv fn derive_sides(mut s: State, c: DeriveCtor, linear: bool) -> DeriveSides fails { ElabError } {
     let head = "@${induct_ctor_spelling(mut s, c.name)?}"
     for _ in 0..c.nparams { head.push(" _") }
-    let out = DeriveSides { left: head.clone(), right: head.clone(), compared: [] }
+    let out = DeriveSides { left: head.clone(), right: head.clone(), compared: [], shared: [] }
     for i in 0..c.nfields {
         out.left.push(" a$i")
-        if derive_occurs_or_in_type(mut s, c, c.xs[c.nparams + i])? { out.right.push(" .(a$i)") } else { out.right.push(" b$i"); out.compared.push(i) }
+        let x = c.xs[c.nparams + i]
+        let shared = if linear { s.terms.abstract_over(c.result, [x]) != c.result } else { derive_occurs_or_in_type(mut s, c, x)? }
+        out.shared.push(shared)
+        if shared { out.right.push(" .(a$i)") } else { out.right.push(" b$i"); out.compared.push(i) }
     }
     out
 }
@@ -62,14 +79,14 @@ priv fn derive_row(t: DeriveType, left: str, right: str, rhs: str) -> str {
     row
 }
 
-priv fn derive_beq_rows(mut s: State, aux: u64, t: DeriveType) -> Vec<str> fails { ElabError } {
+priv fn derive_beq_rows(mut s: State, aux: u64, t: DeriveType, linear: bool) -> Vec<str> fails { ElabError } {
     let outer = s.ctx
     defer s.ctx = outer
     let rows: Vec<str> = []
     for ctor in t.ctors {
         s.ctx = outer
         let c = derive_ctor(mut s, ctor)?
-        let sides = derive_sides(mut s, c)?
+        let sides = derive_sides(mut s, c, linear)?
         let rhs = ""
         for k in 0..sides.compared.len() {
             let i = sides.compared[sides.compared.len() - 1 - k]
@@ -87,16 +104,17 @@ priv fn derive_beq_rows(mut s: State, aux: u64, t: DeriveType) -> Vec<str> fails
                 rhs = "(if h$i : $same then by cases (eq_of_beq h$i); exact $rest else false)"
             } else { rhs = if rhs.is_empty() { same } else { "(and $same $rhs)" } }
         }
-        rows.push(derive_row(t, sides.left, sides.right, if rhs.is_empty() { "true" } else { rhs }))
+        if rhs.is_empty() { rhs = "true" }
+        rows.push(if linear { derive_linear_alt(sides.shared, rhs) } else { derive_row(t, sides.left, sides.right, rhs) })
     }
-    rows.push(derive_row(t, "_", "_", "false"))
+    if !linear { rows.push(derive_row(t, "_", "_", "false")) }
     rows
 }
 
-priv fn derive_dec_eq_rows(mut s: State, ctx: DeriveContext, t: DeriveType) -> Vec<str> fails { ElabError } {
+priv fn derive_dec_eq_rows(mut s: State, ctx: DeriveContext, t: DeriveType, linear: bool) -> Vec<str> fails { ElabError } {
     if t.ctors.is_empty() { fail .Unsupported("deriving DecidableEq for an empty type") }
     // compatibleCtors: rows of constructors with different indices are left out.
-    if t.nindices != 0 && t.ctors.len() > 1 { fail .Unsupported("deriving DecidableEq for an indexed family") }
+    if !linear && t.nindices != 0 && t.ctors.len() > 1 { fail .Unsupported("deriving DecidableEq for an indexed family") }
     let outer = s.ctx
     defer s.ctx = outer
     let rows: Vec<str> = []
@@ -104,13 +122,14 @@ priv fn derive_dec_eq_rows(mut s: State, ctx: DeriveContext, t: DeriveType) -> V
         for right in t.ctors {
             s.ctx = outer
             if left != right {
+                if linear { continue }
                 let l = induct_ctor_spelling(mut s, left)?
                 let r = induct_ctor_spelling(mut s, right)?
                 rows.push(derive_row(t, "$l ..", "$r ..", "isFalse (by intro h; injection h)"))
                 continue
             }
             let c = derive_ctor(mut s, left)?
-            let sides = derive_sides(mut s, c)?
+            let sides = derive_sides(mut s, c, linear)?
             let rhs = "isTrue rfl"
             for k in 0..sides.compared.len() {
                 let i = sides.compared[sides.compared.len() - 1 - k]
@@ -124,7 +143,7 @@ priv fn derive_dec_eq_rows(mut s: State, ctx: DeriveContext, t: DeriveType) -> V
                     rhs = "(let inst := ${induct_quote_name(s.names, ctx.aux_names[j])?} @a$i @b$i; $rhs)"
                 }
             }
-            rows.push(derive_row(t, sides.left, sides.right, rhs))
+            rows.push(if linear { derive_linear_alt(sides.shared, rhs) } else { derive_row(t, sides.left, sides.right, rhs) })
         }
     }
     rows
