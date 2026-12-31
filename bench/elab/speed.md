@@ -37,7 +37,7 @@ a ratio of wall times between 0.95 and 1.05 says nothing.
 - Memory is the peak footprint: the memory of the process itself, without mapped files.
 - *Own instr.* compares the instructions after those of a file that has only the header. It is empty
   when Lean's part is below 2% of its run, where the noise is larger than the part. In the median, the
-  header is 89% of Lean's instructions and 71% of Löb's: these files compare the import.
+  header is 88% of Lean's instructions and 71% of Löb's: these files compare the import.
 
 What is not equal work:
 
@@ -121,6 +121,45 @@ Löb / lean, geometric mean: wall_s 6.92 (1.43 to 26.08, 0 of 5 below 1); cpu_s 
 Löb / lean_reduced, geometric mean: wall_s 7.10 (1.43 to 27.34, 0 of 5 below 1); cpu_s 6.15 (1.38 to 25.45, 0 of 5 below 1); instructions 9.09 (1.88 to 39.38, 0 of 5 below 1); footprint 11.90 (5.50 to 20.45, 0 of 5 below 1).
 
 No ratio for speed/CompiledTactics.lean: {'loeb_elab': ['rejected'], 'loeb': ['rejected', 10], 'lean': ['rejected', 10], 'lean_reduced': ['rejected', 10], 'loeb_header': ['accepted'], 'lean_header': ['accepted']}
+
+## Time per declaration
+
+`speed_commands.py find` compares every command of 184 of the 186 files (the 180 and the six target files; two take
+over 120 s) whose declarations are all Lean's own terms: 3990 commands. Löb is faster on 3658
+of them, in sum 10.2 s against 44.5 s, and slower on 332, in sum 171.6 s against
+7.5 s. These are single runs with other work on the machine, and Lean's profiler adds time to small
+commands, so read them as an order of size. The 20 below were timed again in a quiet period, the least of three runs.
+
+Lean's time is without parsing, compilation and linters. *VM start* marks the first command of a file that
+needs the machine: it pays the start and the repetition of all commands before it.
+
+| Declaration | Line | Löb | of it kernel | Lean | Ratio | |
+| --- | --- | --- | --- | --- | --- | --- |
+| `IntermediateField.eq_of_le_of_finrank_le''` (Mathlib.FieldTheory.IntermediateField.Algebraic) | 87 | 32109 ms | 23 ms | 343.6 ms | 93 | VM start |
+| `Filter.Tendsto.atTop_mul_pos` (Mathlib.Topology.Algebra.Order.Field) | 36 | 8348 ms | 26 ms | 39.4 ms | 212 | VM start |
+| `tangentConeAt_mono._simp_1_1` (Mathlib.Analysis.Calculus.TangentCone.Basic) | 31 | 8210 ms | 15 ms | 24.7 ms | 333 | VM start |
+| `List.length_eq_succ_iff._proof_1_1` (Mathlib.Data.List.Basic) | 97 | 7384 ms | 26 ms | 27.4 ms | 270 | VM start |
+| `Equiv.finite_right` (Mathlib.Basic.Finite.Prod) | 62 | 6859 ms | 0 ms | 5.3 ms | 1282 | VM start |
+| `OmegaCompletePartialOrder.Chain.instFunLikeNat._proof_1` (Mathlib.Order.OmegaCompletePartialOrder) | 79 | 6803 ms | 1 ms | 29.5 ms | 231 | VM start |
+| `Function.hfunext._proof_1_1` (Mathlib.Logic.Function.Basic) | 121 | 5896 ms | 1 ms | 14.4 ms | 410 | VM start |
+| `Std.Refl.rel_of_ne_imp._proof_1_1` (Mathlib.Logic.Relation) | 67 | 4626 ms | 0 ms | 8.2 ms | 561 | VM start |
+| `Lean.Grind.leftInv.congr_simp` (Mathlib.Logic.Function.Basic) | 247 | 3091 ms | 2 ms | 45.4 ms | 68 |  |
+| `tangentConeAt_mono_field._simp_1_1` (Mathlib.Analysis.Calculus.TangentCone.Basic) | 37 | 2440 ms | 9 ms | 66.9 ms | 36 |  |
+| `List.length_eq_two'._proof_1_1` (Mathlib.Data.List.Basic) | 121 | 2426 ms | 13 ms | 69.4 ms | 35 |  |
+| `Set.fintypeProd._proof_1` (Mathlib.Basic.Finite.Prod) | 90 | 2289 ms | 2 ms | 12.1 ms | 190 |  |
+| `Std.Tactic.BVDecide.BVExpr.bitblast.blastReplicate.aux1._proof_1_1` (Std.Tactic.BVDecide.Bitblast.BVExpr.Circuit.Lemmas.Operations.Replicate) | 33 | 2285 ms | 9 ms | 9.3 ms | 246 | VM start |
+| `Nat.mod_add_mod_lt._proof_1_1` (Init.Data.Nat.Div.Lemmas) | 26 | 2155 ms | 13 ms | 15.0 ms | 144 | VM start |
+| `Finite.Set.finite_prod` (Mathlib.Basic.Finite.Prod) | 121 | 1241 ms | 1 ms | 7.8 ms | 160 |  |
+| `List.or_exists_of_exists_mem_cons._proof_1_1` (Mathlib.Data.List.Basic) | 166 | 1002 ms | 0 ms | 10.6 ms | 94 |  |
+| `Nat.mod_add_mod_eq._proof_1_1` (Init.Data.Nat.Div.Lemmas) | 31 | 873 ms | 10 ms | 47.0 ms | 19 |  |
+| `Set.Finite.prod` (Mathlib.Basic.Finite.Prod) | 150 | 647 ms | 0 ms | 6.8 ms | 94 |  |
+| `List.exists_mem_cons_iff._proof_1_1` (Mathlib.Data.List.Basic) | 169 | 508 ms | 1 ms | 19.8 ms | 26 |  |
+| `List.concat_eq_reverse_cons._proof_1_1` (Mathlib.Data.List.Basic) | 286 | 414 ms | 0 ms | 7.9 ms | 53 |  |
+
+Without the machine, two causes stand out. `builtin_initialize` takes about 200 ms against 2 ms (loaded), because the
+kernel checks all imported inductive types behind `IO`; this slows down the files of `Lean`. The first
+operator of a file loads the compiled code of its macro (`rt_load`): 262 ms in
+`Mathlib.InformationTheory.Coding.KraftMcMillan`.
 
 ## The ten largest costs
 
