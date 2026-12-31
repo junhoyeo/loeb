@@ -260,6 +260,8 @@ priv fn induct_override_defaults(mut s: State,ind: ConstInfo,ctor: ConstInfo,ps:
         let .Some(rhs) = parents.override_rhs.get_cloned(d.name) else { continue }
         let v = elab_term_and_synthesize(mut s,rhs,.Some(d.ty))?
         v = s.terms.instantiate(s.terms.abstract_over(v,parents.binders),reconstructed)
+        let parent_cache: Map<u64,u64> = Map.new()
+        v = induct_reduce_projections(mut s,v,mut parent_cache,true)?
         let level = term_type_level(mut s,d.ty)?
         let body = induct_builtin_app(mut s,"id",[level],[d.ty,v])?
         let j = fields.len()
@@ -287,17 +289,19 @@ priv fn induct_override_defaults(mut s: State,ind: ConstInfo,ctor: ConstInfo,ps:
 
 /// Reduce only projections whose receiver is an actual constructor. This
 /// retains the global constants in field defaults (ordinary whnf unfolds them).
-priv fn induct_reduce_projections(mut s: State,t: u64,mut cache: Map<u64,u64>) -> u64 fails { ElabError } {
+priv fn induct_reduce_projections(mut s: State,t: u64,mut cache: Map<u64,u64>, subobjects_only: bool = false) -> u64 fails { ElabError } {
     if cache.get_cloned(t) is .Some(v) { return v }
     let result = match s.terms.at(t) {
         .App { fun,arg } => {
-            let f = induct_reduce_projections(mut s,fun,mut cache)?
-            let a = induct_reduce_projections(mut s,arg,mut cache)?
+            let f = induct_reduce_projections(mut s,fun,mut cache,subobjects_only)?
+            let a = induct_reduce_projections(mut s,arg,mut cache,subobjects_only)?
             let e = s.terms.apps(f,[a])
             let h = s.terms.head(e)
             if s.terms.at(h) is .Const { name,.. } && s.env.projections.get_cloned(name) is .Some(pi) {
                 let args = s.terms.args(e)
-                if args.len() > pi.nparams {
+                let reduce = !subobjects_only || (s.env.structures.get_view(pi.strukt) is .Some(si) &&
+                    pi.index < si.fields.len() && si.subobjects.contains(si.fields[pi.index]))
+                if reduce && args.len() > pi.nparams {
                     let major = args[pi.nparams]
                     if s.terms.at(s.terms.head(major)) is .Const { name:n,.. } && find_const(mut s,n)? is .Some(id) &&
                         s.env.consts[id].kind is .Constructor { induct,nparams,nfields,.. } && induct == pi.strukt {
@@ -311,17 +315,17 @@ priv fn induct_reduce_projections(mut s: State,t: u64,mut cache: Map<u64,u64>) -
             e
         },
         .Lam { name,ty,info,body } | .Pi { name,ty,info,body } => {
-            let d = induct_reduce_projections(mut s,ty,mut cache)?
-            let b = induct_reduce_projections(mut s,body,mut cache)?
+            let d = induct_reduce_projections(mut s,ty,mut cache,subobjects_only)?
+            let b = induct_reduce_projections(mut s,body,mut cache,subobjects_only)?
             if s.terms.at(t) is .Pi { .. } { s.terms.mk(.Pi { name,ty:d,info,body:b }) }
             else { s.terms.mk(.Lam { name,ty:d,info,body:b }) }
         },
         .Let { name,ty,value,body,nondep } => {
-            let d = induct_reduce_projections(mut s,ty,mut cache)?
-            let v = induct_reduce_projections(mut s,value,mut cache)?
-            s.terms.mk(.Let { name,ty:d,value:v,nondep,body:induct_reduce_projections(mut s,body,mut cache)? })
+            let d = induct_reduce_projections(mut s,ty,mut cache,subobjects_only)?
+            let v = induct_reduce_projections(mut s,value,mut cache,subobjects_only)?
+            s.terms.mk(.Let { name,ty:d,value:v,nondep,body:induct_reduce_projections(mut s,body,mut cache,subobjects_only)? })
         },
-        .Proj { strukt,index,value } => s.terms.mk(.Proj { strukt,index,value:induct_reduce_projections(mut s,value,mut cache)? }),
+        .Proj { strukt,index,value } => s.terms.mk(.Proj { strukt,index,value:induct_reduce_projections(mut s,value,mut cache,subobjects_only)? }),
         _ => t,
     }
     cache.insert(t,result)
@@ -372,4 +376,43 @@ priv fn induct_eta_sources(mut s: State,t: u64,sources: Vec<u64>,mut cache: Map<
     }
     cache.insert(t,v)
     v
+}
+
+/// Try whole class parents in Lean's resolution order. An explicit source or
+/// field excludes a parent; overlapping inferred fields must agree.
+priv fn induct_parent_instances(mut s: State,strukt: u64,ty: u64,provided: Map<u64,u64>,mut supplied: Map<u64,u64>,
+                                mut sources: Vec<u64>) fails { ElabError } {
+    let memo: Map<u64,Vec<u64>> = Map.new()
+    let seen: Set<u64> = Set.new()
+    let order = term_parent_order(s,strukt,mut memo,mut seen)?
+    let explicit = supplied.clone()
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let receiver = induct_local(mut s,s.name("self"),ty,.Default)
+    for i in 1..order.len() {
+        let parent = order[i]
+        if !s.env.classes.contains(parent) { continue }
+        let .Some(path) = induct_base_path(s,strukt,parent) else { continue }
+        let (_,pt) = term_parent_view(mut s,receiver,ty,path)?
+        s.ctx = ctx
+        let open = s.terms.abstract_over(pt,[receiver])
+        if s.terms.facts[open].loose != 0 { continue }
+        let point = save(mut s)?
+        let .Some(inst) = synth_instance(mut s,pt)? else { restore(mut s,point)?; continue }
+        let vals: Map<u64,u64> = Map.new()
+        induct_source_values(mut s,pt,inst,mut vals)?
+        let contributes = false
+        let compatible = for field in vals.keys_view() {
+            if explicit.contains(field) || provided.contains(field) { break false }
+            if supplied.get_cloned(field) is .Some(old) {
+                let v = vals.get_cloned(field) ?? old
+                if !is_def_eq(mut s,v,old,.SemiReducible)? { break false }
+            } else { contributes = true }
+        } else { true }
+        if !compatible || !contributes { restore(mut s,point)?; continue }
+        for field in vals.keys_view() {
+            if !supplied.contains(field) && vals.get_cloned(field) is .Some(v) { supplied.insert(field,v) }
+        }
+        sources.push(instantiate_mvars(mut s,inst)?)
+    }
 }
