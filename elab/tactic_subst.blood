@@ -1,0 +1,167 @@
+namespace loeb.elab
+
+priv fn tactic_eq_args(mut s: State, ty: u64) -> Option<Vec<u64>> fails { ElabError } {
+    let t = whnf(mut s,ty,.SemiReducible)?
+    if s.terms.at(s.terms.head(t)) is .Const { name, .. } && name == s.name("Eq") {
+        let a = s.terms.args(t)
+        if a.len() == 3 { return .Some(move a) }
+    }
+    .None
+}
+
+priv fn tactic_subst_var(mut s: State, mut f: TacticFrame, g: u64, ref: u64, stx: u64) -> u64 fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let saved = s.ctx
+    defer s.ctx = saved
+    s.ctx = d.ctx
+    let .FVar { id } = s.terms.at(ref) else { fail tactic_err(s,stx,"subst needs a local variable") }
+    if s.fvars[id].value.is_some() { fail .Unsupported("subst let variable") }
+    let h = ref
+    let args = tactic_eq_args(mut s,s.fvars[id].ty)?
+    let reverse = true
+    if args is .Some(a) {
+        if !(s.terms.at(a[2]) is .FVar) {
+            if !(s.terms.at(a[1]) is .FVar) { fail .Unsupported("subst reducible equality sides") }
+            reverse = false
+        }
+    } else {
+        for fid in s.locals(d.ctx) {
+            if s.fvars[fid].hidden { continue }
+            if tactic_eq_args(mut s,s.fvars[fid].ty)? is .Some(a) {
+                let rhs = a[2] == ref
+                if (rhs || a[1] == ref) && !tactic_depends(mut s,if rhs { a[1] } else { a[2] },[ref])? {
+                    h = s.terms.mk(.FVar { id: fid })
+                    args = .Some(a.clone())
+                    reverse = rhs
+                    break
+                }
+            }
+        }
+    }
+    let .Some(a) = args else { fail .Unsupported("no homogeneous substitution equality") }
+    let x = a[if reverse {2u64} else {1u64}]
+    let replacement = a[if reverse {1u64} else {2u64}]
+    if tactic_depends(mut s,replacement,[x])? { fail tactic_err(s,stx,"cyclic substitution") }
+    let ctx = 0u64
+    let reverted: Vec<u64> = []
+    let dependencies = [x,h].to_vec()
+    for fid in s.locals(d.ctx) {
+        let local = s.fvars[fid]
+        let v = s.terms.mk(.FVar { id: fid })
+        if v == h || v == x { continue }
+        if tactic_depends(mut s,local.ty,dependencies)? || (local.value is .Some(z) && tactic_depends(mut s,z,dependencies)?) {
+            if local.value.is_some() { fail .Unsupported("substitution through local let") }
+            reverted.push(v)
+            dependencies.push(v)
+        } else { s.contexts.push(Context { parent: ctx,fvar: fid }); ctx = s.contexts.len()-1 }
+    }
+    let target = mk_pi(mut s,reverted,d.ty)?
+    if tactic_depends(mut s,target,[h])? { fail .Unsupported("proof-dependent substitution motive") }
+    let abstracted = s.terms.abstract_over(target,[x])
+    let new_ty = s.terms.instantiate(abstracted,[replacement])
+    let u = term_type_level(mut s,a[0])?
+    let v = term_type_level(mut s,target)?
+    let motive = mk_lambda(mut s,[x],target)?
+    s.ctx = ctx
+    let aux = mk_mvar(mut s,new_ty,.SyntheticOpaque,d.user)?
+    let sub = aux
+    if !reverted.is_empty() {
+        let ty = new_ty
+        let locals: Vec<u64> = []
+        for orig in reverted {
+            let .Pi { name,info,ty: dom,body } = s.terms.at(ty) else { fail .Unsupported("substitution dependent telescope") }
+            let fv = s.push_local(LocalDecl { name,info,ty: dom })
+            locals.push(fv)
+            ty = s.terms.instantiate(body,[fv])
+        }
+        sub = mk_mvar(mut s,ty,.SyntheticOpaque,d.user)?
+        f.binders.push(TacticBinder { goal: aux,body: sub,locals: move locals })
+    }
+    s.ctx = d.ctx
+    let proof = aux
+    if !reverted.is_empty() || abstracted != target {
+        let major = if reverse { h } else { tactic_constant_app(mut s,"Eq.symm",[u],[a[0],x,replacement,h])? }
+        proof = tactic_constant_app(mut s,"Eq.ndrec",[v,u],[a[0],replacement,motive,aux,x,major])?
+    }
+    tactic_assign(mut s,g,s.terms.apps(proof,reverted),stx)?
+    sub
+}
+
+priv fn tactic_injection(mut s: State, mut f: TacticFrame, g: u64, d: MVarDecl, stx: u64) fails { ElabError } {
+    let ref = elab_term_and_synthesize(mut s,s.stx_arg(stx,1),.None)?
+    let .FVar { id: fid } = s.terms.at(ref) else { fail .Unsupported("injection of non-local proof") }
+    let .Some(a) = tactic_eq_args(mut s,s.fvars[fid].ty)? else { fail .Unsupported("heterogeneous injection") }
+    let lhs = whnf(mut s,a[1],.SemiReducible)?
+    let rhs = whnf(mut s,a[2],.SemiReducible)?
+    let .Const { name: ln,levels } = s.terms.at(s.terms.head(lhs)) else { fail .Unsupported("injection nonconstructor") }
+    let .Const { name: rn, .. } = s.terms.at(s.terms.head(rhs)) else { fail .Unsupported("injection nonconstructor") }
+    let .Some(ci) = find_const(mut s,ln)? else { fail .Unsupported("injection constructor metadata") }
+    let .Constructor { induct,nparams,nfields, .. } = s.env.consts[ci].kind else { fail .Unsupported("injection literal constructor") }
+    let .Some(ri) = find_const(mut s,rn)? else { fail .Unsupported("injection constructor metadata") }
+    if !(s.env.consts[ri].kind is .Constructor { induct: ind, .. } && ind == induct) { fail .Unsupported("injection constructor family") }
+    let typ = whnf(mut s,a[0],.SemiReducible)?
+    let pars = s.terms.args(typ)
+    let us = s.terms.list_at(levels)
+    let u = term_type_level(mut s,d.ty)?
+    let names = s.stx_arg(s.stx_arg(stx,2),1)
+    if ln != rn {
+        if tactic_arity(s,names) != 0 { fail tactic_err(s,stx,"unused injection names") }
+        let index = term_builtin(mut s,s.names.show(s.names.str(induct,"ctorIdx")),us)?
+        let no = tactic_constant_app(mut s,"noConfusion_of_Nat",[term_type_level(mut s,a[0])?],[a[0],s.terms.apps(index,pars),a[1],a[2],ref])?
+        tactic_assign(mut s,g,tactic_constant_app(mut s,"False.elim",[u],[d.ty,no])?,stx)?
+        tactic_replace(mut f,[])
+        return
+    }
+    if pars.len() != nparams || nfields == 0 { fail .Unsupported("indexed or nullary injection") }
+    let as = s.terms.args(lhs)
+    let bs = s.terms.args(rhs)
+    if as.len() != nparams+nfields || bs.len() != as.len() { fail .Unsupported("partial constructor injection") }
+    let ls: Vec<u64> = [u]
+    ls.append_copy(us)
+    let vals = pars
+    vals.push(d.ty)
+    vals.append_move(as.slice(nparams,as.len()))
+    vals.append_move(bs.slice(nparams,bs.len()))
+    let c = term_builtin(mut s,s.names.show(s.names.str(ln,"noConfusion")),ls)?
+    let app = s.terms.apps(c,vals)
+    let w = whnf(mut s,infer_type(mut s,app)?,.SemiReducible)?
+    let .Pi { ty: expected, .. } = s.terms.at(w) else { fail .Unsupported("injection equality premise") }
+    if !is_def_eq(mut s,expected,infer_type(mut s,ref)?,.SemiReducible)? { fail .Unsupported("injection index equalities") }
+    app = s.terms.apps(app,[ref])
+    let wt = whnf(mut s,infer_type(mut s,app)?,.SemiReducible)?
+    let .Pi { ty, .. } = s.terms.at(wt) else { fail .Unsupported("injection continuation") }
+    let sub = mk_mvar(mut s,ty,.SyntheticOpaque,d.user)?
+    tactic_assign(mut s,g,s.terms.apps(app,[sub]),stx)?
+    let ctx = 0u64
+    for fv in s.locals(d.ctx) {
+        if fv == fid { continue }
+        let l = s.fvars[fv]
+        if tactic_depends(mut s,l.ty,[ref])? || (l.value is .Some(v) && tactic_depends(mut s,v,[ref])?) {
+            fail .Unsupported("dependent injection proof")
+        }
+        s.contexts.push(Context { parent: ctx,fvar: fv })
+        ctx = s.contexts.len()-1
+    }
+    if tactic_depends(mut s,ty,[ref])? { fail .Unsupported("dependent injection target") }
+    let orig = s.ctx
+    defer s.ctx = orig
+    s.ctx = ctx
+    let ty_next = ty
+    let vars: Vec<u64> = []
+    for i in nparams..as.len() {
+        if meta_is_proof(mut s,as[i])? { continue }
+        let w2 = whnf(mut s,ty_next,.SemiReducible)?
+        let .Pi { name,info,ty: dom,body } = s.terms.at(w2) else { fail .Unsupported("injection field count") }
+        if tactic_eq_args(mut s,dom)?.is_none() { fail .Unsupported("heterogeneous injection field") }
+        let n = if vars.len() < tactic_arity(s,names) { term_id(s,s.stx_arg(names,vars.len()))? } else { term_fresh_binder_name(mut s,s.names.last(name)) }
+        let x = s.push_local(LocalDecl { name: n,info,ty: dom })
+        vars.push(x)
+        ty_next = s.terms.instantiate(body,[x])
+    }
+    if vars.len() < tactic_arity(s,names) { fail tactic_err(s,stx,"unused injection names") }
+    let body = mk_mvar(mut s,ty_next,.SyntheticOpaque,d.user)?
+    f.binders.push(TacticBinder { goal: sub,body,locals: move vars })
+    tactic_replace(mut f,[body])
+    let tac = s.stx_node(s.name("Lean.Parser.Tactic.assumption"),[],s.stx[stx].start,s.stx[stx].end)
+    let _ = tactic_attempt(mut s,mut f,tac)?
+}
