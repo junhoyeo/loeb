@@ -35,3 +35,9 @@ run_meta do
   unless ← processPostponed false do throwError "unsolved universe constraint"
   unless (← instantiateLevelMVars u) == param do throwError "unexpected universe assignment"
   logInfo m!"universe assignment: {← instantiateLevelMVars u}"
+  let z := Level.param `z
+  let a := Level.param `a
+  let arrow := mkForall .anonymous .default (mkSort z) (mkSort a)
+  let got ← inferType arrow
+  let expected := mkSort (mkLevelMax (mkLevelSucc a) (mkLevelSucc z))
+  unless got == expected do throwError "universe order: {repr got}"
