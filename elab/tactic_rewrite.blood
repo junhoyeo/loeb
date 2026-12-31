@@ -67,32 +67,48 @@ priv fn tactic_kabstract(mut s: State, t: u64, pat: u64, depth: u64, mut occ: Ta
     }
 }
 
-// infer_type assumes its input is well typed. Recheck the parts changed by
-// abstraction with the motive argument replaced by a fresh, rigid fvar.
-priv fn tactic_check_motive(mut s: State, e: u64, x: u64, mut seen: Set<u64>, stx: u64) fails { ElabError } {
+// Lean's Meta.check at transparency all. Only the parts that contain a variable
+// can change under abstraction, so closed subterms are not checked again.
+priv fn tactic_check(mut s: State, e: u64, mut seen: Set<u64>, stx: u64) fails { ElabError } {
     if !s.terms.facts[e].fvar || !seen.insert(e) { return }
     match s.terms.at(e) {
         .App { fun, arg } => {
-            tactic_check_motive(mut s, fun, x, mut seen, stx)?
-            tactic_check_motive(mut s, arg, x, mut seen, stx)?
-            let ty = whnf(mut s, infer_type(mut s, fun)?, .SemiReducible)?
+            tactic_check(mut s, fun, mut seen, stx)?
+            tactic_check(mut s, arg, mut seen, stx)?
+            let ty = whnf(mut s, infer_type(mut s, fun)?, .Irreducible)?
             let .Pi { ty: domain, .. } = s.terms.at(ty) else { fail tactic_err(s, stx, "ill-typed rewrite motive") }
-            if !is_def_eq(mut s, domain, infer_type(mut s, arg)?, .SemiReducible)? {
+            if !is_def_eq(mut s, domain, infer_type(mut s, arg)?, .Irreducible)? {
                 fail tactic_err(s, stx, "ill-typed rewrite motive")
             }
         },
         .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
-            tactic_check_motive(mut s, ty, x, mut seen, stx)?
             let _ = term_type_level(mut s, ty)?
+            tactic_check(mut s, ty, mut seen, stx)?
             let old = s.ctx
             defer s.ctx = old
             let fv = s.push_local(LocalDecl { name, info, ty })
             let b = s.terms.instantiate(body, [fv])
-            tactic_check_motive(mut s, b, x, mut seen, stx)?
             if s.terms.at(e) is .Pi { let _ = term_type_level(mut s, b)? }
+            tactic_check(mut s, b, mut seen, stx)?
         },
-        .Let { .. } | .Proj { .. } => {
-            if s.terms.abstract_over(e, [x]) != e { fail .Unsupported("rewrite motive through let or projection") }
+        .Let { name, ty, value, body, nondep } => {
+            let _ = term_type_level(mut s, ty)?
+            tactic_check(mut s, ty, mut seen, stx)?
+            if !is_def_eq(mut s, ty, infer_type(mut s, value)?, .Irreducible)? {
+                fail tactic_err(s, stx, "ill-typed rewrite motive")
+            }
+            tactic_check(mut s, value, mut seen, stx)?
+            let old = s.ctx
+            defer s.ctx = old
+            let fv = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(value), nondep })
+            tactic_check(mut s, s.terms.instantiate(body, [fv]), mut seen, stx)?
+        },
+        .Proj { value, .. } => {
+            tactic_check(mut s, value, mut seen, stx)?
+            let ty = infer_type(mut s, value)?
+            if term_type_level(mut s, ty)? == 0 && term_type_level(mut s, infer_type(mut s, e)?)? != 0 {
+                fail tactic_err(s, stx, "ill-typed rewrite motive")
+            }
         },
         _ => {},
     }
@@ -103,32 +119,65 @@ priv fn tactic_constant_app(mut s: State, name: str, us: Vec<u64>, args: Vec<u64
     s.terms.apps(c, args)
 }
 
+// foldRWRulesSeq: a global definition stands for its equation theorems, and the
+// first one that rewrites wins. Anything else is an ordinary term.
 priv fn tactic_rewrite_rule(mut s: State, g: u64, rule: u64, config: TacticOccs, local: Option<u64>, mut frame: TacticFrame) -> Vec<u64> fails { ElabError } {
     let stx = s.stx_arg(rule, 1)
+    let id = if term_kind(s,stx) == "Lean.Parser.Term.explicit" { s.stx_arg(stx,1) } else { stx }
+    let owner = tactic_equation_owner(mut s,id)?
+    if owner == 0 { return tactic_rewrite_term(mut s,g,rule,stx,config,local,mut frame)? }
+    let n = 1u64
+    while tactic_equation_at(mut s,owner,n)? is .Some(eqn) {
+        let term = tactic_const_ident(mut s,eqn,id)
+        let point = save(mut s)?
+        let previous = frame.clone()
+        let terms = s.terms_elab.clone()
+        let step = try tactic_rewrite_term(mut s,g,rule,term,config,local,mut frame)
+        match move step {
+            .Ok(gs) => return gs,
+            .Err(e) => {
+                if !(e is .Message { .. }) { fail move e }
+                restore(mut s,point)?
+                s.terms_elab = move terms
+                frame = move previous
+            },
+        }
+        n += 1
+    }
+    fail tactic_err(s,stx,"no matching definition equation")
+}
+
+priv fn tactic_equation_owner(mut s: State, id: u64) -> u64 fails { ElabError } {
+    let .Ident { name, .. } = s.stx[id].node else { return 0 }
+    let owner = s.terms_elab.preresolved.get_cloned(id) ?? 0
+    if owner == 0 {
+        if term_local(mut s,name).is_some() { return 0 }
+        let found = resolve_global(mut s,name)?
+        if found.len() != 1 || found[0].1 != 0 { return 0 }
+        owner = found[0].0
+    }
+    let .Some(ci) = find_const(mut s,owner)? else { return 0 }
+    if !(s.env.consts[ci].kind is .Definition { .. }) || s.modules.extensions.matchers.contains(owner) ||
+        s.matching.rec_info.contains(owner) || term_type_level(mut s,s.env.consts[ci].ty)? == 0 { return 0 }
+    owner
+}
+
+// Lean's mkCIdentFrom.
+priv fn tactic_const_ident(mut s: State, name: u64, ref: u64) -> u64 {
+    let raw = s.names.show(name)
+    s.stx.push(SyntaxNode {node: .Ident {name,raw: move raw,scopes: []},start: s.stx[ref].start,end: s.stx[ref].end})
+    let id = s.stx.len()-1
+    parser_record_resolutions(mut s,id,[.Decl {name,fields: []}])
+    id
+}
+
+priv fn tactic_rewrite_term(mut s: State, g: u64, rule: u64, stx: u64, config: TacticOccs, local: Option<u64>, mut frame: TacticFrame) -> Vec<u64> fails { ElabError } {
     let first = s.mvars.len()
     let pending = s.terms_elab.pending.len()
     let named = s.terms_elab.named_holes.len()
     defer s.terms_elab.pending.truncate(pending)
     defer s.terms_elab.named_holes.truncate(named)
     let h = tactic_elab_apply_arg(mut s,stx,pending,false)?
-    if s.stx[stx].node is .Ident && s.terms.at(h) is .Const { name, .. } && find_const(mut s,name)? is .Some(id) &&
-        s.env.consts[id].kind is .Definition && term_type_level(mut s,s.env.consts[id].ty)? != 0 {
-        let eqs = tactic_equations(mut s,name)?
-        for n in eqs {
-            let point = save(mut s)?
-            let previous = frame.clone()
-            let step = try tactic_rewrite_using(mut s,g,rule,config,local,mut frame,term_const(mut s,n,[],stx)?)
-            match move step {
-                .Ok(gs) => return gs,
-                .Err(e) => {
-                    if !(e is .Message { .. }) { fail move e }
-                    restore(mut s,point)?
-                    frame = move previous
-                },
-            }
-        }
-        fail tactic_err(s,stx,"no matching definition equation")
-    }
     let goals = tactic_rewrite_using(mut s,g,rule,config,local,mut frame,h)?
     // Matching may determine implicit arguments and unblock synthetic obligations.
     term_synthesize(mut s,pending)?
@@ -143,32 +192,48 @@ priv fn tactic_rewrite_rule(mut s: State, g: u64, rule: u64, config: TacticOccs,
     result
 }
 
+// matchEq? retries at the weak head normal form when the head is not Eq itself.
+priv fn tactic_match_eq(mut s: State, ty: u64) -> Option<(u64,u64,u64)> fails { ElabError } {
+    let eq = s.name("Eq")
+    for e in [ty, whnf(mut s,ty,.SemiReducible)?] {
+        let args = s.terms.args(e)
+        if s.terms.at(s.terms.head(e)) is .Const { name, .. } && name == eq && args.len() == 3 {
+            return .Some((args[0],args[1],args[2]))
+        }
+    }
+    .None
+}
+
 priv fn tactic_rewrite_using(mut s: State,g: u64,rule: u64,config: TacticOccs,local: Option<u64>,mut frame: TacticFrame,term: u64) -> Vec<u64> fails { ElabError } {
     let d = s.mvars[tactic_id(s,g)?]
-    let h = term
-    let ty = infer_type(mut s, h)?
+    let ty = instantiate_mvars(mut s, infer_type(mut s, term)?)?
     let params: Vec<u64> = []
     let instances: Vec<u64> = []
     while true {
-        let w = whnf(mut s, ty, .Reducible)?
-        let .Pi { name, info, ty: dom, body } = s.terms.at(w) else { ty = w; break }
-        let m = mk_mvar(mut s, dom, .Natural, name)?
+        if !(s.terms.at(ty) is .Pi { .. }) {
+            let w = whnf(mut s, ty, .SemiReducible)?
+            if !(s.terms.at(w) is .Pi { .. }) { break }
+            ty = w
+        }
+        let .Pi { name, info, ty: dom, body } = s.terms.at(ty) else { break }
+        let m = mk_mvar(mut s, dom, if info is .InstImplicit { MVarKind.Synthetic } else { MVarKind.Natural }, name)?
         params.push(m)
         if info is .InstImplicit { instances.push(m) }
         ty = s.terms.instantiate(body, [m])
     }
-    h = s.terms.apps(h, params)
-    let args = s.terms.args(ty)
-    let .Const { name, .. } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("rewrite relation") }
-    let (alpha, lhs, rhs) = if name == s.name("Eq") && args.len() == 3 { (args[0], args[1], args[2]) }
-        else if name == s.name("Iff") && args.len() == 2 {
-            h = tactic_constant_app(mut s, "propext", [], [args[0], args[1], h])?
-            (s.terms.mk(.Sort { level: 0 }), args[0], args[1])
-        } else { fail .Unsupported("rewrite relation") }
-    let u = term_type_level(mut s, alpha)?
+    let h = s.terms.apps(term, params)
+    if s.terms.at(s.terms.head(ty)) is .Const { name, .. } && name == s.name("Iff") && s.terms.args(ty).len() == 2 {
+        let args = s.terms.args(ty)
+        h = tactic_constant_app(mut s, "propext", [], [args[0], args[1], h])?
+        let one = s.terms.level(.Succ { of: 0 })
+        ty = tactic_constant_app(mut s, "Eq", [one], [s.terms.mk(.Sort { level: 0 }), args[0], args[1]])?
+    }
+    let .Some((alpha, lhs, rhs)) = tactic_match_eq(mut s, ty)? else {
+        fail tactic_err(s, rule, "expected an equality or iff proof or definition name")
+    }
     if tactic_arity(s, s.stx_arg(rule, 0)) != 0 {
         if !(s.terms.at(s.terms.head(h)) is .Const { name: rc, .. } && rc == s.name("Eq.refl")) {
-            h = tactic_constant_app(mut s, "Eq.symm", [u], [alpha, lhs, rhs, h])?
+            h = tactic_constant_app(mut s, "Eq.symm", [term_type_level(mut s, alpha)?], [alpha, lhs, rhs, h])?
         }
         let tmp = lhs
         lhs = rhs
@@ -190,9 +255,10 @@ priv fn tactic_rewrite_using(mut s: State,g: u64,rule: u64,config: TacticOccs,lo
         let fv = s.push_local(LocalDecl { name: motive_name, info: .Default, ty: alpha })
         let open = s.terms.instantiate(abst, [fv])
         let seen: Set<u64> = Set.new()
-        tactic_check_motive(mut s, open, fv, mut seen, rule)?
+        tactic_check(mut s, open, mut seen, rule)?
         if !is_def_eq(mut s, infer_type(mut s, open)?, beta, .SemiReducible)? { fail tactic_err(s, rule, "dependent rewrite motive") }
     }
+    let u = term_type_level(mut s, alpha)?
     let v = term_type_level(mut s, beta)?
     let motive = s.terms.mk(.Lam { name: motive_name, info: .Default, ty: alpha, body: abst })
     let pr = tactic_constant_app(mut s, "congrArg", [u, v], [alpha, beta, lhs, rhs, motive, h])?

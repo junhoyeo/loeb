@@ -3,7 +3,6 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import fcntl
 import json
 import os
@@ -11,6 +10,7 @@ from pathlib import Path
 import random
 import shutil
 import re
+import resource
 import signal
 import subprocess
 import sys
@@ -19,6 +19,7 @@ import threading
 import time
 
 from compare import CLASSES, DUMP, HERE, LEAN, SAME_TERMS, absolute, frontend, lean, report
+from declarations import digest, unmatched
 from measure import MODULES
 from library_roots import analyze
 from parser_holdout_sample import stratified
@@ -29,10 +30,6 @@ LIMIT = 120
 ACTIVE = set()
 LOCK = threading.Lock()
 CANCELLED = threading.Event()
-
-
-def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def atomic(path, obj):
@@ -112,6 +109,8 @@ def worker(task, stage):
         not p.stdout.strip() or "trap" in p.stderr.lower() or "panic" in p.stderr.lower()))
     status = "crash" if crash else ("protocol error" if r["driver_error"] else "ok")
     return dict(type_audit=r["type_audit"], roots=root_analysis, status=status, exit=p.returncode, diagnostic=(r["driver_error"] or p.stderr)[-750:],
+                source=digest(file), oracle=digest(HERE/"DumpEnv.lean"),
+                unmatched=unmatched(r["declarations"]),
                 total=r["total"], counts=r["counts"], causes=r["declaration_causes"],
                 wrong_types=[x["name"] for x in r["declarations"] if x["result"]=="different type"],
                 complete=r["all_same"] and p.returncode==0, unnamed=r["unmatched_commands"][:1])
@@ -135,7 +134,7 @@ def run_one(task, directory):
             if CANCELLED.is_set():
                 os.killpg(proc.pid,signal.SIGKILL)
         try:
-            stdout, stderr = proc.communicate(json.dumps(task), timeout=LIMIT)
+            stdout, stderr = proc.communicate(json.dumps(task), timeout=task.get("limit", LIMIT))
             if proc.returncode == 0:
                 row = json.loads(stdout)
             else:
@@ -179,6 +178,8 @@ def main():
             row = worker(json.load(sys.stdin), Path(sys.argv[2]))
         except Exception as exc:
             row = dict(status="harness error", diagnostic=str(exc)[-750:])
+        used = resource.getrusage(resource.RUSAGE_CHILDREN)
+        row["cpu_s"] = round(used.ru_utime+used.ru_stime, 2)
         print(json.dumps(row))
         return
     ap=argparse.ArgumentParser(description=__doc__)
@@ -189,6 +190,7 @@ def main():
     ap.add_argument("--manifest", type=Path, default=HERE/"library-sample.json")
     ap.add_argument("--report", type=Path)
     ap.add_argument("--base", help="frontend source revision to print alongside its binary digest")
+    ap.add_argument("--limit", type=int, default=LIMIT, help="seconds per file; raise it only for a loaded machine")
     ap.add_argument("--final-seed-file", type=absolute, help="final check only: private integer seed file")
 
     args=ap.parse_args()
@@ -220,13 +222,13 @@ def main():
         ap.error("invalid sample allocation")
     tasks=[dict(module=m,source=str((args.mathlib if m.startswith("Mathlib.") else src)
                      .joinpath(*m.split(".")).with_suffix(".lean")),exe=str(args.loeb_elab),
-                mathlib=str(args.mathlib)) for m in mods]
+                mathlib=str(args.mathlib), limit=args.limit) for m in mods]
     sig=dict(binary=digest(args.loeb_elab), modules=mods, sources=[digest(Path(t["source"])) for t in tasks],
              lean=subprocess.check_output([*LEAN,"--version"],text=True).strip(),
              mathlib=subprocess.check_output(["git","-C",args.mathlib,"rev-parse","HEAD"],text=True).strip(),
-             search=os.environ.get("LEAN_PATH",""), protocol=2,
+             search=os.environ.get("LEAN_PATH",""), protocol=3,
              roots=[digest(HERE/name) for name in ("roots.py","library_roots.py","blockers.py")],
-             oracle=digest(HERE/"DumpEnv.lean"), comparator=digest(HERE/"compare.py"), limit_s=LIMIT)
+             oracle=digest(HERE/"DumpEnv.lean"), comparator=digest(HERE/"compare.py"), limit_s=args.limit)
     directory=args.out
     directory.mkdir(parents=True,exist_ok=True)
     lockfile=(directory/".lock").open("a")
