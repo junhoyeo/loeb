@@ -62,7 +62,7 @@ and the kernel checks the final term in every case.
    `Kernel.defeq` checks types first, compares under binders and handles
    function η and proof irrelevance. `Eq.rec` also reduces when both endpoints
    are definitionally equal, and `True.rec` reduces for any proof, as in Lean.
-4. **Primitives.** [builtin.blood](builtin.blood) lists the 37 Lean constants
+4. **Primitives.** [kernel/builtin.blood](kernel/builtin.blood) lists the 37 Lean constants
    that the kernel knows. The kernel generates their types and reduction
    rules. A proof file cannot supply or replace them. `Or.rec` and
    `Exists.rec` eliminate only into `Prop`. The other recursors eliminate into
@@ -70,7 +70,7 @@ and the kernel checks the final term in every case.
 5. **First-order inductives.** `Kernel.inductive` registers a new family in
    `Type` with its constructors and a dependent recursor. Fields are a closed
    earlier type or the family itself. See the
-   [Nat and tree tests](inductive_tests.blood). This API does not read Lean
+   [Nat and tree tests](kernel/inductive_tests.blood). This API does not read Lean
    `inductive` declarations.
 
 ## Lean source
@@ -83,9 +83,9 @@ theorem forward : forall (P Q : Prop), (P -> Q) -> P -> Q := by
   intro P; intro Q; intro f; intro p; apply f; assumption
 ```
 
-The [parser](parser.blood) reads `Prop`, `Type`, `Sort`, `forall`/`∀`,
+The [parser](frontend/parser.blood) reads `Prop`, `Type`, `Sort`, `forall`/`∀`,
 `fun`/`λ`, arrows, application and typed lets. Binders are `(x : T)` or
-implicit `{x : T}`. The [elaborator](elaborate.blood) inserts an argument for
+implicit `{x : T}`. The [elaborator](frontend/elaborate.blood) inserts an argument for
 each implicit binder and solves it by first-order unification from the types
 of the other arguments. `@f` passes every argument explicitly and `_` asks
 for an inferred argument:
@@ -98,7 +98,7 @@ theorem inferredIdentity :
 
 An argument that unification cannot determine is an error. Binders need
 their types, and source terms cannot name constants yet.
-[Scripts](tactics.blood) use `intro`, `exact`, `apply` and `assumption`,
+[Scripts](frontend/tactics.blood) use `intro`, `exact`, `apply` and `assumption`,
 separated by semicolons. Tactics do not insert implicit arguments.
 
 Lean checks every `.lean` file in [examples](examples) as part of `make verify`.
