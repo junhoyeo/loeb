@@ -3,7 +3,8 @@
 --compiled measures only modules whose direct imports have an .olean on LEAN_PATH; the
 others are written to OUT.left-out.json and count as not measured. --budget SECONDS starts
 no new file after that time and exits with 3 while files are left. Every row has the digest
-of the parser, and a result file never mixes two parsers.
+of the parser, and a result file never mixes two parsers. A file that fails after the time
+limit is measured again at the end, alone and with four times the limit.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 
@@ -102,7 +104,16 @@ def main():
     env = dict(os.environ, LEAN_SYSROOT=str(a.lean), LOEB_PARSER_PATH=os.environ['LEAN_PATH'])
     if a.cache: (a.cache/'oracle').mkdir(parents=True,exist_ok=True)
 
-    def compare(mod):
+    begin = time.monotonic()
+    limit = float(env.get('LOEB_COMPARE_TIMEOUT', 240))
+    slow_file = a.out.with_suffix('.slow.json')
+    slow = json.loads(slow_file.read_text()) if slow_file.exists() else []
+    deadline = begin + a.budget if a.budget is not None else float('inf')
+    lock = threading.Lock()
+
+    def compare(mod, last):
+        if time.monotonic() > deadline:
+            return False
         with tempfile.TemporaryDirectory() as d:
             p = Path(d)
             args = SimpleNamespace(**vars(a))
@@ -110,18 +121,25 @@ def main():
             (args.cache/'oracle').mkdir(exist_ok=True)
             args.macros = False
             args.probe_without_oracle = True
-            return inspect(args, mod, False, env, p)
+            start = time.monotonic()
+            row = inspect(args, mod, False, dict(env, LOEB_COMPARE_TIMEOUT=str(limit*4 if last else limit)), p)
+        row.update(seconds=round(time.monotonic()-start, 1), parser_sha256=provenance['parser_sha256'])
+        with lock:
+            if not last and not row.get('contiguous') and row['seconds'] >= limit:
+                slow.append(mod)
+                slow_file.write_text(json.dumps(slow)+'\n')
+                (args.cache/'oracle'/(mod+'.json')).unlink(missing_ok=True)
+            else:
+                with a.out.open('a') as f:
+                    print(json.dumps(row, ensure_ascii=False), file=f)
+        return True
 
-    todo = [n for n in mods if n not in done]
-    begin = time.monotonic()
-    with a.out.open('a') as f, ThreadPoolExecutor(max_workers=a.jobs) as pool:
-        for i in range(0, len(todo), a.jobs):
-            if a.budget is not None and time.monotonic()-begin > a.budget:
-                print(f'{len(todo)-i} modules left', file=sys.stderr)
-                raise SystemExit(3)
-            for row in pool.map(compare, todo[i:i+a.jobs]):
-                row['parser_sha256'] = provenance['parser_sha256']
-                print(json.dumps(row, ensure_ascii=False),file=f,flush=True)
+    with ThreadPoolExecutor(max_workers=a.jobs) as pool:
+        finished = all(list(pool.map(lambda m: compare(m, False), [m for m in mods if m not in done and m not in slow])))
+    finished = finished and all([compare(m, True) for m in slow if m not in done])
+    if not finished:
+        print('time budget used; run the same command again', file=sys.stderr)
+        raise SystemExit(3)
 
 
 if __name__ == '__main__':
