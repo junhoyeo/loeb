@@ -68,9 +68,8 @@ priv fn tactic_rcase(mut s: State, mut f: TacticFrame, g: u64, term: u64, pat: u
     let target = whnf(mut s,ty,.SemiReducible)?
     let .Const { name,levels } = s.terms.at(s.terms.head(target)) else { fail .Unsupported("rcases target type") }
     let .Some(id) = find_const(mut s,name)? else { fail .Unsupported("rcases family") }
-    let (np,cs) = if s.env.consts[id].kind is .Inductive { nparams,nindices,ctors, .. } && nindices == 0 {
-        (nparams,ctors.clone())
-    } else { fail .Unsupported("indexed rcases") }
+    let .Inductive { nparams: np,nindices,ctors: cs, .. } = s.env.consts[id].kind.clone() else { fail .Unsupported("rcases quotient") }
+    if nindices != 0 { return tactic_rcase_indexed(mut s,mut f,g,term,p,stx)? }
     let ctx = 0u64
     let dependencies = [term].to_vec()
     let gen: Vec<u64> = []
@@ -109,41 +108,23 @@ priv fn tactic_rcase(mut s: State, mut f: TacticFrame, g: u64, term: u64, pat: u
     let ps = tactic_pattern_list(s,p,true)
     let goals: Vec<u64> = []
     for i in 0..cs.len() {
-        let branch = if i < ps.len() { ps[i] } else { 0u64 }
-        // processConstructors: the last constructor gets all remaining alternatives.
-        let fields = if i+1 == cs.len() && ps.len() > cs.len() { [tactic_pattern_alts(mut s,ps.slice(i,ps.len()))].to_vec() }
-            else { tactic_pattern_list(s,branch,false) }
+        let fields = tactic_ctor_patterns(mut s,ps,i,cs.len())
         let .Some(ctor) = find_const(mut s,cs[i])? else { fail .Unsupported("rcases constructor") }
         let .Constructor { nfields, .. } = s.env.consts[ctor].kind else { fail .Unsupported("rcases constructor fields") }
         let w = whnf(mut s,infer_type(mut s,app)?,.SemiReducible)?
         let .Pi { ty: minor_ty, .. } = s.terms.at(w) else { fail .Unsupported("rcases minor type") }
-        // RCases.processConstructor folds surplus patterns into the final explicit
-        // field; implicit fields consume no user pattern.
         let cx = s.ctx
         let tel = minor_ty
-        let explicit_count = 0u64
-        let last_explicit = false
+        let infos: Vec<BinderInfo> = []
         for _ in 0..nfields {
             let binder = whnf(mut s,tel,.SemiReducible)?
             let .Pi {name,info,ty: dom,body} = s.terms.at(binder) else { fail .Unsupported("rcases field telescope") }
-            last_explicit = info == .Default
-            if last_explicit { explicit_count += 1 }
+            infos.push(info)
             let x = s.push_local(LocalDecl {name,info,ty: dom})
             tel = s.terms.instantiate(body,[x])
         }
         s.ctx = cx
-        if fields.len() > explicit_count && last_explicit {
-            let tail: Vec<u64> = []
-            for j in (explicit_count-1)..fields.len() {
-                if !tail.is_empty() { tail.push(0) }
-                tail.push(fields[j])
-            }
-            let list = s.stx_node(s.name("null"),move tail,0,0)
-            let tuple = s.stx_node(s.name("Lean.Parser.Tactic.rcasesPat.tuple"),[0,list,0],0,0)
-            fields.truncate(explicit_count-1)
-            fields.push(tuple)
-        }
-        fields.truncate(explicit_count)
+        tactic_fold_patterns(mut s,mut fields,infos)
         let names: Vec<u64> = []
         if !(fields.len() == 1 && fields[0] == 0) {
             for q in fields { names.push(tactic_pattern_binder(mut s,q)?) }
@@ -153,22 +134,99 @@ priv fn tactic_rcase(mut s: State, mut f: TacticFrame, g: u64, term: u64, pat: u
         let locals = f.binders[f.binders.len()-1].locals.clone()
         let vars = locals.slice(0,nfields)
         for k in 0..gen.len() { f.moved.push((gen[k],locals[nfields+k])) }
-        let current: Vec<u64> = [pair.1]
-        let j = 0u64
-        for x in vars {
-            let .FVar { id: xv } = s.terms.at(x) else { fail .Unsupported("rcases field variable") }
-            if s.fvars[xv].info != .Default || j >= fields.len() { continue }
-            let next: Vec<u64> = []
-            for sub in current {
-                let at = tactic_follow(s,f,s.mvars[tactic_id(s,sub)?].ctx,x)
-                next.append_move(tactic_rcase(mut s,mut f,sub,if at == 0 { x } else { at },fields[j],stx)?)
-            }
-            current = move next
-            j += 1
-        }
-        goals.append_move(move current)
+        goals.append_move(tactic_rcase_fields(mut s,mut f,pair.1,vars,infos,fields,stx)?)
     }
     tactic_assign(mut s,g,s.terms.apps(app,gen),stx)?
+    goals
+}
+
+/// processConstructors: the last constructor gets all remaining alternatives.
+priv fn tactic_ctor_patterns(mut s: State, ps: Vec<u64>, i: u64, count: u64) -> Vec<u64> {
+    if i+1 == count && ps.len() > count { return [tactic_pattern_alts(mut s,ps.slice(i,ps.len()))] }
+    tactic_pattern_list(s,if i < ps.len() { ps[i] } else { 0 },false)
+}
+
+/// RCases.processConstructor folds surplus patterns into the final explicit field. Implicit
+/// fields consume no user pattern.
+priv fn tactic_fold_patterns(mut s: State, mut fields: Vec<u64>, infos: Vec<BinderInfo>) {
+    let count = [i for i in infos if i == .Default].len()
+    if fields.len() > count && !infos.is_empty() && infos[infos.len()-1] == .Default {
+        let tail: Vec<u64> = []
+        for j in (count-1)..fields.len() {
+            if !tail.is_empty() { tail.push(0) }
+            tail.push(fields[j])
+        }
+        let list = s.stx_node(s.name("null"),move tail,0,0)
+        fields.truncate(count-1)
+        fields.push(s.stx_node(s.name("Lean.Parser.Tactic.rcasesPat.tuple"),[0,list,0],0,0))
+    }
+    fields.truncate(count)
+}
+
+/// rcasesContinue on the fields of one constructor.
+priv fn tactic_rcase_fields(mut s: State, mut f: TacticFrame, goal: u64, vars: Vec<u64>, infos: Vec<BinderInfo>, fields: Vec<u64>, stx: u64)
+    -> Vec<u64> fails { ElabError } {
+    let current: Vec<u64> = [goal]
+    let j = 0u64
+    for i in 0..vars.len() {
+        if infos[i] != .Default || j >= fields.len() { continue }
+        let next: Vec<u64> = []
+        for sub in current {
+            let at = tactic_follow(s,f,s.mvars[tactic_id(s,sub)?].ctx,vars[i])
+            next.append_move(tactic_rcase(mut s,mut f,sub,if at == 0 { vars[i] } else { at },fields[j],stx)?)
+        }
+        current = move next
+        j += 1
+    }
+    current
+}
+
+/// MVarId.cases for a family with indices.
+priv fn tactic_rcase_indexed(mut s: State, mut f: TacticFrame, g: u64, term: u64, p: u64, stx: u64) -> Vec<u64> fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let family = match_family(mut s,infer_type(mut s,term)?)?
+    let inputs = family.indices.clone()
+    inputs.push(term)
+    let source = tactic_clear_dependent_aux(mut s,d,inputs)?
+    let locals = [s.terms.mk(.FVar { id }) for id in s.locals(source)]
+    let start = match_goal_new(mut s,move locals,instantiate_mvars(mut s,d.ty)?)
+    let cases = match_cases(mut s,start,term,.None)?
+    let ps = tactic_pattern_list(s,p,true)
+    let solutions: Vec<u64> = []
+    let open: Vec<(u64,u64)> = []
+    for i in 0..cases.minors.len() {
+        if cases.minors[i].closed is .Some(v) { solutions.push(v); continue }
+        s.ctx = cases.minors[i].goal.ctx
+        let sub = mk_mvar(mut s,cases.minors[i].goal.target,.SyntheticOpaque,d.user)?
+        open.push((i,sub))
+        solutions.push(sub)
+    }
+    s.ctx = d.ctx
+    tactic_assign(mut s,g,match_cases_close(mut s,cases,solutions)?,stx)?
+    let goals: Vec<u64> = []
+    for (i,sub) in open {
+        let .Some(ctor) = find_const(mut s,cases.minors[i].ctor)? else { fail .Unsupported("rcases constructor") }
+        let .Constructor { nparams, .. } = s.env.consts[ctor].kind else { fail .Unsupported("rcases constructor fields") }
+        let infos: Vec<BinderInfo> = []
+        let tel = s.env.consts[ctor].ty
+        while s.terms.at(tel) is .Pi { info,body, .. } { infos.push(info); tel = body }
+        infos = infos.slice(nparams,infos.len())
+        let vars = cases.minors[i].fields.clone()
+        if infos.len() != vars.len() { fail .Unsupported("rcases field telescope") }
+        let fields = tactic_ctor_patterns(mut s,ps,i,cases.minors.len())
+        tactic_fold_patterns(mut s,mut fields,infos)
+        let j = 0u64
+        for k in 0..vars.len() {
+            let name = 0u64
+            if infos[k] == .Default && j < fields.len() { name = tactic_pattern_binder(mut s,fields[j])?; j += 1 }
+            let .FVar { id } = s.terms.at(vars[k]) else { continue }
+            if start.locals.contains(vars[k]) { continue }
+            s.fvars[id].name = if name != 0 { name } else { term_fresh_binder_name(mut s,s.names.last(s.fvars[id].name)) }
+        }
+        let subst = cases.minors[i].subst
+        for k in 0..subst.from.len() { if s.terms.at(subst.to[k]) is .FVar { .. } { f.moved.push((subst.from[k],subst.to[k])) } }
+        goals.append_move(tactic_rcase_fields(mut s,mut f,sub,vars,infos,fields,stx)?)
+    }
     goals
 }
 
@@ -357,7 +415,7 @@ priv fn tactic_rcases(mut s: State, mut f: TacticFrame, g: u64, stx: u64, kind: 
     let ty: Option<u64> = if ann == 0 { .None } else { .Some(elab_type(mut s,ann)?) }
     // The goals of the type are older than those of the value.
     if ty is .Some(_) { term_synth(mut s,start,.Partial)? }
-    let e = elab_term_and_synthesize(mut s,target,ty)?
+    let e = elab_open_term(mut s,target,ty)?
     if ty is .Some(_) { term_synthesize(mut s,start)? }
     let name = tactic_pattern_binder(mut s,pat)?
     let (sub,x) = if hyp == 0 { tactic_rcases_generalize(mut s,mut f,g,e,name,stx)? } else {

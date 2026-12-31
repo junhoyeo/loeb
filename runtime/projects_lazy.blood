@@ -1,0 +1,201 @@
+namespace loeb.rt
+
+// The constants of an import as Lean's hash maps, without building them. A map is a table here, and
+// the array of its buckets and the cells of its lists are virtual objects: `Vm.item` and `Vm.field`
+// compute what they hold. IR reaches the items of an array only through the C functions of the
+// runtime, so this is right for every caller, and a walk over a map sees Lean's own order.
+
+/// The ids of virtual objects follow the ones of mapped objects: LAZY + (table << 32) + n, where
+/// n is 0 for the array of buckets and i+1 for the list cell of entry i.
+priv const LAZY: u64 = 0x1f0000000000000u64
+
+/// `heads` and `next` have entry numbers plus one, 0 is the end of a list. Keys and values are
+/// pointers as in ir_heap.blood; the table owns one count of each.
+pub struct LazyMap { heads: Vec<u32>, next: Vec<u32> = [], keys: Vec<u64> = [], values: Vec<u64> = [] }
+
+@inline
+priv fn lazy_at(id: u64) -> (u64,u64) { ((id-LAZY) >> 32,id & 0xffffffff) }
+
+/// The tag of an array, or of `AssocList.cons`.
+@inline
+priv fn lazy_tag(id: u64) -> u64 { if id & 0xffffffff == 0 { 246 } else { 1 } }
+
+priv fn lazy_cell(t: u64, n: u32) -> Value { if n == 0 { .Tagged(0) } else { .Ref { id:LAZY+(t << 32)+n.to_u64() } } }
+
+priv fn lazy_field(vm: Vm, id: u64, index: u64) -> Value fails { RtError } {
+    let (t,n) = lazy_at(id)
+    if n == 0 || t >= vm.lazy.len() || n > vm.lazy[t].keys.len() { fail .Panic }
+    match index {
+        0 => heap_ref(vm.lazy[t].keys[n-1]),
+        1 => heap_ref(vm.lazy[t].values[n-1]),
+        2 => lazy_cell(t,vm.lazy[t].next[n-1]),
+        _ => fail .Panic,
+    }
+}
+
+priv fn lazy_count(vm: Vm, id: u64) -> u64 fails { RtError } {
+    let (t,n) = lazy_at(id)
+    if n != 0 || t >= vm.lazy.len() { fail .Panic }
+    vm.lazy[t].heads.len()
+}
+
+/// `i` is below `lazy_count`.
+priv fn lazy_item(vm: Vm, id: u64, i: u64) -> Value { let t = lazy_at(id).0; lazy_cell(t,vm.lazy[t].heads[i]) }
+
+priv fn lazy_new(mut vm: Vm, buckets: u64) -> u64 {
+    vm.lazy.push(LazyMap { heads:Vec.filled<u32>(buckets,0) })
+    vm.lazy.len()-1
+}
+
+priv fn lazy_find(vm: Vm, t: u64, name: Value) -> Option<u64> fails { RtError } {
+    let n = vm.lazy[t].heads[native_bucket(vm,name,vm.lazy[t].heads.len())?]
+    while n != 0 {
+        let e = n.to_u64()-1
+        if extern_name_eq(vm,heap_ref(vm.lazy[t].keys[e]),name)? { return .Some(e) }
+        n = vm.lazy[t].next[e]
+    }
+    .None
+}
+
+/// Insert a new name in front of its bucket. The result is false when Lean's map would grow.
+priv fn lazy_add(mut vm: Vm, t: u64, name: Value, value: Value) -> bool fails { RtError } {
+    let size = vm.lazy[t].keys.len()
+    let buckets = vm.lazy[t].heads.len()
+    if size >= buckets || (size+1)*4/3 > buckets { return false }
+    let b = native_bucket(vm,name,buckets)?
+    vm.inc(name,1)?
+    vm.inc(value,1)?
+    let front = vm.lazy[t].heads[b]
+    vm.lazy[t].next.push(front)
+    vm.lazy[t].keys.push(heap_ptr(name)?)
+    vm.lazy[t].values.push(heap_ptr(value)?)
+    vm.lazy[t].heads[b] = (size+1).to_u32()
+    true
+}
+
+/// `HashMap.insert` for a name that is there: key and value change in place.
+priv fn lazy_replace(mut vm: Vm, t: u64, e: u64, name: Value, value: Value) fails { RtError } {
+    vm.inc(name,1)?
+    vm.inc(value,1)?
+    let old = (heap_ref(vm.lazy[t].keys[e]),heap_ref(vm.lazy[t].values[e]))
+    vm.lazy[t].keys[e] = heap_ptr(name)?
+    vm.lazy[t].values[e] = heap_ptr(value)?
+    vm.dec(old.0,1)?
+    vm.dec(old.1,1)?
+}
+
+/// The `HashMap.Raw` of a table.
+priv fn lazy_map(mut vm: Vm, t: u64) -> Value fails { RtError } {
+    let size = vm.lazy[t].keys.len()
+    vm.ctor(0,[.Tagged(size),.Ref { id:LAZY+(t << 32) }],0)?
+}
+
+/// Forget the tables from `first` on, which no value refers to.
+priv fn lazy_drop(mut vm: Vm, first: u64) fails { RtError } {
+    while vm.lazy.len() > first {
+        let m = vm.lazy.pop() ?? (fail .Panic)
+        for k in m.keys { vm.dec(heap_ref(k),1)? }
+        for v in m.values { vm.dec(heap_ref(v),1)? }
+    }
+}
+
+/// The buckets of an empty map, or nothing when it has an entry.
+priv fn lazy_empty(vm: Vm, map: Value) -> Option<u64> fails { RtError } {
+    if vm.field(map,0)? != .Tagged(0) { return .None }
+    let n = vm.count(vm.field(map,1)?)?
+    if n == 0 || n > 0x80000000 || n & (n-1) != 0 { .None } else { .Some(n) }
+}
+
+/// Lean's `subsumesInfo constMap a b`, with table `t` as it is now.
+priv fn lazy_subsumes(mut vm: Vm, t: u64, a: Value, b: Value) -> bool fails { RtError } {
+    let f = lazy_private(mut vm,"Lean.subsumesInfo")
+    let map = lazy_map(mut vm,t)?
+    let same = vm.call(f,[map,a,b])?
+    vm.dec(map,1)?
+    extern_bits(same)? != 0
+}
+
+/// A private name of `Lean.Environment`.
+priv fn lazy_private(mut vm: Vm, name: str) -> u64 {
+    let base = vm.ir.names.of("_private.Lean.Environment")
+    let owner = vm.ir.names.num(base,0)
+    let rest = vm.ir.names.of(name)
+    vm.ir.names.append(owner,rest)
+}
+
+/// The loop of `finalizeImport` over the modules. The arguments are the import state, the number of
+/// modules, their data, their IR data, the first index, and the maps (const2ModIdx, constants).
+priv fn native_constants(mut vm: Vm, args: Vec<Value>) -> Value fails { RtError } {
+    let original = native_original(mut vm,vm.last_function)
+    let first = vm.lazy.len()
+    if args[4] == .Tagged(0) && lazy_constants(mut vm,args[1],args[2],args[3],args[5])? {
+        let modules = lazy_map(mut vm,first)?
+        let consts = lazy_map(mut vm,first+1)?
+        vm.dec(args[5],1)?
+        let state = vm.ctor(0,[modules,consts],0)?
+        return vm.ctor(0,[state],0)?
+    }
+    // Lean's own code does the rest, which includes the message for a constant in two modules.
+    lazy_drop(mut vm,first)?
+    vm.call(original,args.clone())?
+}
+
+priv fn lazy_constants(mut vm: Vm, count: Value, datas: Value, irs: Value, state: Value) -> bool fails { RtError } {
+    let .Tagged { n:end } = count else { return false }
+    let .Some(module_buckets) = lazy_empty(vm,vm.field(state,0)?)? else { return false }
+    let .Some(const_buckets) = lazy_empty(vm,vm.field(state,1)?)? else { return false }
+    let modules = lazy_new(mut vm,module_buckets)
+    let consts = lazy_new(mut vm,const_buckets)
+    for m in 0..end {
+        let data = vm.item(datas,m)?
+        let names = vm.items(vm.field(data,1)?)?
+        let infos = vm.items(vm.field(data,2)?)?
+        for i in 0..std.num.min(names.len(),infos.len()) {
+            if lazy_find(vm,consts,names[i])? is .Some(e) {
+                let old = heap_ref(vm.lazy[consts].values[e])
+                if lazy_subsumes(mut vm,consts,infos[i],old)? { lazy_replace(mut vm,consts,e,names[i],infos[i])? }
+                else if !lazy_subsumes(mut vm,consts,old,infos[i])? { return false }
+            } else if !lazy_add(mut vm,consts,names[i],infos[i])? { return false }
+            if lazy_find(vm,modules,names[i])?.is_none() && !lazy_add(mut vm,modules,names[i],.Tagged(m))? { return false }
+        }
+        if m >= vm.count(irs)? { continue }
+        for name in vm.items(vm.field(vm.item(irs,m)?,3)?)? {
+            if lazy_find(vm,modules,name)?.is_none() && !lazy_add(mut vm,modules,name,.Tagged(m))? { return false }
+        }
+    }
+    true
+}
+
+/// The loop of `finalizeImport` over the exported modules, for a file that is a `module`: the
+/// public constants. The arguments are the modules, their number, the first index and the map.
+priv fn native_public(mut vm: Vm, args: Vec<Value>) -> Value fails { RtError } {
+    let original = native_original(mut vm,vm.last_function)
+    let first = vm.lazy.len()
+    if args[2] == .Bits(0) && lazy_public(mut vm,args[0],extern_bits(args[1])?,args[3])? {
+        let map = lazy_map(mut vm,first)?
+        vm.dec(args[3],1)?
+        return vm.ctor(0,[map],0)?
+    }
+    lazy_drop(mut vm,first)?
+    vm.call(original,args.clone())?
+}
+
+priv fn lazy_public(mut vm: Vm, modules: Value, end: u64, map: Value) -> bool fails { RtError } {
+    let .Some(buckets) = lazy_empty(vm,map)? else { return false }
+    let t = lazy_new(mut vm,buckets)
+    let part = lazy_private(mut vm,"Lean.ImportedModule.publicModule?")
+    for m in 0..end {
+        let found = vm.call(part,[vm.item(modules,m)?])?
+        if found == .Tagged(0) { continue }
+        let data = vm.field(found,0)?
+        let names = vm.items(vm.field(data,1)?)?
+        let infos = vm.items(vm.field(data,2)?)?
+        for i in 0..std.num.min(names.len(),infos.len()) {
+            if lazy_find(vm,t,names[i])? is .Some(e) {
+                if lazy_subsumes(mut vm,t,infos[i],heap_ref(vm.lazy[t].values[e]))? { lazy_replace(mut vm,t,e,names[i],infos[i])? }
+            } else if !lazy_add(mut vm,t,names[i],infos[i])? { vm.dec(found,1)?; return false }
+        }
+        vm.dec(found,1)?
+    }
+    true
+}

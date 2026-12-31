@@ -116,10 +116,19 @@ The driver loads compiled tactics from `LOEB_RUNTIME_DIR`, by default
 that the driver was built from. The survey records the digests of these files
 and refuses to start without them.
 
+## All modules
+
+`full_survey.py` measures every module of Init, Std, Lean and Mathlib that has
+a source file and an .olean: 10,999 modules in 44 parts of at most 250. `plan`
+fixes the list and the digests of the driver, harness and references. `run
+--part K` measures one part and continues after a stop. `status` prints the
+totals so far. The order is a hash of the module name, so the first parts
+already estimate the whole. It uses no reference cache.
+
 ## Canary
 
-`canary.sh BASE.json` checks ten library files by declaration name in about
-half a minute with 8 GB, once Lean's references are cached. It needs a built
+`canary.sh BASE.json` checks twelve library files by declaration name in about
+a minute with 14 GB, once Lean's references are cached. It needs a built
 `.build/loeb-elab`, `MATHLIB` and `LEAN_PATH`. Exit 1 means a lost declaration
 or a newly wrong type; exit 2 means that a file was not measured and says
 nothing about the change. It writes `.build/canary.json`, the next base. Make a
