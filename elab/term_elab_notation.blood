@@ -74,6 +74,21 @@ priv fn term_field(mut s: State, receiver: u64, field: u64, idx: Option<u64>, ar
     }
     let full = if s.names.parent(name) == strukt { name } else { s.names.append(strukt, name) }
     if find_const(mut s, full)?.is_none() { fail .Unsupported("inherited or unresolved field") }
+    if s.env.projections.get_cloned(full) is .Some(p) && p.strukt == strukt {
+        let params = s.terms.args(ty)
+        if p.nparams > params.len() { fail .Unsupported("projection parameters") }
+        let .Const { levels, .. } = head else { fail .Unsupported("projection receiver") }
+        let f = term_const(mut s, full, s.terms.list_at(levels), stx)?
+        let vs = params.slice(0, p.nparams)
+        // Supplied parameter names must go through ordinary argument elaboration.
+        for arg in args {
+            if term_kind(s, arg) == "Lean.Parser.Term.namedArgument" { fail .Unsupported("named projection argument") }
+        }
+        if explicit && !args.is_empty() { fail .Unsupported("explicit projection arguments") }
+        vs.push(receiver)
+        let proj = s.terms.apps(f, vs)
+        return term_apply(mut s, proj, args, expected, explicit)?
+    }
     let f = term_const(mut s, full, [], stx)?
     let ref = term_ref(mut s, stx, receiver)
     let ann = infer_type(mut s, f)?
@@ -141,3 +156,130 @@ priv fn term_if(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { El
     term_apply(mut s, f, [c, s.stx_arg(stx, 3), s.stx_arg(stx, 5)], expected, false)?
 }
 
+
+priv fn term_collect_cdots(s: State, stx: u64, hygiene: u64, mut found: Vec<u64>) fails { ElabError } {
+    let k = term_kind(s, stx)
+    if k == "Lean.Parser.Term.paren" || k == "Lean.Parser.Term.typeAscription" || k == "Lean.Parser.Term.tuple" { return }
+    if k == "Lean.Parser.Term.cdot" {
+        let info = s.stx_arg(s.stx_arg(stx, 1), 0)
+        if info != 0 && term_id(s, info)? == hygiene { found.push(stx) }
+        return
+    }
+    if k == "choice" { fail .Unsupported("ambiguous notation in a section") }
+    for child in term_children(s, stx) { term_collect_cdots(s, child, hygiene, mut found)? }
+}
+
+priv fn term_section(mut s: State, stx: u64, expected: Option<u64>) -> Option<u64> fails { ElabError } {
+    let original = s.ctx
+    defer s.ctx = original
+    let info = s.stx_arg(s.stx_arg(s.stx_arg(stx, 0), 1), 0)
+    if info == 0 { return .None }
+    let inner = s.stx_arg(stx, 1)
+    let dots: Vec<u64> = []
+    term_collect_cdots(s, inner, term_id(s, info)?, mut dots)?
+    if dots.is_empty() { return .None }
+    let xs: Vec<u64> = []
+    let next = expected
+    defer { for j in 0..dots.len() { let _ = s.terms_elab.references.remove(dots[j]) } }
+    for i in 0..dots.len() {
+        let pi: Option<Term> = if next is .Some(t) { .Some(s.terms.at(whnf(mut s, t, .SemiReducible)?)) } else { .None }
+        let ty = if pi is .Some(.Pi { ty: dom, .. }) { dom } else { term_fresh_type(mut s)? }
+        let name = if dots.len() == 1 { s.name("x") } else { s.name("x${i+1}") }
+        let x = s.push_local(LocalDecl { name, info: .Default, ty, hidden: true })
+        xs.push(x)
+        s.terms_elab.references.insert(dots[i], x)
+        next = if pi is .Some(.Pi { body, .. }) { .Some(s.terms.instantiate(body, [x])) } else { .None }
+    }
+    let body = term_checked(mut s, inner, next)?
+    .Some(mk_lambda(mut s, xs, body)?)
+}
+
+priv fn term_operator(mut s: State, stx: u64, expected: Option<u64>, kind: str) -> u64 fails { ElabError } {
+    // For homogeneous, fully determined operands the operator tree has one maximal
+    // type and Lean's applyCoe traversal leaves both operands unchanged.
+    let before = s.terms_elab.pending.len()
+    let lhs = elab_term(mut s, s.stx_arg(stx, 2), .None)?
+    let rhs = elab_term(mut s, s.stx_arg(stx, 3), .None)?
+    let a = instantiate_mvars(mut s, infer_type(mut s, lhs)?)?
+    let b = instantiate_mvars(mut s, infer_type(mut s, rhs)?)?
+    if s.terms.facts[a].mvar || s.terms.facts[b].mvar || before != s.terms_elab.pending.len() ||
+        !is_def_eq(mut s, a, b, .SemiReducible)? { fail .Unsupported("heterogeneous or unresolved operator tree") }
+    if kind == "Lean.Parser.Term.binrel_no_prop" && s.terms.at(a) is .Sort { level: 0 } {
+        fail .Unsupported("binrel coercion from Prop to Bool")
+    }
+    if kind == "Lean.Parser.Term.binop" && expected is .Some(e) && !is_def_eq(mut s, a, e, .SemiReducible)? {
+        fail .Unsupported("operator tree with a different expected type")
+    }
+    let n = term_id(s, s.stx_arg(stx, 1))?
+    let matches = resolve_global(mut s, n)?
+    if matches.len() != 1 || matches[0].1 != 0 { fail .Unsupported("overloaded operator head") }
+    let f = term_const(mut s, matches[0].0, [], stx)?
+    let x = term_ref(mut s, s.stx_arg(stx, 2), lhs)
+    let y = term_ref(mut s, s.stx_arg(stx, 3), rhs)
+    term_apply(mut s, f, [x,y], .None, false)?
+}
+
+priv fn term_subst(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let h = elab_term(mut s, s.stx_arg(stx, 0), .None)?
+    let eq_ty = instantiate_mvars(mut s, infer_type(mut s, h)?)?
+    let eq = s.terms.head(eq_ty)
+    let .Const { name, .. } = s.terms.at(eq) else { fail .Unsupported("equality through reduction") }
+    let args = s.terms.args(eq_ty)
+    if name != s.name("Eq") || args.len() != 3 { fail .Unsupported("substitution requires equality") }
+    let lhs = args[1]
+    let rhs = args[2]
+    let val_stx = s.stx_arg(stx, 2)
+    let val: Option<u64> = .None
+    let template = if expected is .Some(e) { instantiate_mvars(mut s, e)? } else {
+        let v = elab_term(mut s, val_stx, .None)?
+        val = .Some(v)
+        instantiate_mvars(mut s, infer_type(mut s, v)?)?
+    }
+    if s.terms.facts[template].mvar { fail .Postpone }
+    let first = if expected.is_some() { rhs } else { lhs }
+    let other = if expected.is_some() { lhs } else { rhs }
+    if !(s.terms.at(first) is .FVar { .. }) { fail .Unsupported("substitution of a non-variable expression") }
+    let abs = s.terms.abstract_over(template, [first])
+    let u = term_type_level(mut s, args[0])?
+    if abs == template {
+        if !(s.terms.at(other) is .FVar { .. }) { fail .Unsupported("substitution of a non-variable expression") }
+        abs = s.terms.abstract_over(template, [other])
+        if abs == template { fail .Message { text: "neither side of equality occurs in the type", pos: s.stx[stx].start } }
+        let symm = term_builtin(mut s, "Eq.symm", [u])?
+        h = s.terms.apps(symm, [args[0], lhs, rhs, h])
+        lhs = args[2]
+        rhs = args[1]
+    }
+    let original = s.ctx
+    defer s.ctx = original
+    let src = s.terms.instantiate(abs, [lhs])
+    let v = if val is .Some(value) { value } else { term_checked(mut s, val_stx, .Some(src))? }
+    if s.terms.at(s.terms.head(h)) is .Const { name: r, .. } && r == s.name("Eq.refl") { return v }
+    let x = s.push_local(LocalDecl { name: s.name("x"), info: .Default, ty: args[0], hidden: true })
+    let proof_ty = s.terms.apps(eq, [args[0], lhs, x])
+    let p = s.push_local(LocalDecl { name: s.name("h"), info: .Default, ty: proof_ty, hidden: true })
+    let family = s.terms.instantiate(abs, [x])
+    // Meta.infer_type does not type-check application domains. Verify the
+    // changed applications before accepting a motive in a dependent context.
+    term_check_motive(mut s, family, x)?
+    let w = term_type_level(mut s, family)?
+    let motive = mk_lambda(mut s, [x,p], family)?
+    s.ctx = original
+    let recursor = term_builtin(mut s, "Eq.rec", [w,u])?
+    s.terms.apps(recursor, [args[0], lhs, motive, v, rhs, h])
+}
+
+priv fn term_check_motive(mut s: State, t: u64, x: u64) fails { ElabError } {
+    if s.terms.abstract_over(t, [x]) == t { return }
+    match s.terms.at(t) {
+        .FVar { .. } => {},
+        .App { fun, arg } => {
+            term_check_motive(mut s, fun, x)?
+            term_check_motive(mut s, arg, x)?
+            let ty = whnf(mut s, infer_type(mut s, fun)?, .SemiReducible)?
+            let .Pi { ty: dom, .. } = s.terms.at(ty) else { fail .Unsupported("dependent substitution motive") }
+            if !is_def_eq(mut s, dom, infer_type(mut s, arg)?, .SemiReducible)? { fail .Unsupported("dependent substitution motive") }
+        },
+        _ => fail .Unsupported("substitution motive under a binder or projection"),
+    }
+}
