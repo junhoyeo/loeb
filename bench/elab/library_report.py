@@ -4,20 +4,39 @@ import re
 
 from compare import SAME_TERMS, CHECKED, CLASSES
 from render_report import table
+from type_audit import ALARM, EQUAL, CASCADE, UNKNOWN
 
 
 def classify(result, reason):
     reason = re.sub(r" at [0-9]+:", ":", reason).strip()
     text = reason.lower()
     if result == "different type":
-        return "meta", "different kernel type (investigate first divergence)"
+        return "meta", "structural type difference (see kernel audit)"
+    if text.startswith("runtime macro ") or text.startswith("runtime tactic "):
+        return "olean", "runtime: " + reason.rsplit(": ",1)[-1]
+    if text.startswith("unavailable field:"):
+        return "terms", "unavailable field"
+    if "parent subobject" in text or "inherited field" in text:
+        return "inductive", reason
+    if text in {"local where declarations", "meta section", "expected unhygienic identifier"} or text.startswith("lean.parser.command."):
+        return "commands", reason
+    if text=="unknown syntax category":
+        return "parser", reason
+    if text in {"too many alternative parameters", "dependent congruence cast"}:
+        return "tactics", reason
+    if text=="nat.casesauxon":
+        return "tactics", reason
     if any(x in text for x in ("tactic metaprogram", "lean metaprogram", "unsupported tactic implementation",
                               "lean code", "computed macro action", "non-quotation macro action")):
         return "olean", "runtime: " + reason
     if text in {"lean.parser.tactic.grind", "lean.parser.tactic.omega"} or text.startswith("simproc:"):
         return "olean", "runtime: " + reason
+    if text.startswith("registered term elaborator:"):
+        return "olean", "runtime: registered term elaborator"
     if re.search(r"(registered (?:term|command|tactic) elaborator|aesop|mathlib\.tactic|batteries\.tactic)", text):
         return "olean", reason
+    if text.startswith("imported macro "):
+        return "parser", "imported macro expansion"
     if any(x in text for x in ("unconsumed syntax", "command at byte", "parser recovery", "parser token",
                                 "parser descriptor", "imported syntax", "macro-scoped", "macro_rules",
                                 "notation", "quotation", "imported macro", "macro expansion")):
@@ -57,12 +76,135 @@ def classify(result, reason):
     return "terms", reason or result
 
 
+def root_cause(status):
+    result, _, reason = status.partition(":")
+    reason = re.sub(r"^\d+:\s*", "", reason.strip())
+    reason = re.sub(r"^(command|unconsumed syntax) at byte \d+.*$", r"\1 at byte", reason)
+    if reason == "command at byte":
+        return "parser", "could not parse command"
+    if reason == "unconsumed syntax at byte":
+        return "parser", "unconsumed command syntax"
+    return classify(result, reason or status)
+
+
+def ranked_causes(results):
+    groups = {}
+    for r in results:
+        for event in r.get("roots", {}).get("events", []):
+            key = root_cause(event["status"])
+            group = groups.setdefault(key, dict(owner=key[0], cause=key[1], blocked=0, command=0,
+                                               dependent=0, unvisited_suffix=0, roots=0, examples=[]))
+            for field in ("blocked", "command", "dependent", "unvisited_suffix"):
+                group[field] += event[field]
+            group["roots"] += 1
+            group["examples"].append(dict(module=r["module"], **event))
+    ordered = sorted(groups.values(), key=lambda g: (-g["blocked"], -g["roots"], g["owner"], g["cause"]))
+    for g in ordered:
+        candidates = sorted(g["examples"], key=lambda e: (-e["blocked"], e["module"], e["start"]))
+        unique = []
+        modules = set()
+        for e in candidates:
+            if e["module"] not in modules and len(unique)<3:
+                unique.append(e)
+                modules.add(e["module"])
+        g["examples"] = (unique + [e for e in candidates if e not in unique])[:3]
+    return ordered
+
+
+def root_example(e):
+    return f"{e['module']}:{e['line']} · {e['name']} · {e['status']}"
+
+
+def root_sections(results):
+    ranked = ranked_causes(results)
+    totals = Counter()
+    for g in ranked:
+        for field in ("blocked", "command", "dependent", "unvisited_suffix", "roots"):
+            totals[field] += g[field]
+    unmapped = sum(r.get("roots",{}).get("unattributed",0) for r in results)
+    unverified = sum(r.get("unverified",0) for r in results)
+    yield "## Cross-library root priorities"
+    yield (f"**{totals['blocked']:,} unique declarations attributed to {totals['roots']:,} observed roots.** "
+           f"{totals['command']:,} come from failed commands, {totals['dependent']:,} from dependent kernel terms, "
+           f"and {totals['unvisited_suffix']:,} from source left unvisited after a terminal stop. "
+           f"{unmapped:,} other nonmatching declarations lack a traced root; {unverified:,} were not verified.")
+    yield ("First, `roots.py` identifies failed commands that do not mention names from an earlier failed command "
+           "(a text heuristic, not proof of causation). Lean's per-command environments identify their constants, "
+           "including generated siblings. Assign each affected declaration once: first to the earliest root of "
+           "its failed command, then via the shortest local kernel-reference path, finally to a confirmed "
+           "terminal parser/import stop for its still-unvisited suffix. Ties use source order. "
+           "Successful and independently checked terms earn no blocker weight. A suffix count measures lost "
+           "reach, not how many declarations a fix would make correct. First-root order below is chronological, "
+           "not impact order. Wrong-type discrepancies are listed separately.")
+    yield table([["Rank","Owner","Root cause","Blocked declarations","Failed cmd","Dependent","Unvisited suffix",
+                  "Root events","Examples: module:line · name · status (up to 3)"],
+                 *[[i,g["owner"],g["cause"],g["blocked"],g["command"],g["dependent"],g["unvisited_suffix"],g["roots"],
+                    "<br>".join(root_example(e) for e in g["examples"])] for i,g in enumerate(ranked,1)]])
+    yield "## First observed strict root in each file"
+    rows=[["Module","Line","Name","Status","Declarations attributed to this root"]]
+    for r in results:
+        first=next(iter(r.get("roots",{}).get("events",[])),None)
+        if first:
+            rows.append([r["module"],first["line"],first["name"],first["status"],first["blocked"]])
+        else:
+            why = ("comparison unavailable: "+r["status"] if "roots" not in r else
+                   "complete match" if r["complete"] else "no failing command observed")
+            rows.append([r["module"],"—","—",why,"—"])
+    yield table(rows)
+    for r in results:
+        if r.get("root_note"):
+            yield f"{r['module']}: {r['root_note']}"
+
+
+def discovery_modules():
+    import json
+    from pathlib import Path
+    return json.loads(Path(__file__).with_name("library-sample.json").read_text())["modules"]
+
+
+def type_rows(result):
+    """Old checkpoints have structural mismatches but no independent type recheck."""
+    checked = {x["name"]:x for x in result.get("type_audit", [])}
+    return [checked.get(n, dict(name=n, category=UNKNOWN, kernel="not checked", detail=""))
+            for n in result["wrong_types"]]
+
+
+def type_sections(results):
+    rows = [(r["module"],x) for r in results for x in type_rows(r)]
+    yield "## Kernel audit of different types"
+    yield ("The original `different type` verdict is a **structural** difference in the type or universe signature. "
+           "It remains outside strict coverage. This audit checks that the candidate denotes a type, aligns "
+           "universe parameters by position, and asks Lean 4.35's `Kernel.isDefEq` in the source environment. "
+           "Category (b) establishes type equality only; it does not validate the body or grant a match. "
+           "A resource or lookup exception is not a negative equality decision.")
+    counts = Counter(x["category"] for _,x in rows)
+    yield table([["Category","Declarations"], *[[k,counts[k]] for k in (ALARM,EQUAL,CASCADE,UNKNOWN)]])
+    if counts[ALARM]:
+        alarm_outcomes = Counter(x["kernel"] for _,x in rows if x["category"]==ALARM)
+        yield "Alarm outcomes: " + "; ".join(f"{state}: {n}" for state,n in sorted(alarm_outcomes.items())) + ". An ill-typed expression was rejected before conversion; it is not an isDefEq false."
+    for k in (ALARM,CASCADE,EQUAL,UNKNOWN):
+        members=[(mod,x) for mod,x in rows if x["category"]==k]
+        if not members:
+            continue
+        yield "**"+k+"**"
+        yield table([["Module","Declaration","Kernel outcome","Evidence"],
+                     *[[m,x["name"],x["kernel"],x.get("witness","")+
+                        (" ("+x["via"]+")" if "via" in x else
+                         (x["detail"].splitlines()[0] if x.get("detail") else "—"))] for m,x in members]])
+    yield ("For category (c) the strict driver must have reported an earlier failed declaration, and its "
+           "reference constant must be absent from the candidate type and replaced by a same-named implicit binder. "
+           "Generated siblings inherit that witness only across explicit type or inductive-family links in the "
+           "same source command. A generated name or an earlier error by itself does not suppress an alarm. "
+           "A future `depends on failed NAME` command status is a failure with no type credit; it is not a kernel mismatch.")
+
+
 def render(results, manifest, sig):
     def tally(rs):
         denom = sum(r["total"] for r in rs)
         same = sum(r["counts"][k] for r in rs for k in SAME_TERMS)
         return [len(rs), denom, same, f"{100*same/denom:.1f}%" if denom else "—",
-                sum(r["complete"] for r in rs), sum(len(r["wrong_types"]) for r in rs)]
+                sum(r["complete"] for r in rs), sum(len(r["wrong_types"]) for r in rs),
+                sum(x["category"]==ALARM for r in rs for x in type_rows(r))]
     groups = defaultdict(list)
     for r in results:
         groups[r["module"].split(".")[0]].append(r)
@@ -71,7 +213,7 @@ def render(results, manifest, sig):
              f"{totals[4]} / {totals[0]} files matched completely.** No recovery or reference parser boundaries. "
              "The denominator includes local private and generated constants. A checked alternative body and a recovered name earn no credit. "
              "Empty modules do not earn a complete-file pass.",
-             table([["Group","Files","Lean constants","Matched","Share","Complete files","Wrong types"],
+             table([["Group","Files","Lean constants","Matched","Share","Complete files","Structural type differences","Alarms (a)"],
                     *[[k,*tally(groups[k])] for k in ("Init","Std","Lean","Mathlib")],
                     ["Init + Std",*tally(groups["Init"]+groups["Std"])],["All",*totals]])]
     folders = {r["module"].split(".")[1] for r in groups["Mathlib"]}
@@ -81,11 +223,20 @@ def render(results, manifest, sig):
                  "The six targets and previously catalogued benchmark/parser samples were excluded. "
                  "Folder-balanced discovery coverage is not an estimate of uniform whole-library coverage. "
                  "This public list is a regression set once used for engineering; the final check uses an independent private draw.")
-    parts.append("Named verdict totals: " + "; ".join(
+    parts.append("Structural verdict totals (before kernel type audit): " + "; ".join(
         f"{k}: {sum(r['counts'][k] for r in results):,}" for k in CLASSES) + ".")
-    parts += ["## Wrong types (highest priority)",
-              table([["Module","Declaration"], *[[r["module"],n] for r in results for n in r["wrong_types"]]])
-              if totals[-1] else "No different types observed; unreached or unverified declarations are not evidence of type agreement."]
+    previous = {
+        "430cb8c": ("41fb32a", 473, 69, 5337),
+        "73a531f": ("430cb8c", 714, 92, 4684),
+    }.get(sig.get("base", "")[:7])
+    if previous and manifest["modules"] == discovery_modules():
+        rev, matched, wrong, unreached = previous
+        current_unreached = sum(r["counts"]["not reached"] for r in results)
+        parts.append(f"Previous frozen run ({rev}): {matched:,} matches, {wrong:,} structural type differences and "
+                     f"{unreached:,} not reached. Change on {sig['base'][:7]}: {totals[2]-matched:+,} matches, "
+                     f"{totals[-1]-wrong:+,} structural type differences, {current_unreached-unreached:+,} not reached.")
+    parts.extend(type_sections(results))
+    parts.extend(root_sections(results))
     exceptions = [r for r in results if r["status"] != "ok"]
     parts += ["## Crashes, timeouts and measurement failures",
               f"{statuses['crash']} crashes; {statuses['timeout']} timeouts (120 s per file, including the reference check); "
@@ -99,18 +250,25 @@ def render(results, manifest, sig):
     buckets=Counter()
     examples={}
     for r in results:
+        for x in type_rows(r):
+            if x["category"]==ALARM:
+                key=("meta","confirmed kernel type alarm (a)")
+                buckets[key]+=1
+                examples.setdefault(key,(r["module"],x["name"]))
         for c in r["causes"]:
+            if c["result"]=="different type":
+                continue  # Non-alarms are listed in the independent audit.
             key=classify(c["result"],c["reason"])
             buckets[key]+=c["declarations"]
             examples.setdefault(key,(r["module"],c["reason"] or c["result"]))
-    parts += ["## Engineering work list",
-              "Every named declaration failure is assigned once. Wrong kernel types are listed first regardless of frequency, "
+    parts += ["## Reached declaration symptoms (separate from root impact)",
+              "Only independently confirmed type alarms (a) are included here. These are listed first; "
               "then observed causes are grouped by symptom and ordered by affected declarations. Owners are the proposed first investigators. "
               "The olean owner handles imported extension/runtime failures, including tactics implemented in Lean code. "
               "Unreached constants and unattributed file-level stops are not charged to guessed causes.",
               table([["Owner","Cause","Declarations","Example module / emitted reason"],
                      *[[k[0],k[1],v,examples[k][0]+": "+examples[k][1]] for k,v in sorted(buckets.items(),
-                        key=lambda item:(not item[0][1].startswith("different kernel type"),-item[1],item[0]))]])]
+                        key=lambda item:(not item[0][1].startswith("confirmed kernel type"),-item[1],item[0]))]])]
     not_reached=sum(r["counts"]["not reached"] for r in results)
     unknown=sum(r.get("unverified",0) for r in results)
     parts.append(f"{not_reached:,} reference declarations were not reached; {unknown:,} were unverified because a comparison did not finish. "

@@ -66,6 +66,7 @@ def main():
             args.cache = a.cache or p
             (args.cache/'oracle').mkdir(exist_ok=True)
             args.macros = False
+            args.probe_without_oracle = True
             return inspect(args, mod, False, env, p)
 
     with a.out.open('a') as f, ThreadPoolExecutor(max_workers=a.jobs) as pool:

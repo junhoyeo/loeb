@@ -132,7 +132,7 @@ inductive Cell where
   | level (l : Level)
   | expr (e : Expr)
 
-def decodeValue (j : Json) : Except String Expr := do
+def decodeRoot (j : Json) (field : String) : Except String Expr := do
   let rows ← (← j.getObjVal? "nodes").getArr?
   let mut cells : Array Cell := #[]
   let lookup (cs : Array Cell) (v : Json) := do
@@ -165,7 +165,7 @@ def decodeValue (j : Json) : Except String Expr := do
       | "str" => pure <| .expr (.lit (.strVal (← (← a 1).getStr?)))
       | k => throw s!"unknown node kind {k}"
     cells := cells.push c
-  let .expr v ← lookup cells (← j.getObjVal? "value") | throw "expected value"
+  let .expr v ← lookup cells (← j.getObjVal? field) | throw s!"expected expression in {field}"
   return v
 
 /-- Recheck with the original type. Only original direct local dependencies may occur:
@@ -173,7 +173,7 @@ a later theorem (or the very theorem under test) cannot supply its own proof. -/
 def recheck (env : Environment) (j : Json) : Except String Unit := do
   let n ← readName (← j.getObjVal? "id")
   let some c := env.find? n | throw "no reference declaration"
-  let v ← decodeValue j
+  let v ← decodeRoot j "value"
   let deps := c.getUsedConstantsAsSet
   for d in v.getUsedConstants do
     if d == n || d == `sorryAx || (!env.isImportedConst d && !deps.contains d) then
@@ -188,16 +188,108 @@ def recheck (env : Environment) (j : Json) : Except String Unit := do
   | .ok _ => pure ()
   | .error _ => throw "Lean kernel rejected candidate value"
 
+def kernelIssue (err : Kernel.Exception) : String :=
+  match err with
+  | .appTypeMismatch .. | .exprTypeMismatch .. | .letTypeMismatch .. | .funExpected ..
+  | .typeExpected .. | .invalidProj .. => "ill-typed"
+  | .unknownConstant .. => "unknown constant"
+  | _ => "check error"
+
+def usedImplicitBinders (e : Expr) : IO (List Name) := do
+  let result ← IO.mkRef ({} : NameSet)
+  e.forEach fun t => do
+    if let .forallE n _ body bi := t then
+      if (bi == .implicit || bi == .strictImplicit) && body.hasLooseBVar 0 then
+        result.modify (·.insert n)
+  return (← result.get).toList
+
+/-- Compare closed declaration types, aligning universe binders by position, never
+by the spelling of their names. Do not turn a kernel exception into a negative verdict. -/
+def compareType (env : Environment) (j : Json) : IO Json := do
+  let n ← IO.ofExcept <| readName (← IO.ofExcept <| j.getObjVal? "id")
+  let some c := env.find? n | throw <| IO.userError s!"no declaration {n}"
+  let a ← IO.ofExcept <| decodeRoot j "type"
+  let ps ← IO.ofExcept <| (← IO.ofExcept <| (← IO.ofExcept <| j.getObjVal? "params").getArr?).toList.mapM readName
+  let candidateBinders ← usedImplicitBinders a
+  let referenceBinders ← usedImplicitBinders c.type
+  let result (status reason : String) := Json.mkObj [
+    ("kernel", .str status), ("detail", .str reason), ("id", .arr (nameParts n)),
+    ("reference_type_constants", names c.type.getUsedConstants.toList),
+    ("candidate_type_constants", names a.getUsedConstants.toList),
+    ("candidate_implicit", names candidateBinders), ("reference_implicit", names referenceBinders)]
+  if ps.eraseDups != ps || (collectLevelParams {} a).params.any (!ps.contains ·) then
+    return result "invalid" "malformed universe parameter list"
+  let levels := c.levelParams.map Level.param
+  let a := if ps.length == levels.length then a.instantiateLevelParams ps levels else a
+  -- isDefEq alone assumes well-typed inputs. Check the candidate, including that
+  -- it denotes a type, before asking about conversion.
+  match Kernel.check env {} a with
+  | .error err => return result (kernelIssue err) (← (err.toMessageData {}).toString)
+  | .ok ty =>
+    match Kernel.whnf env {} ty with
+    | .error err => return result (kernelIssue err) (← (err.toMessageData {}).toString)
+    | .ok (.sort _) => pure ()
+    | .ok _ => return result "invalid" "candidate expression is not a type"
+  if ps.length != levels.length then
+    return result "different signature" s!"universe arity: candidate {ps.length}, reference {levels.length}"
+  match Kernel.isDefEq env {} a c.type with
+  | .ok true => return result "equal" ""
+  | .ok false => return result "unequal" ""
+  | .error err => return result (kernelIssue err) (← (err.toMessageData {}).toString)
+
+/-- Compute command origins and term evidence from the same source elaboration. -/
+unsafe def survey (path mod : String) : IO Unit := do
+  let ictx := Parser.mkInputContext (← IO.FS.readFile path) path
+  let opts := ({} : Options).setBool `Elab.async true
+  let (header, ps, msgs) ← Parser.parseHeader ictx
+  let (base, msgs) ← Elab.processHeader header opts msgs ictx (mainModule := mod.toName)
+  let s ← IO.withStdout (← IO.getStderr) <|
+    Elab.IO.processCommandsIncrementally ictx ps (Elab.Command.mkState base msgs opts) none
+  if s.commandState.messages.hasErrors then
+    for msg in s.commandState.messages.toList do
+      if msg.severity == .error then IO.eprintln (← msg.toString)
+    throw <| IO.userError "Lean rejected the source"
+  let mut snap := s.initialSnap
+  let mut snapshots := #[]
+  repeat
+    let env := snap.elabSnap.resultSnap.get.cmdState.env.toKernelEnv
+    let start := (snap.stx.getPos? true).getD snap.parserState.pos
+    let stop := (snap.stx.getTailPos? true).getD snap.parserState.pos
+    snapshots := snapshots.push (env, start.byteIdx, stop.byteIdx)
+    let some next := snap.nextCmdSnap? | break
+    snap := next.get
+  let mut groups := Array.replicate snapshots.size (#[] : Array String)
+  for (n, _) in s.commandState.env.toKernelEnv.constants.map₂.toList do
+    let mut lo := 0
+    let mut hi := snapshots.size
+    while lo < hi do
+      let mid := (lo + hi) / 2
+      if (snapshots[mid]?.any fun s => s.1.constants.map₂.contains n) then hi := mid else lo := mid + 1
+    if lo == snapshots.size then throw <| IO.userError s!"no command introduced {n}"
+    groups := groups.modify lo (·.push n.toString)
+  for h : i in [:snapshots.size] do
+    let (_, start, stop) := snapshots[i]
+    IO.println <| (Json.mkObj [("origin", toJson true), ("start", toJson start), ("end", toJson stop),
+      ("names", toJson groups[i]!.qsort)]).compress
+  dump <| s.commandState.env.toKernelEnv.constants.foldStage2 (fun cs _ c => cs.push c) #[]
+
 end Harness
 
 unsafe def main (args : List String) : IO Unit := do
   enableInitializersExecution
   initSearchPath (← findSysroot)
   match args with
+  | ["--survey", path, mod] => Harness.survey path mod
   | "--counts" :: mods =>
     for mod in mods do
       IO.println <| (Json.mkObj [("module", toJson mod),
         ("count", toJson (← Harness.moduleConstants mod).size)]).compress
+  | ["--types", path, mod, candidates] =>
+    let env ← Harness.fileEnv path (some mod)
+    for line in (← IO.FS.readFile candidates).splitOn "\n" do
+      unless line.isEmpty do
+        let j ← IO.ofExcept (Json.parse line)
+        IO.println (← Harness.compareType env j).compress
   | ["--check", path, mod, candidates] =>
     let env ← Harness.fileEnv path (some mod)
     for line in (← IO.FS.readFile candidates).splitOn "\n" do

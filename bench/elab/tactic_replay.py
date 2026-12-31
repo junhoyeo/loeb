@@ -26,6 +26,15 @@ def compare(ref, result):
     try:
         if state_key(ref["before"], pool, aa) != state_key(result["before"], pool, bb):
             return "unavailable", "restored input differs"
+        if ref.get("rejected"):
+            expected = {"rewrite-no-match": ("rewrite pattern not found", "rewrite found no occurrence"),
+                        "simp-unchanged": ("simp made no progress",)}[ref["rejected"]]
+            status = result["status"]
+            if status.startswith("error:") and any(status.endswith(s) for s in expected):
+                return "equal", "same rejection: " + ref["rejected"]
+            if status.startswith("unsupported:"):
+                return "unsupported", status
+            return "different", "Lean rejected: " + ref["rejected"] + "; Blood: " + status
         if result["status"] != "ok":
             return ("unsupported" if result["status"].startswith("unsupported:") else "different"), result["status"]
         if state_key(ref["after"], pool, aa) == state_key(result["after"], pool, bb):

@@ -117,3 +117,28 @@ run_meta do
   withLocalDeclD `f (mkForall `n .default nat family) fun f => do
     let e := mkLet `n nat one (mkApp f (mkBVar 0)) true
     unless (← inferType e) == mkLet `n nat one family true do throwError "lost nondep flag"
+
+run_meta do
+  let u := Level.param `u
+  let v := Level.param `v
+  let m ← mkFreshLevelMVar
+  unless ← isLevelDefEq (.succ m) (.max (.succ u) (.succ v)) do throwError "universe predecessor"
+  unless (← instantiateLevelMVars m) == .max u v do throwError "max predecessor assignment"
+
+run_meta do
+  let u := Level.param `u
+  let p := Level.param `p
+  let one := Level.succ Level.zero
+  let e := mkSort (.max one p)
+  unless e.instantiateLevelParams [`p] [.succ u] == mkSort (.succ u) do
+    throwError "explicit universe was not subsumed"
+
+run_meta do
+  let m ← mkFreshLevelMVar
+  let u := Level.succ (.param `u)
+  let v := Level.max .one m
+  let .mvar id := m | throwError "expected a universe metavariable"
+  assignLevelMVar id u
+  unless (← instantiateLevelMVars v) == .max .one u do throwError "ordinary level instantiation"
+  let r := (← getMCtx).levelMVarToParam (fun _ => false) (fun _ => true) (mkSort v)
+  unless r.expr == mkSort u do throwError "section level instantiation"
