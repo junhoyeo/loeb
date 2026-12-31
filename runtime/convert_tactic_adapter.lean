@@ -78,6 +78,9 @@ structure Residual where
   /-- 1 when unification may assign it. -/
   natural : Nat
   locals : Array Nat
+  /-- The values of its new `let` variables, each a function of the incoming locals and of the new
+      ones before it. The types of the binders have no meaning. -/
+  values : Array Expr
 
 structure Answer where
   value : Expr
@@ -168,12 +171,14 @@ private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := I
   return some (dependencyOrder (out.qsort fun a b => auxOrder a.name < auxOrder b.name))
 
 /-- The locals of a residual goal in order. An incoming local with the same declaration is its
-    index plus two. Every other local is new: zero, or one when it is an implementation detail.
-    The new ones are returned too. None when one of them is a `let`. -/
-private def residualLocals (xs : Array Expr) (g : MVarId) : MetaM (Option (Array Expr × Array Nat)) := do
+    index plus four. Every other local is new: zero, plus one when it is an implementation detail,
+    plus two when it is a `let`. The new ones are returned too, with the values of the `let`s. -/
+private def residualLocals (xs : Array Expr) (g : MVarId) :
+    MetaM (Option (Array Expr × Array Nat × Array Expr)) := do
   let outer ← getLCtx
   let mut extra : Array Expr := #[]
   let mut order := #[]
+  let mut values := #[]
   for d in (← g.getDecl).lctx do
     let kept ← do
       let some i := xs.idxOf? d.toExpr | pure none
@@ -188,12 +193,16 @@ private def residualLocals (xs : Array Expr) (g : MVarId) : MetaM (Option (Array
         | _, _ => pure false
       if old.userName == d.userName && old.kind == d.kind && old.binderInfo == d.binderInfo && sameValue
           && (← same old.type d.type) then pure (some i) else pure none
-    if let some i := kept then order := order.push (i + 2)
+    if let some i := kept then order := order.push (i + 4)
     else
-      if d.isLet then return none
+      if let some v := d.value? then
+        let v ← instantiateMVars v
+        if v.hasMVar then return none
+        let binders := xs ++ extra
+        values := values.push <| binders.foldr (fun _ e => .lam `x (.sort .zero) e .default) (v.abstract binders)
       extra := extra.push d.toExpr
-      order := order.push (if d.isImplementationDetail then 1 else 0)
-  return some (extra, order)
+      order := order.push ((if d.isImplementationDetail then 1 else 0) + if d.isLet then 2 else 0)
+  return some (extra, order, values)
 
 /-- Each residual goal becomes a typed argument of the closed proof: a function of the locals that
     the incoming goal does not have. Its binder name carries Lean's goal tag. A goal comes after the
@@ -202,12 +211,21 @@ private def abstractRemaining (xs : Array Expr) (goal : Expr) (rest : List MVarI
     MetaM (Option (Expr × Array Residual)) :=
   go rest.length (rest.toArray.zipIdx) #[] #[]
 where
-  ready (g : MVarId) : MetaM (Option (Expr × Array Expr × Array Nat)) := do
+  /-- The statement as a function of `extra`. A `let` variable is bound like any other, so its use
+      as an argument stays the variable of the proof around it. -/
+  statement (g : MVarId) (extra : Array Expr) : MetaM Expr := g.withContext do
+    let t ← instantiateMVars (← g.getType)
+    if ← extra.allM fun x => return !(← x.fvarId!.isLetVar) then
+      return ← instantiateMVars (← mkForallFVars extra t (usedLetOnly := false))
+    extra.foldrM (init := t) fun x t => do
+      let d ← x.fvarId!.getDecl
+      return .forallE d.userName (← instantiateMVars d.type) (t.abstract #[x]) d.binderInfo
+  ready (g : MVarId) : MetaM (Option (Expr × Array Expr × Array Nat × Array Expr)) := do
     if (← g.isAssigned) || (← g.isDelayedAssigned) then return none
-    let some (extra, order) ← residualLocals xs g | return none
-    let t ← instantiateMVars (← g.withContext do mkForallFVars extra (← g.getType) (usedLetOnly := false))
+    let some (extra, order, values) ← residualLocals xs g | return none
+    let t ← statement g extra
     if t.hasMVar then return none
-    return some (t, extra, order)
+    return some (t, extra, order, values)
   go : Nat → Array (MVarId × Nat) → Array Expr → Array Residual → MetaM (Option (Expr × Array Residual))
   | 0, _, hs, gs => do
     let p ← instantiateMVars goal
@@ -216,11 +234,11 @@ where
   | n+1, todo, hs, gs => do
     for h : i in [0:todo.size] do
       let (g, position) := todo[i]
-      if let some (t, extra, order) ← ready g then
+      if let some (t, extra, order, values) ← ready g then
         let natural := if (← g.getKind) matches .natural then 1 else 0
         return ← withLocalDeclD (← g.getTag) t fun h => do
           g.assign (mkAppN h extra)
-          go n (todo.eraseIdxIfInBounds i) (hs.push h) (gs.push ⟨position, natural, order⟩)
+          go n (todo.eraseIdxIfInBounds i) (hs.push h) (gs.push ⟨position, natural, order, values⟩)
     return none
 
 /-- Both term and tactic calls use the active attribute table. New theorems are returned with
