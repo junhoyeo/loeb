@@ -1,0 +1,138 @@
+namespace loeb.elab
+
+/// Expr.arrayLit?: `#[a, b]` with its universe levels and the type of the elements.
+priv fn match_array_lit(mut s: State, t: u64) -> Option<(u64, u64, Vec<u64>)> {
+    let .Const { name, levels } = s.terms.at(s.terms.head(t)) else { return .None }
+    let args = s.terms.args(t)
+    if name != s.name("List.toArray") || args.len() != 2 { return .None }
+    let xs: Vec<u64> = []
+    let list = args[1]
+    loop {
+        let .Const { name: c, .. } = s.terms.at(s.terms.head(list)) else { return .None }
+        let cell = s.terms.args(list)
+        if c == s.name("List.nil") && cell.len() == 1 { return .Some((levels, args[0], move xs)) }
+        if c != s.name("List.cons") || cell.len() != 3 { return .None }
+        xs.push(cell[1])
+        list = cell[2]
+    }
+}
+
+/// mkArrayLit.
+priv fn match_array_term(mut s: State, levels: u64, ty: u64, xs: Vec<u64>) -> u64 {
+    let list = s.terms.apps(match_const(mut s, s.name("List.nil"), levels), [ty])
+    let cons = s.terms.apps(match_const(mut s, s.name("List.cons"), levels), [ty])
+    let i = xs.len()
+    while i > 0 { i -= 1; list = s.terms.apps(cons, [xs[i], list]) }
+    s.terms.apps(match_const(mut s, s.name("List.toArray"), levels), [ty, list])
+}
+
+/// processArrayLit with caseArraySizes: `aSize` stands for the size, a chain of `dite` compares it
+/// with the sizes of the patterns, and the array becomes a literal in each branch.
+priv fn match_step_arrays(mut s: State, p: MatchProblem, mut run: MatchRun) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let x = p.vars[0]
+    let sizes: Vec<u64> = []
+    for r in p.alts { if r.pats[0] is .Array { pats, .. } && !sizes.contains(pats.len()) { sizes.push(pats.len()) } }
+    let ty = whnf(mut s, infer_type(mut s, x)?, .SemiReducible)?
+    let .Const { levels, .. } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("array pattern type") }
+    let elem = s.terms.args(ty)[0]
+    let nat = term_builtin(mut s, "Nat", [])?
+    let one = s.terms.level(.Succ { of: 0 })
+    let size = s.terms.apps(match_const(mut s, s.name("Array.size"), levels), [elem, x])
+    // assertExt.
+    let g = p.goal.clone()
+    let eq = match_builtin_app(mut s, "Eq", [one], [nat, s.terms.mk(.BVar { index: 0 }), size])?
+    let inner = s.terms.mk(.Pi { name: s.name("h"), info: .Default, ty: eq, body: g.target })
+    g.target = s.terms.mk(.Pi { name: s.name("aSize"), info: .Default, ty: nat, body: inner })
+    let hs = match_goal_intros(mut s, mut g, 2)?
+    let refl = match_builtin_app(mut s, "Eq.refl", [one], [nat, size])?
+    let frames: Vec<MatchFrame> = [.Cut { proof: refl }, .Cut { proof: size }, .Lam { xs: hs.clone() }]
+    match_wrap(mut s, frames, match_array_chain(mut s, p, sizes, 0, (levels, elem), hs, [], g, mut run)?)?
+}
+
+priv fn match_array_chain(mut s: State, p: MatchProblem, sizes: Vec<u64>, i: u64, elem: (u64, u64), hs: Vec<u64>, unequal: Vec<u64>,
+        g: MatchGoal, mut run: MatchRun) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = g.ctx
+    let none: Vec<u64> = []
+    if i == sizes.len() {
+        let subst = MatchSubst {}
+        let frames: Vec<MatchFrame> = []
+        let .Some(rest) = match_subst_core(mut s, g, hs[1], false, mut subst, mut frames)? else { fail .Unsupported("size of an array pattern") }
+        let rows = [r.clone() for r in p.alts if r.pats[0] is .Inaccessible { .. }]
+        return match_wrap(mut s, frames, match_process(mut s, MatchProblem { goal: move rest, vars: p.vars.clone(), alts: move rows }, mut run)?)?
+    }
+    let n = sizes[i]
+    let nat = term_builtin(mut s, "Nat", [])?
+    let one = s.terms.level(.Succ { of: 0 })
+    let u = meta_get_level(mut s, g.target)?
+    let eq = match_builtin_app(mut s, "Eq", [one], [nat, hs[0], match_nat_lit(mut s, "$n")])?
+    let not_eq = s.terms.apps(match_const(mut s, s.name("Not"), 0), [eq])
+    let .Some(inst) = synth_instance(mut s, s.terms.apps(match_const(mut s, s.name("Decidable"), 0), [eq]))? else {
+        fail .Unsupported("decidable array size")
+    }
+    let branch = match_goal_clear(mut s, g, unequal)
+    branch.target = s.terms.mk(.Pi { name: s.name("h_${i + 1}"), info: .Default, ty: eq, body: g.target })
+    let yes = match_array_branch(mut s, p, n, elem, hs[1], branch, mut run)?
+    let rest = g.clone()
+    rest.target = s.terms.mk(.Pi { name: s.name("h_${i + 1}"), info: .Default, ty: not_eq, body: g.target })
+    let h = match_goal_intros(mut s, mut rest, 1)?
+    let seen = unequal.clone()
+    seen.append_copy(h)
+    let no = mk_lambda(mut s, h, match_array_chain(mut s, p, sizes, i + 1, elem, hs, seen, rest, mut run)?)?
+    s.ctx = g.ctx
+    match_builtin_app(mut s, "dite", [u], [g.target, eq, inst, yes, no])?
+}
+
+/// The branch for arrays with `n` elements: introArrayLit, and the array is replaced by the literal.
+priv fn match_array_branch(mut s: State, p: MatchProblem, n: u64, elem: (u64, u64), h_size: u64, g: MatchGoal, mut run: MatchRun) -> u64 fails { ElabError } {
+    let (levels, ty) = elem
+    let x = p.vars[0]
+    let subst = MatchSubst {}
+    let start = g.clone()
+    let h = match_goal_intros(mut s, mut start, 1)?[0]
+    let frames: Vec<MatchFrame> = [.Lam { xs: [h] }]
+    let .Some(goal) = match_subst_core(mut s, start, h, false, mut subst, mut frames)? else { fail .Unsupported("size of an array pattern") }
+    s.ctx = goal.ctx
+    let eq_size = match_replace_vars(mut s, h_size, subst.from, subst.to)
+    let sides = s.terms.args(infer_type(mut s, eq_size)?)
+    let one = s.terms.level(.Succ { of: 0 })
+    let known = match_builtin_app(mut s, "Eq.symm", [one], [sides[0], sides[1], sides[2], eq_size])?
+    let raw = s.terms.nat("$n")
+    let proofs: Vec<u64> = []
+    let get = match_const(mut s, s.name("Array.getLit"), levels)
+    for i in 0..n {
+        let at = s.terms.nat("$i")
+        proofs.push(s.terms.apps(get, [ty, sides[1], x, at, known, match_less_proof(mut s, at, raw)?]))
+    }
+    proofs.push(s.terms.apps(match_const(mut s, s.name("Array.toArrayLit_eq"), levels), [ty, x, raw, known]))
+    let elems = [match_local(mut s, s.name("x_${i + 1}"), ty) for i in 0..n]
+    let lit = match_array_term(mut s, levels, ty, elems)
+    let is_lit = match_local(mut s, s.name("hEqALit"), match_eq_and_proof(mut s, x, lit)?.0)
+    let binders = elems.clone()
+    binders.push(is_lit)
+    let i = proofs.len()
+    while i > 0 { i -= 1; frames.push(.Cut { proof: proofs[i] }) }
+    let locals = goal.locals.clone()
+    locals.append_copy(binders)
+    let open = match_goal_clear(mut s, match_goal_new(mut s, locals, goal.target), [eq_size])
+    frames.push(.Lam { xs: binders })
+    let .Some(next) = match_subst_core(mut s, open, is_lit, false, mut subst, mut frames)? else { fail .Unsupported("array literal of a pattern") }
+    let vars = elems.clone()
+    vars.append_copy(p.vars.slice(1, p.vars.len()))
+    let rows: Vec<MatchRow> = []
+    let none: Vec<u64> = []
+    for r in p.alts {
+        if r.pats[0] is .Array { pats, .. } && pats.len() != n { continue }
+        let row = match_row_subst(mut s, r, subst.from, subst.to, none)
+        let head = match_take(mut row.pats, 0)?
+        let pats: Vec<MatchPat> = match head { .Array { pats: ps, .. } => ps.clone(), _ => [.Inaccessible { e: v } for v in elems] }
+        pats.append_move(move row.pats)
+        row.pats = move pats
+        rows.push(move row)
+    }
+    let open_vars = [match_replace_vars(mut s, v, subst.from, subst.to) for v in vars]
+    match_wrap(mut s, frames, match_process(mut s, MatchProblem { goal: move next, vars: move open_vars, alts: move rows }, mut run)?)?
+}
