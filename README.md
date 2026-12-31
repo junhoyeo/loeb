@@ -18,8 +18,8 @@ kernel. The name honors Martin Löb. The executable is `loeb`.
 
 ## Try it
 
-For `audit`, build from source. The v0.1.0 release predates this command.
-Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
+`audit` needs version 0.1.1 or later. To build from source, use
+[Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
 as pinned in [package.blood](package.blood). With the Blood launcher, run
 `blood toolchain install 0.0.28` first. No other packages are required.
 
@@ -122,9 +122,10 @@ Choose your platform on the [releases page](https://github.com/junhoyeo/loeb/rel
 and compare the archive with `SHA256SUMS.txt`. For example, on Apple Silicon:
 
 ```sh
-tar xzf loeb-0.1.0-macos-arm64.tar.gz
-cd loeb-0.1.0-macos-arm64
+tar xzf loeb-0.1.1-macos-arm64.tar.gz
+cd loeb-0.1.1-macos-arm64
 ./loeb check examples/Tactic.lean
+./loeb audit examples/via.ndjson --decl AuditDemo.via
 ```
 
 Use `./loeb` from the extracted directory or put the binary on your `PATH`.
