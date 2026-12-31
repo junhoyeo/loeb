@@ -1,0 +1,217 @@
+namespace loeb.elab
+
+priv fn tactic_decide(mut s: State, g: u64, d: MVarDecl, stx: u64) fails { ElabError } {
+    if tactic_arity(s,s.stx_arg(s.stx_arg(stx,1),0)) != 0 { fail .Unsupported("decide configuration") }
+    let p = instantiate_mvars(mut s,d.ty)?
+    if s.terms.facts[p].fvar {
+        let defs: Map<u64,u64> = Map.new()
+        for id in s.locals(d.ctx) { if s.fvars[id].value is .Some(v) { defs.insert(id,v) } }
+        let memo: Map<u64,u64> = Map.new()
+        p = tactic_delta_visit(mut s,p,Map.new<u64,u64>(),defs,mut memo)?
+    }
+    if s.terms.facts[p].mvar || s.terms.facts[p].fvar { fail tactic_err(s,stx,"decide requires a closed target") }
+    let dec_ty = tactic_constant_app(mut s,"Decidable",[],[p])?
+    let .Some(inst) = synth_instance(mut s,dec_ty)? else { fail tactic_err(s,stx,"no decidability instance") }
+    let dec = tactic_constant_app(mut s,"Decidable.decide",[],[p,inst])?
+    let normal = whnf(mut s,dec,.SemiReducible)?
+    let tt = term_builtin(mut s,"Bool.true",[])?
+    if normal != tt {
+        if normal == term_builtin(mut s,"Bool.false",[])? { fail tactic_err(s,stx,"proposition is false") }
+        fail .Unsupported("decide reduction")
+    }
+    let u = s.terms.level(.Succ { of: 0 })
+    let bool_ty = term_builtin(mut s,"Bool",[])?
+    let eq = tactic_constant_app(mut s,"Eq",[u],[bool_ty,dec,tt])?
+    let refl = tactic_constant_app(mut s,"Eq.refl",[u],[bool_ty,tt])?
+    let hint = tactic_constant_app(mut s,"id",[0],[eq,refl])?
+    tactic_assign(mut s,g,tactic_constant_app(mut s,"of_decide_eq_true",[],[p,inst,hint])?,stx)?
+}
+
+priv fn tactic_generalize(mut s: State, mut f: TacticFrame, g: u64, d: MVarDecl, stx: u64) fails { ElabError } {
+    let args = s.stx_arg(stx,1)
+    if tactic_arity(s,s.stx_arg(stx,2)) != 0 || tactic_arity(s,args) != 1 { fail .Unsupported("generalize multiple arguments or hypotheses") }
+    let arg = s.stx_arg(args,0)
+    let expr = elab_term_and_synthesize(mut s,s.stx_arg(arg,1),.None)?
+    let ty = infer_type(mut s,expr)?
+    let name = term_id(s,s.stx_arg(arg,3))?
+    let target = kabstract(mut s,d.ty,expr,.Instances)?
+    let old = s.ctx
+    defer s.ctx = old
+    let x = s.push_local(LocalDecl { name,info: .Default,ty })
+    let body = s.terms.instantiate(target,[x])
+    let seen: Set<u64> = Set.new()
+    tactic_check_motive(mut s,body,x,mut seen,stx)?
+    let xs: Vec<u64> = [x]
+    let vals: Vec<u64> = [expr]
+    let hyp = s.stx_arg(s.stx_arg(arg,0),0)
+    if hyp != 0 {
+        let u = term_type_level(mut s,ty)?
+        let eq = tactic_constant_app(mut s,"Eq",[u],[ty,expr,x])?
+        xs.push(s.push_local(LocalDecl { name: term_id(s,hyp)?,info: .Default,ty: eq }))
+        vals.push(tactic_constant_app(mut s,"Eq.refl",[u],[ty,expr])?)
+    }
+    let sub = mk_mvar(mut s,body,.SyntheticOpaque,d.user)?
+    let pi = mk_pi(mut s,xs,body)?
+    s.ctx = old
+    let aux = mk_mvar(mut s,pi,.SyntheticOpaque,d.user)?
+    tactic_assign(mut s,g,s.terms.apps(aux,vals),stx)?
+    f.binders.push(TacticBinder { goal: aux,body: sub,locals: move xs })
+    tactic_replace(mut f,[sub])
+}
+
+priv fn tactic_contradiction(mut s: State, g: u64, d: MVarDecl, stx: u64) fails { ElabError } {
+    let locals = s.locals(d.ctx)
+    let unhandled = false
+    for id in locals {
+        let local = s.fvars[id]
+        if local.hidden { continue }
+        let term = s.terms.mk(.FVar { id })
+        let ty = whnf(mut s,local.ty,.SemiReducible)?
+        if s.terms.at(ty) is .Pi { ty: p,body, .. } && s.terms.at(body) is .Const { name, .. } && name == s.name("False") {
+            let j = locals.len()
+            while j > 0 {
+                j -= 1
+                let i = locals[j]
+                if !s.fvars[i].hidden && is_def_eq(mut s,p,s.fvars[i].ty,.SemiReducible)? {
+                    let false_pr = s.terms.apps(term,[s.terms.mk(.FVar { id: i })])
+                    tactic_assign(mut s,g,tactic_constant_app(mut s,"False.elim",[term_type_level(mut s,d.ty)?],[d.ty,false_pr])?,stx)?
+                    return
+                }
+            }
+        }
+        if s.terms.at(ty) is .FVar || s.terms.at(ty) is .Sort { continue }
+        unhandled = true
+        if s.terms.at(ty) is .Const { name, .. } && name == s.name("False") {
+            fail .Unsupported("contradiction empty inductive elimination")
+        }
+    }
+    if unhandled { fail .Unsupported("contradiction search for empty types and disequalities") }
+    fail tactic_err(s,stx,"contradiction failed")
+}
+
+priv fn tactic_rename_vars(mut s: State, goal: u64, args: u64, stx: u64, mut frame: TacticFrame) -> u64 fails { ElabError } {
+    let d = s.mvars[tactic_id(s,goal)?]
+    let n = tactic_arity(s,args)
+    let names: Map<u64,u64> = Map.new()
+    let found: Set<u64> = Set.new()
+    let ids = s.locals(d.ctx)
+    let j = ids.len()
+    while n > 0 && j > 0 {
+        j -= 1
+        let id = ids[j]
+        let l = s.fvars[id]
+        if l.hidden { continue }
+        let duplicate = !found.insert(l.name)
+        let scope = l.name
+        let inaccessible = s.names.node(scope) is .Num { .. }
+        while scope != 0 && !inaccessible {
+            if s.names.last(scope) == "_hyg" { inaccessible = true }
+            scope = s.names.parent(scope)
+        }
+        if !duplicate && !inaccessible { continue }
+        n -= 1
+        let v = s.stx_arg(s.stx_arg(args,n),0)
+        if s.stx[v].node is .Ident { .. } { names.insert(id,term_id(s,v)?) }
+    }
+    if n != 0 { fail tactic_err(s,stx,"too many variable names") }
+    if names.is_empty() { return goal }
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = 0
+    let before: Vec<u64> = []
+    let after: Vec<u64> = []
+    for id in ids {
+        let l = s.fvars[id]
+        let ty = s.terms.instantiate(s.terms.abstract_over(l.ty,before),after)
+        let v = if l.value is .Some(z) { Option.Some(s.terms.instantiate(s.terms.abstract_over(z,before),after)) } else { Option.None<u64> }
+        let n = names.get_cloned(id) ?? l.name
+        if n == l.name && ty == l.ty && v == l.value {
+            s.contexts.push(Context { parent: s.ctx,fvar: id })
+            s.ctx = s.contexts.len()-1
+        } else {
+            let x = s.push_local(LocalDecl { name: n,info: l.info,ty,value: v,hidden: l.hidden })
+            before.push(s.terms.mk(.FVar { id }))
+            after.push(x)
+        }
+    }
+    let ty = s.terms.instantiate(s.terms.abstract_over(d.ty,before),after)
+    let sub = mk_mvar(mut s,ty,.SyntheticOpaque,d.user)?
+    frame.binders.push(TacticBinder { goal,body: sub,locals: [],rename_old: move before,rename_new: move after })
+    sub
+}
+
+priv fn tactic_let(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let g = tactic_main(s,f,stx)?
+    let d = s.mvars[tactic_id(s,g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    if s.stx_arg(s.stx_arg(s.stx_arg(stx,1),0),0) != 0 { fail .Unsupported("tactic let configuration") }
+    let decl = s.stx_arg(s.stx_arg(stx,2),0)
+    if term_kind(s,decl) != "Lean.Parser.Term.letIdDecl" { fail .Unsupported("tactic let pattern") }
+    let name = term_id(s,s.stx_arg(s.stx_arg(decl,0),0))?
+    let vars = elab_binders(mut s,term_children(s,s.stx_arg(decl,1)))?
+    let ann = s.stx_arg(s.stx_arg(s.stx_arg(decl,2),0),1)
+    let ty = if ann == 0 { term_fresh_type(mut s)? } else { elab_type(mut s,ann)? }
+    let val = elab_term_and_synthesize(mut s,s.stx_arg(decl,4),.Some(ty))?
+    ty = instantiate_mvars(mut s,ty)?
+    if !vars.is_empty() { val = mk_lambda(mut s,vars,val)?; ty = mk_pi(mut s,vars,ty)? }
+    s.ctx = d.ctx
+    let x = s.push_local(LocalDecl { name,info: .Default,ty,value: .Some(val) })
+    let sub = mk_mvar(mut s,d.ty,.SyntheticOpaque,d.user)?
+    f.binders.push(TacticBinder { goal: g,body: sub,locals: [x],keep_let: true })
+    tactic_replace(mut f,[sub])
+}
+
+// The Init macro is refine ⟨..., ?_⟩; try trivial. Preserve the order of
+// trivial's alternatives; a missing alternative must not be treated as failure.
+priv fn tactic_exists(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let end = s.stx[stx].end
+    let seq = term_children(s,s.stx_arg(stx,1))
+    if seq.is_empty() { fail .Unsupported("empty exists") }
+    seq.push(0)
+    seq.push(s.stx_node(s.name("Lean.Parser.Term.syntheticHole"),[],end,end))
+    let list = s.stx_node(s.name("null"),move seq,end,end)
+    let ctor = s.stx_node(s.name("Lean.Parser.Term.anonymousCtor"),[0,list,0],s.stx[stx].start,end)
+    let refine = s.stx_node(s.name("Lean.Parser.Tactic.refine"),[0,ctor],s.stx[stx].start,end)
+    tactic_eval(mut s,mut f,refine)?
+    let trivial = s.stx_node(s.name("Lean.Parser.Tactic.tacticTrivial"),[],end,end)
+    let _ = tactic_attempt(mut s,mut f,trivial)?
+}
+
+priv fn tactic_trivial(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let g = tactic_main(s,f,stx)?
+    let d = s.mvars[tactic_id(s,g)?]
+    let saved = s.ctx
+    defer s.ctx = saved
+    s.ctx = d.ctx
+    let ty = whnf(mut s,d.ty,.SemiReducible)?
+    let h = s.terms.at(s.terms.head(ty))
+    if h is .Const { name, .. } && name == s.name("And") {
+        let point = save(mut s)?
+        let frame = f.clone()
+        let res = try {
+            let c = term_const(mut s,s.name("And.intro"),[],stx)?
+            let goals = tactic_apply_expr(mut s,g,c,stx)?
+            let rest = f.goals.slice(1,f.goals.len())
+            for next in goals { f.goals = [next]; tactic_eval(mut s,mut f,stx)? }
+            f.goals = move rest
+        }
+        if res is .Ok(_) { return }
+        if res is .Err(err) && !(err is .Message { .. }) { fail err.clone() }
+        restore(mut s,point)?
+        f = move frame
+    }
+    if h is .Const { name, .. } && name == s.name("True") {
+        tactic_assign(mut s,g,term_builtin(mut s,"True.intro",[])?,stx)?
+        tactic_replace(mut f,[])
+        return
+    }
+    let start = s.stx[stx].start
+    let end = s.stx[stx].end
+    for short in ["decide","contradiction","tacticRfl","assumption","simp"] {
+        let node = s.stx_node(s.name("Lean.Parser.Tactic.$short"),[],start,end)
+        if tactic_attempt(mut s,mut f,node)? { return }
+    }
+    fail tactic_err(s,stx,"trivial failed")
+}
