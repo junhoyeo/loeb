@@ -33,8 +33,8 @@ priv struct Declaration {
     builtin_id: Option<u64> = .None,
     /// It depends on a parameter that `arity` does not count (see `Kernel.define`).
     open: bool = false,
-    /// Its instances in `Kernel.instances`.
-    uses: Vec<u64> = [],
+    /// Lean's kernel knows its name.
+    known: Option<Known> = .None,
 }
 
 // The ids in these tables are declaration ids.
@@ -77,6 +77,8 @@ priv struct Instance {
     decl: u64,
     us: Vec<u64>,
     term: u64,
+    /// A level has a parameter.
+    params: bool,
     /// The type and the value at `us`, once a query needed them.
     ty: Option<u64> = .None,
     value: Option<u64> = .None,
@@ -95,23 +97,29 @@ pub fn Kernel.constant(mut k: Kernel, decl: u64, us: Vec<u64>) -> u64 fails { Er
     intern(mut k, decl, us.clone())
 }
 
+/// The constant `decl` at the levels `us`, which are as many as its arity.
 priv fn intern(mut k: Kernel, decl: u64, move us: Vec<u64>) -> u64 {
-    for i in k.env[decl].uses {
-        if same_levels(k.levels, k.instances[i].us, us) { return k.instances[i].term }
+    let params = false
+    for u in mut us {
+        u = canon_level(mut k, u)
+        if k.level_facts[u].params { params = true }
     }
+    let hash = instance_hash(decl, us)
+    let found = index_find(k.instance_index, hash, { i => k.instances[i].decl == decl && k.instances[i].us == us })
+    if found is .Some(i) { return k.instances[i].term }
     let levels = k.instances.len()
+    // The term reads `params` of its instance, so the instance comes first.
+    k.instances.push(Instance { decl, us: move us, term: 0, params })
+    index_insert(mut k.instance_index, hash, levels)
     let term = mk(mut k, .Const { id: decl, levels })
-    k.instances.push(Instance { decl, us: move us, term })
-    k.env[decl].uses.push(levels)
+    k.instances[levels].term = term
     term
 }
 
-priv fn same_levels(ls: Vec<Level>, a: Vec<u64>, b: Vec<u64>) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if !level_same(ls, a[i], b[i]) { return false }
-    }
-    true
+priv fn instance_hash(decl: u64, us: Vec<u64>) -> u64 {
+    let hash = decl
+    for u in us { hash = hash3(hash, u, 1) }
+    hash & LOW
 }
 
 /// `Param 0 .. Param (arity - 1)`.
@@ -125,7 +133,8 @@ priv fn install(mut k: Kernel, move d: Declaration) -> u64 {
     let id = k.env.len()
     if d.name != "" {
         k.names.insert(d.name.clone(), id)
-        if known_name(d.name) is .Some(c) { k.known.insert(c, id) }
+        d.known = known_name(d.name)
+        if d.known is .Some(c) { k.known.insert(c, id) }
     }
     k.env.push(move d)
     id
@@ -135,18 +144,26 @@ priv fn install(mut k: Kernel, move d: Declaration) -> u64 {
 priv fn type_at(mut k: Kernel, instance: u64) -> u64 {
     if k.instances[instance].ty is .Some(ty) { return ty }
     let us = k.instances[instance].us.clone()
-    let ty = instantiate_params(mut k, k.env[k.instances[instance].decl].ty, us)
+    let general = canon(mut k, k.env[k.instances[instance].decl].ty)
+    let ty = instantiate_params(mut k, general, us)
     k.instances[instance].ty = .Some(ty)
+    k.unfolded.push(instance)
     ty
 }
 
-/// Lean's `instantiate_value_lparams`, or `.None` when the declaration does not unfold.
+/// Lean's `instantiate_value_lparams`, or `.None` when the declaration does not unfold. A
+/// theorem does, as for Lean's `has_value`.
 priv fn value_at(mut k: Kernel, instance: u64) -> Option<u64> {
     if k.instances[instance].value.is_some() { return k.instances[instance].value }
-    let .Definition { value: body, .. } = k.env[k.instances[instance].decl].kind else { return .None }
+    let body = match k.env[k.instances[instance].decl].kind {
+        .Definition { value, .. } | .Theorem(value) => value,
+        _ => return .None,
+    }
     let us = k.instances[instance].us.clone()
-    let value = instantiate_params(mut k, body, us)
+    let general = canon(mut k, body)
+    let value = instantiate_params(mut k, general, us)
     k.instances[instance].value = .Some(value)
+    k.unfolded.push(instance)
     .Some(value)
 }
 
@@ -191,27 +208,45 @@ priv fn unnamed_kind(value: u64, opaque: bool) -> DeclKind {
     if opaque { .Opaque(value) } else { .Definition { value, hint: .Abbrev } }
 }
 
-/// The checks that `add_axiom`, `add_definition`, `add_theorem` and `add_opaque` of
-/// environment.cpp share, in their order. Without an arity every `Param` is allowed.
+/// The parts that `add_axiom`, `add_definition`, `add_theorem` and `add_opaque` of
+/// environment.cpp share. Without an arity every `Param` is allowed.
 priv fn admit(mut k: Kernel, name: str, arity: Option<u64>, ty: u64, kind: DeclKind) -> u64 fails { Error } {
     abort_pending(mut k)
-    let start = mark(k)
-    errdefer rollback(mut k, start)
     begin_query(mut k, ty)?
+    let before = mark(k)
+    let own_ty = canon(mut k, ty)
+    let own_kind = match kind {
+        .Definition { value, hint } => DeclKind.Definition { value: own_value(mut k, value)?, hint },
+        .Theorem(value) => DeclKind.Theorem(own_value(mut k, value)?),
+        .Opaque(value) => DeclKind.Opaque(own_value(mut k, value)?),
+        _ => kind,
+    }
+    let start = mark(k)
     k.arity = arity
-    defer clear_arity(mut k)
-    // Lean's `check_constant_val`.
+    let checked = try check_declaration(mut k, name, own_ty, own_kind)
+    clear_arity(mut k)
+    // The terms that the check made are of no use to the next one.
+    rollback(mut k, start)
+    if checked.is_err() { rollback(mut k, before) }
+    checked?
+    install(mut k, Declaration { name: name.clone(), arity: arity ?? 0, ty: own_ty, kind: own_kind })
+}
+
+priv fn own_value(mut k: Kernel, value: u64) -> u64 fails { Error } {
+    let _ = k.expr(value)?
+    canon(mut k, value)
+}
+
+/// Lean's `check_constant_val` and the checks of the value, in the order of environment.cpp.
+priv fn check_declaration(mut k: Kernel, name: str, ty: u64, kind: DeclKind) fails { Error } {
     if lookup(k, name).is_some() || has_fvars(k, ty) { fail .BadDeclaration }
     let sort = tc_check(mut k, ty)?
     let _ = tc_ensure_sort(mut k, sort)?
     if kind is .Theorem(_) && !tc_is_prop(mut k, ty)? { fail .TypeMismatch }
-    if declared_value(kind) is .Some(value) {
-        let _ = k.expr(value)?
-        if has_fvars(k, value) { fail .BadDeclaration }
-        let actual = tc_check(mut k, value)?
-        if !tc_defeq(mut k, actual, ty)? { fail .TypeMismatch }
-    }
-    install(mut k, Declaration { name: name.clone(), arity: arity ?? 0, ty, kind })
+    let .Some(value) = declared_value(kind) else { return }
+    if has_fvars(k, value) { fail .BadDeclaration }
+    let actual = tc_check(mut k, value)?
+    if !tc_defeq(mut k, actual, ty)? { fail .TypeMismatch }
 }
 
 priv fn declared_value(kind: DeclKind) -> Option<u64> {
@@ -219,64 +254,4 @@ priv fn declared_value(kind: DeclKind) -> Option<u64> {
         .Definition { value, .. } | .Theorem(value) | .Opaque(value) => .Some(value),
         .Axiom | .Quot(_) | .Inductive(_) | .Constructor(_) | .Recursor(_) => .None,
     }
-}
-
-priv fn clear_arity(mut k: Kernel) { k.arity = .None }
-
-/// The sizes of a kernel, to go back to.
-priv struct Mark {
-    nodes: u64, levels: u64, env: u64, rules: u64, builtins: u64, instances: u64, fvars: u64,
-    nats: u64, strings: u64, inductives: u64, constructors: u64, recursors: u64,
-}
-
-priv fn mark(k: Kernel) -> Mark {
-    Mark {
-        nodes: k.nodes.len(), levels: k.levels.len(), env: k.env.len(), rules: k.rules.len(),
-        builtins: k.builtins.len(), instances: k.instances.len(), fvars: k.fvars.len(),
-        nats: k.nats.len(), strings: k.strings.len(), inductives: k.inductives.len(),
-        constructors: k.constructors.len(), recursors: k.recursors.len(),
-    }
-}
-
-priv fn rollback(mut k: Kernel, m: Mark) {
-    for i in m.env..k.env.len() {
-        let name = k.env[i].name.clone()
-        if name != "" {
-            let _ = k.names.remove(name)
-            if known_name(name) is .Some(c) { let _ = k.known.remove(c) }
-        }
-    }
-    for i in m.nats..k.nats.len() { let _ = k.nat_terms.remove(k.nats[i]) }
-    for i in m.strings..k.strings.len() { let _ = k.str_terms.remove(k.strings[i]) }
-    k.nodes.truncate(m.nodes)
-    k.levels.truncate(m.levels)
-    k.env.truncate(m.env)
-    k.rules.truncate(m.rules)
-    k.builtins.truncate(m.builtins)
-    k.instances.truncate(m.instances)
-    k.fvars.truncate(m.fvars)
-    k.nats.truncate(m.nats)
-    k.strings.truncate(m.strings)
-    k.inductives.truncate(m.inductives)
-    k.constructors.truncate(m.constructors)
-    k.recursors.truncate(m.recursors)
-    // An older declaration can have newer instances, and an older instance newer terms.
-    for d in mut k.env { d.uses.retain { i => i < m.instances } }
-    for x in mut k.instances {
-        if x.ty is .Some(t) && t >= m.nodes { x.ty = .None }
-        if x.value is .Some(t) && t >= m.nodes { x.value = .None }
-    }
-}
-
-/// The types of a `begin_inductive` that no `finish_inductive` completed yet.
-priv struct Pending {
-    /// The kernel before them.
-    mark: Mark,
-    types: Vec<u64>,
-    nparams: u64,
-}
-
-/// Removes the types of an unfinished inductive declaration, and all terms made after them.
-priv fn abort_pending(mut k: Kernel) {
-    if std.mem.replace(mut k.pending, .None) is .Some(p) { rollback(mut k, p.mark) }
 }

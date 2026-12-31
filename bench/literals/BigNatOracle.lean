@@ -35,6 +35,15 @@ def printCase (index a b shift exponent : Nat) : IO Unit := do
   IO.println "}"
   IO.println ""
 
+def printDivCase (index a b : Nat) : IO Unit := do
+  IO.println s!"test \"BigNat Lean oracle division {index}\" \{"
+  IO.println s!"    let a = BigNat.from_decimal(\"{a}\")?"
+  IO.println s!"    let b = BigNat.from_decimal(\"{b}\")?"
+  IO.println s!"    assert a.div(b).to_decimal() == \"{a / b}\""
+  IO.println s!"    assert a.mod(b).to_decimal() == \"{a % b}\""
+  IO.println "}"
+  IO.println ""
+
 def main : IO Unit := do
   IO.println "namespace loeb"
   IO.println ""
@@ -54,6 +63,11 @@ def main : IO Unit := do
     let (b, t) := sample s (1 + 3 * i % 9)
     state := t
     printCase (i + 6) a b (7 * i) (i % 4)
+  -- Edge cases in the quotient-digit estimate: clipping and add-back after subtraction.
+  printDivCase 0 1461501636990620551339915198289569187351576444926 79228162495817593524129366015
+  printDivCase 1 1461501636990620551282746369271355156290615699526 79228162495817593519834398721
+  printDivCase 2 340282366762482138434845932248975278080 39614081238685424723062423553
+  printDivCase 3 340282366841710300967557013907638845439 79228162495817593524129366017
   -- Separate conversion case: over 1,000 decimal digits, including zero chunks.
   let numeral := toString (10 ^ 1024 + 2 ^ 260 + 37)
   IO.println "test \"BigNat Lean oracle decimal with 1025 digits\" {"
