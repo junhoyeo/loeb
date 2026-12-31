@@ -1,0 +1,239 @@
+namespace loeb.elab
+
+// Lean.Elab.Do.Control and Lean.Elab.BuiltinDo.TryCatch: the body of `try` cannot use the
+// continuation, so its effects travel through a stack of transformers over the monad.
+
+/// One transformer of a `ControlStack`, the innermost first.
+pub enum DoLayer { Early { ty: u64 }, State { vars: Vec<DoVar>, ty: u64 }, Break, Continue }
+
+/// `EffectForwarder`: the number of layers below each handler.
+@derive(Copy)
+priv struct DoForwarder { stack: u64, ty: u64, returns: Option<u64> = .None, breaks: Option<u64> = .None, continues: Option<u64> = .None }
+
+/// `ControlStack.m` of the first `n` layers.
+priv fn do_stack_monad(mut s: State, mi: DoMonad, layers: Vec<DoLayer>, n: u64) -> u64 fails { ElabError } {
+    let m = mi.m
+    for i in 0..n {
+        let us: Vec<u64> = [mi.u, mi.v]
+        m = match layers[i] {
+            .Early { ty } => s.terms.apps(term_builtin(mut s, "EarlyReturnT", us)?, [ty, m]),
+            .State { vars, .. } => s.terms.apps(term_builtin(mut s, "StateT", us)?, [do_state_type(mut s, mi, vars)?, m]),
+            .Break => s.terms.apps(term_builtin(mut s, "BreakT", us)?, [m]),
+            .Continue => s.terms.apps(term_builtin(mut s, "ContinueT", us)?, [m]),
+        }
+    }
+    m
+}
+
+/// The state tuple type from the current types of the variables.
+priv fn do_state_type(mut s: State, mi: DoMonad, vars: Vec<DoVar>) -> u64 fails { ElabError } {
+    let types: Vec<u64> = []
+    for v in vars { types.push(infer_type(mut s, do_local(mut s, v.name)?)?) }
+    do_product(mut s, types, mi.u)?
+}
+
+/// The `stM` of one layer.
+priv fn do_layer_type(mut s: State, ctx: DoCtx, layer: DoLayer, ty: u64) -> u64 fails { ElabError } {
+    let u = ctx.monad.u
+    match layer {
+        .Early { .. } => s.terms.apps(term_builtin(mut s, "Except", [u, u])?, [ctx.ret, ty]),
+        .State { vars, .. } => s.terms.apps(term_builtin(mut s, "Prod", [u, u])?, [ty, do_state_type(mut s, ctx.monad, vars)?]),
+        .Break | .Continue => s.terms.apps(term_builtin(mut s, "Option", [u])?, [ty]),
+    }
+}
+
+/// `runInBase` of the first `n` layers.
+priv fn do_stack_run(mut s: State, mi: DoMonad, layers: Vec<DoLayer>, n: u64, e: u64) -> u64 fails { ElabError } {
+    let i = n
+    let r = e
+    while i > 0 {
+        i -= 1
+        r = match layers[i] {
+            .State { vars, ty } => {
+                let values: Vec<u64> = []
+                for v in vars { values.push(do_local(mut s, v.name)?) }
+                let (tuple, tuple_ty) = do_tuple(mut s, values, mi.u)?
+                if !is_def_eq(mut s, tuple_ty, ty, .SemiReducible)? { fail .Unsupported("state tuple of try") }
+                s.terms.mk(.App { fun: r, arg: tuple })
+            },
+            .Early { .. } => do_mk_run(mut s, "ExceptT.run", r)?,
+            .Break | .Continue => do_mk_run(mut s, "OptionT.run", r)?,
+        }
+    }
+    r
+}
+
+/// `mkAppM name #[e]` for a function whose other arguments are implicit.
+priv fn do_mk_run(mut s: State, name: str, e: u64) -> u64 fails { ElabError } {
+    let depth = meta_enter_depth(mut s, false)
+    defer meta_leave_depth(mut s, depth)
+    let f = term_const(mut s, s.name(name), [], 0)?
+    let ty = infer_type(mut s, f)?
+    loop {
+        let .Pi { info, ty: dom, body, .. } = s.terms.at(ty) else { fail .Unsupported("missing builtin: $name") }
+        if info == .Default {
+            if !is_def_eq(mut s, dom, infer_type(mut s, e)?, .SemiReducible)? { fail .Unsupported("transformer of a control stack") }
+            return instantiate_mvars(mut s, s.terms.mk(.App { fun: f, arg: e }))?
+        }
+        let hole = mk_mvar(mut s, dom, .Natural, 0)?
+        f = s.terms.mk(.App { fun: f, arg: hole })
+        ty = s.terms.instantiate(body, [hole])
+    }
+}
+
+priv fn do_stack_instance(mut s: State, mi: DoMonad, m: u64) -> u64 fails { ElabError } {
+    term_instance(mut s, s.terms.apps(term_builtin(mut s, "Monad", [mi.u, mi.v])?, [m]))?
+}
+
+/// `ControlStack.mkPure`.
+priv fn do_stack_pure(mut s: State, ctx: DoCtx, stack: u64, result: u64) -> u64 fails { ElabError } {
+    let layers = s.dos.stacks[stack].clone()
+    let us: Vec<u64> = [ctx.monad.u, ctx.monad.v]
+    let m = do_stack_monad(mut s, ctx.monad, layers, layers.len())?
+    let monad = do_stack_instance(mut s, ctx.monad, m)?
+    let app = s.terms.apps(term_builtin(mut s, "Monad.toApplicative", us)?, [m, monad])
+    let inst = s.terms.apps(term_builtin(mut s, "Applicative.toPure", us)?, [m, app])
+    let r = do_local(mut s, result)?
+    let e = s.terms.apps(term_builtin(mut s, "Pure.pure", us)?, [m, inst, infer_type(mut s, r)?, r])
+    do_stack_run(mut s, ctx.monad, layers, layers.len(), e)?
+}
+
+/// `mkBreak`, `mkContinue` and `mkReturn` over the first `base` layers.
+priv fn do_stack_exit(mut s: State, ctx: DoCtx, stack: u64, base: u64, jump: DoJump, value: Option<u64>) -> u64 fails { ElabError } {
+    let mi = ctx.monad
+    let layers = s.dos.stacks[stack].clone()
+    let m = do_stack_monad(mut s, mi, layers, base)?
+    let monad = do_stack_instance(mut s, mi, m)?
+    let ty = do_fresh_type(mut s, mi)?
+    let goal = do_m(mut s.terms, mi, ctx.ty)
+    if value is .Some(e) {
+        let rho = infer_type(mut s, e)?
+        // Lean writes the levels of the monad here, not those of the types.
+        let except = s.terms.apps(match_const(mut s, s.name("Except"), s.terms.list([mi.u, mi.v])), [rho, ty])
+        if !is_def_eq(mut s, goal, s.terms.mk(.App { fun: m, arg: except }), .SemiReducible)? { fail .Unsupported("early return type of try") }
+        return do_stack_run(mut s, mi, layers, base, s.terms.apps(term_builtin(mut s, "EarlyReturnT.return", [mi.u, mi.v])?, [rho, m, ty, monad, e]))?
+    }
+    // Above a `break` layer there can be a `continue` layer.
+    if jump == .Break && base + 1 < layers.len() { ty = s.terms.apps(term_builtin(mut s, "Option", [mi.u])?, [ty]) }
+    let f = term_builtin(mut s, if jump == .Break { "BreakT.break" } else { "ContinueT.continue" }, [mi.u, mi.v])?
+    let res = do_stack_run(mut s, mi, layers, base, s.terms.apps(f, [ty, m, monad]))?
+    if !is_def_eq(mut s, goal, infer_type(mut s, res)?, .SemiReducible)? { fail .Unsupported("jump type of try") }
+    res
+}
+
+/// `ControlStack.restoreCont` of the first `n` layers: the continuation for the result of the lifted body.
+priv fn do_restore(mut s: State, ctx: DoCtx, stack: u64, n: u64, dec: DoCont) -> DoCont fails { ElabError } {
+    if n == 0 { return dec }
+    let layer = s.dos.stacks[stack][n - 1].clone()
+    let ty = do_layer_type(mut s, ctx, layer, dec.ty)?
+    let result = term_fresh_binder_name(mut s, if layer is .State { .. } { "p" } else { "e" })
+    let c = do_cont(mut s, result, ty, false, .Unpack { stack, at: n - 1, next: dec })
+    do_restore(mut s, ctx, stack, n - 1, c)?
+}
+
+priv fn do_unpack(mut s: State, ctx: DoCtx, stack: u64, at: u64, c: DoCont, dec: DoCont) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let mi = ctx.monad
+    let e = do_local(mut s, c.result)?
+    let layer = s.dos.stacks[stack][at].clone()
+    if layer is .State { vars, .. } {
+        let names: Vec<u64> = [dec.result]
+        for v in vars { names.push(v.name) }
+        let lets = do_open_tuple(mut s, names, e)?
+        return mk_lambda(mut s, lets, do_run(mut s, ctx, dec)?)?
+    }
+    let early = layer is .Early { .. }
+    let exit = if early { ctx.on_return } else if layer is .Break { ctx.on_break } else { ctx.on_continue }
+    let jump: DoJump = if early { .Return } else if layer is .Break { .Break } else { .Continue }
+    let r = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s, "r"), info: .Default, ty: if early { ctx.ret } else { match_const(mut s, s.name("Unit"), 0) } })
+    let value: Option<u64> = if early { .Some(r) } else { .None }
+    let leave = mk_lambda(mut s, [r], do_exit(mut s, ctx, exit, jump, value, 0)?)?
+    s.ctx = old
+    let x = s.push_local(LocalDecl { name: dec.result, info: .Default, ty: dec.ty })
+    let body = do_run(mut s, ctx, dec)?
+    let ty = if early { infer_type(mut s, body)? } else { do_m(mut s.terms, mi, ctx.ty) }
+    let stay = mk_lambda(mut s, [x], body)?
+    let f = term_builtin(mut s, if early { "EarlyReturn.runK" } else if layer is .Break { "Break.runK" } else { "Continue.runK" }, [mi.u, mi.v])?
+    s.terms.apps(f, if early { [ctx.ret, dec.ty, ty, e, leave, stay] } else { [dec.ty, ty, e, leave, stay] })
+}
+
+/// `EffectForwarder.ofCont`.
+priv fn do_forwarder(mut s: State, ctx: DoCtx, info: DoInfo, dec: DoCont) -> DoForwarder fails { ElabError } {
+    let vars: Vec<DoVar> = []
+    for v in ctx.vars { if info.reassigns.contains(v.name) { vars.push(v) } }
+    let layers: Vec<DoLayer> = []
+    let out = DoForwarder { stack: s.dos.stacks.len(), ty: dec.ty }
+    if info.returns { out.returns = .Some(0); layers.push(.Early { ty: ctx.ret }) }
+    if !vars.is_empty() { layers.push(.State { ty: do_state_type(mut s, ctx.monad, vars)?, vars: vars.clone() }) }
+    if info.breaks && !(ctx.on_break is .Missing) { out.breaks = .Some(layers.len()); layers.push(.Break) }
+    if info.continues && !(ctx.on_continue is .Missing) { out.continues = .Some(layers.len()); layers.push(.Continue) }
+    let i = layers.len()
+    while i > 0 { i -= 1; out.ty = do_layer_type(mut s, ctx, layers[i], out.ty)? }
+    s.dos.stacks.push(move layers)
+    out
+}
+
+/// `EffectForwarder.lift`.
+priv fn do_forward(mut s: State, ctx: DoCtx, f: DoForwarder, dec: DoCont, seq: u64) -> u64 fails { ElabError } {
+    let inner = DoCtx { ty: f.ty, ..ctx.clone() }
+    if f.returns is .Some(base) { inner.on_return = .Stack { id: f.stack, base } }
+    if f.breaks is .Some(base) { inner.on_break = .Stack { id: f.stack, base } }
+    if f.continues is .Some(base) { inner.on_continue = .Stack { id: f.stack, base } }
+    let c = do_cont(mut s, dec.result, dec.ty, true, .Lifted { stack: f.stack })
+    do_seq(mut s, inner, seq, c)?
+}
+
+/// `elabDoTry`.
+priv fn do_try(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let mi = ctx.monad
+    let handlers = term_children(s, s.stx_arg(elem, 2))
+    let finally = s.stx_arg(s.stx_arg(s.stx_arg(elem, 3), 0), 1)
+    for h in handlers {
+        let x = s.stx_arg(h, 1)
+        if term_kind(s, x) == "Lean.binderIdent" { x = s.stx_arg(x, 0) }
+        if s.stx[x].node is .Ident { .. } { do_check_shadowing(s, ctx, [x])? }
+    }
+    if handlers.is_empty() && finally == 0 { fail .Message { text: "Invalid `try`. There must be a `catch` or `finally`.", pos: s.stx[elem].start } }
+    let info = do_info(mut s, elem)?
+    let f = do_forwarder(mut s, ctx, info, dec)?
+    let body = do_forward(mut s, ctx, f, dec, s.stx_arg(elem, 1))?
+    for h in handlers { body = do_catch(mut s, ctx, f, dec, body, h)? }
+    if finally != 0 {
+        let ty = do_fresh_type(mut s, mi)?
+        let inner = DoCtx { ty, on_return: .Forbidden, on_break: .Forbidden, on_continue: .Forbidden, ..ctx.clone() }
+        let end = do_cont(mut s, term_fresh_binder_name(mut s, "r"), ty, true, .Pure)
+        let last = do_seq(mut s, inner, finally, end)?
+        let us: Vec<u64> = [mi.u, mi.v]
+        let inst = term_instance(mut s, s.terms.apps(term_builtin(mut s, "MonadFinally", us)?, [mi.m]))?
+        let functor = term_instance(mut s, s.terms.apps(term_builtin(mut s, "Functor", us)?, [mi.m]))?
+        body = s.terms.apps(term_builtin(mut s, "tryFinally", us)?, [mi.m, f.ty, ty, inst, functor, body, last])
+    }
+    do_bind_unless_pure(mut s, ctx, do_restore(mut s, ctx, f.stack, s.dos.stacks[f.stack].len(), dec)?, body)?
+}
+
+/// `elabDoCatch`.
+priv fn do_catch(mut s: State, ctx: DoCtx, f: DoForwarder, dec: DoCont, body: u64, handler: u64) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let mi = ctx.monad
+    let id = s.stx_arg(handler, 1)
+    let ann = s.stx_arg(s.stx_arg(handler, 2), 1)
+    let seq = s.stx_arg(handler, 4)
+    if term_kind(s, handler) == "Lean.Parser.Term.doCatchMatch" {
+        let empty = match_syntax(mut s, "null", [], handler)
+        id = match_name_syntax(mut s, term_fresh_binder_name(mut s, "x"), handler, false)
+        ann = 0
+        let discr = match_syntax(mut s, "Lean.Parser.Term.matchDiscr", [empty, id], handler)
+        seq = do_seq_syntax(mut s, [match_syntax(mut s, "Lean.Parser.Term.doMatch", [parser_matom(mut s, "match", handler), empty, empty, empty,
+            match_syntax(mut s, "null", [discr], handler), parser_matom(mut s, "with", handler), s.stx_arg(handler, 1)], handler)], handler)
+    }
+    if term_kind(s, id) == "Lean.binderIdent" { id = s.stx_arg(id, 0) }
+    let ty = if ann == 0 { term_fresh_type(mut s)? } else { elab_type(mut s, ann)? }
+    let x = do_push(mut s, if s.stx[id].node is .Ident { name, .. } { name } else { term_fresh_binder_name(mut s, "x") }, ty, .None, false)
+    let us: Vec<u64> = [do_level_of(mut s, ty)?, mi.u, mi.v]
+    let inst = term_instance(mut s, s.terms.apps(term_builtin(mut s, if ann == 0 { "MonadExcept" } else { "MonadExceptOf" }, us)?, [ty, mi.m]))?
+    let head = s.terms.apps(term_builtin(mut s, if ann == 0 { "MonadExcept.tryCatch" } else { "tryCatchThe" }, us)?, [ty, mi.m, inst, f.ty, body])
+    let fun = mk_lambda(mut s, [x], do_forward(mut s, ctx, f, dec, seq)?)?
+    s.terms.mk(.App { fun: head, arg: fun })
+}
