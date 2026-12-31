@@ -40,13 +40,17 @@ Blood is as direct as the code from C would be.
 * Delayed states (`projects_delayed.blood`): an instruction that reads an object computes a delayed
   one first, as the interpreter does.
 * Failures: `RtError` has the same meaning in both. `maxRecDepth` is Lean's own counter.
-* `LOEB_AOT=0` turns the translation off in a binary that has it, to compare the two.
+* `LOEB_AOT=0` turns the translation off in a binary that has it, to compare the two. Another number
+  is the limit for the depth.
 
 `Vm.call` has no access to the host, and translated code can need it. So it runs Lean's IR.
 * **Cycles.** Lean's functions call each other in cycles, and Blood's checker solves the borrows of
   a cycle together, which takes minutes for thousands of functions. So the generator finds the calls
   that close a cycle and sends them through the service `AotCode`, whose signatures are fixed. This
   costs nothing at run time.
+* **Depth.** Translated calls use the stack, and the interpreter keeps its frames in the heap. After 512
+  translated calls inside each other the interpreter takes over. Every cycle of calls goes through
+  `AotCode`, `aot_apply` or the interpreter, so only these three look at the limit.
 
 ## Build it
 
@@ -57,20 +61,32 @@ build` without the script gives Löb with the interpreter only.
 `loeb.aot_check.main` runs calls whose results Lean has written, translated and interpreted, and
 compares the results with Lean and the heartbeats with each other.
 
-## Measured (M1 Pro, Blood 0.0.28)
+## Measured (M1 Pro, Blood 0.0.28, a machine with other work)
 
-* In four files with `omega` and `grind`, one of them with an import of Mathlib, 51,211 functions ran. 15 of them make 50% of
-  the steps, 163 make 90% and 984 make 99%.
-* The list has 899 of the 984. The build takes 43 s and 1.9 GB, and gives 2.1 MB of generated code.
-* The same binary, translated and with `LOEB_AOT=0`, has the same output. Instructions: `omega`
-  21.6 G and 39.1 G, `grind` 17.4 G and 36.2 G, a file with both 29.6 G and 50.6 G.
+* In four files with `omega` and `grind`, one of them with an import of Mathlib, 51,211 functions ran.
+  15 of them make 50% of the steps, 163 make 90% and 984 make 99%.
+* The list has 886 of the 984. The build takes 15 to 43 s and 1.9 GB, and gives 2.1 MB of generated
+  code.
+* The same binary, translated and with `LOEB_AOT=0`, has the same output in each of these files:
+
+| File | CPU translated | CPU interpreted | Instructions translated | Instructions interpreted |
+| --- | --- | --- | --- | --- |
+| one `omega` | 2.38 s | 3.66 s | 20.8 G | 38.8 G |
+| two `omega` | 2.78 s | 4.20 s | 25.6 G | 44.3 G |
+| one `grind` | 1.89 s | 3.29 s | 17.6 G | 35.6 G |
+| two `omega`, one `grind` | 3.17 s | 4.92 s | 29.3 G | 50.1 G |
+| `omega` and `grind` with `Mathlib.Order.Basic` | 4.83 s | 7.40 s | 41.6 G | 75.7 G |
+
+* What is left in the first file: 39% is reading and indexing `.olean` files, 20% the kernel, and about
+  25% Lean's code with the functions it calls. So more translation alone cannot make it much shorter.
 
 ## Open
 
-* The file with the import of Mathlib did not end within 45 s when translated. The cause is not known.
 * `simp_all` and `aesop` are not measured: their files stop at an extern that the VM does not have.
 * 85 functions of the 984 are not in the list, most because their code is too large: above 12 KB of
-  text for a function the build takes longer than a minute.
-* `AOT_DEPTH`, the limit for native calls inside each other, is a guess and has no test yet.
+  text for a function the build takes longer than a minute. 13 are not in Lean but in Mathlib.
+* A translated call uses less fuel than an interpreted one, and the 65,536 frames of the interpreter
+  start again after the limit. So a call that is close to one of these two limits can succeed
+  translated and fail interpreted.
 * Constants, struct and union types are not translated.
 * The comparison with C is by its design and not by a prototype.
