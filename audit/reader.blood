@@ -1,0 +1,268 @@
+namespace loeb
+
+// lean4export 3.1.0. Each object has an exact size and *every* expected key
+// must be read. Together these checks reject duplicate (even escaped) and
+// unknown fields without relying on the JSON library's last-key-wins lookup.
+priv fn wire_object(node: std.json.DocNode, size: u64) fails { AuditInputError } {
+    if !node.is_object() || node.len() != size { fail .InvalidFormat }
+}
+
+priv fn wire_field(node: std.json.DocNode, key: str) -> std.json.DocNode from { node } fails { AuditInputError } {
+    node.get(key) ?? fail .InvalidFormat
+}
+
+priv fn wire_string(node: std.json.DocNode) -> str fails { AuditInputError } {
+    node.as_str() ?? fail .InvalidFormat
+}
+
+priv fn wire_text(node: std.json.DocNode, key: str) -> str fails { AuditInputError } {
+    wire_string(wire_field(node, key)?)?
+}
+
+priv fn wire_flag(node: std.json.DocNode, key: str) -> bool fails { AuditInputError } {
+    wire_field(node, key)?.as_bool() ?? fail .InvalidFormat
+}
+
+priv fn wire_nat(node: std.json.DocNode) -> u64 fails { AuditInputError } {
+    node.as_u64() ?? fail .InvalidFormat
+}
+
+priv fn wire_count(node: std.json.DocNode, key: str) -> u64 fails { AuditInputError } {
+    let n = wire_nat(wire_field(node, key)?)?
+    if n > 65535 { fail .Limit }
+    n
+}
+
+priv fn wire_ref(node: std.json.DocNode, size: u64) -> u64 fails { AuditInputError } {
+    let id = wire_nat(node)?
+    if id >= size { fail .InvalidReference }
+    id
+}
+
+priv fn wire_name(node: std.json.DocNode, doc: LeanExport) -> u64 fails { AuditInputError } {
+    let id = wire_ref(node, doc.names.len())?
+    if id == 0 { fail .InvalidReference }
+    id
+}
+
+priv fn wire_term(node: std.json.DocNode, key: str, doc: LeanExport) -> u64 fails { AuditInputError } {
+    wire_ref(wire_field(node, key)?, doc.terms.len())?
+}
+
+priv fn wire_array(node: std.json.DocNode, limit: u64) fails { AuditInputError } {
+    if !node.is_array() { fail .InvalidFormat }
+    if node.len() > limit { fail .Limit }
+}
+
+priv fn read_export_header(root: std.json.DocNode) -> LeanExport fails { AuditInputError } {
+    wire_object(root, 1)?
+    let meta = wire_field(root, "meta")?
+    wire_object(meta, 3)?
+    let format = wire_field(meta, "format")?
+    let exporter = wire_field(meta, "exporter")?
+    let lean = wire_field(meta, "lean")?
+    wire_object(format, 1)?
+    wire_object(exporter, 2)?
+    wire_object(lean, 2)?
+    let version = wire_text(lean, "version")?
+    let revision = wire_text(lean, "githash")?
+    if wire_text(format, "version")? != "3.1.0" || wire_text(exporter, "name")? != "lean4export" ||
+       wire_text(exporter, "version")? != "3.1.0" ||
+       (version != "4.35.0" && version != "4.37.1") { fail .UnsupportedFormat }
+    if revision.len() != 40 { fail .InvalidFormat }
+    for c in revision.chars() {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { fail .InvalidFormat }
+    }
+    LeanExport { version: move version, revision: move revision }
+}
+
+priv fn wire_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+// Preserve generated numeric components (e.g. _private.File.0), but quote
+// digit-only *string* components. Neither separators nor the quote marks can
+// occur unescaped in an input segment, so paths cannot alias one another.
+priv fn wire_segment(s: str) -> str fails { AuditInputError } {
+    if s.is_empty() || s.contains(".") || s.contains("«") || s.contains("»") { fail .InvalidFormat }
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || std.text.is_whitespace(c) ||
+           c == 1564 || (c >= 8203 && c <= 8207) || (c >= 8234 && c <= 8238) ||
+           (c >= 8288 && c <= 8303) || c == 65279 { fail .InvalidFormat }
+    }
+    if wire_digits(s) { "«$s»" } else { s.clone() }
+}
+
+// Expanded paths and mutual blocks may take much more space than their IDs.
+priv struct ReaderLimits {
+    seen: Set<str> = Set.new<str>(),
+    name_bytes: u64 = 0,
+    members: u64 = 0,
+    level_depth: Vec<u64> = [1],
+    term_depth: Vec<u64> = [],
+}
+
+// Backreferences have already been checked. Count edges without recursively
+// expanding a shared subtree, including the level arguments of a constant.
+priv fn export_expr_depth(doc: LeanExport, limits: ReaderLimits, expr: ExportExpr) -> u64 {
+    let below = match expr {
+        .Sort(level) => limits.level_depth[level],
+        .Const { us, .. } => {
+            let depth: u64 = 0
+            for level in doc.us[us] { depth = std.num.max(depth, limits.level_depth[level]) }
+            depth
+        },
+        .Proj { base, .. } => limits.term_depth[base],
+        .Lam { domain, body } | .Pi { domain, body } => std.num.max(limits.term_depth[domain], limits.term_depth[body]),
+        .App { fun, arg } => std.num.max(limits.term_depth[fun], limits.term_depth[arg]),
+        .Let { ty, value, body } => std.num.max(limits.term_depth[ty], std.num.max(limits.term_depth[value], limits.term_depth[body])),
+        .Var(_) | .Nat(_) | .Str(_) => 0,
+    }
+    below + 1
+}
+
+priv fn read_export_name(mut doc: LeanExport, mut limits: ReaderLimits, tag: str, node: std.json.DocNode) fails { AuditInputError } {
+    wire_object(node, 2)?
+    let pre = wire_ref(wire_field(node, "pre")?, doc.names.len())?
+    let part = if tag == "str" {
+        wire_segment(wire_text(node, "str")?)?
+    } else if tag == "num" {
+        std.text.show(wire_nat(wire_field(node, "i")?)?)
+    } else { fail .UnsupportedFormat }
+    let name = if pre == 0 { move part } else { "${doc.names[pre]}.$part" }
+    limits.name_bytes += name.len()
+    if name.len() > 4096 || limits.name_bytes > AUDIT_MAX_BYTES { fail .Limit }
+    if !limits.seen.insert(name.clone()) { fail .Duplicate }
+    doc.names.push(move name)
+}
+
+priv fn read_export_level(doc: LeanExport, tag: str, node: std.json.DocNode) -> ExportLevel fails { AuditInputError } {
+    if tag == "param" { return .Param(wire_name(node, doc)?) }
+    if tag == "succ" { return .Succ(wire_ref(node, doc.levels.len())?) }
+    if tag != "max" && tag != "imax" { fail .UnsupportedFormat }
+    wire_array(node, 2)?
+    let a = wire_ref(node.at(0) ?? fail .InvalidFormat, doc.levels.len())?
+    let b = wire_ref(node.at(1) ?? fail .InvalidFormat, doc.levels.len())?
+    if tag == "max" { .Max { a, b } } else { .IMax { a, b } }
+}
+
+priv fn read_export_expr(mut doc: LeanExport, tag: str, node: std.json.DocNode) -> ExportExpr fails { AuditInputError } {
+    if tag == "bvar" {
+        let index = wire_nat(node)?
+        if index > 65535 { fail .Limit }
+        return .Var(index)
+    }
+    if tag == "sort" { return .Sort(wire_ref(node, doc.levels.len())?) }
+    if tag == "const" {
+        wire_object(node, 2)?
+        let name = wire_name(wire_field(node, "name")?, doc)?
+        let levels = wire_field(node, "us")?
+        wire_array(levels, 64)?
+        let args: Vec<u64> = []
+        let it = levels.elems()
+        while it.next(levels) is .Some(arg) { args.push(wire_ref(arg, doc.levels.len())?) }
+        let us = doc.us.len()
+        doc.us.push(move args)
+        return .Const { name, us }
+    }
+    if tag == "app" {
+        wire_object(node, 2)?
+        return .App { fun: wire_term(node, "fn", doc)?, arg: wire_term(node, "arg", doc)? }
+    }
+    if tag == "lam" || tag == "forallE" || tag == "letE" {
+        wire_object(node, if tag == "letE" { 5 } else { 4 })?
+        // Binder names may be anonymous; they are not constant references.
+        let _ = wire_ref(wire_field(node, "name")?, doc.names.len())?
+        let domain = wire_term(node, "type", doc)?
+        let body = wire_term(node, "body", doc)?
+        if tag == "letE" {
+            let _ = wire_flag(node, "nondep")?
+            return .Let { ty: domain, value: wire_term(node, "value", doc)?, body }
+        }
+        let info = wire_text(node, "binderInfo")?
+        if info != "default" && info != "implicit" && info != "strictImplicit" && info != "instImplicit" { fail .InvalidFormat }
+        if tag == "lam" { return .Lam { domain, body } }
+        return .Pi { domain, body }
+    }
+    if tag == "proj" {
+        wire_object(node, 3)?
+        return .Proj {
+            name: wire_name(wire_field(node, "typeName")?, doc)?,
+            index: wire_count(node, "idx")?, base: wire_term(node, "struct", doc)?,
+        }
+    }
+    if tag == "natVal" || tag == "strVal" {
+        let text = doc.literals.len()
+        let value = wire_string(node)?
+        if value.len() > 65536 || (tag == "natVal" && value.len() > 4096) { fail .Limit }
+        if tag == "natVal" && (!wire_digits(value) || (value.len() > 1 && value.byte(0) == '0')) { fail .InvalidFormat }
+        doc.literals.push(move value)
+        if tag == "natVal" { return .Nat(text) }
+        return .Str(text)
+    }
+    fail .UnsupportedFormat
+}
+
+priv fn read_export_row(mut doc: LeanExport, mut limits: ReaderLimits, root: std.json.DocNode) fails { AuditInputError } {
+    if !root.is_object() { fail .InvalidFormat }
+    let fields = root.fields()
+    let .Some(first) = fields.next(root) else { fail .InvalidFormat }
+    if root.len() == 1 {
+        if first.key_eq("inductive") { read_export_block(mut doc, mut limits, first.value)? }
+        else { read_export_decl(mut doc, first.key_str(), first.value)? }
+        return
+    }
+    wire_object(root, 2)?
+    let .Some(second) = fields.next(root) else { fail .InvalidFormat }
+    let id_first = first.key_eq("in") || first.key_eq("il") || first.key_eq("ie")
+    let index = if id_first { first } else { second }
+    let data = if id_first { second } else { first }
+    let id = wire_nat(index.value)?
+    let tag = data.key_str()
+    if index.key_eq("in") {
+        if id != doc.names.len() { fail .InvalidReference }
+        read_export_name(mut doc, mut limits, tag, data.value)?
+    } else if index.key_eq("il") {
+        if id != doc.levels.len() { fail .InvalidReference }
+        let level = read_export_level(doc, tag, data.value)?
+        let below = match level {
+            .Succ(child) => limits.level_depth[child],
+            .Max { a, b } | .IMax { a, b } => std.num.max(limits.level_depth[a], limits.level_depth[b]),
+            .Zero | .Param(_) => 0,
+        }
+        if below >= 512 { fail .Limit }
+        limits.level_depth.push(below + 1)
+        doc.levels.push(level)
+    } else if index.key_eq("ie") {
+        if id != doc.terms.len() { fail .InvalidReference }
+        let term = read_export_expr(mut doc, tag, data.value)?
+        let depth = export_expr_depth(doc, limits, term)
+        if depth > 512 { fail .Limit }
+        limits.term_depth.push(depth)
+        doc.terms.push(term)
+    } else { fail .InvalidFormat }
+}
+
+priv fn read_lean_export(source: str) -> LeanExport fails { AuditInputError } {
+    if source.len() > AUDIT_MAX_BYTES { fail .Limit }
+    let json = std.json.Doc.new()
+    let opts = std.json.ParseOptions { max_depth: 8, surrogates: .Reject }
+    let at: u64 = 0
+    let rows: u64 = 0
+    let doc = LeanExport { version: "", revision: "" }
+    let limits = ReaderLimits {}
+    while at < source.len() {
+        let start = at
+        let end = std.bytes.next_line(source, mut at)
+        rows += 1
+        if rows > 500000 || end - start > 1048576 { fail .Limit }
+        if (try json.parse_bytes_into_with(source[start..end], opts)) is .Err(_) { fail .InvalidFormat }
+        if rows == 1 { doc = read_export_header(json.root())? }
+        else { read_export_row(mut doc, mut limits, json.root())? }
+    }
+    if doc.decls.is_empty() { fail .InvalidFormat }
+    audit_validate(doc)?
+    doc
+}
