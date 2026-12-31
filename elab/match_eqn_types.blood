@@ -1,0 +1,182 @@
+namespace loeb.elab
+
+/// The equation types of one definition, with its constant and the body that they came from.
+priv struct MatchEqnTypes { owner: u64, body: u64, types: Vec<u64> }
+
+/// mkEqnTypes: the closed types of all equations for `lhs = rhs` in the current context.
+priv fn match_eqn_types(mut s: State, lhs: u64, rhs: u64) -> Vec<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let ty = infer_type(mut s, lhs)?
+    let first = mk_mvar(mut s, match_eq(mut s, ty, lhs, .Some(rhs))?, .SyntheticOpaque, 0)?
+    let f = TacticFrame { goals: [first] }
+    let out: Vec<u64> = []
+    let todo: Vec<u64> = [first]
+    while !todo.is_empty() {
+        let g = todo.pop() ?? break
+        s.tick()?
+        let d = s.mvars[tactic_id(s, g)?]
+        s.ctx = d.ctx
+        let target = instantiate_mvars(mut s, d.ty)?
+        let .Some(eq) = tactic_app_of(mut s, target, "Eq", 3) else { fail .Unsupported("equation goal") }
+        let right = eq[2]
+        while s.terms.at(right) is .Let { value, body, .. } { right = s.terms.instantiate(body, [value]) }
+        if right != eq[2] { todo.push(tactic_retarget(mut s, g, match_eq(mut s, eq[0], eq[1], .Some(right))?, 0)?); continue }
+        if match_eqn_reducible(mut s, target)? {
+            let next = match_eqn_match(mut s, g)?
+            if next != g { todo.push(next); continue }
+        }
+        if match_eqn_split(mut s, mut f, g, target)? is .Some(subs) {
+            subs.reverse()
+            todo.append_move(move subs)
+            continue
+        }
+        out.push(match_eqn_save(mut s, d.ctx, target)?)
+    }
+    out
+}
+
+/// Parameters, discriminants and alternatives of a matcher that `e` applies in full.
+priv fn match_eqn_app(s: State, e: u64) -> Option<(u64, u64, u64)> {
+    let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return .None }
+    let .Some((np, nd, alts, _)) = tactic_match_shape(s, name) else { return .None }
+    if s.terms.args(e).len() < np + 1 + nd + alts.len() { return .None }
+    .Some((np + 1, nd, alts.len()))
+}
+
+/// The subterms of `root` without repetition, a term before its parts and a function before its argument.
+priv fn match_eqn_visit(mut s: State, e: u64, mut seen: Set<u64>, mut out: Vec<u64>) fails { ElabError } {
+    s.tick()?
+    if !seen.insert(e) { return }
+    out.push(e)
+    match s.terms.at(e) {
+        .App { fun, arg } => { match_eqn_visit(mut s, fun, mut seen, mut out)?; match_eqn_visit(mut s, arg, mut seen, mut out)? },
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } => { match_eqn_visit(mut s, ty, mut seen, mut out)?; match_eqn_visit(mut s, body, mut seen, mut out)? },
+        .Let { ty, value, body, .. } => {
+            match_eqn_visit(mut s, ty, mut seen, mut out)?
+            match_eqn_visit(mut s, value, mut seen, mut out)?
+            match_eqn_visit(mut s, body, mut seen, mut out)?
+        },
+        .Proj { value, .. } => match_eqn_visit(mut s, value, mut seen, mut out)?,
+        _ => {},
+    }
+}
+
+/// shouldUseSimpMatch
+priv fn match_eqn_reducible(mut s: State, target: u64) -> bool fails { ElabError } {
+    let seen: Set<u64> = Set.new()
+    let parts: Vec<u64> = []
+    match_eqn_visit(mut s, target, mut seen, mut parts)?
+    for e in parts {
+        let .Some((first, nd, _)) = match_eqn_app(s, e) else { continue }
+        for d in s.terms.args(e).slice(first, first + nd) { if match_is_ctor_app(mut s, d)? { return true } }
+    }
+    false
+}
+
+/// splitMatch?: a matcher that cannot be split gives way to the next one.
+priv fn match_eqn_split(mut s: State, mut f: TacticFrame, g: u64, target: u64) -> Option<Vec<u64>> fails { ElabError } {
+    let seen: Set<u64> = Set.new()
+    let parts: Vec<u64> = []
+    match_eqn_visit(mut s, target, mut seen, mut parts)?
+    for e in parts {
+        if s.terms.facts[e].loose != 0 { continue }
+        let .Some((first, nd, alts)) = match_eqn_app(s, e) else { continue }
+        let args = s.terms.args(e)
+        if args.len() != first + nd + alts || !args.slice(first, first + nd).any({ d => s.terms.at(d) is .FVar { .. } }) { continue }
+        let point = save(mut s)?
+        let frame = f.clone()
+        match (try tactic_split_match(mut s, mut f, g, e, 0)) {
+            .Ok(gs) => return .Some(gs),
+            .Err(err) => {
+                if !(err is .Message { .. }) { fail move err }
+                restore(mut s, point)?
+                f = move frame
+            },
+        }
+    }
+    .None
+}
+
+priv fn match_eqn_vars(mut s: State, t: u64, vars: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let e = instantiate_mvars(mut s, t)?
+    [x for x in vars if s.terms.abstract_over(e, [x]) != e]
+}
+
+/// saveEqn: the target over the variables that it needs and the relevant propositions.
+priv fn match_eqn_save(mut s: State, ctx: u64, target: u64) -> u64 fails { ElabError } {
+    let vars = [s.terms.mk(.FVar { id }) for id in s.locals(ctx)]
+    let used = match_eqn_vars(mut s, target, vars)?
+    let i = vars.len()
+    while i > 0 {
+        i -= 1
+        if !used.contains(vars[i]) { continue }
+        for x in match_eqn_vars(mut s, infer_type(mut s, vars[i])?, vars)? { if !used.contains(x) { used.push(x) } }
+    }
+    let order = [x for x in vars if used.contains(x)]
+    let grew = true
+    while grew {
+        grew = false
+        for x in vars {
+            if order.contains(x) { continue }
+            let ty = instantiate_mvars(mut s, infer_type(mut s, x)?)?
+            if !induct_is_prop(mut s, ty)? || match_eqn_irrelevant(mut s, ty, order)? { continue }
+            grew = true
+            match_eqn_push(mut s, x, vars, mut order)?
+        }
+    }
+    let body = match_unfold_named(mut s, target)
+    i = order.len()
+    while i > 0 {
+        i -= 1
+        let y = order[i]
+        if match_relation(mut s, infer_type(mut s, y)?, "Eq", 3, false)? is .Some(a) && is_def_eq(mut s, a[1], a[2], .Reducible)? {
+            if !match_depends(mut s, body, [y])? { continue }
+            let sides = tactic_app_of(mut s, body, "Eq", 3)
+            if sides is .Some(b) && !match_depends(mut s, b[1], [y])? {
+                body = match_replace_vars(mut s, body, [y], [match_eq(mut s, a[0], a[1], .None)?])
+                continue
+            }
+        }
+        body = mk_pi(mut s, [y], body)?
+    }
+    if s.terms.facts[body].fvar || s.terms.facts[body].mvar { fail .Unsupported("dependent equation parameters") }
+    body
+}
+
+/// isIrrelevant: a proposition about none of `used`, or an equation that substitution eliminates.
+priv fn match_eqn_irrelevant(mut s: State, ty: u64, used: Vec<u64>) -> bool fails { ElabError } {
+    if match_eqn_vars(mut s, ty, used)?.is_empty() { return true }
+    let .Some(a) = tactic_app_of(mut s, ty, "Eq", 3) else { return false }
+    [a[1], a[2]].any { v => s.terms.at(v) is .FVar { .. } && !used.contains(v) }
+}
+
+priv fn match_eqn_push(mut s: State, x: u64, vars: Vec<u64>, mut order: Vec<u64>) fails { ElabError } {
+    for y in match_eqn_vars(mut s, infer_type(mut s, x)?, vars)? { if !order.contains(y) { match_eqn_push(mut s, y, vars, mut order)? } }
+    order.push(x)
+}
+
+/// removeUnusedEqnHypotheses: the type and value without the binders that neither needs.
+priv fn match_eqn_prune(mut s: State, ty: u64, value: u64) -> (u64, u64) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let xs: Vec<u64> = []
+    let (t, v) = (ty, value)
+    while s.terms.at(v) is .Lam { .. } {
+        let (x, b) = match_open_lambda(mut s, v)?
+        let .Pi { body, .. } = s.terms.at(t) else { fail .Unsupported("equation binders") }
+        xs.push(x)
+        v = b
+        t = s.terms.instantiate(body, [x])
+    }
+    let used: Vec<u64> = []
+    let i = xs.len()
+    while i > 0 {
+        i -= 1
+        if !match_depends(mut s, t, [xs[i]])? && !match_depends(mut s, v, [xs[i]])? { continue }
+        used.insert(0, xs[i]) ?? (fail .Unsupported("equation binders"))
+        t = mk_pi(mut s, [xs[i]], t)?
+        v = mk_lambda(mut s, [xs[i]], v)?
+    }
+    if used.len() == xs.len() { (ty, value) } else { (t, v) }
+}
