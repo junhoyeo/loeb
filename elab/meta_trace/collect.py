@@ -6,7 +6,7 @@ def census(log):
     m=re.search(r'^COUNTS (\d+) (\d+) (\d+)$',log,re.M)
     if not m: raise RuntimeError(log[-600:])
     return list(map(int,m.groups()))
-def collect(exe,ml,out):
+def collect(exe,ml,out,quotas=(10000,10000,5000)):
     out.mkdir(exist_ok=True,parents=True)
     counts=[]
     def run(mod,settings,consume):
@@ -20,7 +20,6 @@ def collect(exe,ml,out):
         return census(log.read_text())
     for m in MODULES:counts.append(run(m,[0]*6,lambda _:None))
     totals=[sum(col) for col in zip(*counts)]
-    quotas=[10000,10000,5000]
     if any(a<b for a,b in zip(totals,quotas)):raise ValueError((totals,quotas))
     seen=[0]*3
     for m,ns in zip(MODULES,counts):
@@ -37,4 +36,5 @@ def collect(exe,ml,out):
     (out/'census.json').write_text(json.dumps(dict(zip(MODULES,counts)),indent=2)+'\n')
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('exe',type=P);p.add_argument('mathlib',type=P);p.add_argument('out',type=P)
-    a=p.parse_args();collect(a.exe.resolve(),a.mathlib.resolve(),a.out.resolve())
+    p.add_argument('--equality-only',action='store_true',help='sample 20,000 equality calls without reduction or instance probes in the output')
+    a=p.parse_args();collect(a.exe.resolve(),a.mathlib.resolve(),a.out.resolve(),(20000,0,0) if a.equality_only else (10000,10000,5000))
