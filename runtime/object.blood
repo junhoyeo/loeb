@@ -1,0 +1,118 @@
+namespace loeb.rt
+
+/// Bits is an unboxed IR register (including IEEE float bits). Tagged is an immediate
+/// Lean object: zero, small Nat, or nullary constructor. Ref indexes Vm.heap.
+@derive(Copy, Eq)
+pub enum Value { Bits { bits: u64 }, Tagged { n: u64 }, Ref { id: u64 } }
+
+pub enum RtError { Missing { name: str }, Lean { value: Value }, Panic, Timeout }
+
+pub enum Object {
+    Dead,
+    Ctor { tag: u64, fields: Vec<Value>, scalars: Vec<u8> },
+    Closure { fun: u64, captures: Vec<Value> },
+    Array { items: Vec<Value> },
+    ScalarArray { width: u64, bytes: Vec<u8> },
+    String { text: str },
+    Big { negative: bool, magnitude: loeb.BigNat },
+    Thunk { value: Value, forced: bool },
+    Task { result: Value },
+    Reference { value: Value },
+    External { class: u64, handle: u64 },
+}
+
+pub struct Slot { rc: u64, obj: Object }
+
+pub struct Vm {
+    ir: IrStore = IrStore {},
+    constants: Map<u64,Value> = Map.new(),
+    active_constants: Set<u64> = Set.new(),
+    steps: u64 = 0,
+    last_function: u64 = 0,
+    last_pc: u64 = 0,
+    startup: bool = true,
+    initialized_modules: u64 = 0,
+    initialized: Set<u64> = Set.new(),
+    init_failure: Option<RtError> = .None,
+    heap: Vec<Slot> = [], free: Vec<u64> = [],
+    /// Stable interned C symbol ids; the library resolves each symbol at load time.
+    extern_names: Map<str,u64> = Map.new(),
+    fuel: u64 = 10000000,
+}
+
+pub fn Vm.alloc(mut vm: Vm, move obj: Object) -> Value {
+    let slot = Slot { rc: 1, obj: move obj }
+    if (try vm.free.pop()) is .Ok(id) { vm.heap[id] = move slot; return .Ref { id } }
+    let id = vm.heap.len()
+    vm.heap.push(move slot)
+    .Ref { id }
+}
+
+pub fn Vm.object_id(vm: Vm, v: Value) -> u64 fails { RtError } {
+    let .Ref { id } = v else { fail .Panic }
+    if id >= vm.heap.len() || vm.heap[id].rc == 0 { fail .Panic }
+    id
+}
+
+pub fn Vm.exclusive(vm: Vm, v: Value) -> bool fails { RtError } {
+    if v is .Ref { .. } { vm.heap[vm.object_id(v)?].rc == 1 } else { false }
+}
+
+pub fn Vm.inc(mut vm: Vm, v: Value, n: u64) fails { RtError } {
+    if v is .Ref { .. } {
+        let id = vm.object_id(v)?
+        let rc = vm.heap[id].rc
+        if rc == std.u64.MAX { return }
+        if n >= std.u64.MAX-rc { fail .Panic }
+        vm.heap[id].rc += n
+    }
+}
+
+pub fn Vm.dec(mut vm: Vm, v: Value, n: u64) fails { RtError } {
+    if !(v is .Ref { .. }) || n == 0 { return }
+    let work: Vec<(Value,u64)> = [(v,n)]
+    while !work.is_empty() {
+        let (x,count) = work.pop() ?? (Value.Tagged(0),0u64)
+        if !(x is .Ref { .. }) { continue }
+        let id = vm.object_id(x)?
+        let rc = vm.heap[id].rc
+        if rc == std.u64.MAX { continue }
+        if count > rc { fail .Panic }
+        vm.heap[id].rc -= count
+        if rc != count { continue }
+        let obj = std.mem.replace(mut vm.heap[id].obj,Object.Dead)
+        match move obj {
+            .Ctor { fields, .. } => { for child in fields { work.push((child,1)) } },
+            .Closure { captures, .. } => { for child in captures { work.push((child,1)) } },
+            .Array { items } => { for child in items { work.push((child,1)) } },
+            .Thunk { value, .. } | .Reference { value } => work.push((value,1)),
+            .Task { result } => work.push((result,1)),
+            _ => {},
+        }
+        vm.free.push(id)
+    }
+}
+
+pub fn Vm.ctor(mut vm: Vm, tag: u64, move fields: Vec<Value>, scalar_bytes: u64) -> Value fails { RtError } {
+    if fields.is_empty() && scalar_bytes == 0 { return .Tagged { n: tag } }
+    if tag > 243 || fields.len() > 255 || scalar_bytes > 1024 { fail .Panic }
+    vm.alloc(.Ctor { tag,fields: move fields,scalars: Vec.zeroed_u8(scalar_bytes) })
+}
+
+pub fn Vm.field(vm: Vm, v: Value, index: u64) -> Value fails { RtError } {
+    let id = vm.object_id(v)?
+    if vm.heap[id].obj is .Ctor { fields, .. } && index < fields.len() { return fields[index] }
+    fail .Panic
+}
+
+pub fn Vm.tag(vm: Vm, v: Value) -> u64 fails { RtError } {
+    match v {
+        .Tagged { n } => n, .Bits { bits } => bits,
+        .Ref { .. } => match vm.heap[vm.object_id(v)?].obj {
+            .Ctor { tag, .. } => tag, .Closure { .. } => 245, .Array { .. } => 246,
+            .ScalarArray { .. } => 248, .String { .. } => 249, .Big { .. } => 250,
+            .Thunk { .. } => 251, .Task { .. } => 252, .Reference { .. } => 253,
+            .External { .. } => 254, .Dead => fail .Panic,
+        },
+    }
+}

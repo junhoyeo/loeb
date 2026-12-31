@@ -1,0 +1,35 @@
+import Lean
+open Lean Meta
+
+/-- The boundary takes an existing goal and returns the assigned proof, not a
+    tactic success flag. Check the assignment in the goal's local context. -/
+def vmRunGrind (goal : MVarId) (stx : Syntax) : MetaM Expr := goal.withContext do
+  let (rest, _) ← Elab.runTactic goal stx
+  unless rest.isEmpty && (← goal.isAssigned) do throwError "grind did not assign the goal"
+  let proof ← instantiateMVars (.mvar goal)
+  if proof.hasMVar || proof.hasSorry then throwError "incomplete grind proof"
+  checkWithKernel proof
+  unless ← isDefEq (← goal.getType) (← inferType proof) do throwError "wrong grind assignment type"
+  return proof
+
+/-- Adapter for a native goal closed over its local variables. Introduce exactly
+    those variables, run grind, and abstract them again for the native caller. -/
+def vmGrindClosed (env : Environment) (target : Expr) (locals : Nat) : IO Expr := do
+  let stx ← IO.ofExcept (Parser.runParserCategory env `tactic "grind")
+  let ctx : PPContext := { env }
+  ctx.runMetaM <| forallBoundedTelescope target (some locals) fun xs ty => do
+    let hole ← mkFreshExprMVar ty .syntheticOpaque
+    let proof ← vmRunGrind hole.mvarId! stx
+    let result ← mkLambdaFVars xs proof
+    checkWithKernel result
+    unless ← isDefEq target (← inferType result) do throwError "wrong closed grind proof"
+    return result
+
+unsafe def main : IO Unit := do
+  initSearchPath (← findSysroot)
+  enableInitializersExecution
+  let env ← importModules #[{module := `Mathlib.Basic.Logic.Basic}] {} (loadExts := true)
+  let some info := env.find? `xor_comm | throw (IO.userError "missing xor_comm")
+  let proof ← vmGrindClosed env info.type 2
+  if proof.hasFVar || proof.hasMVar then throw (IO.userError "open result")
+  IO.println "assigned xor_comm goal; kernel checked"
