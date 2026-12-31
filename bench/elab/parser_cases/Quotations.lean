@@ -39,3 +39,8 @@ open Lean.Elab.Command
 #check_failure `(· $x)
 #check_failure `(($h:hygieneInfo $x))
 end
+#check_failure `(tactic| intro $xs*)
+#check_failure `(tactic| intro $x $y)
+#check_failure `(tactic| intro $x)
+#check_failure `(tactic| intro $x:ident)
+#check_failure `(tactic| match $x:term with | _ => rfl)
