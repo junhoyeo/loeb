@@ -1,0 +1,271 @@
+namespace loeb.elab
+
+priv fn tactic_packet(path: str) -> ModuleImage needs { std.sys.Fs } fails { ElabError } {
+    let img = ModuleImage {}
+    module_load_part(mut img,path)?
+    img
+}
+
+priv fn tactic_packet_items(img: ModuleImage, o: ModuleObj, field: u64) -> Vec<u64> fails { ElabError } {
+    let a = module_array(img,module_child(img,o,field)?)?
+    let xs: Vec<u64> = []
+    for i in 0..module_count(img,a) { xs.push(module_item(img,a,i)?) }
+    xs
+}
+
+priv fn tactic_packet_syntax(mut s: State, mut img: ModuleImage, ptr: u64) -> u64 fails { ElabError } {
+    s.tick()?
+    if ptr == 1 { return 0 }
+    let o = module_obj(img,ptr)?
+    if o.tag == 3 {
+        let k = module_named(mut img,mut s.names,o,0)?
+        let cs: Vec<u64> = []
+        for p in tactic_packet_items(img,o,1)? { cs.push(tactic_packet_syntax(mut s,mut img,p)?) }
+        return s.stx_node(k,move cs,0,0)
+    }
+    if o.tag == 1 {
+        let text = module_string(img,module_child(img,o,0)?)?
+        s.stx.push(SyntaxNode { node: .Atom {text: move text},start: 0,end: 0 })
+        return s.stx.len()-1
+    }
+    module_shape(o,2,4)?
+    let n = module_named(mut img,mut s.names,o,0)?
+    let raw = module_string(img,module_child(img,o,1)?)?
+    let scopes = module_nats(img,module_child(img,o,2)?)?
+    let id = s.stx.len()
+    s.stx.push(SyntaxNode {node: .Ident {name: n,raw: move raw,scopes: move scopes},start: 0,end: 0})
+    let rs: Vec<ParserResolution> = []
+    for p in module_list(img,module_child(img,o,3)?)? {
+        let r = module_obj(img,p)?
+        let name = module_named(mut img,mut s.names,r,0)?
+        if r.tag == 0 { rs.push(.Namespace {name}) }
+        else {
+            let fields: Vec<str> = []
+            for f in module_list(img,module_child(img,r,1)?)? { fields.push(module_string(img,f)?) }
+            rs.push(.Decl {name,fields: move fields})
+        }
+    }
+    parser_record_resolutions(mut s,id,move rs)
+    id
+}
+
+priv fn tactic_packet_replace(mut ts: Terms, t: u64, mut memo: Map<u64,u64>) -> u64 {
+    if memo.get_cloned(t) is .Some(v) { return v }
+    let r = match ts.at(t) {
+        .App {fun,arg} => ts.mk(.App {fun: tactic_packet_replace(mut ts,fun,mut memo),arg: tactic_packet_replace(mut ts,arg,mut memo)}),
+        .Pi {name,info,ty,body} => ts.mk(.Pi {name,info,ty: tactic_packet_replace(mut ts,ty,mut memo),body: tactic_packet_replace(mut ts,body,mut memo)}),
+        .Lam {name,info,ty,body} => ts.mk(.Lam {name,info,ty: tactic_packet_replace(mut ts,ty,mut memo),body: tactic_packet_replace(mut ts,body,mut memo)}),
+        .Let {name,ty,body,value,nondep} => ts.mk(.Let {name,ty: tactic_packet_replace(mut ts,ty,mut memo),body: tactic_packet_replace(mut ts,body,mut memo),value: tactic_packet_replace(mut ts,value,mut memo),nondep}),
+        .Proj {strukt,index,value} => ts.mk(.Proj {strukt,index,value: tactic_packet_replace(mut ts,value,mut memo)}),
+        _ => t,
+    }
+    memo.insert(t,r)
+    r
+}
+
+priv fn tactic_packet_expr(mut s: State,mut img: ModuleImage,p: u64,xs: Vec<u64>,mut memo: Map<u64,u64>) -> u64 fails { ElabError } {
+    let v = module_expr(mut img,mut s.names,mut s.terms,p,0)?
+    let e = if memo.is_empty() { v } else { tactic_packet_replace(mut s.terms,v,mut memo) }
+    s.terms.instantiate(e,xs)
+}
+
+priv fn tactic_packet_goals(mut s: State, mut img: ModuleImage, root: ModuleObj, mut markers: Map<u64,u64>) -> Vec<u64> fails { ElabError } {
+    let goals: Vec<u64> = []
+    let ids: Map<u64,u64> = Map.new()
+    let memo: Map<u64,u64> = Map.new()
+    let holes: Map<u64,u64> = Map.new()
+    let raw: Vec<(u64,u64)> = []
+    for p in tactic_packet_items(img,root,1)? {
+        let g = module_obj(img,p)?
+        for h in tactic_packet_items(img,g,3)? {
+            let d = module_obj(img,h)?
+            let n = module_named(mut img,mut s.names,d,0)?
+            if holes.contains(n) { continue }
+            if module_byte(img,d,0)? != 0 { fail .Unsupported("delayed metavariable in replay input") }
+            let k: MVarKind = match module_field_nat(img,d,4)? {0 => .Natural,1 => .Synthetic,2 => .SyntheticOpaque,_ => fail module_bad(d.at)}
+            let id = s.mvars.len()
+            let v = mk_mvar(mut s,s.terms.mk(.Sort {level: 0}),k,module_named(mut img,mut s.names,d,3)?)?
+            let mark = s.terms.mk(.Const {name: s.names.str(n,"_tacticReplayMVar"),levels: 0})
+            markers.insert(id,mark)
+            memo.insert(mark,v)
+            holes.insert(n,id)
+            raw.push((id,h))
+        }
+    }
+    for p in tactic_packet_items(img,root,1)? {
+        let g = module_obj(img,p)?
+        s.ctx = 0
+        let xs: Vec<u64> = []
+        for ptr in tactic_packet_items(img,g,1)? {
+            let l = module_obj(img,ptr)?
+            let id = module_named(mut img,mut s.names,l,0)?
+            let name = module_named(mut img,mut s.names,l,1)?
+            let ty = tactic_packet_expr(mut s,mut img,module_child(img,l,2)?,xs,mut memo)?
+            let v = module_option(img,module_child(img,l,3)?)?
+            let value: Option<u64> = if v is .Some(x) { .Some(tactic_packet_expr(mut s,mut img,x,xs,mut memo)?) } else { Option.None<u64> }
+            let info: BinderInfo = match module_field_nat(img,l,4)? {
+                0 => BinderInfo.Default, 1 => .Implicit, 2 => .StrictImplicit, 3 => .InstImplicit, _ => fail module_bad(l.at),
+            }
+            let decl = LocalDecl { name,ty,value,info,hidden: module_byte(img,l,0)? != 0,nondep: module_byte(img,l,1)? != 0 }
+            if ids.get_cloned(id) is .Some(fid) {
+                let old = s.fvars[fid]
+                if old.ty != ty || old.value != value || old.name != name || old.info != info || old.hidden != decl.hidden || old.nondep != decl.nondep {
+                    fail .Unsupported("shared local with different declarations")
+                }
+                s.contexts.push(Context {parent: s.ctx,fvar: fid})
+                s.ctx = s.contexts.len()-1
+                xs.push(s.terms.mk(.FVar {id: fid}))
+            } else {
+                let fid = s.fvars.len()
+                xs.push(s.push_local(decl))
+                ids.insert(id,fid)
+            }
+        }
+        let ty = tactic_packet_expr(mut s,mut img,module_child(img,g,2)?,xs,mut memo)?
+        goals.push(mk_mvar(mut s,ty,.SyntheticOpaque,module_named(mut img,mut s.names,g,0)?)?)
+    }
+    for (id,p) in raw {
+        let d = module_obj(img,p)?
+        let xs: Vec<u64> = []
+        let ctx = 0u64
+        for n in module_name_array(mut img,mut s.names,module_child(img,d,2)?)? {
+            let fid = ids.get_cloned(n) ?? (fail .Unsupported("metavariable context outside replayed goals"))
+            xs.push(s.terms.mk(.FVar {id: fid}))
+            s.contexts.push(Context {parent: ctx,fvar: fid})
+            ctx = s.contexts.len()-1
+        }
+        s.mvars[id].ctx = ctx
+        s.mvars[id].ty = tactic_packet_expr(mut s,mut img,module_child(img,d,1)?,xs,mut memo)?
+    }
+    goals
+}
+
+priv fn tactic_packet_trace(mut s: State, goals: Vec<u64>, markers: Map<u64,u64>) -> str fails { ElabError } {
+    let point = save(mut s)?
+    defer meta_rollback(mut s,point)
+    for id in markers.keys_view() {
+        if s.mvars[id].value.is_none() && markers.get_cloned(id) is .Some(term) { meta_set_expr(mut s,id,term) }
+    }
+    tactic_trace_goals(mut s,goals,true)
+}
+
+priv fn tactic_packet_db(mut s: State, mut img: ModuleImage) fails { ElabError } {
+    tactic_simp_index(mut s)?
+    let generated = std.mem.take(mut s.tactics.simp.generated)
+    s.tactics.simp = TacticSimpIndex { images: s.modules.images.len(),builtins: true,generated: move generated }
+    s.modules.extensions.simp.clear()
+    let root = module_obj(img,img.parts[0].root)?
+    for p in tactic_packet_items(img,root,0)? { module_simp(mut s,mut img,module_obj(img,p)?,0)? }
+    for p in tactic_packet_items(img,root,1)? {
+        let pair = module_obj(img,p)?
+        let v = module_obj(img,module_child(img,pair,0)?)?
+        let n = module_named(mut img,mut s.names,v,0)?
+        let ks = module_keys(mut img,mut s.names,module_child(img,v,1)?)?
+        tactic_proc_path(mut s,imported_instance_path(mut s,ks)?,n,0,module_byte(img,v,0)? != 0)
+    }
+    for p in tactic_packet_items(img,root,2)? {
+        let v = module_obj(img,p)?
+        let n = module_named(mut img,mut s.names,v,0)?
+        let f = module_named(mut img,mut s.names,v,1)?
+        let hyps = module_nats(img,module_child(img,v,2)?)?
+        let cs = s.tactics.simp.congr.remove(f) ?? []
+        cs.push(TacticCongrRule {name: n,scope: 0,priority: module_field_nat(img,v,3)?,hyps: move hyps})
+        s.tactics.simp.congr.insert(f,move cs)
+    }
+    tactic_simp_index(mut s)?
+}
+
+priv fn tactic_packet_call(mut s: State, mut img: ModuleImage) -> str fails { ElabError } {
+    let root = module_obj(img,img.parts[0].root)?
+    let tac = tactic_packet_syntax(mut s,mut img,module_child(img,root,0)?)?
+    let markers: Map<u64,u64> = Map.new()
+    let goals = tactic_packet_goals(mut s,mut img,root,mut markers)?
+    s.scope.curr_namespace = module_named(mut img,mut s.names,root,2)?
+    let opens = module_list(img,module_child(img,root,3)?)?
+    opens.reverse()
+    for p in opens {
+        let o = module_obj(img,p)?
+        let n = module_named(mut img,mut s.names,o,0)?
+        if o.tag == 0 { s.scope.opens.push(.Simple {ns: n,hiding: module_names(mut img,mut s.names,module_child(img,o,1)?)?}) }
+        else { s.scope.opens.push(.Explicit {alias: n,target: module_named(mut img,mut s.names,o,1)?}) }
+    }
+    s.scope.scoped = module_name_array(mut img,mut s.names,module_child(img,root,4)?)?
+    for p in tactic_packet_items(img,root,5)? {
+        let o = module_obj(img,p)?
+        s.scope.options.insert(module_named(mut img,mut s.names,o,0)?,module_string(img,module_child(img,o,1)?)?)
+    }
+    s.matching.decl_name = module_named(mut img,mut s.names,root,6)?
+    s.terms_elab.aux_owner = s.matching.decl_name
+    let removed: Set<u64> = Set.new()
+    for n in module_name_array(mut img,mut s.names,module_child(img,root,8)?)? { let _ = removed.insert(n) }
+    if !removed.is_empty() {
+        s.env.instances = [e for e in s.env.instances if !removed.contains(e.name)]
+        s.modules.extensions.scoped_instances = [e for e in s.modules.extensions.scoped_instances if !removed.contains(e.1.name)]
+        s.classes = ClassState {}
+    }
+    for p in tactic_packet_items(img,root,7)? {
+        let v = module_obj(img,p)?
+        add_instance(mut s,module_named(mut img,mut s.names,v,0)?,module_field_nat(img,v,1)?)?
+    }
+    let before = tactic_packet_trace(mut s,goals,markers)?
+    let frame = TacticFrame {goals: move goals}
+    let r = try tactic_eval(mut s,mut frame,tac)
+    if r is .Err(err) { return "{\"before\":$before,\"status\":${std.json.encode(command_status(err))}}" }
+    tactic_prune(s,mut frame)?
+    "{\"before\":$before,\"after\":${tactic_packet_trace(mut s,frame.goals,markers)?},\"status\":\"ok\"}"
+}
+
+pub fn tactic_replay_run(mod: str, dir: str, plan: str, search: Vec<str>) needs { std.sys.Fs,std.sys.Stdio } fails { ElabError,std.sys.IoError } {
+    let base = State.new()
+    let first = tactic_packet("$dir/env0.bin")?
+    let root = module_root(first)?
+    base.scope.module_mode = module_byte(first,root,0)? != 0
+    base.scope.main_module = base.name(mod)
+    for p in tactic_packet_items(first,root,0)? {
+        let imp = module_obj(first,p)?
+        let dep = module_named(mut first,mut base.names,imp,0)?
+        if base.scope.module_mode { import_module(mut base,search,dep)? } else { import_private_module(mut base,search,dep)? }
+    }
+    parser_prepare_imports(mut base)?
+    for line in plan.lines() {
+        if line.is_empty() { continue }
+        let fields = line.split(" ")
+        if fields.len() != 3 { fail module_error("expected event, environment and simp database") }
+        for n in fields { let _ = dump_number(n)? }
+        let s = base.clone()
+        s.fuel = 3000000
+        let result = try {
+            let env = tactic_packet("$dir/env${fields[1]}.bin")?
+            module_index(mut s,mut env)?
+            module_extensions(mut s,mut env)?
+            s.modules.images.push(move env)
+            s.modules.files.push("$dir/env${fields[1]}.bin")
+            parser_prepare_imports(mut s)?
+            let db = tactic_packet("$dir/simp${fields[2]}.bin")?
+            tactic_packet_db(mut s,mut db)?
+            let pkt = tactic_packet("$dir/call${fields[0]}.bin")?
+            tactic_packet_call(mut s,mut pkt)?
+        }
+        let row = match move result {
+            .Ok(v) => move v,
+            .Err(err) => "{\"status\":${std.json.encode(command_status(err))},\"phase\":\"restore\"}",
+        }
+        std.sys.Stdio.write_out("{\"id\":${fields[0]},\"result\":$row}\n")?
+    }
+}
+
+namespace loeb.elab.tactic_replay_cli
+pub fn main() -> u8 fails {std.sys.IoError,std.Malformed} {
+    provide {std.sys.Host} {
+        let args = std.os.args()
+        if args.len() != 3 { std.sys.Stdio.eprintln("usage: MODULE DIRECTORY PLAN"); return 2 }
+        let search = (std.sys.Env.var("LEAN_PATH") ?? "").split(":")
+        try { loeb.elab.tactic_replay_run(args[0],args[1],std.sys.Fs.read_text(args[2])?,search)? } catch {
+            loeb.elab.ElabError.Unsupported {what} => { std.sys.Stdio.eprintln(what); return 1 },
+            loeb.elab.ElabError.Message {text,..} => { std.sys.Stdio.eprintln(text); return 1 },
+            loeb.elab.ElabError.Kernel {..} | loeb.elab.ElabError.Postpone | loeb.elab.ElabError.Timeout => { std.sys.Stdio.eprintln("could not initialize tactic replay"); return 1 },
+            _ => ?,
+        }
+        0
+    }
+}
