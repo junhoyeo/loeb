@@ -109,3 +109,31 @@ declaration weights, including a separately labeled terminal unvisited suffix.
 The JSON checkpoints keep individual events; `library.md` groups them across
 the sample and identifies the first observed root of each module. A failure of
 Lean itself does not authorize substituting compiled terms for source evidence.
+
+## Structural type differences
+
+The term-match classes and historical strict coverage remain unchanged. For
+each `different type`, `compare.py` additionally batches the serialized type
+and universe parameters through `DumpEnv.lean --types FILE MODULE CANDIDATES`.
+The oracle decodes the type root (never the value), checks it with `Kernel.check`
+and checks its kind reduces to a sort. It aligns declaration universe
+parameters by position and calls `Kernel.isDefEq`, preserving errors separately
+from false. A different number of universe binders is a signature mismatch.
+Binder annotations remain part of structural comparison even though they
+alone do not change kernel conversion. Type conversion alone never verifies a
+body, and no audit class earns strict term-match credit.
+
+The `type_audit` rows split structural discrepancies into (a) conversion failures,
+invalid types/signatures, (b) definitionally equal types, and (c) witnessed
+upstream failures. The diagnostic for (c) requires an earlier failed name,
+a missing reference constant, and a new, used implicit binder of the same name.
+Per-command family or type links can carry that witness to generated constants;
+the report keeps both the kernel outcome and the witness. Exceptions such as
+resource limits or unknown names without supporting evidence stay unchecked,
+never category (a). No diagnostic recovery artifact is source evidence.
+
+To re-audit a measured discovery run without repeating unrelated modules, use
+`audit_library_types.py --checkpoints DIR --loeb-elab /absolute/driver --mathlib
+/absolute/mathlib --base REV --report FILE.md`. It checks the archived binary
+digest, source hashes, Lean/Mathlib versions, strict counts and discrepancy
+names before writing a report. The original checkpoints are read only.

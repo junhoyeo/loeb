@@ -111,7 +111,7 @@ def worker(task, stage):
     crash = p.returncode not in (0, 1) or (p.returncode != 0 and (
         not p.stdout.strip() or "trap" in p.stderr.lower() or "panic" in p.stderr.lower()))
     status = "crash" if crash else ("protocol error" if r["driver_error"] else "ok")
-    return dict(roots=root_analysis, status=status, exit=p.returncode, diagnostic=(r["driver_error"] or p.stderr)[-750:],
+    return dict(type_audit=r["type_audit"], roots=root_analysis, status=status, exit=p.returncode, diagnostic=(r["driver_error"] or p.stderr)[-750:],
                 total=r["total"], counts=r["counts"], causes=r["declaration_causes"],
                 wrong_types=[x["name"] for x in r["declarations"] if x["result"]=="different type"],
                 complete=r["all_same"] and p.returncode==0, unnamed=r["unmatched_commands"][:1])
