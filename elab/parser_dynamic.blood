@@ -1,0 +1,209 @@
+namespace loeb.elab
+
+priv fn parser_dynamic(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>, cat: u64, prec: u64, trailing: bool, lhs: u64) -> Option<u64> fails { ElabError } {
+    if s.parser.registry.rules.is_empty() { return .None }
+    if c.tk.tag != .Atom && c.tk.tag != .Ident { return .None }
+    let token = s.names.texts.get_cloned_str(src[c.tk.start..c.tk.end])
+    let .Some(text) = token else { return .None }
+    let .Some(n) = s.names.nodes.get_cloned(.Str { parent: 0, text }) else { return .None }
+    let found = s.parser.registry.by_token.get_cloned((0, cat, trailing, n))
+    for scope in s.scope.scoped {
+        if s.parser.registry.by_token.get_cloned((scope, cat, trailing, n)) is .Some(scoped) {
+            if found is .Some(other) && other != scoped { fail .Unsupported("overlapping scoped syntax") }
+            found = .Some(scoped)
+        }
+    }
+    let .Some(i) = found else { return .None }
+    let bp = s.parser.registry.rules[i].prec
+    if prec > bp { return .None }
+    let skip = if trailing { 1u64 } else { 0u64 }
+    if trailing && s.parser.registry.rules[i].parts[0] is .Slot { prec: required, .. } && lhs < required { return .None }
+    let start = c
+    let base = out.len()
+    let length = s.parser.registry.rules[i].parts.len()
+    for j in skip..length {
+        let part = s.parser.registry.rules[i].parts[j].clone()
+        let ok = match part {
+            .Token { sym, alias, .. } => {
+                let raw = src[c.tk.start..c.tk.end]
+                if raw == sym || (!alias.is_empty() && raw == alias) {
+                    out.push(parser_leaf(mut s, src, c.tk, true))
+                    parser_advance(mut s, src, mut c, c.tk.end)?
+                    true
+                } else { false }
+            },
+            .Sep { cat: child, prec: rbp, sep, nonempty, trailing: allow_tail, .. } =>
+                parser_sep(mut s, src, mut c, mut out, child, rbp, sep, nonempty, allow_tail)?,
+            .Slot { cat: child, prec: rbp, .. } => parser_category(mut s, src, mut c, mut out, child, rbp)?,
+        }
+        if !ok {
+            c = start
+            out.truncate(base)
+            return .None
+        }
+    }
+    let kind = s.parser.registry.rules[i].kind
+    parser_wrap(mut s, mut out, base - skip, kind)
+    .Some(bp)
+}
+
+priv fn parser_category(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>, cat: u64, rbp: u64) -> bool fails { ElabError } {
+    if cat == s.name("term") { return parser_pratt(mut s, src, mut c, mut out, rbp, false)? }
+    if cat == s.name("level") { return parser_pratt(mut s, src, mut c, mut out, rbp, true)? }
+    if cat == s.name("command") { return parser_command_core(mut s, src, mut c, mut out)? }
+    if c.quote_depth > 0 && parser_antiquot(mut s, src, mut c, mut out, cat, false)? { return true }
+    let tag: ParserLex = match s.names.show(cat) { "ident" => ParserLex.Ident, "num" => .Num, "str" => .Str, "char" => .Char, _ => .Unknown }
+    if tag != .Unknown {
+        if c.tk.tag != tag { return false }
+        out.push(parser_leaf(mut s, src, c.tk, false))
+        parser_advance(mut s, src, mut c, c.tk.end)?
+        return true
+    }
+    if c.depth > 240 { fail .Unsupported("parser recursion depth") }
+    c.depth += 1
+    let found = parser_dynamic(mut s, src, mut c, mut out, cat, rbp, false, 0)?
+    if found is .Some(p) {
+        let lhs = p
+        while parser_dynamic(mut s, src, mut c, mut out, cat, rbp, true, lhs)? is .Some(next) { lhs = next }
+    }
+    c.depth -= 1
+    found.is_some()
+}
+
+priv fn parser_antiquot(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>, cat: u64, pseudo: bool) -> bool fails { ElabError } {
+    if c.tk.tag != .Atom || src[c.tk.start..c.tk.end] != "$$" { return false }
+    let saved = c
+    let args: Vec<u64> = [parser_leaf(mut s, src, c.tk, true)]
+    parser_advance(mut s, src, mut c, c.tk.end)?
+    if c.tk.start != c.prev || c.tk.tag != .Ident { c = saved
+        return false }
+    let null_kind = s.name("null")
+    args.push(parser_node(mut s, null_kind, []))
+    args.push(parser_leaf(mut s, src, c.tk, false))
+    parser_advance(mut s, src, mut c, c.tk.end)?
+    if c.tk.start == c.prev && src[c.tk.start..c.tk.end] == ":" {
+        let colon = parser_leaf(mut s, src, c.tk, true)
+        parser_advance(mut s, src, mut c, c.tk.end)?
+        if src[c.tk.start..c.tk.end] != s.names.show(cat) { c = saved
+            return false }
+        let atom = parser_leaf(mut s, src, c.tk, true)
+        parser_advance(mut s, src, mut c, c.tk.end)?
+        let kind = s.name("antiquotName")
+        args.push(parser_node(mut s, kind, [colon, atom]))
+    } else { args.push(parser_node(mut s, null_kind, [])) }
+    let head = if pseudo { s.names.str(cat, "pseudo") } else { cat }
+    let kind = s.names.str(head, "antiquot")
+    out.push(parser_node(mut s, kind, move args))
+    true
+}
+
+priv fn parser_expand(mut s: State, stx: u64) -> Option<u64> fails { ElabError } {
+    let k = s.stx_kind(stx)
+    let clauses = s.parser.registry.clauses.get_cloned(k) ?? []
+    let j = clauses.len()
+    while j > 0 {
+        j -= 1
+        let bindings: Map<u64,u64> = Map.new()
+        if parser_matches(mut s, clauses[j].pattern, stx, mut bindings) {
+            s.parser.registry.scope += 1
+            return .Some(parser_subst_syntax(mut s, clauses[j].rhs, bindings, s.parser.registry.scope, true)?)
+        }
+    }
+    if s.parser.registry.blocked_macros.contains(k) { fail .Unsupported("imported compiled macro") }
+    let .Some(i) = s.parser.registry.kinds.get_cloned(k) else { return .None }
+    let rule = s.parser.registry.rules[i].clone()
+    if rule.rhs == 0 { return .None }
+    s.parser.registry.scope += 1
+    let scope = s.parser.registry.scope
+    let args = parser_args(s, stx)
+    if args.len() != rule.parts.len() { fail .Unsupported("macro argument shape") }
+    let bindings: Map<u64,u64> = Map.new()
+    let inputs: Vec<u64> = []
+    for j in 0..args.len() {
+        if rule.parts[j] is .Slot { binder, .. } | .Sep { binder, .. } {
+            inputs.push(args[j])
+            if binder != 0 { bindings.insert(binder, args[j]) }
+        }
+    }
+    let template = if rule.quotation { s.stx_arg(rule.rhs, 1) } else { rule.rhs }
+    let result = parser_subst_syntax(mut s, template, bindings, scope, rule.quotation)?
+    if !rule.mixfix { return .Some(result) }
+    let nk = s.name("null")
+    let as = parser_node(mut s, nk, move inputs)
+    let app = s.name("Lean.Parser.Term.app")
+    .Some(parser_node(mut s, app, [result, as]))
+}
+
+priv fn parser_subst_syntax(mut s: State, id: u64, bindings: Map<u64,u64>, scope: u64, quote: bool) -> u64 fails { ElabError } {
+    let n = s.stx[id].clone()
+    match move n.node {
+        .Ident { name, raw, scopes } => {
+            if !quote && bindings.get_cloned(name) is .Some(arg) { return arg }
+            let fresh = move scopes
+            fresh.push(scope)
+            s.stx.push(SyntaxNode { node: .Ident { name, raw: move raw, scopes: move fresh }, start: n.start, end: n.end })
+            s.stx.len() - 1
+        },
+        .Node { kind, args } => {
+            if quote && s.names.last(kind) == "antiquot" {
+                if args.len() != 4 { fail .Unsupported("antiquotation shape") }
+                let binder = parser_ident_id(s, args[2])?
+                let .Some(arg) = bindings.get_cloned(binder) else { fail .Unsupported("unbound macro antiquotation") }
+                return arg
+            }
+            let children: Vec<u64> = []
+            for child in args {
+                let ck = s.stx_kind(child)
+                if quote && s.names.last(ck) == "antiquot_suffix_splice" {
+                    if kind != s.name("null") { fail .Unsupported("splice outside repetition") }
+                    let variable = s.stx_arg(s.stx_arg(child, 0), 2)
+                    let binder = parser_ident_id(s, variable)?
+                    let .Some(items) = bindings.get_cloned(binder) else { fail .Unsupported("unbound splice") }
+                    if s.stx_kind(items) != kind { fail .Unsupported("non-repetition splice") }
+                    let elems = parser_args(s, items)
+                    let separated = s.names.parent(ck) == s.name("sepBy")
+                    let suffix = parser_text(s, s.stx_arg(child, 1))
+                    for elem in elems {
+                        if separated && !children.is_empty() {
+                            let pos = s.stx[elem].start
+                            s.stx.push(SyntaxNode { node: .Atom { text: suffix[0..suffix.len()-1].clone() }, start: pos, end: pos })
+                            children.push(s.stx.len()-1)
+                        }
+                        children.push(elem)
+                    }
+                } else { children.push(parser_subst_syntax(mut s, child, bindings, scope, quote)?) }
+            }
+            parser_node(mut s, kind, move children)
+        },
+        _ => id,
+    }
+}
+
+priv fn parser_suffix_splice(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>, suffix: str, parent: str) -> bool fails { ElabError } {
+    if c.tk.start != c.prev || src[c.tk.start..c.tk.end] != suffix { return false }
+    let idx = out.len()-1
+    if s.names.last(s.stx_kind(out[idx])) != "antiquot" { return false }
+    out.push(parser_leaf(mut s, src, c.tk, true))
+    parser_advance(mut s, src, mut c, c.tk.end)?
+    let k = s.name("$parent.antiquot_suffix_splice")
+    parser_wrap(mut s, mut out, idx, k)
+    true
+}
+
+priv fn parser_sep(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>, cat: u64, prec: u64, sep: str, nonempty: bool, trailing: bool) -> bool fails { ElabError } {
+    let base = out.len()
+    if parser_category(mut s, src, mut c, mut out, cat, prec)? {
+        let splice = c.quote_depth > 0 && parser_suffix_splice(mut s, src, mut c, mut out, "${sep}*", "sepBy")?
+        while !splice && src[c.tk.start..c.tk.end] == sep {
+            out.push(parser_leaf(mut s, src, c.tk, true))
+            parser_advance(mut s, src, mut c, c.tk.end)?
+            if !parser_category(mut s, src, mut c, mut out, cat, prec)? {
+                if !trailing { return false }
+                break
+            }
+        }
+    } else if nonempty { return false }
+    let k = s.name("null")
+    parser_wrap(mut s, mut out, base, k)
+    true
+}
