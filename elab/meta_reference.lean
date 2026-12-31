@@ -94,3 +94,15 @@ run_meta do
     unless ← withReducible (isDefEq x (mkApp (mkConst `MetaHintOracle.inert) x)) do
       throwError "variable-headed unification hint"
 end MetaHintOracle
+
+run_meta do
+  let nat := mkConst `Nat
+  let type0 := mkSort (mkLevelSucc Level.zero)
+  let alpha ← mkFreshExprMVar type0
+  let left ← mkFreshExprMVar alpha
+  let right ← mkFreshExprMVar alpha
+  alpha.mvarId!.assign nat
+  let relation := mkApp3 (mkConst `Eq [mkLevelSucc Level.zero]) nat left right
+  let goal ← mkFreshExprMVar (mkSort Level.zero)
+  unless ← isDefEq goal relation do throwError "shared assigned type rejected"
+  unless (← instantiateMVars goal) == relation do throwError "unexpected assignment"
