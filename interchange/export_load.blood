@@ -37,43 +37,67 @@ priv struct ExportLoader {
 /// Admit declarations in order and stop at the first error. A failed declaration, including
 /// a failed audit of its generated metadata, does not leave any part of that declaration in k.
 pub fn load_export(mut k: Kernel, file: NdjsonExport) -> ExportOutcome {
+    load_declarations(mut k, file, .None)
+}
+
+/// The new terms that go to the checker together.
+priv const DELTA_TERMS: u64 = 16384
+
+/// `load_export`. With a channel, the checks wait and go there.
+priv fn load_declarations(mut k: Kernel, file: NdjsonExport, out: Option<view std.sync.Channel<Delta>>) -> ExportOutcome {
     abort_pending(mut k)
     // The caller can have declarations in the kernel already.
     if impostor_failure(k, 0) is .Some(failed) {
         return ExportOutcome { axioms: [], failed: .Some(move failed) }
     }
     let state = new_loader(file)
+    // The checker starts with a new kernel.
+    let sent = mark(Kernel.new(0))
+    let failed: Option<ExportFailure> = .None
     let i = 0u64
     while i < file.decls.len() {
         state.current = 0
         let start = mark(k)
         match try load_export_decl(mut k, file, mut state, i) {
             .Ok(next) => {
-                if impostor_failure(k, start.env) is .Some(failed) {
+                failed = impostor_failure(k, start.env)
+                if failed.is_some() {
                     rollback(mut k, start)
-                    return ExportOutcome { axioms: move state.axioms, failed: .Some(move failed) }
+                    break
                 }
                 i = next
             },
             .Err(error) => {
                 abort_pending(mut k)
                 rollback(mut k, start)
-                let name = name_to_string(file, state.current)
-                return ExportOutcome { axioms: move state.axioms, failed: .Some(ExportFailure { name, error }) }
+                failed = .Some(ExportFailure { name: name_to_string(file, state.current), error })
+                break
             },
         }
+        if out is .Some(ch) && k.nodes.len() > sent.nodes + DELTA_TERMS { let _ = ch.send(take_delta(mut k, mut sent)) }
     }
-    ExportOutcome { axioms: move state.axioms, failed: .None }
+    if out is .Some(ch) { let _ = ch.send(take_delta(mut k, mut sent)) }
+    ExportOutcome { axioms: move state.axioms, failed: move failed }
 }
 
 /// `load_export` with the checks on up to `workers` threads, and with the same result.
 pub fn load_export_on(mut k: Kernel, file: NdjsonExport, workers: u64) -> ExportOutcome needs { std.tasks.Tasks } {
     if workers <= 1 { return load_export(mut k, file) }
+    let deltas: std.sync.Channel<Delta> = std.sync.Channel.new(0)
+    let budget = k.budget
     k.defer_checks = true
-    let outcome = load_export(mut k, file)
+    let (outcome, wrong) = scope {
+        let checks = fork { check_deltas(deltas, budget, workers) }
+        let loaded = load_declarations(mut k, file, .Some(deltas))
+        deltas.close()
+        (move loaded, std.tasks.Task.join_ok(move checks))
+    }
+    std.sync.Channel.release(move deltas)
+    k.defer_checks = false
     // A failure of the loader counts only after the checks of everything before it.
-    let .Some(first) = check_jobs(mut k, workers) else { return outcome }
-    let (name, error) = move first
+    let .Some(first) = move wrong else { return outcome }
+    let (job, error) = move first
+    let name = drop_from(mut k, job)
     let axioms = [a.clone() for a in outcome.axioms if lookup(k, a).is_some()]
     ExportOutcome { axioms: move axioms, failed: .Some(ExportFailure { name, error }) }
 }

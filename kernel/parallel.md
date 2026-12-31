@@ -41,8 +41,7 @@ times the memory. So the budgets of all workers together are at most one full bu
 | ... | until one worker is left | |
 | last | the scan, 1 | the full budget, for those that ran out in all rounds |
 
-Many files take the same way in two rounds: N files with 1/N of the budget, and then those that
-ran out, one after the other.
+Many files take the same rounds, with a file in the place of a declaration.
 
 A check that ends with fuel left gives the same answer with any larger budget: the budget is only
 read when it is used up (`within_fuel`, and `make hostile` sweeps all budgets). A worker's kernel
@@ -78,11 +77,31 @@ depend on checks, and the walk for it is limited.
 Code that changes a row of an older declaration (such as taking the value of a definition away)
 must call `check_jobs` first.
 
+## Checks beside the loader
+
+`kernel/pipeline.blood` lets the caller go on while the checks run. The kernel of the caller changes
+all the time, so workers cannot view it. The caller sends its new rows with the waiting jobs
+through a channel (`take_delta`), and the thread of `check_deltas` adds them to a kernel of its own,
+the *replica* (`add_delta`), which is the base for steps 2 and 3 above. No row is read by two
+threads while one of them writes.
+
+- The replica has the same rows with the same ids, because rows are sent in order and only once. The
+  caller must not go back to before the last rows it sent, and must not send in the middle of an
+  inductive block; the second is an `assert`.
+- The jobs are checked in the order in which they were sent, and after the first failure no more.
+  So that failure is the first one of the file.
+- The base is in memory twice, and rows that wait in the channel a third time.
+- The loader checks an inductive block with a full budget while the workers have one budget together.
+  So with the loader beside the checks the bound is two budgets, and not one.
+
+`load_export_on` uses this. An elaborator can use the same two functions: nothing counts as checked
+until `check_deltas` has returned `.None` after the channel closed.
+
 ## The trusted code
 
 As before: `kernel/` and the loader. New in it: `kernel/rows.blood` and the first lines of
 `index_find` (the views), the branch in `admit` that puts a check off, `kernel/parallel.blood`
-(jobs, rounds and the scan), `load_export_on`, `import_proof_on` and `import_files`, and the threads,
+(jobs, rounds and the scan), `kernel/pipeline.blood`, `load_export_on`, `import_proof_on` and `import_files`, and the threads,
 atomics and borrow checker of Blood. The reader of files is not changed.
 
 `make parallel` compares `-j N` with `-j 1` byte for byte on mutated and on hostile files.
