@@ -4,6 +4,12 @@ namespace loeb.elab
 struct KernelPrivate {
     prefixes:Map<u64,u64> = Map.new(), indexed:Set<u64> = Set.new(),
     locs:Map<u64,(u64,u64)> = Map.new(), ids:Map<u64,u64> = Map.new(), prepared:Set<u64> = Set.new(),
+    /// Constants that the public part of their module has as axioms, to the ones with the value,
+    /// for everything that a name which the kernel knows is made of (see `module_prepare_known`).
+    originals:Map<u64,u64> = Map.new(), known:Set<u64> = Set.new(),
+    /// Modules that only a private import reaches. They are not in `ModuleState.images`, so
+    /// nothing of them is visible, and `prepare_known_names` drops them when it is done.
+    hidden:Vec<ModuleImage> = [], hidden_at:Map<u64,u64> = Map.new(), hidden_locs:Map<u64,(u64,u64)> = Map.new(),
 }
 
 priv fn module_private_prefix(ns: Names,n: u64,hidden: u64) -> Option<u64> {
@@ -24,25 +30,7 @@ priv fn module_private_const(mut s: State,n: u64) -> Option<u64> needs {std.sys.
     let hidden = s.name("_private")
     let .Some(prefix) = module_private_prefix(s.names,n,hidden) else { return .None }
     let .Some(image) = s.modules.kernel_private.prefixes.get_cloned(prefix) else { return .None }
-    if !s.modules.kernel_private.indexed.contains(image) {
-        let file = s.modules.files[image]
-        if s.modules.images[image].parts.len() == 1 { module_load_part(mut s.modules.images[image],"$file.server")? }
-        if s.modules.images[image].parts.len() == 2 { module_load_part(mut s.modules.images[image],"$file.private")? }
-        let img = std.mem.replace(mut s.modules.images[image],ModuleImage {})
-        defer { s.modules.images[image] = move img }
-        let root = module_root(img)?
-        let names = module_array(img,module_child(img,root,1)?)?
-        let infos = module_array(img,module_child(img,root,2)?)?
-        if module_count(img,names) != module_count(img,infos) { fail module_bad(root.at) }
-        for i in 0..module_count(img,names) {
-            let ptr = module_item(img,names,i)?
-            let name = module_name(mut img,mut s.names,ptr)?
-            if module_private_prefix(s.names,name,hidden) == .Some(prefix) {
-                s.modules.kernel_private.locs.insert(name,(image,module_item(img,infos,i)?))
-            }
-        }
-        let _ = s.modules.kernel_private.indexed.insert(image)
-    }
+    module_index_private(mut s,image)?
     let .Some(loc) = s.modules.kernel_private.locs.get_cloned(n) else { return .None }
     let c = module_constant(mut s.modules.images[loc.0],mut s.names,mut s.terms,loc.1,n)?
     let id = s.env.consts.len()
@@ -51,9 +39,140 @@ priv fn module_private_const(mut s: State,n: u64) -> Option<u64> needs {std.sys.
     .Some(id)
 }
 
+/// Read the private part of a module and find its constants by name.
+priv fn module_index_private(mut s: State,image: u64) needs {std.sys.Fs} fails {ElabError} {
+    if s.modules.kernel_private.indexed.contains(image) { return }
+    let file = s.modules.files[image]
+    if s.modules.images[image].parts.len() == 1 { module_load_part(mut s.modules.images[image],"$file.server")? }
+    if s.modules.images[image].parts.len() == 2 { module_load_part(mut s.modules.images[image],"$file.private")? }
+    let img = std.mem.replace(mut s.modules.images[image],ModuleImage {})
+    defer { s.modules.images[image] = move img }
+    module_const_locs(mut s.names,mut img,image,mut s.modules.kernel_private.locs)?
+    let _ = s.modules.kernel_private.indexed.insert(image)
+}
+
+priv fn module_const_locs(mut ns: Names,mut img: ModuleImage,image: u64,mut locs: Map<u64,(u64,u64)>) fails {ElabError} {
+    let root = module_root(img)?
+    let names = module_array(img,module_child(img,root,1)?)?
+    let infos = module_array(img,module_child(img,root,2)?)?
+    if module_count(img,names) != module_count(img,infos) { fail module_bad(root.at) }
+    for i in 0..module_count(img,names) {
+        let ptr = module_item(img,names,i)?
+        let name = module_name(mut img,mut ns,ptr)?
+        locs.insert(name,(image,module_item(img,infos,i)?))
+    }
+}
+
+/// The module that `n` comes from, or 0 for a constant of the source.
+priv fn module_home(s: State,n: u64) -> u64 {
+    if s.modules.constants.get_cloned(n) is .Some((image,_)) { return s.modules.owners.get_cloned(image) ?? 0 }
+    if s.modules.kernel_private.locs.get_cloned(n) is .Some((image,_)) { return s.modules.owners.get_cloned(image) ?? 0 }
+    if s.modules.kernel_private.hidden_locs.get_cloned(n) is .Some((image,_)) {
+        for (module,at) in s.modules.kernel_private.hidden_at.entries() { if at == image { return module } }
+    }
+    0
+}
+
+/// The imports of a module, the private ones included. Reads the module if no import that the
+/// source sees has it.
+priv fn module_all_imports(mut s: State,module: u64) -> Vec<(u64,bool,bool)> needs {std.sys.Fs} fails {ElabError} {
+    let prefix = s.names.num(s.names.append(s.name("_private"),module),0)
+    if s.modules.kernel_private.prefixes.get_cloned(prefix) is .Some(image) {
+        let img = std.mem.replace(mut s.modules.images[image],ModuleImage {})
+        defer { s.modules.images[image] = move img }
+        return module_imports(mut s,mut img)?
+    }
+    let at = s.modules.kernel_private.hidden.len()
+    let (img,_) = module_read(s.names,s.modules.search,module,true)?
+    module_const_locs(mut s.names,mut img,at,mut s.modules.kernel_private.hidden_locs)?
+    let imports = module_imports(mut s,mut img)?
+    s.modules.kernel_private.hidden_at.insert(module,at)
+    s.modules.kernel_private.hidden.push(move img)
+    imports
+}
+
+/// A constant that only the private imports of the module `home` reach, for the kernel alone.
+priv fn module_hidden_const(mut s: State,n: u64,home: u64) -> Option<u64> needs {std.sys.Fs} fails {ElabError} {
+    if s.modules.kernel_private.ids.get_cloned(n) is .Some(id) { return .Some(id) }
+    if home == 0 { return .None }
+    let queue:Vec<u64> = [home]
+    let seen:Set<u64> = Set.new()
+    let _ = seen.insert(home)
+    let at:u64 = 0
+    while at < queue.len() && !s.modules.kernel_private.hidden_locs.contains(n) {
+        let module = queue[at]
+        at += 1
+        if s.modules.kernel_private.hidden_at.get_cloned(module) is .Some(image) {
+            let img = std.mem.replace(mut s.modules.kernel_private.hidden[image],ModuleImage {})
+            let deps = try module_imports(mut s,mut img)
+            s.modules.kernel_private.hidden[image] = move img
+            for dep in deps? { if seen.insert(dep.0) { queue.push(dep.0) } }
+        } else { for dep in module_all_imports(mut s,module)? { if seen.insert(dep.0) { queue.push(dep.0) } } }
+    }
+    let .Some(loc) = s.modules.kernel_private.hidden_locs.get_cloned(n) else { return .None }
+    let c = module_constant(mut s.modules.kernel_private.hidden[loc.0],mut s.names,mut s.terms,loc.1,n)?
+    let id = s.env.consts.len()
+    s.env.consts.push(move c)
+    s.modules.kernel_private.ids.insert(n,id)
+    .Some(id)
+}
+
+/// The declaration with its value, for a constant that the public part of its module has as an axiom.
+priv fn module_original(mut s: State,id: u64) -> u64 needs {std.sys.Fs} fails {ElabError} {
+    // The private view of a module has every value.
+    if !(s.env.consts[id].kind is .Axiom) || s.modules.import_mode == .Some(true) && !s.modules.private_root_only { return id }
+    let n = s.env.consts[id].name
+    let .Some((image,_)) = s.modules.constants.get_cloned(n) else { return id }
+    module_index_private(mut s,image)?
+    let .Some(loc) = s.modules.kernel_private.locs.get_cloned(n) else { return id }
+    let c = module_constant(mut s.modules.images[loc.0],mut s.names,mut s.terms,loc.1,n)?
+    if !(c.kind is .Definition { .. } | .Theorem { .. }) { return id }
+    let original = s.env.consts.len()
+    s.env.consts.push(move c)
+    s.modules.kernel_private.originals.insert(id,original)
+    original
+}
+
+/// Lean's kernel goes by name for `Nat.land`, `String.ofList` and the like. Löb's also wants
+/// Lean's own declaration, with everything that it is made of, and the public part of a module
+/// has neither proofs nor all definitions. Read those that `roots` need from the private parts.
+priv fn module_prepare_known(mut s: State,move roots: Vec<u64>) needs {std.sys.Fs} fails {ElabError} {
+    while !roots.is_empty() {
+        let i = roots.pop() ?? (fail module_bad(0))
+        if !s.modules.kernel_private.known.insert(i) { continue }
+        let c = s.env.consts[module_original(mut s,i)?].clone()
+        let home = module_home(s,c.name)
+        let names = module_dependencies(s.terms,c)
+        if c.kind is .Inductive {all,ctors,..} {
+            for n in all { let _ = names.insert(n); let _ = names.insert(s.names.str(n,"rec")) }
+            for n in ctors { let _ = names.insert(n) }
+        }
+        for dep in names.items_view() {
+            if find_const(mut s,dep)? is .Some(d) { roots.push(d) }
+            else if module_private_const(mut s,dep)? is .Some(d) { roots.push(d) }
+            else if module_hidden_const(mut s,dep,home)? is .Some(d) { roots.push(d) }
+        }
+    }
+}
+
+/// Read what the names that the kernel knows are made of, after the last import.
+/// `KernelPrivate.known` has it then.
+pub fn prepare_known_names(mut s: State) needs {std.sys.Fs} fails {ElabError} {
+    s.modules.kernel_private.originals.clear()
+    s.modules.kernel_private.known.clear()
+    let ids:Vec<u64> = []
+    for text in loeb.primitive_names() { if find_const(mut s,s.name(text))? is .Some(id) { ids.push(id) } }
+    module_prepare_known(mut s,move ids)?
+    s.modules.kernel_private.hidden.clear()
+    s.modules.kernel_private.hidden_at.clear()
+    s.modules.kernel_private.hidden_locs.clear()
+}
+
 /// Preload the kernel-only closure of imported dependencies. Source names never
 /// gain visibility through this path, including private names guessed by a user.
 priv fn module_prepare_admission(mut s: State,id: u64) needs {std.sys.Fs} fails {ElabError} {
+    // A module of Lean's library can define a name that the kernel knows.
+    if loeb.primitive_names().contains(s.names.show(s.env.consts[id].name)) { module_prepare_known(mut s,[id])? }
     let work:Vec<u64> = [id]
     let visited:Set<u64> = Set.new()
     while !work.is_empty() {
