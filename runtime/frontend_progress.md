@@ -1,0 +1,23 @@
+# Compiled frontend and tactic replay
+
+The target is to run Lean 4.35.0's frontend on `theorem Tiny.answer : 1 = 1 := rfl`, retrieve the declaration, and compare its type and value with Lean. A successful initializer, macro expansion, or native fallback is not a frontend success.
+
+| Probe | First stop or observation | Change and evidence |
+|---|---|---|
+| Pure runtime oracle | Missing primitives in all ten workloads on the initial VM | On rt/lib c913dca, all 200 outputs matched Lean. Repeated after aafe5a9, 35065a0 and 49f4260. |
+| Frontend initialization | Random bytes on the pure entry | The VM owner wired the host entry; initialization subsequently reached environment lookup, pointer identity, RC transitions and string comparison. |
+| Frontend initialization | lean_string_memcmp | aafe5a9: matched native byte comparisons including NUL and partial UTF-8 code points. The VM owner observed the next stop after 108 initializers, 818 of 2,375 modules, and 99,499 dispatches. |
+| Frontend initialization | lean_array_propagate_mark | 35065a0: array marks propagate without marking aliases. Native Lean and Blood agreed on 128 histories. The VM owner then observed 2,444 initializers, 1,237 of 2,375 modules, and 24,299,125 dispatches. |
+| Frontend initialization | lean_string_contains | 49f4260: consumes the string and compares Unicode scalars. Matched 128 Lean cases; the first subsequent stop is to be measured. |
+
+The VM owner maintains the effectful execution entry, including initialization, and the native local/metavariable context adapter. The pure runtime lane maintains conversions between native term/name/level arenas and owned Lean objects. Neither frontend declaration equivalence nor a native-goal proof from compiled omega/grind has been established here.
+
+## Expression transport for compiled tactics
+
+The native side closes the goal over its locals; the adapter transports the closed target and accepts only a closed proof for assignment. Expression transport is independently checked on open and closed subterms, all four binder flags, both let flags, shared applications, projection indices, Unicode and embedded-NUL strings, 129-bit naturals, dotted string name limbs, numeric name limbs, all level constructors, and distinct expression/free/universe metavariable identities. Native nodes have no metadata-expression variant, so decoding an Expr.mdata returns Missing rather than silently erasing metadata. Unknown VM variable names likewise have no native id. The recursive converter has a depth limit of 512.
+
+To reproduce the 1,000-term comparison with Lean 4.35.0, copy runtime/convert_expr_oracle.lean to a temporary directory as ConvertFixture.lean, compile it there with lean -o ConvertFixture.olean ConvertFixture.lean, then run:
+
+    blood run loeb.convert_check.main -- "FIXTURE_DIRECTORY:LEAN_PREFIX/lib/lean"
+
+Each case compares a converted native expression to an independently generated Lean expression with structural equality including binder information. Both VM expressions are decoded and checked against the original interned native term id. The native side retains ownership of the arena; the VM results are returned owned and their callers release them. This checks transport, not tactic soundness or execution.
