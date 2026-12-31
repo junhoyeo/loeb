@@ -1,0 +1,205 @@
+namespace loeb.rt
+
+// Lean's `addDecl` in the VM. Löb's kernel checks every safe declaration. Lean's kernel also
+// checks unsafe and partial ones, which no safe declaration can use; those go in unchecked.
+
+priv fn add_failed(e: loeb.elab.ElabError) -> RtError {
+    match e {
+        .Kernel {error,name} => .Missing {name:"kernel rejected $name: $error"},
+        .Message {text,..} => .Missing {name:text.clone()},
+        .Unsupported {what} => .Missing {name:what.clone()},
+        .Timeout => .Timeout,
+        .Postpone => .Panic,
+    }
+}
+
+priv fn add_new(mut vm: Vm,kenv: Value,s: loeb.elab.State,name: u64) fails { RtError } {
+    let n = vm.lean_name(s.names,name)?
+    let prev = kernel_lookup(mut vm,kenv,n)?
+    if prev != .Tagged(0) { vm.dec(prev,1)?; fail .Missing {name:"duplicate kernel declaration: ${s.names.show(name)}"} }
+}
+
+/// Add one axiom, definition, theorem or opaque constant. Consumes `kenv`, borrows `val`.
+priv fn add_value(mut vm: Vm,kenv: Value,tag: u64,val: Value) -> Value fails { RtError } {
+    let s = loeb.elab.State.new()
+    s.fuel = vm.fuel
+    let info = kernel_info(vm,mut s,tag,val)?
+    let name = info.name
+    let safe = info.safety == .Safe
+    add_new(mut vm,kenv,s,name)?
+    if safe {
+        let id = s.add_const(move info)
+        kernel_load_names(mut vm,kenv,mut s,[name])?
+        if (try loeb.elab.rt_kernel_check(mut s,id,vm.fuel)) is .Err(e) { fail add_failed(e) }
+    }
+    let ci = vm.ctor(tag,[expr_copy(mut vm,val)?],0)?
+    kernel_export(mut vm,"lean_environment_add",[kenv,ci])?
+}
+
+priv fn list_items(vm: Vm,l: Value) -> Vec<Value> fails { RtError } {
+    let out: Vec<Value> = []
+    let p = l
+    while p != .Tagged(0) {
+        if out.len() > vm.heap.len() { fail .Panic }
+        out.push(vm.field(p,0)?)
+        p = vm.field(p,1)?
+    }
+    out
+}
+
+priv fn add_names(mut vm: Vm,s: loeb.elab.State,ns: Vec<u64>) -> Value fails { RtError } {
+    let l: Value = .Tagged(0)
+    let i = ns.len()
+    while i > 0 { i -= 1; let n = vm.lean_name(s.names,ns[i])?; l = vm.ctor(1,[n,l],0)? }
+    l
+}
+
+/// A Lean `ConstantInfo` of an inductive block. `ty` is the type as Lean gave it, with metadata.
+priv fn add_block_info(mut vm: Vm,s: loeb.elab.State,c: loeb.elab.ConstInfo,ty: Option<Value>,reflexive: bool,unsafe_block: bool) -> Value fails { RtError } {
+    let t = if ty is .Some(v) { expr_copy(mut vm,v)? } else { expr_to_vm(mut vm,s,c.ty)? }
+    let name = vm.lean_name(s.names,c.name)?
+    let base = vm.ctor(0,[name,add_names(mut vm,s,c.params)?,t],0)?
+    let flag: u64 = if unsafe_block {1} else {0}
+    match c.kind {
+        .Inductive {nparams,nindices,all,ctors,recursive,..} => {
+            let v = vm.ctor(0,[base,.Tagged(nparams),.Tagged(nindices),add_names(mut vm,s,all)?,add_names(mut vm,s,ctors)?,.Tagged(c.num_nested)],3)?
+            vm.put_scalar(v,6,0,1,if recursive {1} else {0})?
+            vm.put_scalar(v,6,1,1,flag)?
+            vm.put_scalar(v,6,2,1,if reflexive {1} else {0})?
+            vm.ctor(5,[v],0)?
+        },
+        .Constructor {induct,index,nparams,nfields} => {
+            let owner = vm.lean_name(s.names,induct)?
+            let v = vm.ctor(0,[base,owner,.Tagged(index),.Tagged(nparams),.Tagged(nfields)],1)?
+            vm.put_scalar(v,5,0,1,flag)?
+            vm.ctor(6,[v],0)?
+        },
+        .Recursor {all,nparams,nindices,nmotives,nminors,rules,k} => {
+            let l: Value = .Tagged(0)
+            let i = rules.len()
+            while i > 0 {
+                i -= 1
+                let ctor = vm.lean_name(s.names,rules[i].ctor)?
+                let rule = vm.ctor(0,[ctor,.Tagged(rules[i].nfields),expr_to_vm(mut vm,s,rules[i].rhs)?],0)?
+                l = vm.ctor(1,[rule,l],0)?
+            }
+            let v = vm.ctor(0,[base,add_names(mut vm,s,all)?,.Tagged(nparams),.Tagged(nindices),.Tagged(nmotives),.Tagged(nminors),l],2)?
+            vm.put_scalar(v,7,0,1,if k {1} else {0})?
+            vm.put_scalar(v,7,1,1,flag)?
+            vm.ctor(7,[v],0)?
+        },
+        _ => fail .Panic,
+    }
+}
+
+priv fn add_inductive(mut vm: Vm,kenv: Value,decl: Value) -> Value fails { RtError } {
+    let s = loeb.elab.State.new()
+    s.fuel = vm.fuel
+    let unsafe_block = vm.scalar(decl,3,0,1)? != 0
+    let univs = rt_names(vm,mut s,vm.field(decl,0)?)?
+    let np = convert_u64(vm,vm.field(decl,1)?)?
+    let types: Map<u64,Value> = Map.new()
+    let rows: Vec<(u64,Vec<u64>)> = []
+    let given: Vec<u64> = []
+    for t in list_items(vm,vm.field(decl,2)?)? {
+        let name = name_from_vm(vm,mut s.names,vm.field(t,0)?)?
+        types.insert(name,vm.field(t,1)?)
+        given.push(name)
+        let ctors: Vec<u64> = []
+        for c in list_items(vm,vm.field(t,2)?)? {
+            let cn = name_from_vm(vm,mut s.names,vm.field(c,0)?)?
+            types.insert(cn,vm.field(c,1)?)
+            ctors.push(cn)
+        }
+        rows.push((name,move ctors))
+    }
+    let tys: Map<u64,u64> = Map.new()
+    let deps: Set<u64> = Set.new()
+    for i in 0..types.len() {
+        let n = types.keys_view()[i]
+        add_new(mut vm,kenv,s,n)?
+        let ty = expr_from_vm_for_kernel(vm,mut s,types.values_view()[i])?
+        tys.insert(n,ty)
+        for d in loeb.elab.rt_expr_deps(mut s,ty)? { if !types.contains(d) { let _ = deps.insert(d) } }
+    }
+    kernel_load_names(mut vm,kenv,mut s,deps.items_view().to_vec())?
+    let first = s.env.consts.len()
+    let built = try loeb.elab.rt_inductive(mut s,rows,tys,univs,np,!unsafe_block,vm.fuel)
+    let reflexive = match move built { .Ok(b) => b, .Err(e) => fail add_failed(e) }
+    let env = kenv
+    for i in first..s.env.consts.len() {
+        let c = s.env.consts[i].clone()
+        let ci = add_block_info(mut vm,s,c,types.get_cloned(c.name),reflexive,unsafe_block)?
+        env = kernel_export(mut vm,"lean_environment_add",[env,ci])?
+    }
+    env
+}
+
+/// Consumes `kenv`, borrows the `Declaration`.
+priv fn kernel_add(mut vm: Vm,kenv: Value,decl: Value) -> Value fails { RtError } {
+    let tag = vm.tag(decl)?
+    match tag {
+        0 | 1 | 2 | 3 => add_value(mut vm,kenv,tag,vm.field(decl,0)?)?,
+        4 => fail .Missing {name:"quotient declaration in the runtime kernel"},
+        5 => {
+            let env = kenv
+            for d in list_items(vm,vm.field(decl,0)?)? {
+                if vm.scalar(d,4,0,1)? == 1 { fail .Missing {name:"safe mutual definition in the runtime kernel"} }
+                env = add_value(mut vm,env,1,d)?
+            }
+            env
+        },
+        6 => add_inductive(mut vm,kenv,decl)?,
+        _ => fail .Panic,
+    }
+}
+
+priv fn add_cancelled(mut vm: Vm,token: Value) fails { RtError } {
+    if token == .Tagged(0) { return }
+    let t = expr_copy(mut vm,vm.field(token,0)?)?
+    let check = vm.ir.names.of("IO.CancelToken.isSet")
+    if vm.call_boxed(check,[t,.Tagged(0)])? != .Tagged(0) { fail .Timeout }
+}
+
+/// `lean_add_decl` works on the kernel's environment, `lean_elab_add_decl` on the elaborator's.
+/// Both give an `Except`. Lean's limits do not apply; the VM has its own fuel.
+priv fn lean_add_decl(mut vm: Vm,args: Vec<Value>) -> Value fails { RtError } {
+    if args.len() != 5 { fail .Panic }
+    add_cancelled(mut vm,args[4])?
+    let env = kernel_add(mut vm,args[0],args[3])?
+    vm.ctor(1,[env],0)?
+}
+
+priv fn lean_elab_add(mut vm: Vm,args: Vec<Value>) -> Value fails { RtError } {
+    if args.len() != 5 { fail .Panic }
+    add_cancelled(mut vm,args[4])?
+    let env_arg = expr_copy(mut vm,args[0])?
+    let kenv = kernel_export(mut vm,"lean_elab_environment_to_kernel_env",[env_arg])?
+    let updated = kernel_add(mut vm,kenv,args[3])?
+    let e = kernel_export(mut vm,"lean_elab_environment_update_base_after_kernel_add",[args[0],updated,expr_copy(mut vm,args[3])?])?
+    vm.ctor(1,[e],0)?
+}
+
+namespace loeb.elab
+
+/// Add an inductive block with its constructors and recursors to `s`, and check it. `tys` has the
+/// type of every member. The result tells whether the block is reflexive.
+pub fn rt_inductive(mut s: State,rows: Vec<(u64,Vec<u64>)>,tys: Map<u64,u64>,univs: Vec<u64>,np: u64,check: bool,budget: u64) -> bool fails { ElabError } {
+    let specs: Vec<InductSpec> = []
+    for row in rows {
+        let ctors: Vec<InductCtor> = []
+        for c in row.1 { ctors.push(InductCtor {name:c,ty:tys.get_cloned(c) ?? (fail .Unsupported("constructor type"))}) }
+        specs.push(InductSpec {name:row.0,ty:tys.get_cloned(row.0) ?? (fail .Unsupported("inductive type")),ctors:move ctors})
+    }
+    let first = s.env.consts.len()
+    let out = induct_with_nested(mut s,specs,univs,np)?
+    for c in out { let _ = s.add_const(c.clone()) }
+    if check {
+        let b = Bridge.new(budget)
+        for id in first..s.env.consts.len() {
+            let seen: Set<u64> = Set.new()
+            command_admit_tree(mut b,mut s,id,mut seen)?
+        }
+    }
+    command_reflexive(s,[row.0 for row in rows])?
+}

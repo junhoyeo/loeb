@@ -1,0 +1,117 @@
+namespace loeb.elab
+
+// Lean's tactics hide long proofs in auxiliary theorems of the enclosing declaration. All
+// auxiliaries of a declaration share one name generator, so the index travels both ways.
+
+/// The index lives with the one of the matchers. The first constant of the environment is the
+/// anchor: Lean does not restore the generator when a tactic backtracks.
+priv fn compiled_aux_index(mut s:State) -> u64 {
+    if s.matching.aux_progress.get_cloned(match_aux_key(mut s)) is .Some((next,anchor,id)) && s.env.by_name.get_cloned(anchor) == .Some(id) { next } else { 1 }
+}
+
+priv fn compiled_new_const(s:State,name:u64) -> Option<u64> {
+    let .Some(id) = s.env.by_name.get_cloned(name) else { return .None }
+    if id >= s.tactics.compiled.first && !s.modules.constants.contains(name) { .Some(id) } else { .None }
+}
+
+/// The theorems that this command made and that Lean can check without any other new constant.
+priv fn compiled_aux_theorems(mut s:State) -> Vec<(u64,bool)> fails {ElabError} {
+    let sent:Vec<(u64,bool)> = []
+    for id in s.tactics.compiled.first..s.env.consts.len() {
+        let c = s.env.consts[id]
+        if compiled_new_const(s,c.name) != .Some(id) { continue }
+        let .Theorem(value) = c.kind else { continue }
+        if !compiled_only_uses(s,[c.ty,value],sent)? { continue }
+        let reuse = s.scope.proof_cache.values_view().any { n => n == c.name } || s.tactics.compiled.made.contains((id,true))
+        sent.push((id,reuse))
+    }
+    sent
+}
+
+priv fn compiled_only_uses(s:State,ts:Vec<u64>,sent:Vec<(u64,bool)>) -> bool fails {ElabError} {
+    let use = CommandUses {}
+    for t in ts { command_uses(s.terms,mut use,t)? }
+    for n in use.consts.items_view() {
+        if compiled_new_const(s,n) is .Some(id) && !sent.contains((id,true)) && !sent.contains((id,false)) { return false }
+    }
+    true
+}
+
+priv fn compiled_known_goal(mut s:State,target:u64,sent:Vec<(u64,bool)>) fails {ElabError} {
+    if !compiled_only_uses(s,[target],sent)? { fail .Unsupported("compiled goal uses a definition of its own command") }
+}
+
+priv fn compiled_aux_vm(mut vm:loeb.rt.Vm,s:State,aux:Vec<(u64,bool)>) -> loeb.rt.Value fails {loeb.rt.RtError} {
+    let rows:Vec<loeb.rt.Value> = []
+    for pair in aux {
+        let c = s.env.consts[pair.0]
+        let .Theorem(value) = c.kind else { fail .Panic }
+        rows.push(vm.ctor(0,[vm.lean_name(s.names,c.name)?,dispatch_list_names(mut vm,s,c.params)?,
+            loeb.rt.expr_to_vm(mut vm,s,c.ty)?,loeb.rt.expr_to_vm(mut vm,s,value)?,.Tagged(if pair.1 {1u64} else {0u64})],0)?)
+    }
+    vm.alloc(.Array {items:move rows})
+}
+
+priv fn compiled_read_aux(mut s:State,vm:loeb.rt.Vm,rows:loeb.rt.Value) -> Vec<(ConstInfo,bool)> fails {ElabError} {
+    let out:Vec<(ConstInfo,bool)> = []
+    if rows == loeb.rt.Value.Tagged(0) { return out }
+    try {
+        let .Array {items} = vm.heap[vm.object_id(rows)?].obj else { fail loeb.rt.RtError.Panic }
+        for row in items {
+            let params:Vec<u64> = []
+            let us = vm.field(row,1)?
+            while us != loeb.rt.Value.Tagged(0) {
+                params.push(loeb.rt.name_from_vm(vm,mut s.names,vm.field(us,0)?)?)
+                us = vm.field(us,1)?
+            }
+            let name = loeb.rt.name_from_vm(vm,mut s.names,vm.field(row,0)?)?
+            let ty = loeb.rt.expr_from_vm_for_kernel(vm,mut s,vm.field(row,2)?)?
+            let value = loeb.rt.expr_from_vm_for_kernel(vm,mut s,vm.field(row,3)?)?
+            out.push((ConstInfo {name,params:move params,ty,kind:.Theorem(value)},vm.field(row,4)? == loeb.rt.Value.Tagged(1)))
+        }
+    } catch { _ => fail .Unsupported("invalid compiled auxiliary theorem") }
+    out
+}
+
+/// Add the theorems of the answer to the environment, as Lean did when it ran the tactic.
+priv fn compiled_publish_aux(mut s:State,cursor:u64,index:u64) fails {ElabError} {
+    let aux = s.tactics.compiled.decoded[cursor].aux.clone()
+    for pair in aux {
+        let (info,reuse) = pair
+        let name = info.name
+        let ty = info.ty
+        induct_add(mut s,info.clone())?
+        s.tactics.compiled.made.push((s.env.consts.len()-1,reuse))
+        // The proof of a theorem runs in its own branch, whose cache Lean drops.
+        if reuse && s.matching.parent_indices.is_empty() {
+            s.scope.proof_cache.insert((command_proof_key(mut s,ty),command_project(s.names,name) == s.name("_private")),name)
+        }
+    }
+    if s.matching.decl_name != 0 && index > 1 {
+        s.matching.aux_progress.insert(match_aux_key(mut s),(index,s.env.consts[0].name,0))
+    }
+}
+
+/// Lean restores the environment when a tactic fails, but not the index of the generator.
+priv fn compiled_drop_aux(mut s:State,from:u64) {
+    for pair in s.tactics.compiled.made {
+        if pair.0 >= from && s.env.consts[pair.0].name != 0 {
+            command_forget(mut s,pair.0)
+            s.env.consts[pair.0].name = 0
+        }
+    }
+}
+
+/// Check the result together with its theorems. The names are free again afterwards.
+priv fn compiled_check_aux(mut s:State,mut bridge:Bridge,vm:loeb.rt.Vm,rows:loeb.rt.Value,ty:u64,value:u64) fails {ElabError} {
+    let names:Vec<u64> = []
+    let result = try {
+        for pair in compiled_read_aux(mut s,vm,rows)? {
+            induct_add(mut s,pair.0.clone())?
+            names.push(pair.0.name)
+        }
+        compiled_kernel_check(mut s,mut bridge,ty,value)?
+    }
+    for n in names { if s.env.by_name.get_cloned(n) is .Some(id) { command_forget(mut s,id) } }
+    if result is .Err(e) { fail e.clone() }
+}

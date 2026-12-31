@@ -1,21 +1,43 @@
 namespace loeb.elab
 
+/// `exact` is false when the native elaborator did not make every declaration of the command.
+/// Then the mirror can have more declarations; a result that uses one of them is refused.
+@derive(Copy)
+priv struct FileCommand { cmd:u64, exact:bool, first:u64, last:u64 }
+
 pub struct FileRuntime {
     vm:loeb.rt.Vm = loeb.rt.Vm {}, env:loeb.rt.Value = .Tagged(0),
     session:Option<loeb.rt.Value> = .None, source_value:loeb.rt.Value = .Tagged(0),
     source:str, file:str, search:Vec<str>, imports:Vec<u64>, main_module:u64,
-    journal:Vec<(u64,Vec<u64>)> = [], applied:u64 = 0, blocked:Option<str> = .None,
-    initialized_ns:u64 = 0, synchronized_ns:u64 = 0,
+    journal:Vec<FileCommand> = [], ids:Vec<u64> = [], applied:u64 = 0, blocked:Option<str> = .None,
+    initialized_ns:u64 = 0, synchronized_ns:u64 = 0, ir_ns:u64 = 0, init_ns:u64 = 0, header_ns:u64 = 0,
 }
 
 pub fn file_runtime_new(s:State,source:str,file:str,search:Vec<str>,imports:Vec<u64>) -> FileRuntime {
     FileRuntime {source:source.clone(),file:file.clone(),search:search.clone(),imports:imports.clone(),main_module:s.scope.main_module}
 }
 
-pub fn file_runtime_accept(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>) {
+pub fn file_runtime_accept(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>) { fr_journal(mut rt,s,cmd,ids,fr_makes_all(s,cmd)) }
+
+/// The native elaborator makes every constant of a declaration, but not the parsers and expanders
+/// that Lean compiles for a `notation`, `syntax`, `macro` or `elab` command.
+priv fn fr_makes_all(s:State,stx:u64) -> bool {
+    let cmd = stx
+    while s.names.show(s.stx_kind(cmd)) == "Lean.Parser.Command.in" {cmd = s.stx_arg(cmd,2)}
+    let kind = s.names.show(s.stx_kind(cmd))
+    kind == "Lean.Parser.Command.declaration" || kind == "Lean.Parser.Command.mutual"
+}
+
+/// Record a command that failed, or that lacks generated declarations. `ids` are the constants
+/// that stay in the native environment.
+pub fn file_runtime_incomplete(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>) { fr_journal(mut rt,s,cmd,ids,false) }
+
+priv fn fr_journal(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>,exact:bool) {
     if rt.blocked.is_some() { return }
     if cmd >= s.stx.len() || s.scope.main_module != rt.main_module { file_runtime_unavailable(mut rt,"foreign command journal"); return }
-    rt.journal.push((cmd,ids.clone()))
+    let first = rt.ids.len()
+    rt.ids.append_copy(ids)
+    rt.journal.push(FileCommand {cmd,exact,first,last:rt.ids.len()})
 }
 
 pub fn file_runtime_unavailable(mut rt:FileRuntime,reason:str) {
@@ -46,6 +68,7 @@ priv fn fr_start(mut rt:FileRuntime,s:State)
     let bundle = std.sys.Env.var("LOEB_RUNTIME_DIR") ?? "runtime/compiled"
     let roots:Vec<str> = [bundle.clone()]
     roots.append_cloned(rt.search)
+    let ir_start = std.time.Timer.start()
     rt.vm.fuel = 1000000000
     rt.vm.import_ir(roots,"FileRuntime")?
     for mod in rt.imports {
@@ -55,7 +78,11 @@ priv fn fr_start(mut rt:FileRuntime,s:State)
             ElabError.Message {text,..} => fail loeb.rt.RtError.Missing(text.clone()), _ => fail loeb.rt.RtError.Panic,
         }
     }
+    rt.ir_ns = ir_start.elapsed_ns()
+    let init_start = std.time.Timer.start()
     rt.vm.initialize()?
+    rt.init_ns = init_start.elapsed_ns()
+    let header_start = std.time.Timer.start()
     loeb.rt_probe.setup_roots(mut rt.vm,std.text.join(rt.search,":"))?
     rt.source_value = rt.vm.alloc(.String {text:rt.source.clone()})
     let path = rt.vm.alloc(.String {text:rt.file.clone()})
@@ -64,6 +91,7 @@ priv fn fr_start(mut rt:FileRuntime,s:State)
     let sess = fr_io(mut rt.vm,"Loeb.FileRuntime.beginFile",[src,path,name])?
     rt.env = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.environment"),[fr_owned(mut rt.vm,sess)?])?
     rt.session = .Some(sess)
+    rt.header_ns = header_start.elapsed_ns()
 }
 
 priv fn fr_names(mut vm:loeb.rt.Vm,s:State,ns:Vec<u64>) -> loeb.rt.Value fails {loeb.rt.RtError} {
@@ -89,9 +117,13 @@ priv fn fr_fields(mut vm:loeb.rt.Vm,s:State,id:u64) -> Vec<loeb.rt.Value> fails 
 }
 
 priv fn fr_matches(mut vm:loeb.rt.Vm,s:State,session:loeb.rt.Value,id:u64) -> bool fails {loeb.rt.RtError} {
-    let xs:Vec<loeb.rt.Value> = [fr_owned(mut vm,session)?]
-    xs.append_move(fr_fields(mut vm,s,id)?)
-    vm.call_boxed(vm.ir.names.of("Loeb.FileRuntime.matchesDecl"),move xs)? == .Tagged(1)
+    let c = s.env.consts[id]
+    let n = vm.lean_name(s.names,c.name)?
+    let found = vm.call_boxed(vm.ir.names.of("Loeb.FileRuntime.findDecl"),[fr_owned(mut vm,session)?,n])?
+    if found == .Tagged(0) { return false }
+    let same = loeb.rt.fr_same_decl(vm,s,c,vm.field(found,0)?)?
+    vm.dec(found,1)?
+    same
 }
 
 priv fn fr_direct_decl(mut vm:loeb.rt.Vm,s:State,id:u64) -> loeb.rt.Value fails {loeb.rt.RtError} {
@@ -108,20 +140,23 @@ priv fn fr_direct_decl(mut vm:loeb.rt.Vm,s:State,id:u64) -> loeb.rt.Value fails 
     decl
 }
 
-priv fn fr_commit(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>,direct:bool)
+priv fn fr_commit(mut rt:FileRuntime,s:State,row:FileCommand,direct:bool)
     needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
     let .Some(old) = rt.session else {fail .Panic}
     let saved = fr_owned(mut rt.vm,old)?
-    let pos:loeb.rt.Value = .Tagged(s.stx[cmd].start)
+    let pos:loeb.rt.Value = .Tagged(s.stx[row.cmd].start)
+    let ids = rt.ids.slice(row.first,row.last)
     let candidate = if direct {
         let ds:Vec<loeb.rt.Value> = []
         for id in ids { ds.push(fr_direct_decl(mut rt.vm,s,id)?) }
         let arr = rt.vm.alloc(.Array {items:move ds})
-        fr_io(mut rt.vm,"Loeb.FileRuntime.add",[saved,pos,arr])?
+        let mods = s.stx_arg(row.cmd,0)
+        let main = rt.vm.lean_name(s.names,s.env.consts[ids[ids.len()-1]].name)?
+        let attrs = fr_syntax(mut rt,s,s.stx_arg(s.stx_arg(mods,1),0))?
+        let prot:loeb.rt.Value = .Tagged(if command_present(s,s.stx_arg(mods,3)) {1u64} else {0u64})
+        fr_io(mut rt.vm,"Loeb.FileRuntime.add",[saved,pos,arr,main,prot,attrs])?
     } else {
-        let known:Map<u64,u64> = Map.new()
-        let input = rt_macro_input(mut rt.vm,s,cmd,rt.source_value,mut known,0)?
-        for k in known.keys_view() {rt.vm.dec(.Ref(k),1)?}
+        let input = fr_syntax(mut rt,s,row.cmd)?
         fr_io(mut rt.vm,"Loeb.FileRuntime.replay",[saved,pos,input])?
     }
     let ns:Vec<loeb.rt.Value> = []
@@ -129,11 +164,11 @@ priv fn fr_commit(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>,direct:bool)
         if !fr_matches(mut rt.vm,s,candidate,id)? {fail .Missing("declaration mismatch: ${s.names.show(s.env.consts[id].name)}")}
         ns.push(rt.vm.lean_name(s.names,s.env.consts[id].name)?)
     }
-    if !direct {
-        let arr = rt.vm.alloc(.Array {items:move ns})
+    let arr = rt.vm.alloc(.Array {items:move ns})
+    if row.exact {
         let valid = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.hasExactly"),[fr_owned(mut rt.vm,old)?,fr_owned(mut rt.vm,candidate)?,arr])?
         if valid != .Tagged(1) {fail .Missing("compiled command added a different declaration set")}
-    } else { for n in ns {rt.vm.dec(n,1)?} }
+    } else { rt.vm.dec(arr,1)? }
     let env = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.environment"),[fr_owned(mut rt.vm,candidate)?])?
     rt.vm.dec(rt.env,1)?
     rt.vm.dec(old,1)?
@@ -141,16 +176,26 @@ priv fn fr_commit(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>,direct:bool)
     rt.session = .Some(candidate)
 }
 
-// Lean.addDecl is sufficient for an undecorated axiom outside the module
-// system. Definitions need compiled IR and commands with attributes need handlers.
+priv fn fr_syntax(mut rt:FileRuntime,s:State,stx:u64) -> loeb.rt.Value fails {loeb.rt.RtError} {
+    let known:Map<u64,u64> = Map.new()
+    let input = rt_macro_input(mut rt.vm,s,stx,rt.source_value,mut known,0)?
+    for k in known.keys_view() {rt.vm.dec(.Ref(k),1)?}
+    input
+}
+
+// Lean.addDecl and the attributes are the whole effect of an axiom or a theorem. Definitions
+// need compiled IR, so Lean elaborates them again. The last constant is the declaration.
 priv fn fr_can_add(s:State,cmd:u64,ids:Vec<u64>) -> bool {
-    if s.scope.module_mode || ids.len() != 1 {return false}
-    let info = s.env.consts[ids[0]]
-    if info.safety != .Safe || !(info.kind is .Axiom) {return false}
-    if s.names.show(s.stx_kind(cmd)) != "Lean.Parser.Command.declaration" {return false}
-    if s.names.show(s.stx_kind(s.stx_arg(cmd,1))) != "Lean.Parser.Command.axiom" {return false}
+    if ids.is_empty() || s.names.show(s.stx_kind(cmd)) != "Lean.Parser.Command.declaration" {return false}
+    let kind = s.names.show(s.stx_kind(s.stx_arg(cmd,1)))
+    for i in ids {
+        let info = s.env.consts[i]
+        if info.safety != .Safe {return false}
+        if !(info.kind is .Axiom && kind == "Lean.Parser.Command.axiom" && ids.len() == 1) &&
+           !(info.kind is .Theorem {..} && kind == "Lean.Parser.Command.theorem") {return false}
+    }
     let mods = s.stx_arg(cmd,0)
-    for i in 0..7 {if command_present(s,s.stx_arg(mods,i)) {return false}}
+    for i in 4..7 {if command_present(s,s.stx_arg(mods,i)) {return false}}
     true
 }
 
@@ -164,7 +209,7 @@ priv fn fr_update(mut rt:FileRuntime,s:State)
     while rt.applied < rt.journal.len() {
         let row = rt.journal[rt.applied]
         let start = std.time.Timer.start()
-        fr_commit(mut rt,s,row.0,row.1,fr_can_add(s,row.0,row.1))?
+        fr_commit(mut rt,s,row,row.exact && fr_can_add(s,row.cmd,rt.ids.slice(row.first,row.last)))?
         rt.synchronized_ns += start.elapsed_ns()
         rt.applied += 1
     }
