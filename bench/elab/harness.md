@@ -116,6 +116,15 @@ The driver loads compiled tactics from `LOEB_RUNTIME_DIR`, by default
 that the driver was built from. The survey records the digests of these files
 and refuses to start without them.
 
+## All modules
+
+`full_survey.py` measures every module of Init, Std, Lean and Mathlib that has
+a source file and an .olean: 10,999 modules in 44 parts of at most 250. `plan`
+fixes the list and the digests of the driver, harness and references. `run
+--part K` measures one part and continues after a stop. `status` prints the
+totals so far. The order is a hash of the module name, so the first parts
+already estimate the whole. It uses no reference cache.
+
 ## Canary
 
 `canary.sh BASE.json` checks twelve library files by declaration name in about

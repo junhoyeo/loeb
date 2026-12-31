@@ -262,6 +262,36 @@ def interrupt(*_):
     raise KeyboardInterrupt
 
 
+def run_all(tasks, directory, jobs, memory, costs, unknown=lambda module: RUNTIME_MB):
+    """Measure the tasks in parallel within a memory budget in GB; results keep the order of the tasks."""
+    # Workers have their own process groups, so a plain SIGTERM would orphan them.
+    signal.signal(signal.SIGTERM, interrupt)
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    budget = Budget(memory*1024)
+
+    def need(module):
+        return reservation(costs[module][0]) if module in costs else unknown(module)
+    try:
+        # Long files first, so that none of them runs alone at the end.
+        futures = {t["module"]: pool.submit(run_one, t, directory, budget, need(t["module"]))
+                   for t in sorted(tasks, key=lambda t: -costs.get(t["module"], [0, 0])[1])}
+        results = [futures[t["module"]].result() for t in tasks]
+    except KeyboardInterrupt:
+        CANCELLED.set()
+        with budget.ready:
+            budget.ready.notify_all()
+        with LOCK:
+            for pid in ACTIVE:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    pool.shutdown()
+    return results
+
+
 def main():
     if sys.argv[1:2] == ["--worker"]:
         try:
@@ -354,31 +384,10 @@ def main():
         atomic(manifest_path,dict(inputs=sig,counts=sizes))
     for t in tasks:
         t["built_count"]=sizes[t["module"]]
-    # Workers have their own process groups, so a plain SIGTERM would orphan them.
-    signal.signal(signal.SIGTERM, interrupt)
-    pool=ThreadPoolExecutor(max_workers=args.jobs)
-    budget=Budget(args.memory*1024)
     costs=json.loads((HERE/"library-cost.json").read_text())
     begin=time.monotonic()
     try:
-        # Long files first, so that none of them runs alone at the end.
-        futures={t["module"]:pool.submit(run_one,t,directory,budget,reservation(costs.get(t["module"],[RUNTIME_MB])[0]))
-                 for t in sorted(tasks,key=lambda t:-costs.get(t["module"],[0,0])[1])}
-        results=[futures[m].result() for m in mods]
-    except KeyboardInterrupt:
-        CANCELLED.set()
-        with budget.ready:
-            budget.ready.notify_all()
-        with LOCK:
-            for pid in ACTIVE:
-                try:
-                    os.killpg(pid,signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        pool.shutdown(wait=True,cancel_futures=True)
-        raise
-    else:
-        pool.shutdown()
+        results=run_all(tasks,directory,args.jobs,args.memory,costs)
     finally:
         lockfile.close()
     killed=[r["module"] for r in results if r["status"]=="killed"]
