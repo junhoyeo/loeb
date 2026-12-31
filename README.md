@@ -22,7 +22,9 @@ kernel. The name honors Martin Löb. The executable is `loeb`.
 newer than that release: build it from source. To build from source, use
 [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
 as pinned in [package.blood](package.blood). With the Blood launcher, run
-`blood toolchain install 0.0.28` first. No other packages are required.
+`blood toolchain install 0.0.28` first. `audit` and `import` need no other
+packages. `check` reads Lean's compiled library and needs Lean 4.35.0
+through `elan`.
 
 ```sh
 make build
@@ -199,7 +201,10 @@ entry, and `make build` writes a standalone binary to `.build/loeb`.
 | --- | --- |
 | `main.blood` | Command line, files and exit status |
 | `kernel/` | Terms, universe levels, type checking, conversion, inductive types, quotients, literals and the admission of declarations |
-| `frontend/` | `.lean` theorem commands, the term elaborator and tactics |
+| `frontend/` | The small source language for one theorem: its parser, term elaborator and tactics |
+| `elab/` | `loeb check`: the parser of Lean source, the elaborator of terms, commands and tactics, the reader of `.olean` files, and the bridge that gives every declaration to the kernel |
+| `runtime/` | Runs the tactics that are written in Lean from their compiled code |
+| `replay/` | Gives the declarations of compiled modules to the kernel again |
 | `audit/` | Standard Lean exports, interpretation checks, structural comparison, kernel replay and reports |
 | `interchange/` | What Lean exported: `lean4export` files, and the `.proof` formats for single terms and dependency bundles |
 | `examples/` | Lean files that both Lean and Löb check, and a Blood demo |
@@ -263,8 +268,53 @@ proof can report an accepted replay. Semantic findings have a separate path.
 
 ## Lean source
 
-`check` accepts one `theorem` per file, with a stated proposition and a term
-or a `by` script. For example:
+`loeb check FILE.lean` elaborates a Lean 4 file and gives every declaration
+to the kernel. It reads the imports of the file as the `.olean` files that
+Lean 4.35.0 compiled, so it needs that toolchain through `elan`, and for a
+project its built packages. `loeb check DIR` checks the files of a folder or
+of a Lake project with a `lakefile.toml`. `--search DIR` adds a folder of
+compiled modules.
+
+```sh
+loeb check examples/Tactic.lean
+loeb check examples/project
+```
+
+It prints `checked: FILE` and exits with 0 only when every command of the
+file elaborated and the kernel accepted every declaration. The output names
+each axiom beyond Lean's three and counts the imported proofs that were not
+checked again; `--deep` checks them. A file that needs a feature Löb does not
+have yet ends with `not supported yet` and exit status 3.
+
+This part is in development ([#27](https://github.com/junhoyeo/loeb/issues/27)),
+and it is in the source only: release 0.1.1 has an earlier `check` that reads
+one theorem in a small language without imports.
+
+Progress is measured against Lean 4.35.0 by the name, type and value of every
+declaration that Lean creates for a file. On 2027-01-01, 4,990 of the 5,020
+declarations of six files were identical: `Init.Prelude` and `Init.Core` of
+Lean, and four files of Mathlib. Wider samples are in
+[#27](https://github.com/junhoyeo/loeb/issues/27).
+
+What is not there yet:
+
+- Where Löb does not follow Lean yet, it refuses a file that Lean accepts. In
+  a few places, such as the visibility rules of modules, it accepts a file
+  that Lean refuses. The kernel checks every declaration in both cases.
+- Tactics that are written in Lean run from their compiled code in an
+  interpreter. A file that uses them takes much longer than in Lean.
+- Unsafe and partial declarations are elaborated, but the kernel does not
+  check them.
+
+Lean checks every `.lean` file in [examples](examples) as part of `make verify`.
+
+### The small source language
+
+The package also has a small language for one theorem, with a stated
+proposition and a term or a `by` script. It needs no Lean toolchain. It was
+`check` up to release 0.1.1; in the source it is the function
+`loeb.check_source`, which the tests of the kernel and the
+[demo](examples/demo.blood) use. For example:
 
 ```lean
 theorem forward : forall (P Q : Prop), (P -> Q) -> P -> Q := by
@@ -289,8 +339,6 @@ their types, and source terms cannot name constants yet.
 [Scripts](frontend/tactics.blood) use `intro`, `exact`, `apply` and
 `assumption`, separated by semicolons. Tactics do not insert implicit
 arguments.
-
-Lean checks every `.lean` file in [examples](examples) as part of `make verify`.
 
 ## Löb proof bundles
 
