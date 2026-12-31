@@ -53,11 +53,15 @@ structure AuxTheorem where
   levelParams : List Name
   type : Expr
   value : Expr
-  /-- 1 when `mkAuxLemma` may reuse it, 2 for a definition. -/
+  /-- 1 when `mkAuxLemma` may reuse it, 2 for a definition, 3 for a matcher of the native side. -/
   cached : Nat
+  /-- For a matcher: the numbers of parameters and discriminants, the position of the elimination
+      universe plus one, and twice the number of fields of each alternative, or 1 for the
+      artificial `Unit` argument. -/
+  matcher : Array Nat := #[]
 
 def AuxTheorem.toDeclaration (d : AuxTheorem) : Declaration :=
-  if d.cached == 2 then
+  if d.cached >= 2 then
     .defnDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value, hints := .abbrev, safety := .safe}
   else .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
 
@@ -117,6 +121,25 @@ def cacheLemma (n : Name) (levelParams : List Name) (type : Expr) : CoreM Unit :
   let isPrivate := !(← getEnv).header.isModule || isPrivateName n
   modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert {type, isPrivate, defeq := false} (n, levelParams)⟩)
 
+/-- Let Lean make a matcher of the native side again from its alternatives. So it has Lean's own
+    overlaps, and a later `match` can reuse it. The result has to be the same constant. -/
+def addMatcher (d : AuxTheorem) : MetaM Unit := do
+  let numParams := d.matcher[0]!
+  let numDiscrs := d.matcher[1]!
+  let altInfos := d.matcher[3:].toArray.map fun n : Nat =>
+    ({numFields := n / 2, numOverlaps := 0, hasUnitThunk := n == 1} : Match.AltParamInfo)
+  let uElimPos? := if d.matcher[2]! == 0 then none else some (d.matcher[2]! - 1)
+  let env ← getEnv
+  addDecl d.toDeclaration
+  Match.addMatcherInfo d.name
+    {numParams, numDiscrs, altInfos, uElimPos?, discrInfos := .replicate numDiscrs {}, overlaps := {}}
+  Match.withMkMatcherInput d.name (unfoldNamed := false) fun input => do
+    setEnv env
+    (← Match.mkMatcher input).addMatcher
+  let made := (← getEnv).find? d.name
+  unless made.any fun c => c.levelParams == d.levelParams && c.type == d.type && c.value? == some d.value do
+    throwError "another matcher"
+
 private def optionsOf (scope : DispatchScope) : IO Options := do
   let decls ← getOptionDecls
   let mut opts : Options := Elab.async.set {} true
@@ -134,10 +157,18 @@ private def optionsOf (scope : DispatchScope) : IO Options := do
 
 private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM α) : IO α := do
   let ctx : PPContext := {env, currNamespace := scope.currNamespace, openDecls := scope.opens, opts := ← optionsOf scope}
-  ctx.runMetaM <| withCurrHeartbeats do
+  -- An error here is no answer of the tactic.
+  let missing ← IO.mkRef (none : Option String)
+  let run : IO α := ctx.runMetaM <| withCurrHeartbeats do
     for ns in scope.activeScopes do activateScoped ns
     if scope.classical == 1 then addInstance ``Classical.propDecidable .local 10
     for d in scope.aux do
+      if d.cached == 3 then
+        try addMatcher d
+        catch ex =>
+          missing.set (some s!"matcher {d.name} of the native side: {← ex.toMessageData.toString}")
+          throw ex
+        continue
       addAccepted d.toDeclaration
       if d.cached == 1 then cacheLemma d.name d.levelParams d.type
     withTheReader Core.Context (fun c => { c with quotContext := scope.quotation, currMacroScope := scope.nextScope }) do
@@ -145,6 +176,9 @@ private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM 
         nextMacroScope := scope.nextScope+1
         auxDeclNGen := {namePrefix := scope.declName, idx := scope.auxIdx, parentIdxs := scope.parentIdxs} }
       withExporting (isExporting := scope.exporting == 1) act
+  try run catch ex =>
+    let some text ← missing.get | throw ex
+    throw <| IO.Error.unsupportedOperation 0 text
 
 /-- One generator numbers all auxiliary names, so its index gives the order of creation. -/
 private def auxOrder (n : Name) : Nat :=
@@ -180,13 +214,13 @@ private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := I
     if (old.find? n).isSome then continue
     if let .defnInfo d := c then
       unless d.hints matches .abbrev && d.safety matches .safe && (reservedOwner? ext n).isSome do return none
-      out := out.push ⟨n, d.levelParams, d.type, d.value, 2⟩
+      out := out.push ⟨n, d.levelParams, d.type, d.value, 2, #[]⟩
       continue
     let .thmInfo t := c | return none
     let known (isPrivate : Bool) := match lemmas.find? {type := t.type, isPrivate, defeq := false} with
       | some (m,_) => m == n
       | none => false
-    out := out.push ⟨n, t.levelParams, t.type, t.value, if known true || known false then 1 else 0⟩
+    out := out.push ⟨n, t.levelParams, t.type, t.value, if known true || known false then 1 else 0, #[]⟩
   return some (dependencyOrder (out.qsort fun a b => auxOrder a.name < auxOrder b.name))
 
 /-- The locals of a residual goal in order. An incoming local with the same declaration is its

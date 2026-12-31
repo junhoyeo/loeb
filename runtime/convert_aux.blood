@@ -14,15 +14,82 @@ priv fn compiled_new_const(s:State,name:u64) -> Option<u64> {
     if id >= s.tactics.compiled.first && !module_has(s,name) { .Some(id) } else { .None }
 }
 
-/// The theorems and splitters that this command made and that Lean can check without any other new constant.
-priv fn compiled_aux_theorems(mut s:State) -> Vec<(u64,bool)> fails {ElabError} {
+/// The new constants that a closed goal needs, also through each other.
+priv fn compiled_needed(s:State,target:u64) -> Set<u64> fails {ElabError} {
+    let found:Set<u64> = Set.new()
+    let todo:Vec<u64> = [target]
+    while !todo.is_empty() {
+        let use = CommandUses {}
+        command_uses(s.terms,mut use,todo.pop() ?? break)?
+        for n in use.consts.items_view() {
+            let .Some(id) = compiled_new_const(s,n) else { continue }
+            if !found.insert(id) { continue }
+            todo.push(s.env.consts[id].ty)
+            if s.env.consts[id].kind is .Theorem {value} | .Definition {value,..} { todo.push(value) }
+        }
+    }
+    found
+}
+
+/// What Lean needs to make a matcher again: the numbers of parameters and discriminants, the
+/// position of the elimination universe plus one, and twice the number of fields of each
+/// alternative, or one for the artificial `Unit` argument. None for a matcher with equations.
+priv fn compiled_matcher(s:State,id:u64) -> Option<Vec<u64>> {
+    let c = s.env.consts[id]
+    let .Some(info) = s.matching.rec_info.get_view(c.name) else { return .None }
+    let out:Vec<u64> = [info.captures,info.discrs,if info.uelim is .Some(p) {p+1} else {0u64}]
+    let t = c.ty
+    for _ in 0..(info.captures+1+info.discrs) {
+        let .Pi {body,..} = s.terms.at(t) else { return .None }
+        t = body
+    }
+    for arity in info.alt_arity {
+        let .Pi {ty:alt,body:rest,..} = s.terms.at(t) else { return .None }
+        t = rest
+        let count = 0u64
+        let thunk = false
+        while s.terms.at(alt) is .Pi {ty,body,..} {
+            if s.terms.at(s.terms.head(ty)) is .Const {name,..} {
+                let n = s.names.show(name)
+                if n == "Eq" || n == "HEq" { return .None }
+                // A field of type Unit occurs in the pattern.
+                thunk = arity == 1 && n == "Unit" && !compiled_has_var(s,body,0)
+            }
+            count += 1
+            alt = body
+        }
+        if count != arity || arity == 0 { return .None }
+        out.push(if thunk {1u64} else {2*arity})
+    }
+    .Some(move out)
+}
+
+priv fn compiled_has_var(s:State,t:u64,depth:u64) -> bool {
+    if s.terms.facts[t].loose <= depth { return false }
+    match s.terms.at(t) {
+        .BVar {index} => index == depth,
+        .App {fun,arg} => compiled_has_var(s,fun,depth) || compiled_has_var(s,arg,depth),
+        .Lam {ty,body,..} | .Pi {ty,body,..} => compiled_has_var(s,ty,depth) || compiled_has_var(s,body,depth+1),
+        .Let {ty,value,body,..} => compiled_has_var(s,ty,depth) || compiled_has_var(s,value,depth) || compiled_has_var(s,body,depth+1),
+        .Proj {value,..} => compiled_has_var(s,value,depth),
+        _ => false,
+    }
+}
+
+/// The theorems and splitters that this command made and that Lean can check without any other new
+/// constant, and the matchers that the goal needs.
+priv fn compiled_aux_theorems(mut s:State,target:u64) -> Vec<(u64,bool)> fails {ElabError} {
     let sent:Vec<(u64,bool)> = []
+    let needed = compiled_needed(s,target)?
     for id in s.tactics.compiled.first..s.env.consts.len() {
         let c = s.env.consts[id]
         if compiled_new_const(s,c.name) != .Some(id) { continue }
         let value = match c.kind {
             .Theorem(v) => v,
-            .Definition { value: v, .. } if s.tactics.compiled.made.contains((id,false)) => v,
+            .Definition { value: v, .. } => {
+                if !s.tactics.compiled.made.contains((id,false)) && !(needed.contains(id) && compiled_matcher(s,id).is_some()) { continue }
+                v
+            },
             _ => continue,
         }
         if !compiled_only_uses(s,[c.ty,value],sent)? { continue }
@@ -49,13 +116,16 @@ priv fn compiled_aux_vm(mut vm:loeb.rt.Vm,s:State,aux:Vec<(u64,bool)>) -> loeb.r
     let rows:Vec<loeb.rt.Value> = []
     for pair in aux {
         let c = s.env.consts[pair.0]
+        let matcher:Vec<loeb.rt.Value> = []
+        let made = s.tactics.compiled.made.contains((pair.0,false))
+        if !made && compiled_matcher(s,pair.0) is .Some(info) { for n in info { matcher.push(.Tagged(n)) } }
         let (value,cached) = match c.kind {
             .Theorem(v) => (v,if pair.1 {1u64} else {0u64}),
-            .Definition { value: v, .. } => (v,2u64),
+            .Definition { value: v, .. } => (v,if matcher.is_empty() {2u64} else {3u64}),
             _ => fail .Panic,
         }
         rows.push(vm.ctor(0,[vm.lean_name(s.names,c.name)?,dispatch_list_names(mut vm,s,c.params)?,
-            loeb.rt.expr_to_vm(mut vm,s,c.ty)?,loeb.rt.expr_to_vm(mut vm,s,value)?,.Tagged(cached)],0)?)
+            loeb.rt.expr_to_vm(mut vm,s,c.ty)?,loeb.rt.expr_to_vm(mut vm,s,value)?,.Tagged(cached),vm.alloc(.Array {items:move matcher})],0)?)
     }
     vm.alloc(.Array {items:move rows})
 }
