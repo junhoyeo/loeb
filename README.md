@@ -229,3 +229,11 @@ that the test runs first.
   Under a nested `imax` it can also miss an equality.
 - Term, level and declaration IDs are `u64` values of one `Kernel`. Do not mix
   them between kernels.
+
+## License
+
+Löb is licensed under the [Apache License 2.0](LICENSE). [NOTICE](NOTICE)
+lists the material from other projects in this repository.
+
+Löb is an independent project. It is not affiliated with the developers of
+Lean or of Blood, and they do not endorse it.
