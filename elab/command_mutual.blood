@@ -8,14 +8,18 @@ priv struct MutualMember {
     attrs: Vec<u64> = [], universes: u64 = 0,
     is_unsafe: bool = false, partial: bool = false, noncomputable: bool = false, meta: bool = false, protected: bool = false, is_private: bool = false,
     /// The closed type, and how many binders the header has before the colon.
-    ty: u64 = 0, binders: u64 = 0, levels: Vec<u64> = [],
+    ty: u64 = 0, binders: u64 = 0, levels: Vec<u64> = [], hint: MatchHint = MatchHint {},
 }
 
-/// Lean.Elab.Command.elabMutual. Macros removed a preamble and a common namespace before.
+/// Lean.Elab.Command.elabMutual.
 priv fn command_mutual(mut s: State, stx: u64) fails { ElabError } {
     let cmds = command_args(s, s.stx_arg(stx, 1))
     if cmds.is_empty() { fail command_fail(s, stx, "empty mutual block") }
     let kinds = [term_kind(s, s.stx_arg(c, 1)) for c in cmds]
+    if kinds.all({ k => command_def_kind(k) }) || term_kind(s, cmds[0]) != "Lean.Parser.Command.declaration" {
+        // expandMutualPreamble and expandMutualNamespace
+        if parser_mutual_macro(mut s, stx)? is .Some(next) { elab_command(mut s, next)?; return }
+    }
     if kinds.all({ k => command_def_kind(k) }) {
         // A block of one element is that declaration.
         if cmds.len() == 1 { command_def_like(mut s, s.stx_arg(cmds[0], 0), s.stx_arg(cmds[0], 1))? }
@@ -121,7 +125,9 @@ priv fn command_mutual_defs(mut s: State, cmds: Vec<u64>) fails { ElabError } {
         s.terms_elab.rec_name = .Some((ms[i].public_name, funs[i]))
         s.terms_elab.level_names = ms[i].levels.clone()
         s.scope.proof_owner = if exporting && exposed && !theorem { ms[i].name } else { 0u64 }
-        values.push(command_mutual_value(mut s, ms[i], outer, funs)?)
+        let (value, suffix) = command_mutual_value(mut s, ms[i], outer, funs)?
+        if match_hint(s, suffix)? is .Some(h) { ms[i].hint = match_hint_extra(s.terms, h, ms[i].binders, value) }
+        values.push(value)
     }
     s.terms_elab.rec_name = old_rec
     s.ctx = outer
@@ -160,7 +166,8 @@ priv fn command_mutual_view(mut s: State, cmd: u64) -> MutualMember fails { Elab
     let mods = s.stx_arg(cmd, 0)
     let d = s.stx_arg(cmd, 1)
     let kind = s.names.last(s.stx_kind(d))
-    if kind == "opaque" || kind == "example" { fail .Unsupported("mutual $kind") }
+    // Every example has the same name.
+    if kind == "example" { fail command_fail(s, d, "`mutual` block contains two declarations of the same name `_example`") }
     let rec_mode = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 6), 0), 0))
     if rec_mode == "nonrec" { fail command_fail(s, d, "invalid use of 'nonrec' modifier in 'mutual' block") }
     let mode = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 4), 0), 0))
@@ -255,8 +262,9 @@ priv fn command_mutual_exposed(mut s: State, m: MutualMember) -> bool fails { El
     m.kind == "instance" && !induct_is_prop(mut s, m.ty)?
 }
 
-/// elabFunValues for one element. The result abstracts the binders of the header.
-priv fn command_mutual_value(mut s: State, m: MutualMember, outer: u64, funs: Vec<u64>) -> u64 fails { ElabError } {
+/// elabFunValues for one element. The result abstracts the binders of the header, and comes with
+/// the syntax of the termination hints.
+priv fn command_mutual_value(mut s: State, m: MutualMember, outer: u64, funs: Vec<u64>) -> (u64, u64) fails { ElabError } {
     s.terms_elab.aux_owner = m.name
     s.matching.decl_name = m.name
     s.matching.parent_indices = []
@@ -274,15 +282,17 @@ priv fn command_mutual_value(mut s: State, m: MutualMember, outer: u64, funs: Ve
     let expected = induct_open(mut s, m.ty, mut xs, m.binders)
     let clean = term_clean_locals(mut s)
     defer term_restore_locals(mut s, clean)
-    let (body, _) = command_mutual_body(mut s, m)?
+    if m.kind == "opaque" && s.stx_arg(s.stx_arg(m.d, m.sig + 1), 0) == 0 { return (mk_lambda(mut s, xs, command_default(mut s, expected)?)?, 0) }
+    let (body, suffix) = command_mutual_body(mut s, m)?
     let value = elab_term_and_synthesize(mut s, body, .Some(expected))?
     value = instantiate_mvars(mut s, term_letrec_finish(mut s, value, .None)?)?
-    mk_lambda(mut s, xs, value)?
+    (mk_lambda(mut s, xs, value)?, suffix)
 }
 
 /// declValToTerm, with the syntax of the termination hints.
 priv fn command_mutual_body(mut s: State, m: MutualMember) -> (u64, u64) fails { ElabError } {
     let rhs = s.stx_arg(m.d, m.sig + 1)
+    if m.kind == "opaque" { rhs = s.stx_arg(rhs, 0) }
     match term_kind(s, rhs) {
         "Lean.Parser.Command.declValSimple" => (command_where(mut s, s.stx_arg(rhs, 3), s.stx_arg(rhs, 1))?, s.stx_arg(rhs, 2)),
         "Lean.Parser.Command.declValEqns" => {
@@ -328,8 +338,7 @@ priv fn command_mutual_group(mut s: State, ms: Vec<MutualMember>, funs: Vec<u64>
     else {
         for n in names { command_reserve(mut s, n, recursive, n == names[0])? }
         if recursive {
-            for m in ms { for hint in command_args(s, command_mutual_body(mut s, m)?.1) { if command_present(s, hint) { fail .Unsupported("mutual termination hint") } } }
-            values = compile_recursion(mut s, names, funs, types, sources)?
+            values = compile_recursion(mut s, names, funs, types, sources, [m.hint for m in ms], .Some(params.clone()))?
         }
     }
     for i in 0..ms.len() { command_mutual_add(mut s, ms[i], types[i], instantiate_mvars(mut s, values[i])?, params, recursive, raw)? }
@@ -354,12 +363,12 @@ priv fn command_mutual_add(mut s: State, m: MutualMember, closed: u64, compiled:
         value = command_proof_visit(mut s, owner, value, mut memo)?
     }
     if !(raw && m.is_unsafe) { ty = command_cleanup_lets(mut s, ty)? }
-    if !proof && !recursive && level != 0 { value = command_cleanup_lets(mut s, value)? }
+    if !proof && !recursive && m.kind != "opaque" && level != 0 { value = command_cleanup_lets(mut s, value)? }
     let abbreviation = m.kind == "abbrev"
-    let kind: ConstKind = if raw && m.partial { .Opaque(value) } else if proof { .Theorem(value) }
+    let kind: ConstKind = if m.kind == "opaque" || (raw && m.partial) { .Opaque(value) } else if proof { .Theorem(value) }
         else { .Definition { value, abbreviation, height: if abbreviation || raw { 0 } else { command_height(mut s, value)? } } }
     let id = s.add_const(ConstInfo { name: m.name, params: params.clone(), ty, kind: move kind, safety: if m.is_unsafe { .Unsafe } else { .Safe }, opaque_hint: raw && m.is_unsafe })
-    if s.scope.strict_check { command_check_computable(mut s, id, m.noncomputable || s.scope.noncomputable)? }
+    if s.scope.strict_check && (!(raw && m.partial) || s.scope.noncomputable) { command_check_computable(mut s, id, m.noncomputable || s.scope.noncomputable)? }
 }
 
 priv fn command_mutual_attrs(mut s: State, m: MutualMember) fails { ElabError } {
