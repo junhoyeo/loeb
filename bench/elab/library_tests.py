@@ -5,11 +5,24 @@ import unittest
 from unittest.mock import patch
 
 import library
-from library_report import classify, ranked_causes
+from library_report import classify, file_distribution, ranked_causes
+from compare import EXACT, SAME_TERMS
 from library_roots import analyze
 
 
 class Survey(unittest.TestCase):
+    def test_file_distribution(self):
+        def row(name, size, exact, renamed=0):
+            counts = dict.fromkeys(SAME_TERMS, 0)
+            counts[EXACT], counts[SAME_TERMS[1]] = exact, renamed
+            return dict(module=name, total=size, counts=counts)
+
+        files = [row("Big", 100, 5, 5), row("Small", 2, 2), row("Empty", 0, 0),
+                 row("Other", 3, 2, 1), row("Unverified", 10, 0)]
+        mid, n, name, size, matched, total = file_distribution(files)
+        self.assertAlmostEqual(mid, 0.55)
+        self.assertEqual((n, name, size, matched, total), (4, "Big", 100, 5, 15))
+
     def test_timeout_preserves_denominator_and_resumes(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory=Path(tmp)
@@ -54,6 +67,15 @@ class Survey(unittest.TestCase):
         res=analyze(b"aaa bbb ccc",origins,ref,rows,[dict(name=r["name"],result="not reached") for r in ref],1)
         self.assertEqual(res["events"][0]["blocked"],2)
         self.assertEqual(res["unattributed"],1)
+
+    def test_explicit_failed_dependency_overrides_unrelated_source_mentions(self):
+        from roots import failures
+        source=b"def First := bad\ndef Other := bad\ndef Next := Other\n"
+        cmds=[dict(start=0,end=16,name="First",status="unsupported: generator"),
+              dict(start=17,end=33,name="Other",status="unsupported: notation"),
+              dict(start=34,end=len(source),name="Next",status="unsupported: depends on failed First.generated")]
+        origins={id(cmds[0]):["First","First.generated"]}
+        self.assertEqual(failures(source,cmds,origins)[2][2],{0})
 
     def test_runtime_routing(self):
         self.assertEqual(classify("unsupported","registered tactic elaborator: Demo.test")[0],"olean")
