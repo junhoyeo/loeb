@@ -180,7 +180,7 @@ the kernel accepts every declaration. Rejection exits with 1.
 | `make test` | Blood type checker and linter, the test suite on the VM and native engines, the demo, the source examples and the committed proof fixtures | Blood |
 | `make verify-audit` | Export real Lean examples, check the fixtures, exercise the audit CLI and test a corrupted proof. | Lean 4.35.0 through `elan`, Python 3 |
 | `make verify-export` | Lean writes the [export fixtures](reference/export) and the [pinned digests](kernel/pins_table.blood) again byte for byte. Lean's kernel and Löb give the same verdict on hand-written exports, on 133 inductive declarations (with equal recursors), on 1,500 comparisons of universe levels, and on 33 theorems about literals and quotients with three wrong variants. | Lean 4.35.0 and 4.37.1 through `elan`, Python 3, network for the first build of `lean4export` |
-| `make verify-elab` | What `loeb check` says about axioms, `sorry`, unchecked imports and modules with parts of two builds, a project that is not built, and Lean's compiled tactics inside files. | Lean 4.35.0 through `elan`, Python 3 |
+| `make verify-elab` | What `loeb check` says about axioms, `sorry`, unchecked imports, names that a file shares with an import and modules with parts of two builds, a project that is not built, and Lean's compiled tactics inside files. | Lean 4.35.0 through `elan`, Python 3 |
 | `make verify` | `make test`, `make verify-audit`, `make verify-export` and `make verify-elab`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. The verdicts on 160 recorded proofs and 3,200 questions about universe levels equal those of Lean's kernel. | The same |
 | `make verify-mathlib MATHLIB=DIR` | Lean regenerates the three [Mathlib fixtures](reference/Mathlib.md) from a built checkout. | A built Mathlib v4.35.0 checkout |
 | `make hostile` | 350 deep, huge and malformed `lean4export` files end with an answer: no crash, no more than 60 s and no more than 2 GB. A kernel that ran out of its budget at any step answers afterwards like a new one ([budgets.blood](bench/hostile/budgets.blood)). | Python 3 |
@@ -457,6 +457,20 @@ Other limits:
   not that a pointer leads to the start of an object. Damage in a part that is
   never read is not reported. `loeb check --deep` checks every object of every
   imported file, and `loeb-replay-olean` checks the whole file first.
+- `loeb check` neither compares nor checks the compiled code of imports, the
+  `.ir` and `.ir.sig` files. Tactics run from it, so damaged code can make a
+  valid proof fail. It cannot make a wrong proof pass: the kernel checks the
+  finished terms, whatever produced them.
+- `loeb check` does not support `partial` and `unsafe` declarations in a file:
+  it ends with `not supported yet` and exit status 3. The `NAME._unsafe_rec`
+  copy that the elaborator makes of a recursive definition is only for the
+  compiler and does not go to the kernel. An imported `unsafe` declaration, or
+  the implementation of an imported `partial` one, is never checked or
+  counted, also with `--deep`. A safe declaration that uses one is an error,
+  as in Lean. The opaque constant of an imported `partial` function is an
+  import like any other: counted, and checked with `--deep`.
+- Different modules can prove a theorem of the same name. When a file sees
+  several of them, `loeb check` names the axioms of all and `--deep` checks all.
 - Lean's kernel keeps a universe level as it is when an instantiation puts the
   same object back into it. Löb has no such object identity and always
   simplifies. A proof whose verdict depends on this can differ.
