@@ -12,6 +12,7 @@ pub struct MatchState {
     /// Child generator forks consumed by structural-recursion trials before matcher creation.
     pred_forks: u64 = 0,
     aux_progress: Map<(u64,u64),(u64,u64,u64)> = Map.new(),
+    source_patterns: Vec<(u64,u64,u64)> = [],
     pattern_holes: Vec<u64> = [],
     by_value: Map<(u64, bool, bool), u64> = Map.new(),
     sparse: Map<(u64, Vec<u64>, bool), u64> = Map.new(),
@@ -109,13 +110,16 @@ pub fn elab_match(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { 
                                 if match_stx_mentions(s, p, d.name) { fail .Unsupported("shadowed generalized match variable") }
                             }
                         }
-                        if d.name == 0 || ns.contains(d.name) { fail .Unsupported("anonymous or shadowed generalized variable") }
+                        let name=if d.name==0 || ns.contains(d.name) {
+                            if !d.hidden { fail .Unsupported("shadowed generalized match variable") }
+                            term_fresh_binder_name(mut s,"x")
+                        } else { d.name }
                         ds.push(v)
                         actuals.push(v)
-                        ns.push(d.name)
+                        ns.push(name)
                         tys.push(local_ty)
                         hs.push(0)
-                        extra.push(d.name)
+                        extra.push(name)
                     }
                 }
             }
@@ -337,6 +341,9 @@ priv fn match_core(mut s: State, ds: Vec<u64>, actuals: Vec<u64>, ns: Vec<u64>, 
         if row.pats.len() + extra.len() != ds.len() { fail .Message { text: "Incorrect number of patterns", pos: row.pos } }
         let vars: Vec<u64> = []
         let ps: Vec<u64> = []
+        let source_start=s.matching.source_patterns.len()
+        defer s.matching.source_patterns.truncate(source_start)
+        let source_ps: Vec<u64>=[]
         let saved_holes=s.matching.pattern_holes.len()
         defer s.matching.pattern_holes.truncate(saved_holes)
         let holes: Vec<(u64,u64,u64)>=[]
@@ -350,10 +357,10 @@ priv fn match_core(mut s: State, ds: Vec<u64>, actuals: Vec<u64>, ns: Vec<u64>, 
                     (for later in row.pats.slice(i+1,row.pats.len()) { if match_nested_pattern(mut s,later)? { break true } } else { false }) &&
                     tys.slice(i+1,tys.len()).any({ d => s.terms.abstract_over(d,[ds[i]])!=d }) {
                     let hole=mk_mvar(mut s,ty,.Natural,0)?
-                    ps.push(hole);holes.push((i,hole,vars.len()));s.matching.pattern_holes.push(hole);continue
+                    ps.push(hole);source_ps.push(hole);holes.push((i,hole,vars.len()));s.matching.pattern_holes.push(hole);continue
                 }
                 let cols: Vec<u64>=[]
-                if i+1==ds.len() && i>0 && !hs.any({ h => h!=0 }) {
+                if i+1==row.pats.len() && i>0 && !hs.any({ h => h!=0 }) {
                     let d=whnf(mut s,tys[i],.SemiReducible)?
                     if s.terms.at(s.terms.head(d)) is .Const { name,.. } && find_const(mut s,name)? is .Some(ci) &&
                         s.env.consts[ci].kind is .Inductive { nindices,nparams,.. } && nindices>0 {
@@ -363,6 +370,10 @@ priv fn match_core(mut s: State, ds: Vec<u64>, actuals: Vec<u64>, ns: Vec<u64>, 
                     }
                 }
                 let pat=match_pattern_aux(mut s,row.pats[i],ty,s.name("x"),mut vars,mut used,!indices.is_empty() || !cols.is_empty())?
+                let source=pat
+                for (node,normalized,original) in s.matching.source_patterns.slice(source_start,s.matching.source_patterns.len()) {
+                    if node==row.pats[i] && normalized==pat { source=original;break }
+                }
                 if !cols.is_empty() {
                     let result_ty=whnf(mut s,infer_type(mut s,pat)?,.SemiReducible)?
                     let result_args=s.terms.args(result_ty)
@@ -397,6 +408,8 @@ priv fn match_core(mut s: State, ds: Vec<u64>, actuals: Vec<u64>, ns: Vec<u64>, 
                         }
                         vars=move kept
                         for old in mut ps { old=match_replace_vars(mut s,old,replacements,values) }
+                        for old in mut source_ps { old=match_replace_vars(mut s,old,replacements,values) }
+                        source=match_replace_vars(mut s,source,replacements,values)
                         pat=match_replace_vars(mut s,pat,replacements,values)
                         result_ty=infer_type(mut s,pat)?
                         if !is_def_eq(mut s,result_ty,match_replace_vars(mut s,ty,replacements,values),.SemiReducible)? {
@@ -406,11 +419,11 @@ priv fn match_core(mut s: State, ds: Vec<u64>, actuals: Vec<u64>, ns: Vec<u64>, 
                 }
                 if s.terms.at(s.terms.head(pat)) is .Const { name,.. } && find_const(mut s,name)? is .Some(ci) &&
                     s.env.consts[ci].kind is .Constructor { .. } { constructors.push(i) }
-                ps.push(pat)
+                ps.push(pat);source_ps.push(source)
             } else {
                 let v = match_local(mut s, extra[i - row.pats.len()], ty)
                 vars.push(v)
-                ps.push(v)
+                ps.push(v);source_ps.push(v)
             }
         }
         let inserted=0u64
@@ -438,10 +451,12 @@ priv fn match_core(mut s: State, ds: Vec<u64>, actuals: Vec<u64>, ns: Vec<u64>, 
                 }
             }
             for p in mut ps { p=match_replace_vars(mut s,instantiate_mvars(mut s,p)?,from,to) }
+            for p in mut source_ps { p=match_replace_vars(mut s,instantiate_mvars(mut s,p)?,from,to) }
         }
         let plain = [match_unannotate(mut s, p) for p in ps]
-        let eqs = match_eq_vars(mut s, actuals, tys, plain, hs)?
-        let target = s.terms.instantiate(template,plain)
+        let originals=[match_unannotate(mut s,p) for p in source_ps]
+        let eqs = match_eq_vars(mut s, actuals, tys, originals, hs)?
+        let target = s.terms.instantiate(template,originals)
         let pattern_indices: Vec<u64> = []
         if !indices.is_empty() {
             let pty = whnf(mut s,infer_type(mut s,plain[plain.len()-1])?,.SemiReducible)?
@@ -461,7 +476,7 @@ priv fn match_core(mut s: State, ds: Vec<u64>, actuals: Vec<u64>, ns: Vec<u64>, 
                 return match_core(mut s,ds,actuals,ns,tys,hs,rows,extra,expected,pos,true,refined_now)?
             }
             let from=ds.clone()
-            let to=plain.clone()
+            let to=originals.clone()
             for j in order { from.push(indices[j]); to.push(pattern_indices[j]) }
             for x in index_deps {
                 let .FVar { id }=s.terms.at(x) else { fail .Unsupported("generalized index dependency") }
@@ -509,6 +524,7 @@ priv fn match_core(mut s: State, ds: Vec<u64>, actuals: Vec<u64>, ns: Vec<u64>, 
             let ps = [alt.indices[j] for j in sorted]
             alt.constructors=[j+sorted.len() for j in alt.constructors]
             alt.forced=[j+sorted.len() for j in alt.forced]
+            for j in 0..sorted.len() { alt.forced.push(j) }
             ps.append_copy(alt.pats)
             alt.pats = move ps
         }
