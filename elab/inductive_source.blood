@@ -147,6 +147,9 @@ priv fn induct_lbound(mut s: State, specs: Vec<InductCtor>, ps: Vec<u64>, family
     defer s.ctx = ctx
     let bounds: Map<u64, u64> = Map.new()
     bounds.insert(0, 1)
+    let assigned: Map<u64,u64> = Map.new()
+    let target = meta_level_visit(mut s,explicit_level,mut assigned)
+    let (base,k) = level_offset(s.terms,target)
     let proof_candidate = specs.len() == 1
     let any = false
     for c in specs {
@@ -160,13 +163,21 @@ priv fn induct_lbound(mut s: State, specs: Vec<InductCtor>, ps: Vec<u64>, family
                 proof_candidate = false
                 continue
             }
-            let sort = term_type_level(mut s, d.ty)?
+            let raw_sort = term_type_level(mut s,d.ty)?
+            let sort = meta_level_visit(mut s,raw_sort,mut assigned)
             if !infer && s.terms.level_has(sort).0 { fail .Unsupported("constructor universe propagation") }
             if sort != 0 { proof_candidate = false }
             if !infer && explicit_level != 0 && !induct_geq(mut s.terms, explicit_level, sort) {
                 fail .Unsupported("inductive constructor universe constraint")
             }
-            if infer { induct_constraint(s.terms, sort, 0, explicit_level, mut bounds)? }
+            if infer {
+                // A nested family can force the result to ?v+1. Its own
+                // positive occurrence contributes no additional lower bound.
+                if sort != target {
+                    if k != 0 && meta_level_occurs(s.terms,base,sort) { fail .Unsupported("intertwined nested universe constraint") }
+                    induct_constraint(s.terms,sort,0,base,mut bounds)?
+                }
+            }
         }
     }
     if !infer { return explicit_level }
@@ -265,6 +276,10 @@ priv fn induct_single(mut s: State, stx: u64, structure: bool) fails { ElabError
     let pending = s.terms_elab.pending.len()
     defer s.terms_elab.pending.truncate(pending)
     let start = s.env.consts.len()
+    let first_simp = s.modules.extensions.simp.len()
+    let first_inst = s.env.instances.len()
+    errdefer s.env.instances.truncate(first_inst)
+    errdefer s.modules.extensions.simp.truncate(first_simp)
     let added: Set<u64> = Set.new()
     errdefer induct_restore_env(mut s, start, added)
     let decl = induct_unwrap(s, stx)?
@@ -342,10 +357,7 @@ priv fn induct_single(mut s: State, stx: u64, structure: bool) fails { ElabError
     term_synthesize(mut s, pending)?
     let .Sort(l) = s.terms.at(induct_pi_end(s.terms, result)) else { fail .Unsupported("inductive result is not a sort") }
     let lev = induct_lbound(mut s, cs, ps, family, inferred, l)?
-    if inferred {
-        let .MVar(id) = s.terms.level_at(l) else { fail .Unsupported("inductive universe inference") }
-        meta_set_level(mut s, id, lev)
-    }
+    if inferred && !meta_solve_level(mut s,l,lev,false)? { fail .Unsupported("inductive universe inference") }
     let ty = command_generalize(mut s, header)?
     if !inferred && !meta_nonzero(s.terms, lev) && lev != 0 &&
         (structure || (s.scope.options.get_cloned(s.name("bootstrap.inductiveCheckResultingUniverse")) ?? "true") != "false") {
@@ -377,8 +389,8 @@ priv fn induct_single(mut s: State, stx: u64, structure: bool) fails { ElabError
     let spec = InductSpec { name, ty, ctors: move cs }
     let nargs = ps.len() + selected.len()
     let np = if (s.scope.options.get_cloned(s.name("inductive.autoPromoteIndices")) ?? "true") == "false" { nargs } else { induct_promote(mut s, spec, nargs, [name])? }
-    let out = induct_recursors(mut s, [spec], us, np)?
-    let last = out.len() - 1
+    let out = induct_with_nested(mut s,spec,us,np)?
+    let last = spec.ctors.len()+1
     for ci in out { induct_add(mut s, ci.clone())?; let _ = added.insert(ci.name) }
     let unit = s.name("PUnit")
     let has_unit = (find_const(mut s, unit)?).is_some()
@@ -398,11 +410,30 @@ priv fn induct_single(mut s: State, stx: u64, structure: bool) fails { ElabError
     }
     if has_unit { induct_enum_no_confusion(mut s, out[0], out[last], mut added)? }
     let prod = s.name("Prod")
-    if has_unit && (find_const(mut s, prod)?).is_some() {
-        induct_data_below(mut s, out[0], out[last], false, mut added)?
-        induct_data_below(mut s, out[0], out[last], true, mut added)?
+    if has_unit && (find_const(mut s,prod)?).is_some() {
+        for go in [false,true] {
+            for j in last..out.len() { induct_data_below(mut s,out[0],out[j],go,mut added,j-last)? }
+        }
     }
+    if !class { induct_sizeof(mut s,out[0],out[last],mut added)? }
     if !class { induct_pred_below(mut s, out[0], out[last], mut added)? }
+    if !class && (find_const(mut s,s.name("Eq.propIntro"))?).is_some() {
+        let .Inductive { ctors,.. } = out[0].kind else { fail .Unsupported("injectivity target") }
+        let available = for c in ctors {
+            let .Some(id) = find_const(mut s,c)? else { break false }
+            if s.env.consts[id].kind is .Constructor { nfields,.. } && nfields > 0 &&
+                (find_const(mut s,s.names.str(c,"noConfusion"))?).is_none() { break false }
+        } else { true }
+        if available {
+            let start = s.env.consts.len()
+            let res = try induct_gen_injective(mut s,name)
+            if res is .Err(e) && !(e is .Unsupported(_)) { fail e }
+            for j in start..s.env.consts.len() {
+                let n = s.env.consts[j].name
+                if !s.modules.constants.contains(n) { let _ = added.insert(n) }
+            }
+        }
+    }
     let outs = if class { induct_outparams(mut s, ty)? } else { [] }
     if structure {
         for field in fields {

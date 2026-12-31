@@ -11,47 +11,140 @@ priv fn induct_derivations(mut s: State, opt: u64) -> Vec<u64> fails { ElabError
         let names = resolve_global(mut s, n)?
         if names.len() != 1 || names[0].1 != 0 { fail .Unsupported("unresolved deriving class") }
         let k = names[0].0
-        if k != s.name("Inhabited") && k != s.name("Nonempty") { fail .Unsupported("deriving ${s.names.show(k)}") }
+        if !induct_has_handler(mut s,k) { fail .Unsupported("deriving ${s.names.show(k)}") }
         out.push(k)
         i += 2
     }
     out
 }
 
-/// The closed, nullary-constructor case of the stock Inhabited and Nonempty handlers.
-/// Other cases need the generated instance binder telescope and local class hypotheses.
+/// Elaborate one constructor alternative. Indices constrain its field metavariables
+/// before the remaining fields are discharged by default or Classical.ofNonempty.
+priv fn induct_derive_witness(mut s: State, ctor: u64, ps: Vec<u64>, ty: u64, us: u64, label: str,
+                             strukt: u64) -> Option<u64> fails { ElabError } {
+    let val = s.terms.apps(s.terms.mk(.Const { name:ctor, levels:us }),ps)
+    let t = infer_type(mut s,val)?
+    let goals: Vec<u64> = []
+    let names: Vec<u64> = []
+    while s.terms.at(t) is .Pi { name,ty:d,body,.. } {
+        let x = mk_mvar(mut s,d,.Natural,name)?
+        names.push(name)
+        goals.push(x)
+        val = s.terms.apps(val,[x])
+        t = s.terms.instantiate(body,[x])
+    }
+    if !is_def_eq(mut s,t,ty,.SemiReducible)? { return .None }
+    let values: Map<u64,u64> = Map.new()
+    for i in 0..goals.len() {
+        let x = goals[i]
+        let d = instantiate_mvars(mut s,infer_type(mut s,x)?)?
+        let y = instantiate_mvars(mut s,x)?
+        if y == x {
+            let dv: Option<u64> = if strukt != 0 && label == "Inhabited" { induct_default_at(mut s,strukt,names[i],us,ps,values)? } else { .None }
+            if dv is .Some(v) { y = v } else {
+                let level = term_type_level(mut s,d)?
+                let want = induct_builtin_app(mut s,label,[level],[d])?
+                let .Some(inst) = synth_instance(mut s,want)? else { return .None }
+                y = induct_builtin_app(mut s,if label == "Inhabited" { "Inhabited.default" } else { "Classical.ofNonempty" },[level],[d,inst])?
+            }
+            if !assign(mut s,x,y)? { return .None }
+        }
+        values.insert(names[i],y)
+    }
+    .Some(instantiate_mvars(mut s,val)?)
+}
+
 priv fn induct_derive(mut s: State, ind: ConstInfo, requested: Vec<u64>, public_name: u64, mut added: Set<u64>) fails { ElabError } {
     if requested.is_empty() { return }
-    if ind.name != public_name || !ind.params.is_empty() { fail .Unsupported("polymorphic or private deriving") }
-    let .Inductive { ctors, nparams, nindices, .. } = ind.kind else { fail .Unsupported("deriving non-inductive") }
-    if nparams != 0 || nindices != 0 || ctors.is_empty() { fail .Unsupported("deriving with parameters, indices or no constructors") }
-    let .Some(ci) = find_const(mut s, ctors[0])? else { fail .Unsupported("deriving constructor") }
-    let .Constructor { nfields: 0, .. } = s.env.consts[ci].kind else { fail .Unsupported("deriving with constructor fields") }
-    let .Sort(u) = s.terms.at(ind.ty) else { fail .Unsupported("deriving type former") }
-    let val = s.terms.mk(.Const { name: ctors[0], levels: 0 })
-    let ty = s.terms.mk(.Const { name: ind.name, levels: 0 })
+    if ind.name != public_name { fail .Unsupported("private deriving") }
+    let .Inductive { ctors,nparams,.. } = ind.kind else { fail .Unsupported("deriving non-inductive") }
+    let outer = s.ctx
+    defer s.ctx = outer
+    let us = induct_levels(mut s.terms,ind.params)
+    let vs: Vec<u64> = []
+    let sort = induct_open(mut s,ind.ty,mut vs,std.u64.MAX)
+    let .Sort(u) = s.terms.at(sort) else { fail .Unsupported("deriving type former") }
+    let params = vs.slice(0,nparams)
+    let ty = s.terms.apps(s.terms.mk(.Const { name:ind.name,levels:us }),vs)
+    let base_ctx = s.ctx
     let prev = s.env.instances.len()
     errdefer s.env.instances.truncate(prev)
+    let wrapper_us: Vec<u64> = []
+    for i in 0..ind.params.len() { wrapper_us.push(s.name("u_${i+1}")) }
+    let repl = s.terms.list_at(induct_levels(mut s.terms,wrapper_us))
+    let struct_name = if s.env.structures.contains(ind.name) { ind.name } else { 0 }
     for class_name in requested {
+        s.ctx = base_ctx
         let label = s.names.last(class_name)
-        let class_ty = induct_builtin_app(mut s, label, [u], [ty])?
-        let inst = command_instance_name(mut s, class_ty)?
-        let kind = if label == "Inhabited" {
-            let aux = s.names.str(inst, "default")
-            induct_add(mut s, ConstInfo { name: aux, params: [], ty,
-                kind: .Definition { value: val, height: 1, abbreviation: false } })?
-            let _ = added.insert(aux)
-            let rhs = s.terms.mk(.Const { name: aux, levels: 0 })
-            let v = induct_builtin_app(mut s, "Inhabited.mk", [u], [ty, rhs])?
-            ConstKind.Definition { value: v, height: 2, abbreviation: false }
-        } else {
-            let v = induct_builtin_app(mut s, "Nonempty.intro", [u], [ty, val])?
-            ConstKind.Theorem { value: v }
+        if label == "BEq" || label == "DecidableEq" || label == "Repr" {
+            let simple = nparams == 0 && !ctors.is_empty()
+            for n in ctors {
+                let .Some(cid) = find_const(mut s,n)? else { fail .Unsupported("missing deriving constructor") }
+                if !(s.env.consts[cid].kind is .Constructor { nfields:0,.. }) { simple = false }
+            }
+            if simple { induct_derive_enum(mut s,ind,label,mut added)? }
+            else { induct_derive_match(mut s,ind,label,mut added)? }
+            continue
         }
-        induct_add(mut s, ConstInfo { name: inst, params: [], ty: class_ty, kind: move kind })?
+        let class_ty = induct_builtin_app(mut s,label,[u],[ty])?
+        let inst = command_instance_name(mut s,mk_pi(mut s,vs,class_ty)?)?
+        for x in vs { if s.terms.at(x) is .FVar(id) { s.fvars[id].info = .Implicit } }
+        let hyps: Vec<(u64,u64)> = []
+        let witness: Option<u64> = .None
+        for with_hyps in [false,true] {
+            if !with_hyps && label == "Nonempty" { continue }
+            if with_hyps {
+                let count = if label == "Nonempty" { vs.len() } else { nparams }
+                for j in 0..count {
+                    let d = whnf(mut s,infer_type(mut s,vs[j])?,.SemiReducible)?
+                    if s.terms.at(d) is .Sort(level) && (label == "Inhabited" || s.terms.level_at(level) is .Succ(_)) {
+                        let t = induct_builtin_app(mut s,label,[level],[vs[j]])?
+                        let x = induct_local(mut s,term_fresh_binder_name(mut s,"inst"),t,.InstImplicit)
+                        hyps.push((j,x))
+                    }
+                }
+            }
+            for ctor in ctors {
+                let point = save(mut s)?
+                witness = induct_derive_witness(mut s,ctor,params,ty,us,label,struct_name)?
+                if witness.is_some() { break }
+                restore(mut s,point)?
+            }
+            if witness.is_some() { break }
+        }
+        let .Some(value) = witness else { fail .Unsupported("cannot construct derived $label witness") }
+        let used: Vec<u64> = []
+        for (_,h) in hyps {
+            if s.terms.abstract_over(value,[h]) != value { used.push(h) }
+        }
+        let args = vs.clone()
+        args.append_copy(used)
+        let binders: Vec<u64> = []
+        for j in 0..vs.len() {
+            binders.push(vs[j])
+            for (k,h) in hyps { if k == j && used.contains(h) { binders.push(h) } }
+        }
+        let rhs = value
+        let aux_binders = vs.clone()
+        aux_binders.append_copy(used)
+        if label == "Inhabited" {
+            let aux = s.names.str(inst,"default")
+            let av = mk_lambda(mut s,aux_binders,value)?
+            induct_add(mut s,ConstInfo { name:aux, params:ind.params.clone(), ty:mk_pi(mut s,aux_binders,ty)?,
+                kind:.Definition { value:av,height:command_height(mut s,av)?,abbreviation:false } })?
+            let _ = added.insert(aux)
+            rhs = s.terms.apps(s.terms.mk(.Const { name:aux,levels:us }),args)
+            rhs = induct_builtin_app(mut s,"Inhabited.mk",[u],[ty,rhs])?
+        } else { rhs = induct_builtin_app(mut s,"Nonempty.intro",[u],[ty,rhs])? }
+        let lam = mk_lambda(mut s,binders,rhs)?
+        let out_val = s.terms.instantiate_params(lam,ind.params,repl)
+        let out_ty = s.terms.instantiate_params(mk_pi(mut s,binders,class_ty)?,ind.params,repl)
+        let kind = if label == "Inhabited" { ConstKind.Definition { value:out_val,height:command_height(mut s,out_val)?,abbreviation:false } }
+            else { ConstKind.Theorem(out_val) }
+        induct_add(mut s,ConstInfo { name:inst,params:wrapper_us.clone(),ty:out_ty,kind:move kind })?
         let _ = added.insert(inst)
-        add_instance(mut s, inst, 1000)?
-        if label == "Inhabited" { s.env.reducibility.insert(inst, .Instances) }
+        add_instance(mut s,inst,1000)?
+        if label == "Inhabited" { s.env.reducibility.insert(inst,.Instances) }
     }
 }
 
@@ -61,10 +154,15 @@ pub fn induct_derive_existing(mut s: State, target: u64, classes: Vec<u64>) fail
     let .Some(id) = find_const(mut s, target)? else { fail .Message { text: "unknown deriving target", pos: 0 } }
     let ind = s.env.consts[id].clone()
     for c in classes {
-        if c != s.name("Inhabited") && c != s.name("Nonempty") { fail .Unsupported("deriving ${s.names.show(c)}") }
+        if !induct_has_handler(mut s,c) { fail .Unsupported("deriving ${s.names.show(c)}") }
     }
     let first = s.env.consts.len()
     let added: Set<u64> = Set.new()
     errdefer induct_restore_env(mut s, first, added)
     induct_derive(mut s, ind, classes, target, mut added)?
+}
+
+priv fn induct_has_handler(mut s: State,n: u64) -> bool {
+    for label in ["Inhabited","Nonempty","BEq","DecidableEq","Repr"] { if n == s.name(label) { return true } }
+    false
 }
