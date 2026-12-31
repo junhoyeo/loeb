@@ -9,10 +9,21 @@ priv fn term_letrec(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails 
     if decls.len() != 1 { fail .Unsupported("mutual local recursion") }
     let entry = decls[0]
     let hint = s.stx_arg(entry,3)
-    if term_children(s,hint).any({ item => command_present(s,item) }) { fail .Unsupported("local recursion termination hint") }
     let decl = s.stx_arg(s.stx_arg(entry,2),0)
-    if term_kind(s,decl) != "Lean.Parser.Term.letEqnsDecl" || command_present(s,s.stx_arg(decl,1)) {
-        fail .Unsupported("local recursion with explicit binders or value")
+    let direct = term_kind(s,decl) == "Lean.Parser.Term.letIdDecl"
+    if !direct && (term_kind(s,decl) != "Lean.Parser.Term.letEqnsDecl" || command_present(s,s.stx_arg(decl,1))) {
+        fail .Unsupported("local recursive equation parameters")
+    }
+    if term_children(s,hint).any({ item => command_present(s,item) }) {
+        let term = s.stx_arg(s.stx_arg(hint,0),0)
+        let rhs = s.stx_arg(decl,4)
+        let ds = term_children(s,s.stx_arg(rhs,3))
+        if !direct || term_kind(s,term) != "Lean.Parser.Termination.terminationBy" ||
+            !command_present(s,s.stx_arg(term,1)) || command_present(s,s.stx_arg(term,2)) ||
+            command_present(s,s.stx_arg(hint,1)) || term_kind(s,rhs) != "Lean.Parser.Term.match" ||
+            ds.len() != 1 || term_id(s,s.stx_arg(term,3))? != term_id(s,s.stx_arg(ds[0],1))? {
+            fail .Unsupported("local recursion termination hint")
+        }
     }
     let short = term_id(s,s.stx_arg(s.stx_arg(decl,0),0))?
     let owner = s.matching.decl_name
@@ -26,7 +37,14 @@ priv fn term_letrec(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails 
     let body = s.stx_arg(stx,3)
     let type_spec = s.stx_arg(s.stx_arg(decl,2),0)
     let inferred_args: Vec<u64> = []
-    let ty = if type_spec != 0 { elab_type(mut s,s.stx_arg(type_spec,1))? } else {
+    let ty = if direct {
+        if type_spec == 0 { fail .Unsupported("local recursive binder result type") }
+        let xs = elab_binders(mut s,term_children(s,s.stx_arg(decl,1)))?
+        let result = elab_type(mut s,s.stx_arg(type_spec,1))?
+        let tel = mk_pi(mut s,xs,result)?
+        s.ctx = outer
+        tel
+    } else if type_spec != 0 { elab_type(mut s,s.stx_arg(type_spec,1))? } else {
         let rows = match_alts(mut s,alts)?
         if rows.is_empty() { fail .Unsupported("empty local recursion") }
         let arity = rows[0].pats.len()
@@ -50,19 +68,42 @@ priv fn term_letrec(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails 
     }
     ty = instantiate_mvars(mut s,ty)?
     let f = s.push_local(LocalDecl {name:short,info:.Default,ty})
-    let fun = s.stx_node(s.name("Lean.Parser.Term.fun"),[0,alts],s.stx[decl].start,s.stx[decl].end)
-    let val = elab_term_and_synthesize(mut s,fun,.Some(ty))?
+    let val_stx = if direct {
+        term_branch_lambda(mut s,s.stx_arg(decl,1),s.stx_arg(decl,4))
+    } else { s.stx_node(s.name("Lean.Parser.Term.fun"),[0,alts],s.stx[decl].start,s.stx[decl].end) }
+    let val = if direct { term_local_rec_value(mut s,name,val_stx,ty)? }
+        else { elab_term_and_synthesize(mut s,val_stx,.Some(ty))? }
     if s.terms.abstract_over(val,[f]) == val { fail .Unsupported("nonrecursive local equation helper") }
     let captured = s.terms.abstract_over(val,[f])
-    if s.terms.facts[captured].fvar || s.terms.facts[ty].fvar { fail .Unsupported("local recursion captures outer variables") }
-    let compiled = compile_recursion(mut s,[name],[f],[ty],[val])?
+    let captures = command_section_vars(mut s,outer,ty,.Some(captured),false)?
+    for x in captures {
+        let .FVar {id} = s.terms.at(x) else { fail .Unsupported("local recursive capture") }
+        if s.fvars[id].value.is_some() { fail .Unsupported("local recursion captures a let declaration") }
+    }
+    let closed_ty = mk_pi(mut s,captures,ty)?
+    let lifted = if captures.is_empty() { f } else { match_local(mut s,name,closed_ty) }
+    let closed_val = if captures.is_empty() { val } else {
+        let call = s.terms.apps(lifted,captures)
+        mk_lambda(mut s,captures,match_replace_vars(mut s,val,[f],[call]))?
+    }
+    let compiled = compile_recursion(mut s,[name],[lifted],[closed_ty],[closed_val])?
     let v = instantiate_mvars(mut s,compiled[0])?
+    ty = closed_ty
+    if s.terms.facts[v].fvar || s.terms.facts[ty].fvar { fail .Unsupported("unclosed local recursion") }
     let params = command_params(s,s.scope.universes.len(),ty,.Some(v))?
     let _ = s.add_const(ConstInfo { name,params:params.clone(),ty,kind:.Definition {value:v,height:command_height(mut s,v)?,abbreviation:false} })
     command_apply_attrs(mut s,name,attrs)?
     let us = s.terms.list([s.terms.level(.Param {name:p}) for p in params])
-    let c = s.terms.mk(.Const { name,levels:us })
+    let c = s.terms.apps(s.terms.mk(.Const { name,levels:us }),captures)
     if !inferred_args.is_empty() { return s.terms.apps(c,inferred_args) }
     let result = term_checked(mut s,body,expected)?
     s.terms.instantiate(s.terms.abstract_over(result,[f]),[c])
+}
+
+
+priv fn term_local_rec_value(mut s: State, name: u64, rhs: u64, ty: u64) -> u64 fails { ElabError } {
+    let owner = s.matching.decl_name
+    defer s.matching.decl_name = owner
+    s.matching.decl_name = name
+    elab_term_and_synthesize(mut s,rhs,.Some(ty))?
 }
