@@ -119,6 +119,20 @@ def signedOps (width i : Nat) (x y : UInt64) : Array UInt64 := Id.run do
   return (ar.mapIdx fun j q => if j == 17 then q else q &&& mask) ++
     #[a.toUInt64 &&& 255,a.toUInt64 &&& 65535,a.toUInt64 &&& 4294967295,a.toUInt64,a.toUInt64]
 
+def memcmpSample (i : Nat) (x y : UInt64) : UInt64 := Id.run do
+  let a := "éλ\x00abcd🙂"
+  let b := if i%2==0 then a else "àλ\x00abXd🙂"
+  let l := x.toNat%(a.utf8ByteSize+1)
+  let r := if i%3==0 then l else y.toNat%(b.utf8ByteSize+1)
+  let n := (x.toNat / 23)%(min (a.utf8ByteSize-l) (b.utf8ByteSize-r)+1)
+  let lp : String.Pos.Raw := ⟨l⟩
+  let rp : String.Pos.Raw := ⟨r⟩
+  let len : String.Pos.Raw := ⟨n⟩
+  if hl : len.offsetBy lp ≤ a.rawEndPos then
+    if hr : len.offsetBy rp ≤ b.rawEndPos then
+      return flag (String.Slice.Pattern.Internal.memcmpStr a b lp rp len hl hr)
+  panic! "invalid reference range"
+
 def main : IO Unit := do
   printGroup natOps 20
   printGroup intOps 14
@@ -129,3 +143,4 @@ def main : IO Unit := do
   printGroup metadata 3
   printGroup containers 4
   for w in [8,16,32,64,64] do printGroup (signedOps w) 25
+  IO.println (digest memcmpSample)
