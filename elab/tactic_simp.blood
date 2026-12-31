@@ -1,14 +1,14 @@
 namespace loeb.elab
 
 @derive(Copy)
-priv struct TacticSimpStep { expr: u64, proof: Option<u64> = .None }
+priv struct TacticSimpStep { expr: u64, proof: Option<u64> = .None, done: bool = false }
 @derive(Copy)
 priv struct TacticSimpRule { rhs: u64, proof: u64, origin: u64 }
 priv struct TacticSimpSet {
-    equations: Vec<u64> = [],
+    poly: Map<u64,Vec<u64>> = Map.new(), equations: Vec<u64> = [],
     selected: Set<u64> = Set.new(),
     local_origins: Set<u64> = Set.new(), unfold: Set<u64> = Set.new(),
-    env: bool = false, defeq: bool = false, depth: u64 = 0, discharger: u64 = 0, explicit: Vec<(u64,bool)> = [],
+    unchanged: bool = true, contextual: bool = false, env: bool = false, defeq: bool = false, depth: u64 = 0, discharger: u64 = 0, explicit: Vec<(u64,bool)> = [],
     rules: Map<u64, TacticSimpRule> = Map.new(),
     cache: Map<u64, TacticSimpStep> = Map.new(),
     active: Set<u64> = Set.new(),
@@ -17,51 +17,39 @@ priv struct TacticSimpSet {
 priv fn tactic_simp_rules(mut s: State, args: u64) -> TacticSimpSet fails { ElabError } {
     let set = TacticSimpSet {}
     let entries = s.stx_arg(args, 1)
+    let star = false
     let i = 0u64
     while i < tactic_arity(s, entries) {
-        let rule = s.stx_arg(entries, i)
-        let id = s.stx_arg(rule, 2)
-        if term_kind(s, rule) != "Lean.Parser.Tactic.simpLemma" || tactic_arity(s, s.stx_arg(rule, 0)) != 0 ||
-            !(s.stx[id].node is .Ident { .. }) { fail .Unsupported("simp rule syntax") }
-        let h = term_head(mut s, id)?
-        if s.terms.at(h) is .Const { name, .. } {
-            let .Some(ci) = find_const(mut s,name)? else { fail .Unsupported("simp declaration") }
-            if s.env.consts[ci].kind is .Definition {
-                if tactic_arity(s,s.stx_arg(rule,1)) != 0 { fail .Unsupported("reverse simp definition") }
+        let rule = s.stx_arg(entries,i)
+        i += 2
+        if term_kind(s,rule) == "Lean.Parser.Tactic.simpStar" { star = true; continue }
+        if term_kind(s,rule) != "Lean.Parser.Tactic.simpLemma" { fail .Unsupported("simp argument: ${term_kind(s,rule)}") }
+        let id = s.stx_arg(rule,2)
+        let phase = s.stx_arg(s.stx_arg(rule,0),0)
+        if phase != 0 && term_kind(s,phase) != "Lean.Parser.Tactic.simpPost" { fail .Unsupported("explicit pre-simp theorem") }
+        let sym = tactic_arity(s,s.stx_arg(rule,1)) != 0
+        let h = if s.stx[id].node is .Ident {name,..} {
+            let base = name
+            while s.names.parent(base) != 0 && term_local(mut s,base).is_none() { base = s.names.parent(base) }
+            if base != name && term_local(mut s,base).is_some() { tactic_simp_argument(mut s,id,mut set)? } else { term_head(mut s,id)? }
+        } else { tactic_simp_argument(mut s,id,mut set)? }
+        let ty = instantiate_mvars(mut s,infer_type(mut s,h)?)?
+        if term_type_level(mut s,ty)? != 0 {
+            if s.terms.at(h) is .Const {name,..} && !sym {
                 tactic_simp_def_rules(mut s,name,mut set)?
-                i += 2
                 continue
             }
-            if !(s.env.consts[ci].kind is .Theorem | .Axiom) { fail .Unsupported("explicit simp definition") }
-            set.explicit.push((h,tactic_arity(s,s.stx_arg(rule,1)) != 0))
-            i += 2
-            continue
+            fail .Unsupported("simp argument is not a proposition or a global definition")
         }
-        if s.terms.at(h) is .FVar { id: fid } { let _ = set.local_origins.insert(fid) }
-        let ty = instantiate_mvars(mut s, infer_type(mut s, h)?)?
-        let sym = tactic_arity(s, s.stx_arg(rule, 1)) != 0
-        if s.terms.at(ty) is .Pi || (s.terms.at(s.terms.head(ty)) is .Const { name, .. } && name == s.name("Iff")) {
-            set.explicit.push((h,sym))
-            i += 2
-            continue
+        if s.terms.at(h) is .FVar {id: fid} { let _ = set.local_origins.insert(fid) }
+        set.explicit.push((h,sym))
+    }
+    if star {
+        for fid in s.locals(s.ctx) {
+            let d = s.fvars[fid]
+            if d.hidden || term_type_level(mut s,d.ty)? != 0 || !set.local_origins.insert(fid) { continue }
+            set.explicit.push((s.terms.mk(.FVar {id: fid}),false))
         }
-        let (lhs, rhs, proof) = if s.terms.at(s.terms.head(ty)) is .Const { name, .. } && name == s.name("Eq") {
-            let a = s.terms.args(ty)
-            if a.len() != 3 { fail .Unsupported("simp equality arity") }
-            if sym {
-                let u = term_type_level(mut s, a[0])?
-                (a[2], a[1], tactic_constant_app(mut s, "Eq.symm", [u], [a[0], a[1], a[2], h])?)
-            } else { (a[1], a[2], h) }
-        } else if s.terms.at(ty) is .FVar && !sym {
-            if term_type_level(mut s, ty)? != 0 { fail .Unsupported("simp non-proposition") }
-            (ty, term_builtin(mut s, "True", [])?, tactic_constant_app(mut s, "eq_true", [], [ty, h])?)
-        } else { fail .Unsupported("simp conditional or quantified rule") }
-        if !(s.terms.at(lhs) is .FVar { .. }) || s.terms.facts[rhs].mvar { fail .Unsupported("simp pattern indexing") }
-        if set.rules.contains(lhs) { fail .Unsupported("overlapping simp rules") }
-        if s.terms.abstract_over(rhs, [lhs]) != rhs { fail .Unsupported("recursive simp rule") }
-        let .FVar { id: fid } = s.terms.at(h) else { fail .Unsupported("simp local rule origin") }
-        set.rules.insert(lhs,TacticSimpRule { rhs,proof,origin: fid })
-        i += 2
     }
     set
 }
@@ -94,17 +82,26 @@ priv fn tactic_simp_congr(mut s: State, fun: u64, args: Vec<u64>, index: u64, st
 
 priv fn tactic_simp_expr(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticSimpStep fails { ElabError } {
     s.tick()?
-    if s.terms.facts[e].mvar { fail .Unsupported("simp of open metavariable") }
+    if s.terms.facts[e].mvar {
+        let v = instantiate_mvars(mut s,e)?
+        if v == e { fail .Unsupported("simp of open metavariable") }
+        return tactic_simp_expr(mut s,v,mut set)?
+    }
     if set.cache.get_cloned(e) is .Some(r) { return r }
     if meta_is_proof(mut s,e)? { return TacticSimpStep { expr: e } }
     if !set.active.insert(e) { fail .Unsupported("cyclic simp rules") }
     defer { let _ = set.active.remove(e) }
     if tactic_dispatch_simp(mut s,e,mut set,false)? is .Some(pre) {
-        let res = tactic_trans(mut s,e,pre,tactic_simp_expr(mut s,pre.expr,mut set)?)?
+        let res = if pre.done { pre } else { tactic_trans(mut s,e,pre,tactic_simp_expr(mut s,pre.expr,mut set)?)? }
         set.cache.insert(e,res)
         return res
     }
     let r = TacticSimpStep { expr: e }
+    if tactic_simp_projection(mut s,e)? is .Some(v) && v != e {
+        let projected = tactic_simp_expr(mut s,v,mut set)?
+        set.cache.insert(e,projected)
+        return projected
+    }
     if s.terms.at(s.terms.head(e)) is .Const { name: matcher,levels } &&
         (s.matching.rec_info.contains(matcher) || s.modules.extensions.matchers.contains(matcher)) &&
         find_const(mut s,matcher)? is .Some(id) && s.env.consts[id].kind is .Definition { value, .. } &&
@@ -179,27 +176,50 @@ priv fn tactic_simp_expr(mut s: State, e: u64, mut set: TacticSimpSet) -> Tactic
     }
     if tactic_dispatch_simp(mut s,r.expr,mut set,true)? is .Some(post) {
         let changed = tactic_trans(mut s,e,r,post)?
-        r = tactic_trans(mut s,e,changed,tactic_simp_expr(mut s,post.expr,mut set)?)?
+        r = if post.done { changed } else { tactic_trans(mut s,e,changed,tactic_simp_expr(mut s,post.expr,mut set)?)? }
     }
-    else if tactic_simp_unfold(mut s,r.expr,set)? is .Some(v) {
-        r = tactic_trans(mut s,e,r,tactic_simp_expr(mut s,v,mut set)?)?
+    else if r.expr != e {
+        r = tactic_trans(mut s,e,r,tactic_simp_expr(mut s,r.expr,mut set)?)?
     }
     set.cache.insert(e, r)
     r
 }
 
+priv fn tactic_simp_config(s: State, stx: u64, mut set: TacticSimpSet) fails { ElabError } {
+    for wrap in command_args(s,s.stx_arg(stx,0)) {
+        let item = s.stx_arg(wrap,0)
+        let k = term_kind(s,item)
+        let value = if k == "Lean.Parser.Tactic.posConfigItem" { true }
+            else if k == "Lean.Parser.Tactic.negConfigItem" { false }
+            else if k == "Lean.Parser.Tactic.valConfigItem" {
+                let val = s.stx_arg(item,3)
+                let .Ident {name,..} = s.stx[val].node else { fail .Unsupported("computed simp configuration") }
+                let lit = s.names.last(name)
+                if lit != "true" && lit != "false" { fail .Unsupported("computed simp configuration") }
+                lit == "true"
+            } else { fail .Unsupported("simp configuration syntax") }
+        let field = s.stx_arg(item,1)
+        let .Ident {name,..} = s.stx[field].node else { fail .Unsupported("simp configuration field") }
+        match s.names.last(name) {
+            "failIfUnchanged" => set.unchanged = value,
+            "contextual" => set.contextual = value,
+            _ => fail .Unsupported("simp configuration: ${s.names.show(name)}"),
+        }
+    }
+}
+
 priv fn tactic_simp(mut s: State, mut f: TacticFrame, g: u64, d: MVarDecl, stx: u64) fails { ElabError } {
     let env = tactic_arity(s, s.stx_arg(stx,3)) == 0
-    if tactic_arity(s, s.stx_arg(s.stx_arg(stx, 1), 0)) != 0 { fail .Unsupported("simp configuration or location") }
     tactic_simp_index(mut s)?
     let set = tactic_simp_rules(mut s, s.stx_arg(stx, 4))?
+    tactic_simp_config(s,s.stx_arg(stx,1),mut set)?
     set.discharger = s.stx_arg(s.stx_arg(s.stx_arg(stx,2),0),3)
     set.env = env
     set.defeq = term_kind(s,stx) == "Lean.Parser.Tactic.dsimp"
     if set.defeq && (!set.explicit.is_empty() || !set.rules.is_empty()) { fail .Unsupported("dsimp explicit non-definition lemma") }
     let loc = s.stx_arg(s.stx_arg(stx,5),0)
     if loc != 0 { return tactic_simp_at(mut s,mut f,g,loc,mut set,stx)? }
-    tactic_simp_target(mut s,mut f,g,d,mut set,stx,true)?
+    tactic_simp_target(mut s,mut f,g,d,mut set,stx,set.unchanged)?
 }
 
 priv fn tactic_simp_target(mut s: State,mut f: TacticFrame,g: u64,d: MVarDecl,mut set: TacticSimpSet,stx: u64,fail_unchanged: bool) fails { ElabError } {
