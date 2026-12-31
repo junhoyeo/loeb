@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail when loeb-elab needs over 5% more instructions than recorded on one of the six target files.
+"""Fail when loeb-elab needs too many more instructions than recorded on one of the six target files.
 
     python3 bench/elab/speed_gate.py --mathlib MATHLIB --loeb-elab .build/loeb-elab
     python3 bench/elab/speed_gate.py ... --update    # record the present numbers
@@ -7,6 +7,8 @@
 Instructions, not time: they hardly change with the load of the machine. A file that finishes more
 commands than before can cost more for a good reason. The report shows both numbers, and only a
 person decides to record new ones.
+
+The limit is 5%, or 8% for a file whose runs differed by more than 2% when they were recorded.
 
 The files that start the VM of the compiled tactics are a group of their own: its start costs more
 than all the rest, and would hide a change of the elaborator.
@@ -22,8 +24,8 @@ from measure import MODULES
 from speed import environment, measure
 
 BUDGETS = HERE / "speed-budgets.json"
-GROWTH = 1.05
-VM = ("Mathlib.Logic.Function.Basic", "Mathlib.Data.List.Basic", "Mathlib.Logic.Relation")
+GROWTH, NOISY_GROWTH, NOISE = 1.05, 1.08, 1.02
+VM = ("Mathlib.Basic.Logic.Basic", "Mathlib.Logic.Function.Basic", "Mathlib.Data.List.Basic", "Mathlib.Logic.Relation")
 GROUPS = {"native": [m for m in MODULES if m not in VM], "vm": list(VM)}
 
 
@@ -42,14 +44,16 @@ def count(exe, module, src, mathlib, env, repeats):
         done.add(sum(r["status"] == "ok" for r in rows))
     if len(done) != 1:
         raise SystemExit(f"{module}: the finished commands change between runs: {sorted(done)}")
-    return {"instructions": min(instructions), "finished": done.pop()}
+    return {"instructions": min(instructions), "spread": round(max(instructions) / min(instructions), 4),
+            "finished": done.pop()}
 
 
 def judge(budget, now):
     """The verdict on one file: `ok`, or why it fails."""
     if now["finished"] < budget["finished"]:
         return f"finishes {budget['finished'] - now['finished']} commands less"
-    if now["instructions"] > GROWTH * budget["instructions"]:
+    growth = NOISY_GROWTH if budget["spread"] > NOISE else GROWTH
+    if now["instructions"] > growth * budget["instructions"]:
         more = now["finished"] - budget["finished"]
         return "over the budget" + (f", but finishes {more} commands more" if more else "")
     return "ok"
@@ -74,7 +78,7 @@ def main():
         for module in modules:
             found = count(args.loeb_elab, module, prefix / "src/lean", args.mathlib, env, args.repeats)
             now[group][module] = found
-            line = f"{group:6} {module:30} {found['instructions']/1e9:7.3f} G, {found['finished']} commands"
+            line = f"{group:6} {module:30} {found['instructions']/1e9:7.3f} G, {found['finished']} commands, runs differ by {100*(found['spread']-1):.1f}%"
             if not args.update:
                 old = budgets[group][module]
                 verdict = judge(old, found)
