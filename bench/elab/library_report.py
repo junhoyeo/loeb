@@ -269,7 +269,9 @@ def render(results, manifest, sig):
         current_unreached = sum(r["counts"]["not reached"] for r in results)
         parts.append(f"Previous frozen run ({rev}): {matched:,} matches, {wrong:,} structural type differences and "
                      f"{unreached:,} not reached. Change on {sig['base'][:7]}: {totals[2]-matched:+,} matches, "
-                     f"{totals[5]-wrong:+,} structural type differences, {current_unreached-unreached:+,} not reached.")
+                     f"{totals[5]-wrong:+,} structural type differences, {current_unreached-unreached:+,} not reached. "
+                     "The runs up to 90d6d05 elaborated the Mathlib references with Lean's default options and a limit "
+                     "of 120 s per file; later runs use the options of Mathlib's lakefile.")
     parts.extend(type_sections(results))
     parts.extend(root_sections(results))
     exceptions = [r for r in results if r["status"] != "ok"]

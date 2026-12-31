@@ -92,6 +92,12 @@ def dump (cs : Array ConstantInfo) : IO Unit := do
     | .ok j => out.putStrLn j.compress
     | .error err => throw <| IO.userError s!"{c.name}: {err}"
 
+/-- The `leanOptions` of a package that change terms. Mathlib's are in its lakefile.lean. -/
+def packageOptions (mod : Name) : Options :=
+  if mod.getRoot == `Mathlib then
+    ({} : Options).setBool `autoImplicit false |>.set `maxSynthPendingDepth 3
+  else {}
+
 unsafe def fileEnv (path : String) (moduleName? : Option String) : IO Environment := do
   let src := System.FilePath.mk path
   let mod ← match moduleName? with
@@ -101,7 +107,7 @@ unsafe def fileEnv (path : String) (moduleName? : Option String) : IO Environmen
       let some n ← searchModuleNameOfFileName src roots | throw <| IO.userError "no module root"
       pure n
   let some env ← IO.withStdout (← IO.getStderr) <|
-      Elab.runFrontend (← IO.FS.readFile src) {} path mod
+      Elab.runFrontend (← IO.FS.readFile src) (packageOptions mod) path mod
     | throw <| IO.userError s!"Lean rejected {path}"
   return env
 
@@ -240,7 +246,7 @@ def compareType (env : Environment) (j : Json) : IO Json := do
 /-- Compute command origins and term evidence from the same source elaboration. -/
 unsafe def survey (path mod : String) : IO Unit := do
   let ictx := Parser.mkInputContext (← IO.FS.readFile path) path
-  let opts := ({} : Options).setBool `Elab.async true
+  let opts := (packageOptions mod.toName).setBool `Elab.async true
   let (header, ps, msgs) ← Parser.parseHeader ictx
   let (base, msgs) ← Elab.processHeader header opts msgs ictx (mainModule := mod.toName)
   let s ← IO.withStdout (← IO.getStderr) <|
