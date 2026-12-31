@@ -1,0 +1,203 @@
+namespace loeb.rt
+
+// Four functions of Lean's library that an import calls most, in Blood. `ir_decl` binds one of
+// them only when its compiled declaration has the expected types. Lean's own code stays callable
+// under a second name, and does every step that is not the plain case.
+
+priv const NATIVE_OP: u64 = LEAN_OP+4096
+
+/// The operation, the types of the parameters and the type of the result.
+priv fn native_function(name: str) -> Option<(u64,Vec<u64>,u64)> {
+    match name {
+        "_private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.Lean.finalizeImport.spec_6" => .Some((NATIVE_OP,[8,7,7,5,5,7,13],7)),
+        "_private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.Lean.finalizeImport.spec_7" => .Some((NATIVE_OP+1,[8,7,5,5,7,13],7)),
+        "_private.Init.Data.Array.Basic.0.Array.insertIdx.loop._redArg" => .Some((NATIVE_OP+2,[8,7,8],7)),
+        "_private.Lean.Data.Name.0.Lean.Name.quickCmpImpl" => .Some((NATIVE_OP+3,[8,8],1)),
+        _ => .None,
+    }
+}
+
+priv fn native_original(mut vm: Vm, name: u64) -> u64 { vm.ir.names.str(name,"_loeb_original") }
+
+priv fn native_bind(mut vm: Vm, name: u64, mut d: IrDecl) {
+    if vm.ir.plain || d.ext.is_some() { return }
+    let last = vm.ir.names.last(name)
+    if last != "_redArg" && last != "spec_6" && last != "spec_7" && last != "quickCmpImpl" { return }
+    let .Some((op,types,result)) = native_function(vm.ir.names.show(name)) else { return }
+    if d.types != types || d.result != result { return }
+    let original = native_original(mut vm,name)
+    vm.ir.decls.insert(original,IrDecl { params:d.params.clone(),types:d.types.clone(),result,body:d.body,image:d.image,ext:.None })
+    d.ext = .Some(op)
+}
+
+priv fn native_call(mut vm: Vm, id: u64, args: Vec<Value>) -> Value fails { RtError } {
+    match id-NATIVE_OP {
+        0 => native_constants(mut vm,args)?,
+        1 => native_extra_names(mut vm,args)?,
+        2 => native_shift(mut vm,args)?,
+        3 => .Bits(native_name_cmp(vm,args[0],args[1])?),
+        _ => fail .Panic,
+    }
+}
+
+/// The bucket of a name in a hash map with `n` buckets: Lean's `mkIdx`.
+priv fn native_bucket(vm: Vm, name: Value, n: u64) -> u64 fails { RtError } {
+    let h = if name == .Tagged(0) { 1723 } else { vm.scalar(name,2,0,8)? }
+    let fold = h ^ (h >> 32)
+    if n == 0 { fail .Panic }
+    (fold ^ (fold >> 16)) & (n-1)
+}
+
+priv fn native_has(vm: Vm, list: Value, name: Value) -> bool fails { RtError } {
+    let l = list
+    while l != .Tagged(0) {
+        if extern_name_eq(vm,vm.field(l,0)?,name)? { return true }
+        l = vm.field(l,2)?
+    }
+    false
+}
+
+/// Whether a map with one more entry than `size` keeps its `n` buckets.
+priv fn native_fits(size: u64, n: u64) -> bool { size < n && (size+1)*4/3 <= n }
+
+priv struct NativeMap { map: Value, slot: u64, size: u64, buckets: Vec<Value> }
+
+/// Take the buckets out of a map that has one owner.
+priv fn native_open(mut vm: Vm, map: Value) -> Option<NativeMap> fails { RtError } {
+    if !vm.exclusive(map)? { return .None }
+    let .Tagged { n:size } = vm.field(map,0)? else { return .None }
+    let arr = vm.field(map,1)?
+    if !vm.exclusive(arr)? { return .None }
+    let slot = vm.object_id(arr)?
+    let obj = std.mem.replace(mut vm.heap[slot].obj,Object.Array { items:[] })
+    let .Array { items } = move obj else { fail .Panic }
+    .Some(NativeMap { map,slot,size,buckets:move items })
+}
+
+priv fn native_close(mut vm: Vm, move m: NativeMap) fails { RtError } {
+    let NativeMap { map,slot,size,buckets } = move m
+    vm.heap[slot].obj = .Array { items:move buckets }
+    vm_set(mut vm,map,0,.Tagged(size))?
+}
+
+priv fn native_insert(mut vm: Vm, mut m: NativeMap, name: Value, value: Value) fails { RtError } {
+    let i = native_bucket(vm,name,m.buckets.len())?
+    vm.inc(name,1)?
+    vm.inc(value,1)?
+    m.buckets[i] = vm.ctor(1,[name,value,m.buckets[i]],0)?
+    m.size += 1
+}
+
+/// `for cname in data.constNames, cinfo in data.constants` of `finalizeImport`. The state is
+/// (const2ModIdx, privateConstantMap, the rest of the constants).
+priv fn native_constants(mut vm: Vm, args: Vec<Value>) -> Value fails { RtError } {
+    let original = native_original(mut vm,vm.last_function)
+    let (index,imports,names,state) = (args[0],args[1],args[2],args[5])
+    let end = extern_bits(args[3])?
+    let i = extern_bits(args[4])?
+    while true {
+        i = native_fill(mut vm,index,names,i,end,state)?
+        if i >= end { return vm.ctor(0,[state],0)? }
+        let out = vm.call(original,[index,imports,names,.Bits(i+1),.Bits(i),state,.Tagged(0)])?
+        if vm.tag(out)? != 0 { return out }
+        state = expr_copy(mut vm,vm.field(out,0)?)?
+        vm.dec(out,1)?
+        i += 1
+    }
+    fail .Panic
+}
+
+/// Insert new constants from `first` on, up to the first one that is known or makes a map grow.
+/// The result is the index of that one, or `end`.
+priv fn native_fill(mut vm: Vm, index: Value, names: Value, first: u64, end: u64, state: Value) -> u64 fails { RtError } {
+    if first >= end || !vm.exclusive(state)? { return first }
+    let rest = vm.field(state,1)?
+    if !vm.exclusive(rest)? { return first }
+    let sub = vm.field(rest,1)?
+    if !vm.exclusive(sub)? { return first }
+    let infos = vm.field(sub,0)?
+    let .Tagged { n:start } = vm.field(sub,1)? else { return first }
+    let .Tagged { n:stop } = vm.field(sub,2)? else { return first }
+    let .Some(modules) = native_open(mut vm,vm.field(state,0)?)? else { return first }
+    let .Some(consts) = native_open(mut vm,vm.field(rest,0)?)? else { native_close(mut vm,move modules)?; return first }
+    let i = first
+    while i < end && start < stop {
+        let name = vm.item(names,i)?
+        if !native_fits(consts.size,consts.buckets.len()) || !native_fits(modules.size,modules.buckets.len()) { break }
+        if native_has(vm,consts.buckets[native_bucket(vm,name,consts.buckets.len())?],name)? { break }
+        native_insert(mut vm,mut consts,name,vm.item(infos,start)?)?
+        if !native_has(vm,modules.buckets[native_bucket(vm,name,modules.buckets.len())?],name)? { native_insert(mut vm,mut modules,name,index)? }
+        i += 1
+        start += 1
+    }
+    native_close(mut vm,move modules)?
+    native_close(mut vm,move consts)?
+    vm_set(mut vm,sub,1,.Tagged(start))?
+    if start >= stop { end } else { i }
+}
+
+/// `for cname in data.extraConstNames`: `const2ModIdx.insertIfNew cname modIdx`.
+priv fn native_extra_names(mut vm: Vm, args: Vec<Value>) -> Value fails { RtError } {
+    let original = native_original(mut vm,vm.last_function)
+    let (index,names,map) = (args[0],args[1],args[4])
+    let end = extern_bits(args[2])?
+    let i = extern_bits(args[3])?
+    while i < end {
+        if native_open(mut vm,map)? is .Some(m) {
+            while i < end && native_fits(m.size,m.buckets.len()) {
+                let name = vm.item(names,i)?
+                if !native_has(vm,m.buckets[native_bucket(vm,name,m.buckets.len())?],name)? { native_insert(mut vm,mut m,name,index)? }
+                i += 1
+            }
+            native_close(mut vm,move m)?
+        }
+        if i >= end { break }
+        let out = vm.call(original,[index,names,.Bits(i+1),.Bits(i),map,.Tagged(0)])?
+        if vm.tag(out)? != 0 { return out }
+        map = expr_copy(mut vm,vm.field(out,0)?)?
+        vm.dec(out,1)?
+        i += 1
+    }
+    vm.ctor(0,[map],0)?
+}
+
+/// `Array.insertIdx.loop i as j` moves item `j` down to `i` by swaps.
+priv fn native_shift(mut vm: Vm, args: Vec<Value>) -> Value fails { RtError } {
+    let original = native_original(mut vm,vm.last_function)
+    if !(args[0] is .Tagged { .. }) || !(args[2] is .Tagged { .. }) { return vm.call(original,args.clone())? }
+    let to = extern_index(args[0])
+    let j = extern_index(args[2])
+    if to >= j { return args[1] }
+    if j >= vm.count(args[1])? { fail .Panic }
+    let arr = extern_exclusive_array(mut vm,args[1],false)?
+    let slot = vm.object_id(arr)?
+    let obj = std.mem.replace(mut vm.heap[slot].obj,Object.Dead)
+    let .Array { items } = move obj else { fail .Panic }
+    let v = items[j]
+    while j > to { items[j] = items[j-1]; j -= 1 }
+    items[to] = v
+    vm.heap[slot].obj = .Array { items:move items }
+    arr
+}
+
+/// `Name.quickCmp`: by hash, then by the limbs from the last one. 0, 1, 2 are lt, eq, gt.
+priv fn native_name_cmp(vm: Vm, a: Value, b: Value) -> u64 fails { RtError } {
+    if a == b { return 1 }
+    let h = if a == .Tagged(0) { 1723 } else { vm.scalar(a,2,0,8)? }
+    let k = if b == .Tagged(0) { 1723 } else { vm.scalar(b,2,0,8)? }
+    if h != k { return if h < k { 0 } else { 2 } }
+    let x = a
+    let y = b
+    while x != .Tagged(0) && y != .Tagged(0) {
+        let t = vm.tag(x)?
+        if t != vm.tag(y)? { return if t < vm.tag(y)? { 0 } else { 2 } }
+        let u = vm.field(x,1)?
+        let v = vm.field(y,1)?
+        let c = if t == 1 { extern_text(vm,u)?.cmp(extern_text(vm,v)?) } else { extern_nat(vm,u)?.cmp(extern_nat(vm,v)?) }
+        if c is .Less { return 0 }
+        if c is .Greater { return 2 }
+        x = vm.field(x,0)?
+        y = vm.field(y,0)?
+    }
+    if x == y { 1 } else if x == .Tagged(0) { 0 } else { 2 }
+}

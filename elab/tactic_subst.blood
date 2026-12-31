@@ -9,31 +9,151 @@ priv fn tactic_eq_args(mut s: State, ty: u64) -> Option<Vec<u64>> fails { ElabEr
     .None
 }
 
+/// Meta.subst: `ref` is an equation, or a variable for which one is searched.
 priv fn tactic_subst_var(mut s: State, mut f: TacticFrame, g: u64, ref: u64, stx: u64) -> u64 fails { ElabError } {
+    let saved = s.ctx
+    defer s.ctx = saved
+    s.ctx = s.mvars[tactic_id(s,g)?].ctx
+    let .FVar { id } = s.terms.at(ref) else { fail tactic_err(s,stx,"subst needs a local variable") }
+    let ty = whnf(mut s,s.fvars[id].ty,.SemiReducible)?
+    if tactic_app_of(mut s,ty,"HEq",4) is .Some(a) {
+        if !is_def_eq(mut s,a[0],a[2],.SemiReducible)? { fail tactic_err(s,stx,"did not find an equation for the variable") }
+        let proof = tactic_constant_app(mut s,"eq_of_heq",[term_type_level(mut s,a[0])?],[a[0],a[1],a[3],ref])?
+        let eq = match_eq(mut s,a[0],a[1],.Some(a[3]))?
+        let (h,next) = tactic_subst_assert(mut s,mut f,g,id,eq,proof,stx)?
+        return tactic_subst_var(mut s,mut f,next,h,stx)?
+    }
+    if tactic_eq_args(mut s,ty)? is .Some(a) {
+        // substEq: a side can become a variable by reduction.
+        for symm in [true,false] {
+            let side = instantiate_mvars(mut s,a[if symm { 2u64 } else { 1u64 }])?
+            let x = whnf(mut s,side,.SemiReducible)?
+            if !(s.terms.at(x) is .FVar) { continue }
+            if x == side { return tactic_subst_core(mut s,mut f,g,ref,stx,.Some(symm))? }
+            let eq = match_eq(mut s,a[0],if symm { a[1] } else { x },.Some(if symm { x } else { a[2] }))?
+            let (h,next) = tactic_subst_assert(mut s,mut f,g,id,eq,ref,stx)?
+            return tactic_subst_core(mut s,mut f,next,h,stx,.Some(symm))?
+        }
+        fail tactic_err(s,stx,"invalid equality proof")
+    }
+    if s.fvars[id].value.is_some() && !s.fvars[id].nondep { fail tactic_err(s,stx,"the variable is a let-declaration") }
     tactic_subst_core(mut s,mut f,g,ref,stx,.None)?
 }
 
+/// `h : ty` as the last hypothesis in place of `old`, which must be free of dependents.
+priv fn tactic_subst_assert(mut s: State, mut f: TacticFrame, g: u64, old: u64, ty: u64, proof: u64, stx: u64) -> (u64,u64) fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let ref: Vec<u64> = [s.terms.mk(.FVar { id: old })]
+    let kept = tactic_depends(mut s,d.ty,ref)?
+    for v in s.locals(d.ctx) {
+        let l = s.fvars[v]
+        if tactic_depends(mut s,l.ty,ref)? || (l.value is .Some(z) && tactic_depends(mut s,z,ref)?) { kept = true }
+    }
+    if kept { fail .Unsupported("substitution with a dependent equality proof") }
+    let next = tactic_replace_local(mut s,mut f,g,old,ty,proof,true,stx)?
+    let ctx = s.mvars[tactic_id(s,next)?].ctx
+    (s.terms.mk(.FVar { id: s.contexts[ctx].fvar }),next)
+}
+
+/// evalSubst for a let variable: its value replaces it in the goal and in what depends on it.
+priv fn tactic_subst_let(mut s: State, mut f: TacticFrame, g: u64, x: u64, stx: u64) -> u64 fails { ElabError } {
+    let saved = s.ctx
+    defer s.ctx = saved
+    let d = s.mvars[tactic_id(s,g)?]
+    s.ctx = d.ctx
+    let .FVar { id } = s.terms.at(x) else { fail tactic_err(s,stx,"subst needs a local variable") }
+    let v = s.fvars[id].value ?? (fail .Unsupported("subst let value"))
+    let (ctx,reverted) = tactic_revert_context(mut s,d,[x],[x])?
+    let target = tactic_revert_type(mut s,reverted,instantiate_mvars(mut s,d.ty)?)?
+    let open = s.terms.mk(.Let { name: s.fvars[id].name,ty: s.fvars[id].ty,value: v,body: s.terms.abstract_over(target,[x]),nondep: false })
+    let new_ty = s.terms.instantiate(s.terms.abstract_over(target,[x]),[v])
+    s.ctx = ctx
+    let aux = mk_mvar(mut s,new_ty,.SyntheticOpaque,d.user)?
+    let sub = tactic_revert_intro(mut s,mut f,aux,new_ty,reverted.len(),d.user)?
+    let proof = tactic_hint(mut s,aux,open)?
+    s.ctx = d.ctx
+    tactic_assign(mut s,g,s.terms.apps(proof,tactic_revert_args(s,reverted)),stx)?
+    sub
+}
+
+/// The context without `drop` and what depends on `roots`, and these dependents in their order.
+priv fn tactic_revert_context(mut s: State, d: MVarDecl, roots: Vec<u64>, drop: Vec<u64>) -> (u64,Vec<u64>) fails { ElabError } {
+    let ctx = 0u64
+    let reverted: Vec<u64> = []
+    let deps = roots.clone()
+    let source = tactic_clear_dependent_aux(mut s,d,deps)?
+    for fid in s.locals(source) {
+        let local = s.fvars[fid]
+        let v = s.terms.mk(.FVar { id: fid })
+        if drop.contains(v) { continue }
+        if tactic_depends(mut s,local.ty,deps)? || (local.value is .Some(z) && tactic_depends(mut s,z,deps)?) {
+            reverted.push(v)
+            deps.push(v)
+        } else { s.contexts.push(Context { parent: ctx,fvar: fid }); ctx = s.contexts.len()-1 }
+    }
+    (ctx,move reverted)
+}
+
+// MVarId.revert keeps every let, used or not, and turns a have into a hypothesis.
+priv fn tactic_revert_type(mut s: State, xs: Vec<u64>, body: u64) -> u64 fails { ElabError } {
+    let e = body
+    let i = xs.len()
+    while i > 0 {
+        i -= 1
+        let .FVar { id } = s.terms.at(xs[i]) else { fail .Unsupported("reverted local") }
+        let d = s.fvars[id]
+        if d.value is .Some(v) {
+            let ty = instantiate_mvars(mut s,d.ty)?
+            let b = s.terms.abstract_over(e,[xs[i]])
+            e = if d.nondep { s.terms.mk(.Pi { name: d.name,info: .Default,ty,body: b }) }
+                else { s.terms.mk(.Let { name: d.name,ty,value: instantiate_mvars(mut s,v)?,body: b,nondep: false }) }
+        } else { e = mk_pi(mut s,[xs[i]],e)? }
+    }
+    e
+}
+
+priv fn tactic_revert_args(s: State, xs: Vec<u64>) -> Vec<u64> {
+    [x for x in xs if !(s.terms.at(x) is .FVar { id } && s.fvars[id].value.is_some() && !s.fvars[id].nondep)]
+}
+
+/// Introduces `count` binders of the goal `aux` in the current context.
+priv fn tactic_revert_intro(mut s: State, mut f: TacticFrame, aux: u64, goal_ty: u64, count: u64, tag: u64) -> u64 fails { ElabError } {
+    if count == 0 { return aux }
+    let ty = goal_ty
+    let locals: Vec<u64> = []
+    for _ in 0..count {
+        let (decl,body) = match s.terms.at(ty) {
+            .Pi { name,info,ty: dom,body } => (LocalDecl { name,info,ty: dom },body),
+            .Let { name,ty: dom,value,body, .. } => (LocalDecl { name,info: .Default,ty: dom,value: .Some(value) },body),
+            _ => fail .Unsupported("substitution dependent telescope"),
+        }
+        let fv = s.push_local(decl)
+        locals.push(fv)
+        ty = s.terms.instantiate(body,[fv])
+    }
+    let sub = mk_mvar(mut s,ty,.SyntheticOpaque,tag)?
+    f.binders.push(TacticBinder { goal: aux,body: sub,locals: move locals })
+    sub
+}
+
+/// substCore, after substVar has searched the equation if there is no `prefer`.
 priv fn tactic_subst_core(mut s: State, mut f: TacticFrame, g: u64, ref: u64, stx: u64, prefer: Option<bool>) -> u64 fails { ElabError } {
     let d = s.mvars[tactic_id(s,g)?]
     let saved = s.ctx
     defer s.ctx = saved
     s.ctx = d.ctx
     let .FVar { id } = s.terms.at(ref) else { fail tactic_err(s,stx,"subst needs a local variable") }
-    if s.fvars[id].value.is_some() { fail .Unsupported("subst let variable") }
     let h = ref
     let args = tactic_eq_args(mut s,s.fvars[id].ty)?
     let reverse = true
     if args is .Some(a) {
-        if !(s.terms.at(a[2]) is .FVar) {
-            if !(s.terms.at(a[1]) is .FVar) { fail .Unsupported("subst reducible equality sides") }
-            reverse = false
-        }
+        reverse = s.terms.at(a[2]) is .FVar
     } else {
         for fid in s.locals(d.ctx) {
             if s.fvars[fid].hidden { continue }
             if tactic_eq_args(mut s,s.fvars[fid].ty)? is .Some(a) {
-                let rhs = a[2] == ref
-                if (rhs || a[1] == ref) && !tactic_depends(mut s,if rhs { a[1] } else { a[2] },[ref])? {
+                let rhs = a[2] == ref && !tactic_depends(mut s,a[1],[ref])?
+                if rhs || (a[1] == ref && !tactic_depends(mut s,a[2],[ref])?) {
                     h = s.terms.mk(.FVar { id: fid })
                     args = .Some(a.clone())
                     reverse = rhs
@@ -42,26 +162,14 @@ priv fn tactic_subst_core(mut s: State, mut f: TacticFrame, g: u64, ref: u64, st
             }
         }
     }
-    let .Some(a) = args else { fail .Unsupported("no homogeneous substitution equality") }
+    let .Some(a) = args else { fail tactic_err(s,stx,"did not find an equation for the variable") }
     reverse = prefer ?? reverse
     let x = a[if reverse {2u64} else {1u64}]
     let replacement = a[if reverse {1u64} else {2u64}]
     if tactic_depends(mut s,replacement,[x])? { fail tactic_err(s,stx,"cyclic substitution") }
-    let ctx = 0u64
-    let reverted: Vec<u64> = []
-    let dependencies = [x,h].to_vec()
-    let source = tactic_clear_dependent_aux(mut s,d,dependencies)?
-    for fid in s.locals(source) {
-        let local = s.fvars[fid]
-        let v = s.terms.mk(.FVar { id: fid })
-        if v == h || v == x { continue }
-        if tactic_depends(mut s,local.ty,dependencies)? || (local.value is .Some(z) && tactic_depends(mut s,z,dependencies)?) {
-            if local.value.is_some() { fail .Unsupported("substitution through local let") }
-            reverted.push(v)
-            dependencies.push(v)
-        } else { s.contexts.push(Context { parent: ctx,fvar: fid }); ctx = s.contexts.len()-1 }
-    }
-    let target = mk_pi(mut s,reverted,instantiate_mvars(mut s,d.ty)?)?
+    if !(s.terms.at(x) is .FVar) { fail tactic_err(s,stx,"invalid equality proof") }
+    let (ctx,reverted) = tactic_revert_context(mut s,d,[x,h],[x,h])?
+    let target = tactic_revert_type(mut s,reverted,instantiate_mvars(mut s,d.ty)?)?
     let dependent = tactic_depends(mut s,target,[h])?
     let abstracted = s.terms.abstract_over(target,[x])
     let new_ty = s.terms.instantiate(abstracted,[replacement])
@@ -80,26 +188,14 @@ priv fn tactic_subst_core(mut s: State, mut f: TacticFrame, g: u64, ref: u64, st
     } else { mk_lambda(mut s,[x],target)? }
     s.ctx = ctx
     let aux = mk_mvar(mut s,new_ty,.SyntheticOpaque,d.user)?
-    let sub = aux
-    if !reverted.is_empty() {
-        let ty = new_ty
-        let locals: Vec<u64> = []
-        for orig in reverted {
-            let .Pi { name,info,ty: dom,body } = s.terms.at(ty) else { fail .Unsupported("substitution dependent telescope") }
-            let fv = s.push_local(LocalDecl { name,info,ty: dom })
-            locals.push(fv)
-            ty = s.terms.instantiate(body,[fv])
-        }
-        sub = mk_mvar(mut s,ty,.SyntheticOpaque,d.user)?
-        f.binders.push(TacticBinder { goal: aux,body: sub,locals: move locals })
-    }
+    let sub = tactic_revert_intro(mut s,mut f,aux,new_ty,reverted.len(),d.user)?
     s.ctx = d.ctx
     let proof = aux
     if dependent || !reverted.is_empty() || abstracted != target {
         let major = if reverse { h } else { tactic_constant_app(mut s,"Eq.symm",[u],[a[0],x,replacement,h])? }
         proof = tactic_constant_app(mut s,if dependent {"Eq.rec"} else {"Eq.ndrec"},[v,u],[a[0],replacement,motive,aux,x,major])?
     }
-    tactic_assign(mut s,g,s.terms.apps(proof,reverted),stx)?
+    tactic_assign(mut s,g,s.terms.apps(proof,tactic_revert_args(s,reverted)),stx)?
     sub
 }
 
