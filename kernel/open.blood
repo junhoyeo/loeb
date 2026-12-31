@@ -1,0 +1,254 @@
+namespace loeb
+
+// Terms with de Bruijn variables in the context `Kernel.locals`: the interface of the frontend.
+// Each function gives every local a free variable, asks the type checker, and binds the
+// variables again. A variable beyond the context stays loose. The frontend uses such variables
+// as metavariables; reduction does not touch them and inference refuses them.
+
+/// A bound variable in scope. A `let` variable has a value, and conversion unfolds it. The
+/// variable `i` of `ty` and `value` is the `i`-th local before this one.
+@derive(Copy)
+priv struct Local { ty: u64, value: Option<u64> = .None }
+
+/// The free variable of a local, which has it as long as the local stays the same.
+@derive(Copy)
+priv struct Opened { local: Local, fvar: u64 }
+
+priv fn pop_local(mut k: Kernel) {
+    k.locals.truncate(k.locals.len() - 1)
+}
+
+/// The free variables of the locals, the outermost first.
+priv fn open_locals(mut k: Kernel) -> Vec<u64> {
+    let fvars: Vec<u64> = []
+    k.opened.truncate(k.locals.len())
+    for i in 0..k.locals.len() {
+        let local = k.locals[i]
+        if i < k.opened.len() {
+            let old = k.opened[i].local
+            if old.ty == local.ty && old.value == local.value {
+                fvars.push(k.opened[i].fvar)
+                continue
+            }
+            k.opened.truncate(i)
+        }
+        let own_ty = canon(mut k, local.ty)
+        let ty = inst_rev(mut k, own_ty, fvars)
+        let fvar = if local.value is .Some(v) {
+            let own_value = canon(mut k, v)
+            let value = inst_rev(mut k, own_value, fvars)
+            fresh_let(mut k, ty, value)
+        } else { fresh_fvar(mut k, ty) }
+        k.opened.push(Opened { local, fvar })
+        fvars.push(fvar)
+    }
+    fvars
+}
+
+priv fn open_term(mut k: Kernel, t: u64) -> u64 {
+    let own = canon(mut k, t)
+    if loose_range(k, own) == 0 { return own }
+    let fvars = open_locals(mut k)
+    inst_rev(mut k, own, fvars)
+}
+
+/// The result `r` for the term `t`, with de Bruijn variables again. The parser knows terms by
+/// their ids, so when the result is a part of `t` it is that very part.
+priv fn close_term(mut k: Kernel, t: u64, r: u64) -> u64 {
+    let closed = r
+    if has_fvars(k, r) || loose_range(k, r) != 0 {
+        let fvars: Vec<u64> = []
+        for o in k.opened { fvars.push(o.fvar) }
+        let lifted = lift_vars(mut k, r, fvars.len(), 0)
+        closed = abstract_fvars(mut k, lifted, fvars)
+    }
+    cache_clear(mut k.memo)
+    find_part(mut k, t, closed) ?? closed
+}
+
+/// The first part of `t` that is equal to `target`. Below a term that stands for itself there
+/// are only such terms.
+priv fn find_part(mut k: Kernel, t: u64, target: u64) -> Option<u64> {
+    let own = k.facts[t].canon.to_u64()
+    if own == target { return .Some(t) }
+    if own == t || cache_get(k.memo, t).is_some() { return .None }
+    cache_put(mut k.memo, t, 0)
+    let parts: Vec<u64> = match k.nodes[t] {
+        .App { fun, arg } => [fun, arg],
+        .Lam { domain, body } | .Pi { domain, body } => [domain, body],
+        .Let { ty, value, body } => [ty, value, body],
+        .Proj { value, .. } => [value],
+        .Sort(_) | .Var(_) | .FVar(_) | .Const { .. } | .NatLit(_) | .StrLit(_) => [],
+    }
+    for part in parts { if find_part(mut k, part, target) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// Lean's `infer_type_core`.
+priv fn infer_core(mut k: Kernel, term: u64, infer_only: bool) -> u64 fails { Error } {
+    if k.nodes[term] is .Var(index) && index < k.locals.len() {
+        // The type as it was written: the parser looks for its binders.
+        return lift(mut k.nodes, k.locals[k.locals.len() - 1 - index].ty, index + 1, 0)
+    }
+    let t = open_term(mut k, term)
+    let ty = infer_type_core(mut k, t, infer_only)?
+    close_term(mut k, term, ty)
+}
+
+priv fn check_core(mut k: Kernel, term: u64, expected: u64) fails { Error } {
+    let t = open_term(mut k, term)
+    let actual = infer_type_core(mut k, t, false)?
+    let ty = open_term(mut k, expected)
+    if !tc_defeq(mut k, actual, ty)? { fail .TypeMismatch }
+}
+
+/// Lean's `ensure_sort` on the type of `term`.
+priv fn sort_of(mut k: Kernel, term: u64, infer_only: bool) -> u64 fails { Error } {
+    let t = open_term(mut k, term)
+    let ty = infer_type_core(mut k, t, infer_only)?
+    tc_ensure_sort(mut k, ty)?
+}
+
+/// Lean's `whnf`.
+priv fn whnf_core(mut k: Kernel, term: u64) -> u64 fails { Error } {
+    let t = open_term(mut k, term)
+    let r = tc_whnf(mut k, t)?
+    close_term(mut k, term, r)
+}
+
+/// Lean's `is_def_eq`.
+priv fn convert(mut k: Kernel, lhs: u64, rhs: u64) -> bool fails { Error } {
+    let a = open_term(mut k, lhs)
+    let b = open_term(mut k, rhs)
+    tc_defeq(mut k, a, b)?
+}
+
+pub fn Kernel.infer(mut k: Kernel, term: u64) -> u64 fails { Error } {
+    begin_query(mut k, term)?
+    infer_core(mut k, term, false)?
+}
+
+pub fn Kernel.check(mut k: Kernel, term: u64, expected: u64) fails { Error } {
+    begin_query(mut k, term)?
+    if expected >= k.nodes.len() { fail .BadTerm }
+    let _ = sort_of(mut k, expected, false)?
+    check_core(mut k, term, expected)?
+}
+
+/// Public reduction never evaluates unchecked terms.
+pub fn Kernel.whnf(mut k: Kernel, term: u64) -> u64 fails { Error } {
+    let _ = k.infer(term)?
+    whnf_core(mut k, term)?
+}
+
+pub fn Kernel.defeq(mut k: Kernel, lhs: u64, rhs: u64) -> bool fails { Error } {
+    begin_query(mut k, lhs)?
+    if rhs >= k.nodes.len() { fail .BadTerm }
+    let a = infer_core(mut k, lhs, false)?
+    let b = infer_core(mut k, rhs, false)?
+    convert(mut k, a, b)? && convert(mut k, lhs, rhs)?
+}
+
+/// Appends a term as it is, without looking for an equal one.
+pub fn add(mut nodes: Vec<Expr>, e: Expr) -> u64 {
+    let id = nodes.len()
+    nodes.push(e)
+    id
+}
+
+/// Raises by `amount` every variable in `term` that is free at `cutoff` or above.
+/// The cutoff grows by one under each binder (`Lam` and `Pi` bodies, and the
+/// `Let` body), so variables bound inside `term` keep their indices, while
+/// `Let` type and value stay at the outer cutoff.
+///
+/// Unchanged nodes are reused: the result is `term` itself when nothing moved,
+/// and a rebuilt node keeps the ids of the children that did not change.
+pub fn lift(mut nodes: Vec<Expr>, term: u64, amount: u64, cutoff: u64) -> u64 {
+    if amount == 0 { return term }
+    match nodes[term] {
+        .Sort(_) | .FVar(_) | .Const { .. } | .NatLit(_) | .StrLit(_) => term,
+        .Var { index } =>
+            if index < cutoff { term }
+            else { add(mut nodes, .Var { index: index + amount }) },
+        .App { fun, arg } => {
+            let new_fun = lift(mut nodes, fun, amount, cutoff)
+            let new_arg = lift(mut nodes, arg, amount, cutoff)
+            if new_fun == fun && new_arg == arg { term }
+            else { add(mut nodes, .App { fun: new_fun, arg: new_arg }) }
+        },
+        .Lam { domain, body } => {
+            let new_domain = lift(mut nodes, domain, amount, cutoff)
+            let new_body = lift(mut nodes, body, amount, cutoff + 1)
+            if new_domain == domain && new_body == body { term }
+            else { add(mut nodes, .Lam { domain: new_domain, body: new_body }) }
+        },
+        .Pi { domain, body } => {
+            let new_domain = lift(mut nodes, domain, amount, cutoff)
+            let new_body = lift(mut nodes, body, amount, cutoff + 1)
+            if new_domain == domain && new_body == body { term }
+            else { add(mut nodes, .Pi { domain: new_domain, body: new_body }) }
+        },
+        .Let { ty, value, body } => {
+            let new_ty = lift(mut nodes, ty, amount, cutoff)
+            let new_value = lift(mut nodes, value, amount, cutoff)
+            let new_body = lift(mut nodes, body, amount, cutoff + 1)
+            if new_ty == ty && new_value == value && new_body == body { term }
+            else { add(mut nodes, .Let { ty: new_ty, value: new_value, body: new_body }) }
+        },
+        .Proj { strukt, index, value } => {
+            let new_value = lift(mut nodes, value, amount, cutoff)
+            if new_value == value { term } else { add(mut nodes, .Proj { strukt, index, value: new_value }) }
+        },
+    }
+}
+
+/// Substitutes `value` for de Bruijn index 0 in `body`: the step of
+/// `(fun x => body) value` and of `let x = value; body`.
+///
+/// `value` is lifted by one under each binder it crosses, so its own free
+/// variables still name the same things and nothing is captured. Variables
+/// above the substituted slot drop by one, because that binder is gone.
+/// Unchanged nodes are reused as in `lift`.
+pub fn instantiate(mut nodes: Vec<Expr>, body: u64, value: u64) -> u64 {
+    instantiate_at(mut nodes, body, value, 0)
+}
+
+/// `instantiate` at binder depth `depth`, where index `depth` is the slot.
+priv fn instantiate_at(mut nodes: Vec<Expr>, term: u64, replacement: u64, depth: u64) -> u64 {
+    match nodes[term] {
+        .Sort(_) | .FVar(_) | .Const { .. } | .NatLit(_) | .StrLit(_) => term,
+        .Var { index } =>
+            if index < depth { term }
+            else if index == depth { lift(mut nodes, replacement, depth, 0) }
+            else { add(mut nodes, .Var { index: index - 1 }) },
+        .App { fun, arg } => {
+            let new_fun = instantiate_at(mut nodes, fun, replacement, depth)
+            let new_arg = instantiate_at(mut nodes, arg, replacement, depth)
+            if new_fun == fun && new_arg == arg { term }
+            else { add(mut nodes, .App { fun: new_fun, arg: new_arg }) }
+        },
+        .Lam { domain, body } => {
+            let new_domain = instantiate_at(mut nodes, domain, replacement, depth)
+            let new_body = instantiate_at(mut nodes, body, replacement, depth + 1)
+            if new_domain == domain && new_body == body { term }
+            else { add(mut nodes, .Lam { domain: new_domain, body: new_body }) }
+        },
+        .Pi { domain, body } => {
+            let new_domain = instantiate_at(mut nodes, domain, replacement, depth)
+            let new_body = instantiate_at(mut nodes, body, replacement, depth + 1)
+            if new_domain == domain && new_body == body { term }
+            else { add(mut nodes, .Pi { domain: new_domain, body: new_body }) }
+        },
+        .Let { ty, value, body } => {
+            let new_ty = instantiate_at(mut nodes, ty, replacement, depth)
+            let new_value = instantiate_at(mut nodes, value, replacement, depth)
+            let new_body = instantiate_at(mut nodes, body, replacement, depth + 1)
+            if new_ty == ty && new_value == value && new_body == body { term }
+            else { add(mut nodes, .Let { ty: new_ty, value: new_value, body: new_body }) }
+        },
+        .Proj { strukt, index, value } => {
+            let new_value = instantiate_at(mut nodes, value, replacement, depth)
+            if new_value == value { term } else { add(mut nodes, .Proj { strukt, index, value: new_value }) }
+        },
+    }
+}
