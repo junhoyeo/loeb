@@ -1,0 +1,113 @@
+namespace loeb.elab
+
+/// Realize a simple unfold equation (index 0) or a constructor equation (indices start at 1).
+/// The caller supplies the appropriately public/private theorem name from mkEqLikeNameFor.
+pub fn match_equation(mut s: State, name: u64, thm: u64, index: u64) -> u64 fails { ElabError } {
+    if find_const(mut s,thm)? is .Some(id) { return id }
+    let suffix = if index == 0 { "eq_def" } else { "eq_$index" }
+    let natural = s.names.str(name,suffix)
+    if thm != natural && thm != command_private_name(mut s,natural) { fail .Unsupported("equation name") }
+    let original = s.ctx
+    defer s.ctx = original
+    s.ctx = 0
+    let .Some(ci) = find_const(mut s,name)? else { fail .Unsupported("equation owner") }
+    let .Definition { value,.. } = s.env.consts[ci].kind else { fail .Unsupported("equations of a non-definition") }
+    if s.matching.rec_info.contains(name) || s.modules.extensions.matchers.contains(name) { fail .Unsupported("equations of matcher itself") }
+    if match_sort_level(mut s,s.env.consts[ci].ty)? == 0 { fail .Unsupported("equations of a proof") }
+    let params = s.env.consts[ci].params.clone()
+    let ls = s.terms.list([s.terms.level(.Param { name: n }) for n in params])
+    let fn_term = match_const(mut s,name,ls)
+    let smart = find_const(mut s,s.names.str(name,"_sunfold"))?
+    let body = value
+    if smart is .Some(id) {
+        if !s.matching.smart.contains(name) { fail .Unsupported("equations of an imported recursive definition") }
+        let .Definition { value: src,.. } = s.env.consts[id].kind else { fail .Unsupported("opaque smart unfolding helper") }
+        body = src
+    }
+    let xs: Vec<u64> = []
+    while s.terms.at(body) is .Lam { .. } {
+        let (x,b) = match_open_lambda(mut s,body)?
+        xs.push(x)
+        body = b
+    }
+    let lhs = s.terms.apps(fn_term,xs)
+    let binders = xs.clone()
+    let head = s.terms.at(s.terms.head(body))
+    if index != 0 && head is .Const { name: matcher,.. } && s.matching.rec_info.get_cloned(matcher) is .Some(mi) {
+        if mi.discrs != 1 || index > mi.alt_arity.len() { fail .Unsupported("non-unary or absent constructor equation") }
+        let args = s.terms.args(body)
+        let prefix = mi.captures + 2
+        if args.len() != prefix+mi.alt_arity.len() { fail .Unsupported("partial matcher in equation") }
+        let major = args[mi.captures+1]
+        if !xs.contains(major) { fail .Unsupported("equation on a computed discriminant") }
+        let fam = match_family(mut s,infer_type(mut s,major)?)?
+        if !fam.indices.is_empty() || fam.ctors.len() != mi.alt_arity.len() { fail .Unsupported("overlapping or indexed constructor equations") }
+        let seen: Set<u64> = Set.new()
+        let chosen: u64 = 0
+        let signature = infer_type(mut s,s.terms.head(body))?
+        for j in 0..mi.captures {
+            let .Pi { body: b,.. } = s.terms.at(signature) else { fail .Unsupported("equation matcher parameters") }
+            signature = s.terms.instantiate(b,[args[j]])
+        }
+        let (abstract_motive,after_motive) = match_open_pi(mut s,signature)?
+        let .Pi { body: b,.. } = s.terms.at(after_motive) else { fail .Unsupported("equation matcher major") }
+        signature = s.terms.instantiate(b,[major])
+        for i in 0..mi.alt_arity.len() {
+            let .Pi { ty: minor,body: rest,.. } = s.terms.at(signature) else { fail .Unsupported("equation matcher alternative") }
+            let rhs = args[prefix+i]
+            let fields: Vec<u64> = []
+            for _ in 0..mi.alt_arity[i] {
+                let (v,b1) = match_open_lambda(mut s,rhs)?
+                let .Pi { body: more,.. } = s.terms.at(minor) else { fail .Unsupported("equation field type") }
+                minor = s.terms.instantiate(more,[v])
+                fields.push(v)
+                rhs = b1
+            }
+            let pats = s.terms.args(minor)
+            if s.terms.head(minor) != abstract_motive || pats.len() != 1 { fail .Unsupported("non-constructor equation motive") }
+            let p = pats[0]
+            let .Const { name: ctor,.. } = s.terms.at(s.terms.head(p)) else { fail .Unsupported("catch-all equation") }
+            if !fam.ctors.contains(ctor) || !seen.insert(ctor) { fail .Unsupported("overlapping constructor equations") }
+            let ctor_args = s.terms.args(p)
+            let fs = ctor_args.slice(fam.params.len(),ctor_args.len())
+            if !fs.is_empty() && fs != fields { fail .Unsupported("nested constructor equation") }
+            if fs.is_empty() && (fields.len() != 1 || s.terms.abstract_over(rhs,fields) != rhs) { fail .Unsupported("nontrivial equation thunk") }
+            if i+1 == index {
+                chosen = p
+                lhs = s.terms.instantiate(s.terms.abstract_over(lhs,[major]),[p])
+                binders = [x for x in xs if x != major]
+                binders.append_copy(fs)
+            }
+            signature = s.terms.instantiate(rest,[args[prefix+i]])
+        }
+        let rhs_args = s.terms.args(chosen).slice(fam.params.len(),s.terms.args(chosen).len())
+        if rhs_args.is_empty() { rhs_args.push(match_const(mut s,s.name("Unit.unit"),0)) }
+        body = meta_beta_apps(mut s.terms,args[prefix+index-1],rhs_args)
+        body = s.terms.instantiate(s.terms.abstract_over(body,[major]),[chosen])
+    } else if index > 1 { fail .Unsupported("additional equations require splitting") }
+    else if index == 1 {
+        let refs = CommandUses {}
+        command_uses(s.terms,mut refs,body)?
+        for c in refs.consts.items_view() {
+            if s.matching.rec_info.contains(c) || s.modules.extensions.matchers.contains(c) || c == s.name("ite") || c == s.name("dite") {
+                fail .Unsupported("equation requires a nested split")
+            }
+        }
+    }
+    // Structural unfold equations may require reasoning by cases; use refl only when Lean's
+    // first proof strategy succeeds. Do not publish a theorem with an unchecked proof.
+    if smart.is_some() {
+        let unfolded = meta_beta_apps(mut s.terms,value,s.terms.args(lhs))
+        if !is_def_eq(mut s,unfolded,body,.SemiReducible)? { fail .Unsupported("equation proof requires cases") }
+    }
+    let ty = infer_type(mut s,lhs)?
+    let eq = mk_pi(mut s,binders,match_eq(mut s,ty,lhs,.Some(body))?)?
+    let proof = mk_lambda(mut s,binders,match_eq(mut s,ty,lhs,.None)?)?
+    if s.terms.facts[eq].fvar || s.terms.facts[proof].fvar { fail .Unsupported("dependent equation parameters") }
+    let id = s.add_const(ConstInfo { name: thm,params: move params,ty: eq,kind: .Theorem { value: proof } })
+    let attr = s.name("backward_defeq")
+    let tagged = s.env.attributes.remove(attr) ?? []
+    tagged.push(thm)
+    s.env.attributes.insert(attr,move tagged)
+    id
+}
