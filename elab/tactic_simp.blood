@@ -1,0 +1,141 @@
+namespace loeb.elab
+
+@derive(Copy)
+priv struct TacticSimpStep { expr: u64, proof: Option<u64> = .None }
+@derive(Copy)
+priv struct TacticSimpRule { rhs: u64, proof: u64 }
+priv struct TacticSimpSet {
+    rules: Map<u64, TacticSimpRule> = Map.new(),
+    cache: Map<u64, TacticSimpStep> = Map.new(),
+    active: Set<u64> = Set.new(),
+}
+
+priv fn tactic_simp_rules(mut s: State, args: u64) -> TacticSimpSet fails { ElabError } {
+    let set = TacticSimpSet {}
+    let entries = s.stx_arg(args, 1)
+    let i = 0u64
+    while i < tactic_arity(s, entries) {
+        let rule = s.stx_arg(entries, i)
+        let id = s.stx_arg(rule, 2)
+        if term_kind(s, rule) != "Lean.Parser.Tactic.simpLemma" || tactic_arity(s, s.stx_arg(rule, 0)) != 0 ||
+            !(s.stx[id].node is .Ident { .. }) { fail .Unsupported("simp rule syntax") }
+        let h = term_head(mut s, id)?
+        if !(s.terms.at(h) is .FVar { .. }) { fail .Unsupported("simp declaration rules") }
+        let ty = instantiate_mvars(mut s, infer_type(mut s, h)?)?
+        let sym = tactic_arity(s, s.stx_arg(rule, 1)) != 0
+        let (lhs, rhs, proof) = if s.terms.at(s.terms.head(ty)) is .Const { name, .. } && name == s.name("Eq") {
+            let a = s.terms.args(ty)
+            if a.len() != 3 { fail .Unsupported("simp equality arity") }
+            if sym {
+                let u = term_type_level(mut s, a[0])?
+                (a[2], a[1], tactic_constant_app(mut s, "Eq.symm", [u], [a[0], a[1], a[2], h])?)
+            } else { (a[1], a[2], h) }
+        } else if s.terms.at(ty) is .FVar && !sym {
+            if term_type_level(mut s, ty)? != 0 { fail .Unsupported("simp non-proposition") }
+            (ty, term_builtin(mut s, "True", [])?, tactic_constant_app(mut s, "eq_true", [], [ty, h])?)
+        } else { fail .Unsupported("simp conditional or quantified rule") }
+        if !(s.terms.at(lhs) is .FVar { .. }) || s.terms.facts[rhs].mvar { fail .Unsupported("simp pattern indexing") }
+        if set.rules.contains(lhs) { fail .Unsupported("overlapping simp rules") }
+        if s.terms.abstract_over(rhs, [lhs]) != rhs { fail .Unsupported("recursive simp rule") }
+        set.rules.insert(lhs, TacticSimpRule { rhs, proof })
+        i += 2
+    }
+    set
+}
+
+priv fn tactic_trans(mut s: State, a: u64, b: TacticSimpStep, c: TacticSimpStep) -> TacticSimpStep fails { ElabError } {
+    let .Some(h) = b.proof else { return c }
+    let .Some(k) = c.proof else { return TacticSimpStep { expr: c.expr, proof: .Some(h) } }
+    let alpha = infer_type(mut s, a)?
+    let u = term_type_level(mut s, alpha)?
+    let proof = tactic_constant_app(mut s, "Eq.trans", [u], [alpha, a, b.expr, c.expr, h, k])?
+    TacticSimpStep { expr: c.expr, proof: .Some(proof) }
+}
+
+// Congruence along one nondependent argument of an application spine.
+priv fn tactic_simp_congr(mut s: State, fun: u64, args: Vec<u64>, index: u64, step: TacticSimpStep) -> TacticSimpStep fails { ElabError } {
+    let next = args.clone()
+    next[index] = step.expr
+    let e = s.terms.apps(fun, next)
+    let .Some(h) = step.proof else { return TacticSimpStep { expr: e } }
+    let alpha = infer_type(mut s, args[index])?
+    let beta = infer_type(mut s, e)?
+    let xs = args.clone()
+    xs[index] = s.terms.mk(.BVar { index: 0 })
+    let body = s.terms.apps(fun, xs)
+    let f = s.terms.mk(.Lam { name: s.name("_a"), info: .Default, ty: alpha, body })
+    let proof = tactic_constant_app(mut s, "congrArg", [term_type_level(mut s, alpha)?, term_type_level(mut s, beta)?],
+        [alpha, beta, args[index], step.expr, f, h])?
+    TacticSimpStep { expr: e, proof: .Some(proof) }
+}
+
+priv fn tactic_simp_expr(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticSimpStep fails { ElabError } {
+    s.tick()?
+    if set.cache.get_cloned(e) is .Some(r) { return r }
+    if !set.active.insert(e) { fail .Unsupported("cyclic simp rules") }
+    defer { let _ = set.active.remove(e) }
+    let r = TacticSimpStep { expr: e }
+    if s.terms.at(e) is .FVar { id } {
+        if s.fvars[id].value.is_some() { fail .Unsupported("simp local definitions") }
+        if set.rules.get_cloned(e) is .Some(rule) {
+            let step = TacticSimpStep { expr: rule.rhs, proof: .Some(rule.proof) }
+            r = tactic_trans(mut s, e, step, tactic_simp_expr(mut s, step.expr, mut set)?)?
+        }
+    } else if s.terms.at(e) is .App { .. } {
+        let fun = s.terms.head(e)
+        let head = s.terms.at(fun)
+        let args = s.terms.args(e)
+        let relation = if head is .Const { name, .. } && name == s.name("Eq") && args.len() == 3 { "Eq" }
+            else if head is .Const { name, .. } && name == s.name("Iff") && args.len() == 2 { "Iff" }
+            else if head is .FVar { id } && s.fvars[id].value.is_none() && !set.rules.contains(fun) { "" }
+            else { fail .Unsupported("simp application head") }
+        let from = if relation == "Eq" { 1u64 } else { 0u64 }
+        let ty = infer_type(mut s, s.terms.apps(fun, args.slice(0, from)))?
+        for i in from..args.len() {
+            let w = whnf(mut s, ty, .Reducible)?
+            let .Pi { info, body, .. } = s.terms.at(w) else { fail .Unsupported("simp function argument") }
+            if info != .Default || s.terms.facts[body].loose != 0 { fail .Unsupported("simp dependent congruence") }
+            let arg = tactic_simp_expr(mut s, args[i], mut set)?
+            if arg.expr != args[i] {
+                let next = tactic_simp_congr(mut s, fun, args, i, arg)?
+                r = tactic_trans(mut s, e, r, next)?
+                args[i] = arg.expr
+            }
+            ty = body
+        }
+        if relation != "" && is_def_eq(mut s, args[from], args[from + 1], .Reducible)? {
+            let truth = term_builtin(mut s, "True", [])?
+            let h = if relation == "Eq" {
+                tactic_constant_app(mut s, "eq_self", [term_type_level(mut s, args[0])?], [args[0], args[1]])?
+            } else { tactic_constant_app(mut s, "iff_self", [], [args[0]])? }
+            r = tactic_trans(mut s, e, r, TacticSimpStep { expr: truth, proof: .Some(h) })?
+        }
+    } else if !(s.terms.at(e) is .Sort { .. }) &&
+        !(s.terms.at(e) is .Const { name, .. } && (name == s.name("True") || name == s.name("False"))) {
+        fail .Unsupported("simp expression")
+    }
+    set.cache.insert(e, r)
+    r
+}
+
+priv fn tactic_simp(mut s: State, mut f: TacticFrame, g: u64, d: MVarDecl, stx: u64) fails { ElabError } {
+    if tactic_arity(s, s.stx_arg(stx, 3)) == 0 { fail .Unsupported("environment simp set and simprocs") }
+    if tactic_arity(s, s.stx_arg(s.stx_arg(stx, 1), 0)) != 0 || tactic_arity(s, s.stx_arg(stx, 2)) != 0 ||
+        tactic_arity(s, s.stx_arg(stx, 5)) != 0 { fail .Unsupported("simp configuration or location") }
+    let set = tactic_simp_rules(mut s, s.stx_arg(stx, 4))?
+    let target = instantiate_mvars(mut s, d.ty)?
+    let r = tactic_simp_expr(mut s, target, mut set)?
+    if s.terms.at(r.expr) is .Const { name, .. } && name == s.name("True") {
+        let proof = if r.proof is .Some(h) { tactic_constant_app(mut s, "of_eq_true", [], [target, h])? }
+            else { term_builtin(mut s, "True.intro", [])? }
+        tactic_assign(mut s, g, proof, stx)?
+        tactic_replace(mut f, [])
+        return
+    }
+    let .Some(h) = r.proof else { fail tactic_err(s, stx, "simp made no progress") }
+    let sub = mk_mvar(mut s, r.expr, .SyntheticOpaque, d.user)?
+    let u = term_type_level(mut s, target)?
+    let proof = tactic_constant_app(mut s, "Eq.mpr", [u], [target, r.expr, h, sub])?
+    tactic_assign(mut s, g, proof, stx)?
+    tactic_replace(mut f, [sub])
+}
