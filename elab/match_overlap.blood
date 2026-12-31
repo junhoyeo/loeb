@@ -1,0 +1,268 @@
+namespace loeb.elab
+
+/// Overlaps.overlapping: the earlier alternatives that can also match the values of alternative `i`.
+priv fn match_overlapping(s: State, matcher: u64, i: u64) -> Vec<u64> {
+    let map = if s.matching.rec_info.get_view(matcher) is .Some(m) { m.overlaps.get_cloned(i) }
+        else if s.modules.extensions.matchers.get_view(matcher) is .Some(m) { m.overlaps.get_cloned(i) } else { Option.None<Vec<u64>> }
+    let out = map ?? []
+    out.sort()
+    out
+}
+
+priv fn match_has_overlaps(s: State, matcher: u64) -> bool {
+    if s.matching.rec_info.get_view(matcher) is .Some(m) { return !m.overlaps.is_empty() }
+    if s.modules.extensions.matchers.get_view(matcher) is .Some(m) { !m.overlaps.is_empty() } else { false }
+}
+
+/// The statement for all discriminants that the patterns of an alternative do not match them.
+priv fn match_not_alt(mut s: State, discrs: Vec<u64>, ys: Vec<u64>, pats: Vec<u64>) -> u64 fails { ElabError } {
+    let body = match_const(mut s, s.name("False"), 0)
+    let j = discrs.len()
+    while j > 0 {
+        j -= 1
+        let ty = match_eq_and_proof(mut s, discrs[j], pats[j])?.0
+        body = s.terms.mk(.Pi { name: s.name("a"), info: .Default, ty, body })
+    }
+    let xs = discrs.clone()
+    xs.append_copy(ys)
+    mk_pi(mut s, xs, body)?
+}
+
+/// simpH?: the simplified hypothesis `∀ xs, eqs → False` with `count` equations, or None when it
+/// always holds.
+priv fn match_simp_hypothesis(mut s: State, h: u64, count: u64) -> Option<u64> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let arity = 0u64
+    let t = h
+    while s.terms.at(t) is .Pi { body, .. } { arity += 1; t = body }
+    let g = match_goal_new(mut s, match_outer_deps(mut s, s.ctx, [h])?, h)
+    let xs = match_goal_intros(mut s, mut g, arity - count)?
+    let todo = match_goal_intros(mut s, mut g, count)?
+    let done: Vec<u64> = []
+    let steps: Vec<MatchFrame> = []
+    while !todo.is_empty() {
+        s.tick()?
+        let eq = match_take(mut todo, 0)?
+        s.ctx = g.ctx
+        let ty = instantiate_mvars(mut s, infer_type(mut s, eq)?)?
+        if match_relation(mut s, ty, "Eq", 3, false)? is .Some(a) {
+            if is_def_eq(mut s, a[1], a[2], .SemiReducible)? { g = match_goal_clear(mut s, g, [eq]); continue }
+            if xs.contains(a[2]) {
+                let subst = MatchSubst {}
+                let frames: Vec<MatchFrame> = []
+                let .Some(next) = match_subst_core(mut s, g, eq, true, mut subst, mut frames)? else { fail .Unsupported("cyclic equation of overlapping patterns") }
+                g = next
+                xs = match_subst_vars(mut s, [x for x in xs if x != a[2]], subst)
+                todo = match_subst_vars(mut s, todo, subst)
+                done = match_subst_vars(mut s, done, subst)
+                continue
+            }
+        }
+        if match_heq_to_eq(mut s, mut g, eq, mut steps)? is .Some(v) {
+            todo.insert(0, v) ?? (fail .Unsupported("equations of overlapping patterns"))
+            continue
+        }
+        if match_relation(mut s, ty, "HEq", 4, false)?.is_some() && match_vars_contradict(mut s, g)? { return .None }
+        s.ctx = g.ctx
+        let .Some(a) = match_relation(mut s, ty, "Eq", 3, true)? else { done.push(eq); continue }
+        let ca = match_ctor_app(mut s, a[1])?
+        let cb = match_ctor_app(mut s, a[2])?
+        if ca is .Some(l) && cb is .Some(r) {
+            if l.0 != r.0 { return .None }
+            let fields = match_injection(mut s, mut g, eq, a, l, r, mut steps)?
+            fields.append_move(move todo)
+            todo = move fields
+        } else { done.push(eq) }
+    }
+    let target = mk_pi(mut s, [v for v in g.locals if done.contains(v)], g.target)?
+    let used: Vec<u64> = []
+    for x in xs { if match_depends(mut s, target, [x])? { used.push(x) } }
+    if used.is_empty() { return .Some(target) }
+    let kept = match_goal_clear(mut s, g, done)
+    let reverted = match_forward_deps(mut s, kept, used)?
+    .Some(mk_pi(mut s, [v for v in g.locals if reverted.contains(v)], target)?)
+}
+
+priv fn match_subst_vars(mut s: State, xs: Vec<u64>, m: MatchSubst) -> Vec<u64> {
+    let out = [match_replace_vars(mut s, x, m.from, m.to) for x in xs]
+    [x for x in out if s.terms.at(x) is .FVar { .. }]
+}
+
+/// heqToEq: the new last hypothesis when `h` is a heterogeneous equation between equal types.
+priv fn match_heq_to_eq(mut s: State, mut g: MatchGoal, h: u64, mut frames: Vec<MatchFrame>) -> Option<u64> fails { ElabError } {
+    s.ctx = g.ctx
+    let .Some(r) = match_relation(mut s, infer_type(mut s, h)?, "HEq", 4, true)? else { return .None }
+    if !match_def_eq_guarded(mut s, r[0], r[2])? { return .None }
+    let u = meta_get_level(mut s, r[0])?
+    frames.push(.Cut { proof: match_builtin_app(mut s, "eq_of_heq", [u], [r[0], r[1], r[3], h])? })
+    match_assert(mut s, mut g, h, match_builtin_app(mut s, "Eq", [u], [r[0], r[1], r[3]])?)
+    let x = match_goal_intros(mut s, mut g, 1)?
+    frames.push(.Lam { xs: x.clone() })
+    .Some(x[0])
+}
+
+/// injection on equal constructors: the equations of the fields.
+priv fn match_injection(mut s: State, mut g: MatchGoal, h: u64, eq: Vec<u64>, a: (u64, Vec<u64>), b: (u64, Vec<u64>), mut frames: Vec<MatchFrame>) -> Vec<u64> fails { ElabError } {
+    let nparams = match_ctor_params(mut s, a.0)?
+    let count = 0u64
+    for v in a.1.slice(std.num.min(nparams, a.1.len()), a.1.len()) { if !meta_is_proof(mut s, v)? { count += 1 } }
+    if a.1.len() == nparams { fail .Unsupported("equation between nullary constructors") }
+    let e = match_no_confusion(mut s, eq, h, a, b, g.target)?
+    let next = match_next_domain(mut s, e)?
+    frames.push(.App { fun: e, post: [] })
+    g = match_goal_clear(mut s, g, [h])
+    g.target = match_head_beta(mut s.terms, next)
+    let out: Vec<u64> = []
+    for _ in 0..count {
+        let v = match_goal_intros(mut s, mut g, 1)?
+        frames.push(.Lam { xs: v.clone() })
+        out.push(match_heq_to_eq(mut s, mut g, v[0], mut frames)? ?? v[0])
+    }
+    out
+}
+
+/// trySubstVarsAndContradiction, which also eliminates variables of the current alternative.
+priv fn match_vars_contradict(mut s: State, start: MatchGoal) -> bool fails { ElabError } {
+    let g = start.clone()
+    loop {
+        s.tick()?
+        let changed = false
+        for h in g.locals.clone() {
+            s.ctx = g.ctx
+            let .Some(a) = match_relation(mut s, infer_type(mut s, h)?, "Eq", 3, false)? else { continue }
+            for symm in [false, true] {
+                let subst = MatchSubst {}
+                let frames: Vec<MatchFrame> = []
+                if match_subst_core(mut s, g, h, symm, mut subst, mut frames)? is .Some(next) { g = next; changed = true; break }
+            }
+            if changed { break }
+            if match_ctor_app(mut s, a[1])? is .Some(l) && match_ctor_app(mut s, a[2])? is .Some(r) {
+                if l.0 != r.0 { return true }
+                if l.1.len() == match_ctor_params(mut s, l.0)? { continue }
+                let steps: Vec<MatchFrame> = []
+                let _ = match_injection(mut s, mut g, h, a, l, r, mut steps)?
+                changed = true
+                break
+            }
+        }
+        if !changed { return match_refute(mut s, g, false)?.is_some() }
+    }
+}
+
+/// The conditions that the alternatives `excluded` do not match the patterns `pats`.
+priv fn match_conditions(mut s: State, excluded: Vec<u64>, overlapping: Vec<u64>, pats: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let out: Vec<u64> = []
+    for j in overlapping {
+        let h = excluded[j]
+        for p in pats {
+            let .Pi { body, .. } = s.terms.at(h) else { fail .Unsupported("condition of an overlapping alternative") }
+            h = s.terms.instantiate(body, [p])
+        }
+        if match_simp_hypothesis(mut s, h, pats.len())? is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+/// solveOverlap: a proof of the condition `ty` at a leaf of the case analysis.
+priv fn match_solve_condition(mut s: State, goal: MatchGoal, ty: u64) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let g = MatchGoal { target: ty, ..goal.clone() }
+    let count = 0u64
+    let t = ty
+    while s.terms.at(t) is .Pi { body, .. } { count += 1; t = body }
+    let frames: Vec<MatchFrame> = [.Lam { xs: match_goal_intros(mut s, mut g, count)? }]
+    let forbidden: Vec<u64> = []
+    loop {
+        s.tick()?
+        if match_quick_absurd(mut s, g)? is .Some(p) { return match_wrap(mut s, frames, p)? }
+        let next = match_injection_any(mut s, g, mut forbidden, mut frames)?
+        if next is .Some(.Closed { proof }) { return match_wrap(mut s, frames, proof)? }
+        if next is .Some(.Open { goal: rest }) { g = rest.clone(); continue }
+        let changed = false
+        while match_subst_some(mut s, g, mut frames)? is .Some(rest) { g = rest; changed = true }
+        if !changed { break }
+    }
+    let .Some(p) = match_refute(mut s, g)? else { fail .Unsupported("condition of an overlapping alternative at a leaf") }
+    match_wrap(mut s, frames, p)?
+}
+
+priv enum MatchInjected { Closed { proof: u64 }, Open { goal: MatchGoal } }
+
+/// contradictionQuick: hypotheses `p` and `¬ p`.
+priv fn match_quick_absurd(mut s: State, g: MatchGoal) -> Option<u64> fails { ElabError } {
+    s.ctx = g.ctx
+    let yes: Map<u64, u64> = Map.new()
+    let no: Map<u64, u64> = Map.new()
+    for h in g.locals {
+        let ty = instantiate_mvars(mut s, infer_type(mut s, h)?)?
+        if match_not(mut s, ty)? is .Some(p) {
+            if yes.get_cloned(p) is .Some(x) { return .Some(match_absurd(mut s, g.target, x, h)?) }
+            no.insert(p, h)
+        }
+        if induct_is_prop(mut s, ty)? {
+            if no.get_cloned(ty) is .Some(x) { return .Some(match_absurd(mut s, g.target, h, x)?) }
+            yes.insert(ty, h)
+        }
+    }
+    .None
+}
+
+/// injectionAny
+priv fn match_injection_any(mut s: State, g: MatchGoal, mut forbidden: Vec<u64>, mut frames: Vec<MatchFrame>) -> Option<MatchInjected> fails { ElabError } {
+    s.ctx = g.ctx
+    for h in g.locals {
+        if forbidden.contains(h) { continue }
+        let ty = instantiate_mvars(mut s, infer_type(mut s, h)?)?
+        let proof = h
+        let eq = match_relation(mut s, ty, "Eq", 3, true)? ?? []
+        if eq.is_empty() {
+            let .Some(r) = match_relation(mut s, ty, "HEq", 4, true)? else { continue }
+            if !match_def_eq_guarded(mut s, r[0], r[2])? { continue }
+            proof = match_builtin_app(mut s, "eq_of_heq", [meta_get_level(mut s, r[0])?], [r[0], r[1], r[3], h])?
+            eq = [r[0], r[1], r[3]]
+        }
+        if is_def_eq(mut s, eq[1], eq[2], .SemiReducible)? { continue }
+        if s.terms.at(whnf(mut s, eq[1], .SemiReducible)?) is .NatLit && s.terms.at(whnf(mut s, eq[2], .SemiReducible)?) is .NatLit { continue }
+        let ca = match_ctor_app(mut s, eq[1])?
+        let cb = match_ctor_app(mut s, eq[2])?
+        if ca is .Some(a) && cb is .Some(b) {
+            if a.0 != b.0 { return .Some(.Closed { proof: match_no_confusion(mut s, eq, proof, a, b, g.target)? }) }
+            if a.1.len() == match_ctor_params(mut s, a.0)? { continue }
+            let next = g.clone()
+            if proof == h { let _ = match_injection(mut s, mut next, h, eq, a, b, mut frames)? }
+            else {
+                frames.push(.Cut { proof })
+                match_assert(mut s, mut next, h, match_builtin_app(mut s, "Eq", [meta_get_level(mut s, eq[0])?], eq)?)
+                let x = match_goal_intros(mut s, mut next, 1)?
+                frames.push(.Lam { xs: x.clone() })
+                let _ = match_injection(mut s, mut next, x[0], eq, a, b, mut frames)?
+            }
+            forbidden.push(h)
+            return .Some(.Open { goal: next })
+        }
+    }
+    .None
+}
+
+/// substSomeVar?
+priv fn match_subst_some(mut s: State, g: MatchGoal, mut frames: Vec<MatchFrame>) -> Option<MatchGoal> fails { ElabError } {
+    s.ctx = g.ctx
+    let subst = MatchSubst {}
+    for x in g.locals {
+        if match_relation(mut s, infer_type(mut s, x)?, "Eq", 3, true)? is .Some(eq) {
+            let symm = s.terms.at(eq[2]) is .FVar { .. }
+            if match_subst_core(mut s, g, x, symm, mut subst, mut frames)? is .Some(next) { return .Some(next) }
+            continue
+        }
+        for h in g.locals {
+            let .Some(eq) = match_relation(mut s, infer_type(mut s, h)?, "Eq", 3, true)? else { continue }
+            for symm in [true, false] {
+                if eq[if symm { 2u64 } else { 1u64 }] != x || match_depends(mut s, eq[if symm { 1u64 } else { 2u64 }], [x])? { continue }
+                if match_subst_core(mut s, g, h, symm, mut subst, mut frames)? is .Some(next) { return .Some(next) }
+            }
+        }
+    }
+    .None
+}
