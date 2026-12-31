@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Record all six paired comparisons for a newly integrated base revision."""
 import argparse
-from collections import Counter
 import json
 from pathlib import Path
 import subprocess

@@ -7,13 +7,14 @@ from render_report import table
 
 
 def classify(result, reason):
+    reason = re.sub(r" at [0-9]+:", ":", reason).strip()
     text = reason.lower()
     if result == "different type":
         return "meta", "different kernel type (investigate first divergence)"
     if any(x in text for x in ("tactic metaprogram", "lean metaprogram", "unsupported tactic implementation",
                               "lean code", "computed macro action", "non-quotation macro action")):
         return "olean", "runtime: " + reason
-    if re.search(r"(aesop|mathlib\.tactic|batteries\.tactic|registered tactic elaborator)", text):
+    if re.search(r"(registered (?:term|command|tactic) elaborator|aesop|mathlib\.tactic|batteries\.tactic)", text):
         return "olean", reason
     if any(x in text for x in ("unconsumed syntax", "command at byte", "parser recovery", "parser token",
                                 "parser descriptor", "imported syntax", "macro-scoped", "macro_rules",
@@ -22,6 +23,14 @@ def classify(result, reason):
     if any(x in text for x in ("type class", "typeclass", "synthinstance", "instance search", "stuck instance",
                                 "stuck coercion", "outparam")):
         return "instances", reason.split(": ")[0]
+    if text.startswith("attribute ") or text.startswith("set_option ") or text == "declaration metadata differs":
+        return "commands", reason
+    if "equation generation" in text or "match alternative" in text:
+        return "match", reason.split(": ")[0]
+    if text.startswith("unavailable local dependency or sorry"):
+        return "meta", "alternate body: dependency outside reference set (oracle guard)"
+    if text.startswith("stuck term"):
+        return "terms", "stuck term elaboration"
     if any(x in text for x in ("inductive", "constructor", "structure", "positivity", "recursor", "deriving")):
         return "inductive", reason.split(": ")[0]
     if any(x in text for x in ("discriminant", "match", "recursion", "recursive", "equation compiler",
@@ -70,6 +79,8 @@ def render(results, manifest, sig):
                  "The six targets and previously catalogued benchmark/parser samples were excluded. "
                  "Folder-balanced discovery coverage is not an estimate of uniform whole-library coverage. "
                  "This public list is a regression set once used for engineering; the final check uses an independent private draw.")
+    parts.append("Named verdict totals: " + "; ".join(
+        f"{k}: {sum(r['counts'][k] for r in results):,}" for k in results[0]["counts"]) + ".")
     parts += ["## Wrong types (highest priority)",
               table([["Module","Declaration"], *[[r["module"],n] for r in results for n in r["wrong_types"]]])
               if totals[-1] else "No different types observed; unreached or unverified declarations are not evidence of type agreement."]
