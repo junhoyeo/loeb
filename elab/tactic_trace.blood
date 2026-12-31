@@ -1,0 +1,131 @@
+namespace loeb.elab
+
+// Use de Bruijn references to the local telescope. This compares the actual
+// expressions (including casts, lets and binder annotations), not pretty printing.
+priv fn tactic_trace_goal(mut s: State, g: u64) -> str fails { ElabError } {
+    // A live tactic can precede universe generalization. Give unresolved levels
+    // temporary parameter names for this snapshot alone; restore all assignments.
+    let before = save(mut s)?
+    defer meta_rollback(mut s,before)
+    for id in 0..s.level_mvars.len() {
+        if s.level_mvars[id].is_none() {
+            let name = s.names.num(s.name("_traceUniverse"),id)
+            meta_set_level(mut s,id,s.terms.level(.Param { name }))
+        }
+    }
+    let d = s.mvars[tactic_id(s,g)?]
+    let a = CommandArena {}
+    let xs: Vec<u64> = []
+    let locals: Vec<str> = []
+    for id in s.locals(d.ctx) {
+        let l = s.fvars[id]
+        if l.hidden { continue }
+        let ty = s.terms.abstract_over(instantiate_mvars(mut s,l.ty)?,xs)
+        let t = command_term_json(mut a,s,ty)?
+        let v = if l.value is .Some(e) {
+            let val = s.terms.abstract_over(instantiate_mvars(mut s,e)?,xs)
+            std.json.encode(command_term_json(mut a,s,val)?)
+        } else { "null" }
+        locals.push("[$t,$v]")
+        xs.push(s.terms.mk(.FVar { id }))
+    }
+    let ty = s.terms.abstract_over(instantiate_mvars(mut s,d.ty)?,xs)
+    let t = command_term_json(mut a,s,ty)?
+    "{\"locals\":[${std.text.join(locals,",")}],\"target\":$t,\"nodes\":[${std.text.join(a.rows,",")}]}"
+}
+
+priv fn tactic_trace_goals(mut s: State, goals: Vec<u64>) -> str {
+    let rows: Vec<str> = []
+    for g in goals {
+        let r = try tactic_trace_goal(mut s,g)
+        match move r {
+            .Ok(row) => rows.push(move row),
+            .Err(err) => rows.push("{\"unchecked\":${std.json.encode(command_status(err))}}"),
+        }
+    }
+    "[${std.text.join(rows,",")}]"
+}
+
+priv fn tactic_trace_simp(mut s: State, mut f: TacticFrame, g: u64, d: MVarDecl, stx: u64) fails { ElabError } {
+    let before = tactic_trace_goals(mut s,f.goals)
+    let start = s.stx[stx].start
+    let end = s.stx[stx].end
+    let prefix = "{\"start\":$start,\"end\":$end,\"before\":$before"
+    let result = try tactic_simp(mut s,mut f,g,d,stx)
+    match move result {
+        .Ok(_) => s.tactics.trace_rows.push("$prefix,\"after\":${tactic_trace_goals(mut s,f.goals)},\"status\":\"ok\"}"),
+        .Err(e) => {
+            s.tactics.trace_rows.push("$prefix,\"status\":${std.json.encode(command_status(e))}}")
+            fail move e
+        },
+    }
+}
+
+// Same command elaboration, kernel admission, and recovery as the benchmark
+// driver; retain observations even if a later tactic in the command fails.
+pub fn tactic_trace_file(path: str, module: str, syntax: str, search: Vec<str>, native: bool)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let s = State.new()
+    let b = Bridge.new(1000000)
+    s.fuel = 1000000
+    s.scope.main_module = s.name(module)
+    s.tactics.trace_simp = true
+    let src = std.sys.Fs.read_text(path)?
+    let out = try {
+        let (imports,offset) = parse_header(mut s,src)?
+        let p = parser_space(src,0) ?? 0
+        s.scope.module_mode = (parser_header_kw(mut s,src,p,"module") ?? p) != p
+        module_search_path(mut s,search)
+        for n in imports {
+            if s.scope.module_mode { import_module(mut s,search,n)? } else { import_private_module(mut s,search,n)? }
+        }
+        parser_prepare_imports(mut s)?
+        let cmds = read_syntax_dump(mut s,syntax)?
+        (offset, cmds)
+    }
+    let .Ok((offset,cmds)) = out else {
+        if out is .Err(e) { std.sys.Stdio.eprintln(command_status(e)) }
+        fail std.Malformed { at: 0 }
+    }
+    let lines: Vec<u64> = [0]
+    for i in 0..src.len() { if src.byte(i) == 10 { lines.push(i+1) } }
+    let boundaries = ParserBoundaries {}
+    if native {
+        boundaries = parser_reference_boundaries(mut s,src,offset,cmds) ?? (fail std.Malformed { at: offset })
+    }
+    let at = offset
+    let skipped = 0u64
+    let ci = 0u64
+    while native || ci < cmds.len() {
+        s.fuel = 1000000
+        let cmd = if native { 0u64 } else { cmds[ci] }
+        ci += 1
+        if native {
+            match (try parse_command(mut s,src,at)) {
+                .Ok(.Some(pair)) => { cmd = pair.0; at = pair.1 },
+                .Ok(.None) => break,
+                .Err(_) => {
+                    at = parser_recover_boundary(boundaries,at) ?? (fail std.Malformed { at })
+                    skipped += 1
+                    continue
+                },
+            }
+        }
+        if term_kind(s,cmd) == "Lean.Parser.Command.eoi" { break }
+        let _ = command_run_one(mut s,mut b,lines,cmd,0,true)?
+        for row in s.tactics.trace_rows { std.sys.Stdio.eprintln("SIMP $row") }
+        s.tactics.trace_rows.clear()
+    }
+    std.sys.Stdio.eprintln("END $module $skipped")
+}
+
+namespace loeb.elab.tactic_trace_cli
+pub fn main() -> u8 fails { std.sys.IoError,std.Malformed } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() != 4 { std.sys.Stdio.eprintln("usage: FILE MODULE SYNTAX native|dump"); return 2 }
+        let roots = (std.sys.Env.var("LEAN_PATH") ?? "").split(":")
+        loeb.elab.tactic_trace_file(a[0],a[1],std.sys.Fs.read_text(a[2])?,roots,a[3] == "native")?
+        0
+    }
+}
