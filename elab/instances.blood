@@ -6,9 +6,12 @@ pub struct ClassState {
     priv tree: InstanceTree = InstanceTree {},
     priv locations: Map<u64,(u64,u64)> = Map.new(),
     priv leaf: Map<(u64,u64), (u64, u64)> = Map.new(),
+    priv scope_event: u64 = 0,
+    // Scoped extension index -> (source constant id, insertion point, event).
+    priv scoped_source: Map<u64,(u64,u64,u64)> = Map.new(),
     priv scoped_count: u64 = 0,
     priv active: Vec<u64> = [],
-    priv activated: Map<u64, (u64,u64)> = Map.new(),
+    priv activated: Map<u64, (u64,u64,u64)> = Map.new(),
     priv grouped: u64 = 0,
     priv buckets: Map<u64, u64> = Map.new(),
     priv pending: Vec<Vec<u64>> = [],
@@ -71,6 +74,17 @@ pub fn add_instance(mut s: State, name: u64, priority: u64) fails { ElabError } 
     s.env.instances.push(entry)
 }
 
+pub fn add_scoped_instance(mut s: State,ns: u64,name: u64,priority: u64) fails { ElabError } {
+    if ns == 0 { fail .Message { text:"scoped instances require a namespace",pos:0 } }
+    let entry = instance_entry(mut s,name,priority)?
+    check_instance_order(mut s,name)?
+    sync_instance_scopes(mut s)
+    let id = instance_decl(mut s,name)?
+    s.classes.scope_event += 1
+    s.classes.scoped_source.insert(s.modules.extensions.scoped_instances.len(),(id,s.env.instances.len(),s.classes.scope_event))
+    s.modules.extensions.scoped_instances.push((ns,entry))
+}
+
 pub fn add_default_instance(mut s: State, name: u64, priority: u64) fails { ElabError } {
     let entry = instance_entry(mut s, name, priority)?
     s.env.default_instances.push(entry)
@@ -103,7 +117,10 @@ priv fn sync_instance_scopes(mut s: State) {
     for i in same..s.scope.scoped.len() {
         let ns = s.scope.scoped[i]
         s.classes.active.push(ns)
-        if !s.classes.activated.contains(ns) { s.classes.activated.insert(ns, (s.env.instances.len(),i)) }
+        if !s.classes.activated.contains(ns) {
+            s.classes.scope_event += 1
+            s.classes.activated.insert(ns,(s.env.instances.len(),i,s.classes.scope_event))
+        }
     }
 }
 
@@ -130,6 +147,8 @@ priv fn index_instance_class(mut s: State, class: u64) fails { ElabError } {
     for j in 0..s.classes.pending[bucket].len() {
         let i = s.classes.pending[bucket][j]
         let name = indexed_instance(s,i).name
+        if i%2 == 1 && s.classes.scoped_source.get_cloned(i/2) is .Some(src) &&
+           s.env.by_name.get_cloned(name) != .Some(src.0) { continue }
         if s.modules.extensions.instance_keys.get_cloned(name) is .Some(keys) {
             let path = imported_instance_path(mut s, keys)?
             insert_instance_path(mut s, path, i)
@@ -160,6 +179,8 @@ priv fn instance_candidates(mut s: State, class: u64, body: u64, ctx: u64) -> Ve
     let last = std.u64.MAX
     for i in hits {
         let e = indexed_instance(s,i)
+        if s.meta.source_image is .Some(img) && s.modules.constants.get_cloned(e.name) is .Some(loc) &&
+           loc.0==img && !s.meta.source_instances.contains(e.name) {continue}
         let (leaf, first) = s.classes.locations.get_cloned(i) ?? (0u64,i)
         if leaf != last { group += 1; last = leaf }
         if i % 2 == 0 {
@@ -167,7 +188,13 @@ priv fn instance_candidates(mut s: State, class: u64, body: u64, ctx: u64) -> Ve
         } else {
             let ns = s.modules.extensions.scoped_instances[i/2].0
             if s.classes.activated.get_cloned(ns) is .Some(pos) {
-                ranked.push(((e.priority,group),(pos.0,0),(pos.1,i)))
+                let at = pos.0
+                let seq = pos.2
+                if s.classes.scoped_source.get_cloned(i/2) is .Some(src) {
+                    if s.env.by_name.get_cloned(e.name) != .Some(src.0) { continue }
+                    if src.2 > seq { at = src.1; seq = src.2 }
+                }
+                ranked.push(((e.priority,group),(at,0),(seq,i)))
             }
         }
     }
@@ -175,7 +202,9 @@ priv fn instance_candidates(mut s: State, class: u64, body: u64, ctx: u64) -> Ve
     let result: Vec<InstanceCandidate> = []
     for pair in ranked { result.push(.Global(pair.2.1)) }
     let self_id: Option<u64> = if s.terms_elab.rec_name is .Some(rec) && s.terms.at(rec.1) is .FVar { id } { .Some(id) } else { .None }
-    for id in s.locals(ctx) {
+    let supplied=s.meta.local_instances.get_cloned(ctx)
+    let locals=if supplied is .Some(ids) {ids.clone()} else {s.locals(ctx)}
+    for id in locals {
         if self_id == .Some(id) { continue }
         if !s.fvars[id].hidden && class_of(mut s, s.fvars[id].ty)? == .Some(class) {
             result.push(.Local(id))
@@ -186,6 +215,12 @@ priv fn instance_candidates(mut s: State, class: u64, body: u64, ctx: u64) -> Ve
 }
 
 pub fn synth_instance(mut s: State, ty: u64) -> Option<u64> fails { ElabError } {
+    let cfg=(s.meta.stuck_ex,s.meta.univ_approx,s.meta.fo_approx,s.meta.ctx_approx,s.meta.const_approx)
+    defer {
+        s.meta.stuck_ex=cfg.0;s.meta.univ_approx=cfg.1;s.meta.fo_approx=cfg.2
+        s.meta.ctx_approx=cfg.3;s.meta.const_approx=cfg.4
+    }
+    s.meta.stuck_ex=true;s.meta.univ_approx=false;s.meta.fo_approx=true;s.meta.ctx_approx=true;s.meta.const_approx=false
     sync_instance_scopes(mut s)
     let original = instantiate_mvars(mut s, ty)?
     // Mutable environments only append declarations and instances. Reassignment or new
@@ -208,7 +243,6 @@ pub fn synth_instance(mut s: State, ty: u64) -> Option<u64> fails { ElabError } 
         let fresh = instance_copy(mut s, val, first_level, false, first_expr)?
         if is_def_eq(mut s, original, infer_type(mut s, fresh)?, .SemiReducible)? { .Some(fresh) } else { .None }
     } else {
-        if facts.mvar || facts.level_mvar { fail .Postpone }
         .None
     }
     if cacheable && !(result is .Some(v) && s.terms.facts[v].level_mvar) {

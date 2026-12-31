@@ -108,20 +108,23 @@ unsupported tactic, not a missing observation.
 
 | Tactic | Calls | Equal | Unsupported | Different | Unavailable |
 |---|---:|---:|---:|---:|---:|
-| simp | 192 | 160 | 24 | 8 | 0 |
-| rcases | 14 | 4 | 2 | 8 | 0 |
-| refine | 89 | 53 | 10 | 26 | 0 |
+| simp | 192 | 165 | 20 | 7 | 0 |
+| rcases | 14 | 11 | 2 | 1 | 0 |
+| refine | 89 | 73 | 10 | 6 | 0 |
 | cases | 28 | 18 | 8 | 2 | 0 |
-| rw | 76 | 53 | 9 | 14 | 0 |
+| rw | 76 | 68 | 6 | 2 | 0 |
 | exact | 130 | 115 | 13 | 2 | 0 |
 | constructor | 8 | 8 | 0 | 0 | 0 |
-| induction | 53 | 19 | 22 | 12 | 0 |
+| induction | 53 | 20 | 22 | 11 | 0 |
 | split | 0 | 0 | 0 | 0 | 0 |
-| **Total** | **590** | **430** | **88** | **72** | **0** |
+| **Total** | **590** | **478** | **81** | **31** | **0** |
 
-Of the eight discrepant `simp` events, six rejected an input on which Lean succeeded.
-Two returned different goal terms: event 49 in Logic.Function.Basic contains a different
-proof in a cast; event 56 in Data.List.Basic left open a goal Lean closed.
+This four-module panel is a regression test. The [80-file library draw](tactic_library.md)
+is the primary measure. On the panel, differences fell from 72 to 31. Equal includes nine
+matched rejections independently reproduced in Lean (one simp, eight rewrite attempts).
+Of the seven discrepant simp events, four reject where Lean succeeds and three return
+different goals. The latter are event 49 in Logic.Function.Basic (proof embedded in a cast)
+and events 56 and 215 in Data.List.Basic (goals Lean closed).
 
 [Per-event results](tactic_replay_results.json) give the event id, module, byte span and reason.
 The [runtime handoff](tactic_runtime.json) lists the actual external handler names and per-module
@@ -129,11 +132,6 @@ counts. There were eight calls to Mathlib’s registered `simp_rw` elaborator, f
 `Aesop.evalAesop`, and three to Batteries’ `map_tacs`. The handoff distinguishes executed macro
 handlers from tactic elaborators. `ExistsAndEq.existsAndEq` is a Mathlib simproc, not a Lean core
 builtin. `grind` is in core but is assigned to the runtime.
-
-Of the original 22 no-result source observations, 18 now have equal isolated outputs for all
-Lean invocations at their source spans. Two are still unsupported; the other two reject with
-“simp made no progress.” This span-based comparison does not imply that source elaboration
-reached those positions in the latest strict run.
 
 | Core procedure(s), by registered name | Lean 4.35.0 source | Native coverage |
 |---|---|---|
@@ -143,6 +141,8 @@ reached those positions in the latest strict run.
 | `Nat.reduceLT/GT/LE/GE`, `Int.reduceLT/GT/LE/GE` | BuiltinSimprocs/Nat.lean, Int.lean | Literal comparisons, respecting the matched operator; symbolic operands continue. |
 | `Nat.reduceAdd/Sub/Mul/Div/Mod` | BuiltinSimprocs/Nat.lean | Literal operations, with unbounded arithmetic. |
 | `Fin.reduceFinMk` | BuiltinSimprocs/Fin.lean | Literal positive bounds produce Lean's `OfNat` representation; unsupported computed bounds are reported. |
+| `USize.reduceToNat` | BuiltinSimprocs/UInt.lean | Recognized USize literals below 2³² reduce with Lean’s bound proof. |
+| `Array.reduceGetElem` | BuiltinSimprocs/Array.lean | In-bounds literal indexing on `List.toArray` of a constructor list. |
 | `List.reduceReplicate` | BuiltinSimprocs/List.lean | Literal lengths build list constructors; nonliteral lengths continue. |
 | `BitVec.reduceCast` | BuiltinSimprocs/BitVec.lean | Rejects the matching literal case as unsupported; mismatched heads and nonliteral shapes continue. |
 

@@ -59,6 +59,7 @@ def main():
     parser.add_argument("--census-only", action="store_true")
     parser.add_argument("--manifest", type=Path, help="replay a previously frozen manifest")
     parser.add_argument("--replay", type=Path)
+    parser.add_argument("--only-kind", action="append", help="rerun only selected syntax kinds from an existing draw")
     parser.add_argument("--keep-packets", action="store_true", help="retain sampled entry states for local debugging")
     opts = parser.parse_args()
     dest = opts.out.resolve()
@@ -113,8 +114,18 @@ def main():
     exe = (opts.replay or dest/"replay").resolve()
     if not opts.replay:
         subprocess.run(["nice","blood","build","loeb.elab.tactic_replay_cli.main","--release","-o",exe], check=True)
+    if len({(c["module"],c["id"]) for c in chosen}) != 600:
+        raise ValueError("duplicate frozen event")
+    selected = chosen
+    existing = {}
+    if opts.only_kind:
+        if not opts.manifest: raise ValueError("--only-kind requires a frozen manifest")
+        if (dest/"results.json").exists():
+            existing = {(r["module"],r["id"]):r for r in json.loads((dest/"results.json").read_text())}
+        selected = [r for r in chosen if r["tactic"] in opts.only_kind]
+        if not selected: raise ValueError("no such tactic in frozen draw")
     groups = defaultdict(list)
-    for r in chosen: groups[r["module"]].append(r)
+    for r in selected: groups[r["module"]].append(r)
     all_results = []
     for mod, events in groups.items():
         folder = dest/mod
@@ -148,7 +159,9 @@ def main():
         for stem in ("env","simp","call"):
             for p in folder.glob(stem+"*.bin"):
                 if not opts.keep_packets and p.stem[len(stem):].isdigit(): p.unlink()
-        dump(dest/"results.json",all_results)
+        existing.update({(r["module"],r["id"]):r for r in all_results[-len(events):]})
+        ordered = [existing[k] for c in chosen if (k := (c["module"],c["id"])) in existing]
+        dump(dest/"results.json",ordered)
         print(mod, len(events), Counter(r["result"] for r in all_results[-len(events):]), flush=True)
 
 
