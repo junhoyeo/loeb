@@ -2,6 +2,8 @@
 
 **2,105 / 6,979 declarations matched (30.2%); 4 / 80 files matched completely.** No recovery or reference parser boundaries. The denominator includes local private and generated constants. A checked alternative body and a recovered name earn no credit. Empty modules do not earn a complete-file pass.
 
+**Median strict share per file: 11.2%** across 77 nonempty files. **Without the largest file: 977 / 5,081 (19.2%)** across the other 79 files. Largest by Lean declaration count: `Lean.Data.Lsp.LanguageFeatures` (1,898). Empty files have no per-file share; nonempty files with no verified matches count as zero.
+
 | Group | Files | Lean constants | Matched | Share | Complete files | Structural type differences | Alarms (a) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Init | 13 | 663 | 139 | 21.0% | 4 | 22 | 6 |

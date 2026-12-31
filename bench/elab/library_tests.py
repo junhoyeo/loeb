@@ -5,11 +5,24 @@ import unittest
 from unittest.mock import patch
 
 import library
-from library_report import classify, ranked_causes
+from library_report import classify, file_distribution, ranked_causes
+from compare import EXACT, SAME_TERMS
 from library_roots import analyze
 
 
 class Survey(unittest.TestCase):
+    def test_file_distribution(self):
+        def row(name, size, exact, renamed=0):
+            counts = dict.fromkeys(SAME_TERMS, 0)
+            counts[EXACT], counts[SAME_TERMS[1]] = exact, renamed
+            return dict(module=name, total=size, counts=counts)
+
+        files = [row("Big", 100, 5, 5), row("Small", 2, 2), row("Empty", 0, 0),
+                 row("Other", 3, 2, 1), row("Unverified", 10, 0)]
+        mid, n, name, size, matched, total = file_distribution(files)
+        self.assertAlmostEqual(mid, 0.55)
+        self.assertEqual((n, name, size, matched, total), (4, "Big", 100, 5, 15))
+
     def test_timeout_preserves_denominator_and_resumes(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory=Path(tmp)

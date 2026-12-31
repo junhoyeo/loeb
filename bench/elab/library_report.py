@@ -1,5 +1,6 @@
 """Render the frozen discovery sample; owners are triage assignments, not blame."""
 from collections import Counter, defaultdict
+from statistics import median
 import re
 
 from compare import SAME_TERMS, CHECKED, CLASSES
@@ -210,6 +211,18 @@ def type_sections(results):
            "A `depends on failed NAME` command status is a failure with no type credit; it is not a kernel mismatch.")
 
 
+def file_distribution(results):
+    def matched(r):
+        return sum(r["counts"][k] for k in SAME_TERMS)
+
+    shares = [matched(r)/r["total"] for r in results if r["total"]]
+    # Select by Lean's inventory, independent of the driver's successes.
+    largest = min(results, key=lambda r: (-r["total"], r["module"]))
+    rest = [r for r in results if r["module"] != largest["module"]]
+    return (median(shares) if shares else None, len(shares), largest["module"],
+            largest["total"], sum(map(matched, rest)), sum(r["total"] for r in rest))
+
+
 def render(results, manifest, sig):
     def tally(rs):
         denom = sum(r["total"] for r in rs)
@@ -228,6 +241,13 @@ def render(results, manifest, sig):
              table([["Group","Files","Lean constants","Matched","Share","Complete files","Structural type differences","Alarms (a)"],
                     *[[k,*tally(groups[k])] for k in ("Init","Std","Lean","Mathlib")],
                     ["Init + Std",*tally(groups["Init"]+groups["Std"])],["All",*totals]])]
+    mid, nonempty, largest, size, rest_matches, rest_total = file_distribution(results)
+    median_text = f"{100*mid:.1f}%" if mid is not None else "undefined"
+    rest_pct = f"{100*rest_matches/rest_total:.1f}%" if rest_total else "undefined"
+    parts.insert(2, f"**Median strict share per file: {median_text}** across {nonempty} nonempty files. "
+                 f"**Without the largest file: {rest_matches:,} / {rest_total:,} ({rest_pct})** across "
+                 f"the other {len(results)-1} files. Largest by Lean declaration count: `{largest}` ({size:,}). "
+                 "Empty files have no per-file share; nonempty files with no verified matches count as zero.")
     folders = {r["module"].split(".")[1] for r in groups["Mathlib"]}
     statuses = Counter(r["status"] for r in results)
     parts.append(f"Frozen discovery seed: {manifest['seed']}; 25 Init/Std, 10 Lean and 45 Mathlib modules from "
