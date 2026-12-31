@@ -4,7 +4,7 @@
 others are written to OUT.left-out.json and count as not measured. --budget SECONDS starts
 no new file after that time and exits with 3 while files are left. Every row has the digest
 of the parser, and a result file never mixes two parsers. A file that fails after the time
-limit is measured again at the end, alone and with four times the limit.
+limit is measured again at the end, alone and with twice the limit.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -122,7 +122,7 @@ def main():
             args.macros = False
             args.probe_without_oracle = True
             start = time.monotonic()
-            row = inspect(args, mod, False, dict(env, LOEB_COMPARE_TIMEOUT=str(limit*4 if last else limit)), p)
+            row = inspect(args, mod, False, dict(env, LOEB_COMPARE_TIMEOUT=str(limit*2 if last else limit)), p)
         row.update(seconds=round(time.monotonic()-start, 1), parser_sha256=provenance['parser_sha256'])
         with lock:
             if not last and not row.get('contiguous') and row['seconds'] >= limit:
