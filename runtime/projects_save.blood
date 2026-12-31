@@ -1,0 +1,167 @@
+namespace loeb.rt
+
+// Lean's `CompactedRegion.save`: write the objects that a value reaches as an `.olean` file. The
+// parts of one module share a compactor, so that a later part points into the earlier ones.
+
+/// What the parts so far have written. The compactor owns the roots, so no slot is used again.
+pub struct RegionWriter { next: u64, places: Map<u64,u64> = Map.new(), roots: Vec<Value> = [] }
+
+priv const SAVE_PAGE: u64 = 65536
+
+/// The arguments are the file, the key, the data, the regions of other files, the compactor of the
+/// earlier parts and `allowClosures`.
+priv fn lean_region_save(mut vm: Vm, args: Vec<Value>) -> Value needs { std.sys.Fs } fails { RtError } {
+    if args.len() != 6 { fail .Panic }
+    if vm.count(args[3])? != 0 { fail .Missing { name:"lean_compacted_region_save with other regions" } }
+    if args[5] != .Bits(0) { fail .Missing { name:"lean_compacted_region_save with closures" } }
+    let path = extern_text(vm,args[0])?.to_owned()
+    let which = vm.writers.len()
+    if args[4] == .Tagged(0) { vm.writers.push(RegionWriter { next:save_base(vm,args[1])? }) }
+    else {
+        let .External { class,handle } = vm.heap[vm.slot(vm.field(args[4],0)?)?].obj else { fail .Panic }
+        if class != LEAN_OP+101 || handle >= vm.writers.len() { fail .Panic }
+        which = handle
+    }
+    vm.inc(args[2],1)?
+    vm.writers[which].roots.push(args[2])
+    let w = std.mem.replace(mut vm.writers[which],RegionWriter { next:0 })
+    let bytes = try save_region(vm,mut w,args[2])
+    vm.writers[which] = move w
+    try { std.sys.Fs.write(path,bytes?)? } catch { RtError.Missing { name } => fail RtError.Missing { name:name.clone() },std.sys.IoError { .. } => fail RtError.Missing { name:"cannot write $path" },_ => fail RtError.Panic }
+    let handle = vm.alloc(.External { class:LEAN_OP+101,handle:which })
+    vm.ctor(0,[handle],0)?
+}
+
+/// Any address does: a reader maps the file elsewhere when the place is taken. As in Lean it
+/// depends on the name only, so that the same module gives the same file.
+priv fn save_base(vm: Vm, key: Value) -> u64 fails { RtError } {
+    let h = if key == .Tagged(0) { 1723u64 } else { vm.scalar(key,2,0,8)? }
+    0x100000000000 + (h & 0x3fffffff) * SAVE_PAGE
+}
+
+priv fn save_region(vm: Vm, mut w: RegionWriter, root: Value) -> Vec<u8> fails { RtError } {
+    let base = w.next
+    let out = std.bytes.Bytes.new()
+    out.push_str("olean")
+    out.push_byte(2)
+    out.push_byte(1)
+    save_text(mut out,"4.35.0",33)
+    save_text(mut out,"eb6cafb7290e8bd5f2937522d8d804f58f02bafc",40)
+    out.push_u64_le(base)
+    // The place of the root is known at the end.
+    out.push_u64_le(0)
+    // Children go before their parents.
+    let todo: Vec<(Value,bool)> = [(root,false)]
+    while !todo.is_empty() {
+        let (v,ready) = todo.pop() ?? (fail .Panic)
+        if !(v is .Ref { .. }) { if v is .Bits { .. } { fail .Panic }; continue }
+        let id = vm.object_id(v)?
+        if w.places.contains(id) { continue }
+        if ready { w.places.insert(id,base+out.len()); save_object(vm,w,mut out,v)?; continue }
+        todo.push((v,true))
+        for c in save_children(vm,v)? { todo.push((c,false)) }
+    }
+    let bytes = out.into_vec()
+    bytes.put_u64_le(88,save_pointer(vm,w,root)?)
+    w.next = base + (bytes.len()/SAVE_PAGE+1)*SAVE_PAGE
+    bytes
+}
+
+priv fn save_text(mut out: std.bytes.Bytes, text: str, width: u64) {
+    out.push_str(text)
+    for _ in text.len()..width { out.push_byte(0) }
+}
+
+priv fn save_pointer(vm: Vm, w: RegionWriter, v: Value) -> u64 fails { RtError } {
+    match v {
+        .Tagged { n } => { if n > std.u64.MAX/2 { fail .Panic }; n*2+1 },
+        .Ref { .. } => w.places.get_cloned(vm.object_id(v)?) ?? (fail .Panic),
+        .Bits { .. } => fail .Panic,
+    }
+}
+
+priv fn save_children(vm: Vm, v: Value) -> Vec<Value> fails { RtError } {
+    let tag = vm.tag(v)?
+    if tag == 246 { return vm.items(v)? }
+    if tag <= 243 { return [vm.field(v,i)? for i in 0..vm.arity(v)?] }
+    match vm.heap[vm.slot(v)?].obj {
+        .String { .. } | .ScalarArray { .. } | .Big { .. } => [],
+        .Thunk { value,forced } if forced => [value],
+        .Task { result } => [result],
+        .Reference { value } => [value],
+        _ => fail .Missing { name:"object of kind $tag in a module file" },
+    }
+}
+
+priv fn save_header(mut out: std.bytes.Bytes, size: u64, other: u64, tag: u64) {
+    out.push_u32_le(0)
+    out.push_u16_le(size.to_u16())
+    out.push_byte(other.to_u8())
+    out.push_byte(tag.to_u8())
+}
+
+priv fn save_object(vm: Vm, w: RegionWriter, mut out: std.bytes.Bytes, v: Value) fails { RtError } {
+    let tag = vm.tag(v)?
+    let children = save_children(vm,v)?
+    let at = out.len()
+    if tag <= 243 {
+        let scalars = save_scalars(vm,v)?
+        let size = 8+8*children.len()+(scalars.len()+7)/8*8
+        save_header(mut out,size,children.len(),tag)
+        for c in children { out.push_u64_le(save_pointer(vm,w,c)?) }
+        out.push_bytes(scalars)
+    } else if tag == 246 {
+        save_header(mut out,1,0,tag)
+        out.push_u64_le(children.len()); out.push_u64_le(children.len())
+        for c in children { out.push_u64_le(save_pointer(vm,w,c)?) }
+    } else {
+        match vm.heap[vm.slot(v)?].obj {
+            .String { text } => {
+                save_header(mut out,1,0,tag)
+                out.push_u64_le(text.len()+1); out.push_u64_le(text.len()+1)
+                let chars = 0u64
+                for _ in text.chars() { chars += 1 }
+                out.push_u64_le(chars)
+                out.push_str(text)
+                out.push_byte(0)
+            },
+            .ScalarArray { width,bytes } => {
+                save_header(mut out,1,width,tag)
+                out.push_u64_le(bytes.len()/width); out.push_u64_le(bytes.len()/width)
+                out.push_bytes(bytes)
+            },
+            .Big { negative,magnitude } => {
+                let limbs: Vec<u64> = []
+                let rest = magnitude.clone()
+                while !rest.is_zero() {
+                    limbs.push(rest.land(loeb.BigNat.from_u64(std.u64.MAX)).to_u64() ?? (fail .Panic))
+                    rest = rest.shift_right(64)
+                }
+                save_header(mut out,24+8*limbs.len(),0,tag)
+                out.push_u32_le(limbs.len().to_u32())
+                let n = limbs.len().to_i64()
+                out.push_u32_le((if negative { -n } else { n }).to_u32())
+                // GMP's pointer to the limbs, which follow.
+                out.push_u64_le((w.places.get_cloned(vm.object_id(v)?) ?? (fail .Panic))+24)
+                for l in limbs { out.push_u64_le(l) }
+            },
+            _ => {
+                save_header(mut out,if tag == 253 { 16 } else { 24 },0,tag)
+                out.push_u64_le(save_pointer(vm,w,children[0])?)
+                if tag != 253 { out.push_u64_le(0) }
+            },
+        }
+    }
+    while (out.len()-at)%8 != 0 { out.push_byte(0) }
+}
+
+priv fn save_scalars(vm: Vm, v: Value) -> Vec<u8> fails { RtError } {
+    let id = vm.object_id(v)?
+    if id >= MAPPED {
+        let (r,at) = mapped_at(id)
+        let b = vm.read_regions[r].part.data
+        return b.slice(at+8+8*b[at+6].to_u64(),at+std.bytes.load_u16_le(b,at+4).to_u64())
+    }
+    let .Ctor { scalars, .. } = vm.heap[id].obj else { fail .Panic }
+    scalars.clone()
+}
