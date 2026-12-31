@@ -9,7 +9,7 @@ from collections import Counter
 import json
 import subprocess
 
-HOST = ("elab/", "runtime/", "replay/")
+HOST = ("elab/", "runtime/", "replay/", "bench/replay/")
 REASON = "host effects require native execution"
 
 
