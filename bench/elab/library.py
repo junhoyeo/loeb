@@ -87,17 +87,21 @@ def worker(task, stage):
     ref = [r for r in survey if not r.get("origin")]
     stage.write_text("strict frontend")
     p = subprocess.run(frontend(exe, file, mathlib), text=True, capture_output=True)
+    from roots import failures
+    from compare import lines, split_stream
+    raw = file.read_bytes()
+    _, cmds = split_stream(list(lines(p.stdout)), file)
+    events = [dict(line=raw[:c["start"]].count(b"\n")+1, start=c["start"],
+                   name=n or c["name"] or "(unnamed command)", status=c["status"],
+                   command=0, dependent=0, unvisited_suffix=0, blocked=0)
+              for i,(c,n,ancestors) in enumerate(failures(raw,cmds)) if ancestors=={i}]
+    observed = dict(events=events,unattributed=0)
+    # A timeout in independent checking must not erase the observed strict
+    # roots. Their weights stay zero until the entire comparison finishes.
+    atomic(stage.with_suffix(".observed"), observed)
     if oracle_error:
-        from roots import failures
-        from compare import lines, split_stream
-        raw = file.read_bytes()
-        _, cmds = split_stream(list(lines(p.stdout)), file)
-        events = [dict(line=raw[:c["start"]].count(b"\n")+1, start=c["start"],
-                       name=n or c["name"] or "(unnamed command)", status=c["status"],
-                       command=0, dependent=0, unvisited_suffix=0, blocked=0)
-                  for i,(c,n,ancestors) in enumerate(failures(raw,cmds)) if ancestors=={i}]
         return dict(status="harness error", diagnostic=oracle_error[-750:], exit=p.returncode,
-                    roots=dict(events=events,unattributed=0))
+                    roots=observed)
     stage.write_text("independent comparison")
     evidence = stage.with_suffix(".jsonl")
     evidence.write_text(p.stdout)
@@ -153,6 +157,9 @@ def run_one(task, directory):
         finally:
             with LOCK:
                 ACTIVE.discard(proc.pid)
+        observed=stage.with_suffix(".observed")
+        if "roots" not in row and observed.exists():
+            row["roots"]=json.loads(observed.read_text())
     if CANCELLED.is_set():
         raise KeyboardInterrupt
     if "total" not in row:

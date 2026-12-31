@@ -21,7 +21,7 @@ def classify(result, reason):
         return "commands", reason
     if text=="unknown syntax category":
         return "parser", reason
-    if text=="too many alternative parameters":
+    if text in {"too many alternative parameters", "dependent congruence cast"}:
         return "tactics", reason
     if text=="nat.casesauxon":
         return "tactics", reason
@@ -150,6 +150,9 @@ def root_sections(results):
                    "complete match" if r["complete"] else "no failing command observed")
             rows.append([r["module"],"—","—",why,"—"])
     yield table(rows)
+    for r in results:
+        if r.get("root_note"):
+            yield f"{r['module']}: {r['root_note']}"
 
 
 def discovery_modules():
@@ -184,10 +187,16 @@ def render(results, manifest, sig):
                  "This public list is a regression set once used for engineering; the final check uses an independent private draw.")
     parts.append("Named verdict totals: " + "; ".join(
         f"{k}: {sum(r['counts'][k] for r in results):,}" for k in CLASSES) + ".")
-    if sig.get("base", "").startswith("430cb8c") and manifest["modules"] == discovery_modules():
-        parts.append("Previous frozen run (41fb32a): 473 / 6,979 (6.8%), 69 wrong types and 5,337 not reached. "
-                     f"Change on 430cb8c: {totals[2]-473:+,} matches, {totals[-1]-69:+,} wrong types, "
-                     f"{sum(r['counts']['not reached'] for r in results)-5337:+,} not reached.")
+    previous = {
+        "430cb8c": ("41fb32a", 473, 69, 5337),
+        "73a531f": ("430cb8c", 714, 92, 4684),
+    }.get(sig.get("base", "")[:7])
+    if previous and manifest["modules"] == discovery_modules():
+        rev, matched, wrong, unreached = previous
+        current_unreached = sum(r["counts"]["not reached"] for r in results)
+        parts.append(f"Previous frozen run ({rev}): {matched:,} matches, {wrong:,} wrong types and "
+                     f"{unreached:,} not reached. Change on {sig['base'][:7]}: {totals[2]-matched:+,} matches, "
+                     f"{totals[-1]-wrong:+,} wrong types, {current_unreached-unreached:+,} not reached.")
     parts.extend(root_sections(results))
     parts += ["## Wrong types (highest priority)",
               table([["Module","Declaration"], *[[r["module"],n] for r in results for n in r["wrong_types"]]])
