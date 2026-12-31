@@ -110,3 +110,43 @@ def call (f : Name) : Expr := .lam `n nat (.app (c f) (.bvar 0)) .default
   accepted "a value that needs the value of another member" [unfold prop]
   refused "the same with another value" [unfold nat]
   refused "a header that needs the header before it" [block [defVal `T type prop .partial, defVal `x (c `T) (c ``True) .partial]]
+
+/-! Unsafe inductive types. -/
+
+def fn (a b : Expr) : Expr := .forallE `x a b .default
+/-- `inductive D : Type | mk : (D → False) → D` -/
+def negative (isUnsafe : Bool) : Declaration := ind `D type [(`D.mk, fn (fn (c `D) false') (c `D))] isUnsafe
+/-- `inductive Box (α : Type) : Type | mk : field → Box α`, where `α` is variable 0 of `field`. -/
+def box (field : Expr) : Declaration :=
+  ind `Box (fn type type) [(`Box.mk, .forallE `α type (fn field (.app (c `Box) (.bvar 1))) .default)] true 1
+/-- `inductive T : Type | mk : Box T → T` -/
+def nested (isUnsafe : Bool) : Declaration := ind `T type [(`T.mk, fn (.app (c `Box) (c `T)) (c `T))] isUnsafe
+/-- `let x := n; True.intro` after `ds`: a value of a type that does not mention `n`. -/
+def hidden (ds : List Declaration) (n : Name) : CoreM Expr := do
+  let mut env := (← getEnv).toKernelEnv
+  for d in ds do
+    match env.addDeclCore 0 0 d none with
+    | .ok e => env := e
+    | .error _ => throwError "a declaration before {n} is refused"
+  let some i := env.find? n | throwError "no {n}"
+  let us := i.levelParams.map fun _ => Level.zero
+  return .letE `x (i.instantiateTypeLevelParams us) (.const n us) (c ``True.intro) false
+
+#eval do
+  let d := negative true
+  refused "a negative type" [negative false]
+  accepted "an unsafe negative type" [d]
+  refused "a definition that uses the type" [d, defn `d type (c `D)]
+  for n in [`D, `D.mk, `D.rec] do
+    refused s!"a theorem that uses {n}" [d, thm `t (c ``True) (← hidden [d] n)]
+    accepted s!"an unsafe definition that uses {n}" [d, defn `t (c ``True) (← hidden [d] n) .unsafe]
+  refused "a partial definition that uses the type" [d, defn `d type (c `D) .partial]
+  accepted "an unsafe definition that uses the type" [d, defn `d type (c `D) .unsafe]
+  refused "a field in a larger universe" [ind `I type [(`I.mk, fn type (c `I))] true]
+  refused "a constructor of another type" [ind `I type [(`I.mk, false')] true]
+  for field in [Expr.bvar 0, fn (.bvar 0) false'] do
+    refused "a type nested in an unsafe one" [box field, nested false]
+    accepted "an unsafe type nested in an unsafe one" [box field, nested true]
+    let ds := [box field, nested true]
+    refused "a theorem that uses the second recursor" (ds ++ [thm `t (c ``True) (← hidden ds `T.rec_1)])
+    accepted "an unsafe definition that uses it" (ds ++ [defn `t (c ``True) (← hidden ds `T.rec_1) .unsafe])
