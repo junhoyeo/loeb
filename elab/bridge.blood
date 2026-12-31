@@ -9,6 +9,8 @@ pub struct Bridge {
 pub fn Bridge.new(budget: u64) -> Bridge { Bridge { kernel: loeb.Kernel.new(budget), admitted: Map.new(), budget } }
 
 priv struct Lowering {
+    /// The term is of an import (see `bridge_const_id`).
+    imported: bool = false,
     ranked: Vec<u64>,
     levels: Map<u64, u64>,
     terms: Map<u64, u64>,
@@ -95,7 +97,7 @@ priv fn lower_term(mut b: Bridge, mut l: Lowering, s: State, id: u64) -> u64 fai
             b.kernel.term(.Let { ty: d, value: v, body: t })?
         },
         .Const { name, levels } => {
-            let .Some(cid) = bridge_const_id(s,name) else { fail loeb.Error.UnknownConstant }
+            let .Some(cid) = bridge_const_id(s,name,l.imported) else { fail loeb.Error.UnknownConstant }
             let params = s.env.consts[cid].params
             let us = s.terms.list_at(levels)
             if us.len() != params.len() { fail loeb.Error.BadLevel }
@@ -113,7 +115,7 @@ priv fn lower_term(mut b: Bridge, mut l: Lowering, s: State, id: u64) -> u64 fai
         .NatLit(i) => b.kernel.nat_literal(s.terms.nats.keys_view()[i])?,
         .StrLit(i) => b.kernel.string_literal(s.terms.strs.keys_view()[i]),
         .Proj { strukt, index, value } => {
-            let .Some(cid) = bridge_const_id(s,strukt) else { fail loeb.Error.UnknownConstant }
+            let .Some(cid) = bridge_const_id(s,strukt,l.imported) else { fail loeb.Error.UnknownConstant }
             let .Some(decl) = b.admitted.get_cloned(cid) else { fail ElabError.Unsupported("kernel projection dependency") }
             let v = lower_term(mut b, mut l, s, value)?
             b.kernel.term(.Proj { strukt: decl, index, value: v })?
@@ -123,12 +125,11 @@ priv fn lower_term(mut b: Bridge, mut l: Lowering, s: State, id: u64) -> u64 fai
     k
 }
 
-priv fn bridge_check(mut b: Bridge, s: State, c: ConstInfo) -> u64 fails { ElabError, loeb.Error } {
+priv fn bridge_check(mut b: Bridge, s: State, c: ConstInfo, imported: bool, name: str) -> u64 fails { ElabError, loeb.Error } {
     let ranked = bridge_ranked(s.names, c.params)
     for i in 1..ranked.len() { if ranked[i] == ranked[i - 1] { fail loeb.Error.BadLevel } }
-    let l = Lowering { ranked: move ranked, levels: Map.new(), terms: Map.new() }
+    let l = Lowering { imported, ranked: move ranked, levels: Map.new(), terms: Map.new() }
     let ty = lower_term(mut b, mut l, s, c.ty)?
-    let name = s.names.show(c.name)
     match c.kind {
         .Axiom => b.kernel.add_axiom(name, c.params.len(), ty)?,
         .Definition { value, height, abbreviation } => {
@@ -154,7 +155,7 @@ pub fn Bridge.admit(mut b: Bridge, s: State, constant: u64) fails { ElabError } 
     if b.admitted.contains(constant) { return }
     let id = s.modules.kernel_private.originals.get_cloned(constant) ?? constant
     if s.env.consts[id].safety != .Safe { fail .Message { text: "unsafe implementation is not a trusted kernel declaration", pos: 0 } }
-    let decl = try { bridge_check(mut b, s, s.env.consts[id])? } catch {
+    let decl = try { bridge_check(mut b, s, s.env.consts[id], bridge_imported(s, constant), bridge_name(s, constant))? } catch {
         loeb.Error.BadTerm => fail ElabError.Kernel { error: .BadTerm, name: s.names.show(s.env.consts[id].name) },
         loeb.Error.BadLevel => fail ElabError.Kernel { error: .BadLevel, name: s.names.show(s.env.consts[id].name) },
         loeb.Error.UnknownConstant => fail ElabError.Kernel { error: .UnknownConstant, name: s.names.show(s.env.consts[id].name) },
@@ -204,7 +205,7 @@ pub fn Bridge.admit_trusted(mut b: Bridge, s: State, id: u64) fails { ElabError 
     if b.admitted.contains(id) { return }
     let c: ConstInfo = s.env.consts[id]
     let ranked = bridge_ranked(s.names, c.params)
-    let l = Lowering { ranked: move ranked, levels: Map.new(), terms: Map.new() }
+    let l = Lowering { imported: true, ranked: move ranked, levels: Map.new(), terms: Map.new() }
     let ty = try { lower_term(mut b, mut l, s, c.ty)? } catch {
         ElabError.Unsupported(w) => fail ElabError.Unsupported(w.clone()),
         loeb.Error.BadLevel => fail ElabError.Kernel { error: .BadLevel, name: s.names.show(c.name) },
@@ -238,7 +239,7 @@ pub fn command_admit_tree(mut b: Bridge, mut s: State, id: u64, mut visiting: Se
             let ns = ["Quot","Quot.mk","Quot.lift","Quot.ind"]
             for i in 0..4 {
                 let n = s.name(ns[i])
-                let cid = bridge_cid(mut s,n)?
+                let cid = bridge_cid(mut s,n,false)?
                 if !(s.env.consts[cid].kind is .Quot) { fail .Unsupported("invalid quotient group") }
                 b.admitted.insert(cid,decls[i])
             }
@@ -251,7 +252,7 @@ pub fn command_admit_tree(mut b: Bridge, mut s: State, id: u64, mut visiting: Se
                 .Recursor { all, .. } => if all.is_empty() { fail .Unsupported("recursor without inductive") } else { all[0] },
                 _ => fail .Unsupported("inductive owner"),
             }
-            let cid = bridge_cid(mut s, owner)?
+            let cid = bridge_cid(mut s, owner, bridge_imported(s, id))?
             command_admit_tree(mut b, mut s, cid, mut visiting)?
             if !b.admitted.contains(id) { fail .Unsupported("additional generated kernel declaration") }
             return
@@ -281,7 +282,24 @@ pub fn command_admit_tree(mut b: Bridge, mut s: State, id: u64, mut visiting: Se
     b.admit(s, id)?
 }
 
-priv fn bridge_const_id(s: State,n: u64) -> Option<u64> {
+/// The constant `n` in a declaration of the source, or of an import. An import can be made of
+/// constants that the source does not see (`KernelPrivate.ids`), and the source can declare
+/// their names itself.
+priv fn bridge_const_id(s: State,n: u64,imported: bool) -> Option<u64> {
+    let hidden = s.modules.kernel_private.ids.get_cloned(n)
+    if imported && hidden.is_some() && !s.modules.constants.contains(n) { return hidden }
     if s.env.by_name.get_cloned(n) is .Some(id) { return .Some(id) }
-    s.modules.kernel_private.ids.get_cloned(n)
+    hidden
+}
+
+priv fn bridge_imported(s: State,id: u64) -> bool {
+    let n = s.env.consts[id].name
+    s.modules.constants.contains(n) || s.modules.kernel_private.ids.get_cloned(n) == Option.Some(id)
+}
+
+/// The name for the kernel, which has one name space for the source and for what it does not see.
+priv fn bridge_name(s: State,id: u64) -> str {
+    let n = s.env.consts[id].name
+    let text = s.names.show(n)
+    if s.modules.kernel_private.ids.contains(n) && !bridge_imported(s,id) { "$text (source)" } else { text }
 }
