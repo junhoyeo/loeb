@@ -124,6 +124,9 @@ fixes the list and the digests of the driver, harness and references. `run
 --part K` measures one part and continues after a stop. `status` prints the
 totals so far. The order is a hash of the module name, so the first parts
 already estimate the whole. It uses no reference cache.
+`plan --sample N --seed S` draws N modules instead, without the six target files
+and the 80 files of the frozen survey, and `report` renders the shares, an
+interval and the causes. A drawn sample is used once.
 
 ## Canary
 

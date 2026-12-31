@@ -73,11 +73,14 @@ private def splitStatement (ds : Array Declaration) : Array Declaration × Array
 
 /-- As Lean does in `elabAsync`: a proof is elaborated on a branch of its own. A constant that Lean
     makes on demand for it is not on the main branch, so the next proof makes it again, and that
-    takes a number of the name generator. The proof of an instance stays on the main branch. -/
-private def addAll (ds : Array Declaration) (main : Name) (cached : Array Name) (isInstance : Bool) : CoreM Unit := do
+    takes a number of the name generator. The proof of an instance and the
+    value of a definition stay on the main branch. -/
+private def addAll (ds : Array Declaration) (main : Name) (cached : Array Name) (onMain : Bool)
+    (isHidden : Bool) : CoreM Unit := do
   let addOne (d : Declaration) :=
-    withExporting (isExporting := !d.getNames.all isPrivateName) do Loeb.Runtime.addAccepted d
-  let (statement, proof) := if isInstance then (ds, #[]) else splitStatement ds
+    withExporting (isExporting := !d.getNames.all isPrivateName && !(isHidden && d.getNames.contains main)) do
+      Loeb.Runtime.addAccepted d
+  let (statement, proof) := if onMain then (ds, #[]) else splitStatement ds
   for d in statement do
     addOne d
     if let .thmDecl t := d then
@@ -91,29 +94,41 @@ private def addAll (ds : Array Declaration) (main : Name) (cached : Array Name) 
   async.commitCheckEnv (← getEnv)
   setEnv async.mainEnv
 
-/-- What Lean adds to the attributes in the source: `mkDefViewOfInstance`, and `DefView.markDefEq`
-    for the proof `:= rfl`. `inst` has the kind and the priority of an instance. -/
-private def impliedAttrs (attrs : Array Attribute) (inst : Syntax) (isRfl : Nat) : TermElabM (Array Attribute) := do
+/-- How a definition goes in. -/
+structure DefMode where
+  isAbbrev : Nat
+  isNoncomputable : Nat
+  /-- The body is not visible outside of the module. -/
+  isHidden : Nat
+
+/-- What Lean adds to the attributes in the source: `mkDefViewOfInstance`, `mkDefViewOfAbbrev`, and
+    `DefView.markDefEq` for the value `:= rfl`. `inst` has the kind and the priority of an instance. -/
+private def impliedAttrs (attrs : Array Attribute) (inst : Syntax) (isRfl : Nat) (mode : Option DefMode) : TermElabM (Array Attribute) := do
   let mut attrs := attrs
   if !inst.isMissing then
     let kind ← liftMacroM <| toAttributeKind inst[0]
     let prio ← liftMacroM <| expandOptNamedPrio inst[1]
     attrs := attrs.push { kind, name := `instance, stx := ← `(attr| instance $(quote prio):num) }
+  if mode matches some ⟨1, _, _⟩ then attrs := attrs ++ #[{ name := `inline }, { name := `reducible }]
   if isRfl == 1 then attrs := #[{ name := `defeq }] ++ attrs.filter (·.name != `defeq)
   return attrs
 
-/-- Add axioms and theorems that the native kernel accepted, with the modifiers of the command.
+/-- Add declarations that the native kernel accepted, with the modifiers of the command. Lean compiles
+    the code of a definition, because later commands can run it.
     `main` is the last of them, after its auxiliary theorems. Later commands may reuse `cached`. -/
 def add (s : Session) (pos : Nat) (ds : Array Declaration) (main : Name) (cached : Array Name) (isProtected : Nat)
-    (attrs inst : Syntax) (isRfl : Nat) : IO Session :=
+    (attrs inst : Syntax) (isRfl : Nat) (mode : Option DefMode) : IO Session :=
   runAt s pos <| Command.liftTermElabM do
-    addAll ds main cached !inst.isMissing
+    addAll ds main cached (!inst.isMissing || mode.isSome) (mode matches some ⟨_, _, 1⟩)
     if isProtected == 1 then modifyEnv (addProtected · main)
     withExporting (isExporting := !isPrivateName main) do
         let attrs ← if attrs.isMissing then pure #[] else elabDeclAttrs attrs
-        let attrs ← impliedAttrs attrs inst isRfl
+        let attrs ← impliedAttrs attrs inst isRfl mode
         Term.applyAttributesAt main attrs .beforeElaboration
         Term.applyAttributesAt main attrs .afterTypeChecking
+        if let some mode := mode then
+          if mode.isNoncomputable == 1 then modifyEnv (addNoncomputable · main)
+          else compileDecls #[main] (logErrors := !(← read).isNoncomputableSection)
         Meta.saveEqnAffectingOptions main
         enableRealizationsForConst main
         Term.applyAttributesAt main attrs .afterCompilation
