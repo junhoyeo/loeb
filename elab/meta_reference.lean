@@ -66,3 +66,31 @@ run_meta do
     let blocked := mkApp2 add zero n
     unless (← whnf ready) == n && (← whnf blocked) == blocked do throwError "smart whnf"
     unless (← isDefEq ready n) && !(← isDefEq blocked n) do throwError "smart defeq"
+
+run_meta do
+  let nat := mkConst `Nat
+  withLetDecl `v nat (mkRawNatLit 1) fun v => do
+    let pending ← mkFreshExprSyntheticOpaqueMVar nat
+    let closed ← mkLambdaFVars #[v] pending
+    unless ← isDefEq (← inferType closed) nat do throwError "delayed let type"
+    pending.mvarId!.assign v
+    unless (← instantiateMVars closed) == (← mkLambdaFVars #[v] v) do throwError "delayed let value"
+  withLocalDeclD `x nat fun x => do
+    let p ← mkFreshExprMVar (mkSort Level.zero)
+    withLocalDeclD `y p fun y => do
+      let m ← mkFreshExprSyntheticOpaqueMVar nat
+      let closed ← mkLambdaFVars #[x] m
+      unless closed.bindingBody!.getAppArgs == #[mkBVar 0, y] do throwError "forward dependency"
+      m.mvarId!.assign x
+      unless (← instantiateMVars closed) == (← mkLambdaFVars #[x] x) do throwError "forward assignment"
+
+namespace MetaHintOracle
+def inert (x : Nat) := x
+unif_hint rhsFirst (x : Nat) where
+  ⊢ x ≟ inert x
+
+run_meta do
+  withLocalDeclD `x (mkConst `Nat) fun x => do
+    unless ← withReducible (isDefEq x (mkApp (mkConst `MetaHintOracle.inert) x)) do
+      throwError "variable-headed unification hint"
+end MetaHintOracle

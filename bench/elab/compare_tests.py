@@ -132,6 +132,9 @@ class WrongResults(unittest.TestCase):
                 badType="different type", badValue="error", missing="error",
                 unimplemented="unsupported", sibling="unsupported", unseen="not reached", cycle="error"))
             self.assertEqual(r["unsupported"], [("test feature", 2)])
+            causes = r["declaration_causes"]
+            self.assertEqual(causes[0], dict(result="unsupported", reason="test feature", declarations=2))
+            self.assertEqual(sum(c["declarations"] for c in causes), 6)
 
 
 if __name__ == "__main__":
