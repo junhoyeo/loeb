@@ -6,9 +6,10 @@ the kernel of Lean 4.35.0, compare the verdicts.
     python3 bench/export/fuzz.py --corpus .build/corpus/core --out .build/fuzz-core --limit 50   # oracle alone
 
 (a) The parents: every closure of the corpus through the oracle (and Löb); all must be accepted.
-(b) Mutants: deterministic seeded edits of the closures. Each mutant is still a valid file of the
-    format (every index dense and defined before its use), is written under --out/mutants, so every
-    disagreement has a reproducer, and goes through both checkers. The classes are both-accept,
+(b) Mutants: deterministic seeded edits of the closures, batch by batch. Each mutant is still a
+    valid file of the format (every index dense and defined before its use) and goes through both
+    checkers; only the mutants whose verdicts differ, crash or hit the axiom policy stay under
+    --out/mutants as reproducers (the seed reproduces every mutant), so the disk stays bounded. The classes are both-accept,
     both-reject, LOEB-ONLY-ACCEPT (Löb accepts what the kernel rejects: critical),
     LEAN-ONLY-ACCEPT (the kernel accepts, Löb rejects: incompleteness or axiom policy) and crash.
     A mutant the oracle cannot parse is a bug of the generator and fails the run.
@@ -34,6 +35,7 @@ import json
 import os
 import random
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -577,6 +579,20 @@ def table(title, header, rows):
         print("  " + "  ".join(str(x).rjust(w) for x, w in zip(row, widths)))
 
 
+def parent_batches(parents, max_bytes):
+    """Groups of parents whose closures together stay under max_bytes; the mutants of a batch are
+    about `mutants_per_file` times that on disk."""
+    batch, size = [], 0
+    for p in parents:
+        if batch and size + p["bytes"] > max_bytes:
+            yield batch
+            batch, size = [], 0
+        batch.append(p)
+        size += p["bytes"]
+    if batch:
+        yield batch
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--corpus", required=True, type=Path, help="directory of *.ndjson closures")
@@ -592,7 +608,8 @@ def parse_args(argv=None):
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 4))
     parser.add_argument("--lean-procs", type=int, default=4)
     parser.add_argument("--lean-chunk", type=int, default=40, help="files per Lean process")
-    parser.add_argument("--keep-mutants", action="store_true", help="keep the mutant files that agreed")
+    parser.add_argument("--batch-mb", type=float, default=20.0,
+                        help="closure MB per batch of parents; about 20 x this of mutants on disk at a time")
     args = parser.parse_args(argv)
     return args
 
@@ -600,6 +617,8 @@ def parse_args(argv=None):
 def run(args):
     mut_dir = args.out / "mutants"
     mut_dir.mkdir(parents=True, exist_ok=True)
+    for stale in mut_dir.glob("*.ndjson"):
+        stale.unlink()
     loeb = str(args.loeb.resolve()) if args.loeb else None
     if loeb and not (os.path.isfile(loeb) and os.access(loeb, os.X_OK)):
         raise HarnessError(f"--loeb {loeb} is not an executable file")
@@ -617,7 +636,8 @@ def run(args):
 
     # ---- (a) the parents
     parent_paths = [p["path"] for p in parents]
-    oracle, infra = run_oracle(parent_paths, args.build_dir, args.oracle_timeout, args.lean_procs, args.lean_chunk)
+    oracle, parent_infra = run_oracle(parent_paths, args.build_dir, args.oracle_timeout, args.lean_procs, args.lean_chunk)
+    infra = list(parent_infra)
     loeb_results = {}
     if loeb:
         with cf.ThreadPoolExecutor(args.workers) as ex:
@@ -633,44 +653,53 @@ def run(args):
           + ("" if not bad_parents else f"; NOT accepted by both: {len(bad_parents)}"))
     for p in bad_parents[:10]:
         print(f"  {p['name']}: lean={p['oracle']} loeb={p['loeb']}")
-    for x in infra[:5]:
+    for x in parent_infra[:5]:
         print(f"  infra: {x}")
 
-    # ---- (b) mutants
+    # ---- (b) mutants, batch by batch: a batch's files go through both checkers and the mutants
+    # whose verdicts agree are deleted at once, so only the reproducers stay on disk.
     seen = {hashlib.sha1(Path(p["path"]).read_bytes()).hexdigest() for p in parents}
-    mutants, noop = [], 0
-    for p in parents:
-        made, skipped = make_mutants(p["name"], models[p["name"]], args.seed, args.mutants_per_file, seen)
-        noop += skipped
-        for j, (kind, text) in enumerate(made):
-            path = mut_dir / f"{p['name']}__{j:02d}_{kind}.ndjson"
-            path.write_text(text, encoding="utf-8")
-            mutants.append({"parent": p["name"], "kind": kind, "path": str(path)})
+    mutants, noop, unparseable = [], 0, []
+    batches = list(parent_batches(parents, args.batch_mb * 10**6))
+    with tempfile.TemporaryDirectory(prefix="loeb-fuzz-") as tmp_dir, cf.ThreadPoolExecutor(args.workers) as pool:
+        for n, batch in enumerate(batches, start=1):
+            made = []
+            for p in batch:
+                produced, skipped = make_mutants(p["name"], models[p["name"]], args.seed, args.mutants_per_file, seen)
+                noop += skipped
+                for j, (kind, text) in enumerate(produced):
+                    path = mut_dir / f"{p['name']}__{j:02d}_{kind}.ndjson"
+                    path.write_text(text, encoding="utf-8")
+                    made.append({"parent": p["name"], "kind": kind, "path": str(path)})
+            if loeb:
+                for m, r in zip(made, pool.map(lambda m: run_loeb(loeb, Path(m["path"]), args.timeout), made)):
+                    m["loeb"] = r
+            if nanoda:
+                for m, r in zip(made, pool.map(lambda m: run_nanoda(nanoda, Path(m["path"]), args.timeout, tmp_dir), made)):
+                    m["nanoda"] = r
+            verdicts, failures = run_oracle([m["path"] for m in made], args.build_dir, args.oracle_timeout,
+                                            args.lean_procs, args.lean_chunk)
+            infra += failures
+            kept = 0
+            for m in made:
+                m["oracle"] = verdicts.get(m["path"])
+                if m["oracle"] is None:
+                    m["class"] = "crash"
+                elif m["oracle"]["verdict"] == "reject" and (m["oracle"]["reason"] or "").startswith("badformat"):
+                    unparseable.append(m)
+                    m["class"] = "crash"
+                else:
+                    m["class"] = classify(m.get("loeb"), m["oracle"]) if loeb else (
+                        "accepted" if m["oracle"]["verdict"] == "accept" else "rejected")
+                if m["class"] in ("both-accept", "both-reject", "accepted", "rejected"):
+                    Path(m["path"]).unlink(missing_ok=True)  # the seed reproduces it
+                else:
+                    kept += 1
+            mutants += made
+            print(f"batch {n}/{len(batches)}: {len(batch)} parents, {len(made)} mutants, {kept} kept on disk, "
+                  f"{time.time() - started:.0f}s", flush=True)
     print(f"mutants: {len(mutants)} distinct files from {len(parents)} parents, {args.mutants_per_file} asked per parent "
           f"({noop} repeated draws skipped), seed {args.seed}")
-    oracle, infra = run_oracle([m["path"] for m in mutants], args.build_dir, args.oracle_timeout, args.lean_procs, args.lean_chunk)
-    if loeb:
-        with cf.ThreadPoolExecutor(args.workers) as ex:
-            results = dict(zip([m["path"] for m in mutants], ex.map(lambda m: run_loeb(loeb, Path(m["path"]), args.timeout), mutants)))
-        for m in mutants:
-            m["loeb"] = results[m["path"]]
-    if nanoda:
-        import tempfile
-        with tempfile.TemporaryDirectory(prefix="loeb-fuzz-") as tmp:
-            with cf.ThreadPoolExecutor(args.workers) as ex:
-                results = dict(zip([m["path"] for m in mutants], ex.map(lambda m: run_nanoda(nanoda, Path(m["path"]), args.timeout, Path(tmp)), mutants)))
-            for m in mutants:
-                m["nanoda"] = results[m["path"]]
-    unparseable = []
-    for m in mutants:
-        m["oracle"] = oracle.get(m["path"])
-        if m["oracle"] is None:
-            m["class"] = "crash"
-        elif m["oracle"]["verdict"] == "reject" and (m["oracle"]["reason"] or "").startswith("badformat"):
-            unparseable.append(m)
-            m["class"] = "crash"
-        else:
-            m["class"] = classify(m.get("loeb"), m["oracle"]) if loeb else ("accepted" if m["oracle"]["verdict"] == "accept" else "rejected")
     counts = collections.Counter(m["class"] for m in mutants)
     by_kind = collections.defaultdict(collections.Counter)
     for m in mutants:
@@ -686,12 +715,19 @@ def run(args):
           [[k] + [by_kind[k].get(c, 0) for c in classes] + [sum(by_kind[k].values())] for k in KINDS])
     lean_share = sum(by_kind[k].get("both-accept", 0) + by_kind[k].get("accepted", 0) for k in KINDS)
     print(f"Lean's kernel accepts {lean_share} of {total} mutants ({100 * lean_share / max(total, 1):.1f}%)")
-    causes = collections.Counter((m.get("loeb") and m["loeb"].get("error"), m.get("loeb") and m["loeb"].get("decl"), (m["oracle"]["reason"] or "")[:90] if m["oracle"] else None)
-                                 for m in mutants if m["class"] == "both-reject")
-    print("both-reject causes, top 8 (Löb error x declaration x Lean's first words):")
-    for (error, decl, reason), n in causes.most_common(8):
-        print(f"  {n:5d}  {error} at {decl}  |  Lean: {reason}")
-    for cls in ("LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT", "policy"):
+    if loeb:
+        causes = collections.Counter((m["loeb"].get("error"), m["loeb"].get("decl"), (m["oracle"]["reason"] or "")[:90])
+                                     for m in mutants if m["class"] == "both-reject")
+        print("both-reject causes, top 8 (Löb error x declaration x Lean's first words):")
+        for (error, decl, reason), n in causes.most_common(8):
+            print(f"  {n:5d}  {error} at {decl}  |  Lean: {reason}")
+    else:
+        causes = collections.Counter()
+        reasons = collections.Counter((m["oracle"]["reason"] or "")[:90] for m in mutants if m["class"] == "rejected")
+        print("Lean's reasons for rejecting, top 8:")
+        for reason, n in reasons.most_common(8):
+            print(f"  {n:5d}  {reason}")
+    for cls in (("LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT", "policy") if loeb else ()):
         rows = [m for m in mutants if m["class"] == cls]
         print(f"{cls}: {len(rows)}" + ("  (kinds: " + ", ".join(f"{k} {n}" for k, n in collections.Counter(m['kind'] for m in rows).most_common()) + ")" if cls == "policy" else ""))
         for m in rows[:25]:
@@ -720,7 +756,8 @@ def run(args):
         "mutants": {"total": total, "noop_skipped": noop, "classes": {c: counts.get(c, 0) for c in classes}, "infra": len(infra),
                     "unparseable": [{"path": m["path"], "kind": m["kind"], "reason": m["oracle"]["reason"]} for m in unparseable]},
         "by_kind": {k: {c: by_kind[k].get(c, 0) for c in classes} for k in KINDS},
-        "both_reject_causes": [{"loeb_error": k[0], "decl": k[1], "lean_reason": k[2], "count": n} for k, n in causes.most_common(40)],
+        "both_reject_causes": [{"loeb_error": k[0], "decl": k[1], "lean_reason": k[2], "count": n} for k, n in causes.most_common(40)] if loeb else [],
+        "lean_reject_reasons": [{"lean_reason": k, "count": n} for k, n in collections.Counter((m["oracle"]["reason"] or "")[:200] for m in mutants if m["class"] == "rejected").most_common(40)] if not loeb else [],
         "loeb_only_accept": [m for m in mutants if m["class"] == "LOEB-ONLY-ACCEPT"],
         "lean_only_accept": [m for m in mutants if m["class"] == "LEAN-ONLY-ACCEPT"],
         "policy": [m for m in mutants if m["class"] == "policy"],
@@ -732,10 +769,6 @@ def run(args):
         "elapsed_s": round(time.time() - started, 1),
     }
     (args.out / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-    if not args.keep_mutants:
-        for m in mutants:
-            if m["class"] in ("both-accept", "both-reject", "accepted", "rejected"):
-                Path(m["path"]).unlink(missing_ok=True)
     print(f"elapsed {time.time() - started:.1f}s; report: {args.out / 'report.json'}")
     differing = [m for m in mutants if m["class"] in ("LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT")]
     ok = not (differing or crashes or unparseable or infra or bad_parents)

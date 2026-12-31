@@ -79,13 +79,21 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def run_timed(cmd, env=None, timeout: float = 60.0, stdin=None) -> dict:
-    """Run `cmd` to the end: exit code, output, wall time and the peak RSS of the process tree
+def run_timed(cmd, env=None, timeout: float = 60.0) -> dict:
+    """Run `cmd` to the end: exit code, output, wall time and the peak RSS of the process
     (ru_maxrss of the child, from wait4). A process killed by the time limit has `timed_out`."""
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(cmd, stdout=out, stderr=err, stdin=stdin or subprocess.DEVNULL, env=env)
+        proc = subprocess.Popen(cmd, stdout=out, stderr=err, stdin=subprocess.DEVNULL, env=env)
         timed_out = []
-        timer = threading.Timer(timeout, lambda: (timed_out.append(True), proc.kill()))
+
+        def kill():
+            timed_out.append(True)
+            try:
+                proc.kill()
+            except OSError:
+                pass  # it exited between the timer firing and the kill
+
+        timer = threading.Timer(timeout, kill)
         timer.start()
         started = time.perf_counter()
         try:
@@ -370,6 +378,9 @@ def print_summary(report: dict) -> None:
     print(f"  self-test: {'ok' if not failed else 'FAILED'}"
           + "".join(f"\n    {c['case']}: expected lean={c['lean_expected']} loeb={c['loeb_expected']}, "
                     f"got lean={c['lean']} loeb={c['loeb']}" for c in failed))
+    if any(f.get("nanoda") for f in report["files"]):
+        nc = collections.Counter((f["class"], f["nanoda"]["status"]) for f in report["files"] if f.get("nanoda"))
+        print("  nanoda (class x nanoda): " + ", ".join(f"{k[0]}/{k[1]} {v}" for k, v in sorted(nc.items())))
     if len(s["by_module"]) > 1:
         for module, m in s["by_module"].items():
             print(f"  {module}: {m['scanned']} scanned, {m['lean_accept']} accepted by Lean, "
