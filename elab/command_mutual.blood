@@ -5,10 +5,12 @@ priv struct MutualMember {
     mods: u64, d: u64, kind: str, sig: u64, name: u64 = 0,
     /// The name without the prefix of a private declaration, and the name that the bodies see.
     public_name: u64 = 0, short: u64 = 0,
+    /// The name in the source, without the namespace.
+    ident: u64 = 0,
     attrs: Vec<u64> = [], universes: u64 = 0,
     is_unsafe: bool = false, partial: bool = false, noncomputable: bool = false, meta: bool = false, protected: bool = false, is_private: bool = false,
     /// The closed type, and how many binders the header has before the colon.
-    ty: u64 = 0, binders: u64 = 0, levels: Vec<u64> = [], hint: MatchHint = MatchHint {},
+    ty: u64 = 0, untyped: bool = false, binders: u64 = 0, levels: Vec<u64> = [], hint: MatchHint = MatchHint {},
 }
 
 /// Lean.Elab.Command.elabMutual.
@@ -55,7 +57,10 @@ priv fn command_mutual_defs(mut s: State, cmds: Vec<u64>) fails { ElabError } {
     let old_private = s.matching.private_aux
     let old_indices = s.matching.parent_indices.clone()
     let old_header = s.matching.header
+    let old_unnamed = s.scope.export_unnamed
+    let quotation = parser_quot_context(s)
     defer {
+        parser_leave_quot_context(mut s, quotation)
         s.ctx = outer
         s.scope.universes.truncate(scope_count)
         s.terms_elab.auto_forbidden = old_forbidden
@@ -71,9 +76,11 @@ priv fn command_mutual_defs(mut s: State, cmds: Vec<u64>) fails { ElabError } {
         s.matching.private_aux = old_private
         s.matching.parent_indices = old_indices
         s.matching.header = old_header
+        s.scope.export_unnamed = old_unnamed
     }
     let ms: Vec<MutualMember> = []
     for c in cmds { ms.push(command_mutual_view(mut s, c)?) }
+    let _ = parser_enter_definitions(mut s, [m.ident for m in ms])
     let is_unsafe = ms[0].is_unsafe
     let partial = ms[0].partial
     let theorem = ms[0].kind == "theorem"
@@ -105,10 +112,15 @@ priv fn command_mutual_defs(mut s: State, cmds: Vec<u64>) fails { ElabError } {
         }
         ms[i].ty = instantiate_mvars(mut s, ms[i].ty)?
     }
+    // The name of an instance follows from its type.
+    if ms.any({ m => m.ident == 0 }) {
+        let _ = parser_enter_definitions(mut s, [if m.ident != 0 { m.ident } else { command_replace_prefix(mut s.names, m.public_name, s.scope.curr_namespace, 0) ?? m.public_name } for m in ms])
+    }
     let exposed = false
     for m in ms { if command_mutual_exposed(mut s, m)? { exposed = true } }
     s.matching.private_aux = s.scope.module_mode && !exposed
     s.matching.header = false
+    s.scope.export_unnamed = false
     s.terms_elab.auto_bound_levels = false
     s.scope.partial_def = partial
     let helper_count = s.scope.local_helpers.len()
@@ -185,6 +197,7 @@ priv fn command_mutual_view(mut s: State, cmd: u64) -> MutualMember fails { Elab
     if decl_id == 0 { return m }
     m.universes = s.stx_arg(s.stx_arg(decl_id, 1), 1)
     let ident = command_decl_ident(s, s.stx_arg(decl_id, 0))?
+    m.ident = ident
     let absolute = command_replace_prefix(mut s.names, ident, s.name("_root_"), 0)
     m.public_name = absolute ?? s.names.append(s.scope.curr_namespace, ident)
     m.short = if absolute.is_some() { s.names.str(0, s.names.last(ident)) } else { ident }
@@ -231,6 +244,7 @@ priv fn command_mutual_header(mut s: State, m: MutualMember, exporting: bool) ->
     s.scope.proof_owner = if exporting { m.name } else { 0u64 }
     s.scope.proof_index = 1
     if m.name != 0 { s.matching.decl_name = m.name }
+    s.scope.export_unnamed = exporting && m.name == 0
     s.matching.private_aux = s.scope.module_mode && !exporting
     s.matching.parent_indices = []
     s.matching.header = true
@@ -243,6 +257,7 @@ priv fn command_mutual_header(mut s: State, m: MutualMember, exporting: bool) ->
     // An omitted type is a hole, which the body assigns.
     let ty = declared ?? term_fresh_type(mut s)?
     out.ty = instantiate_mvars(mut s, mk_pi(mut s, xs, instantiate_mvars(mut s, ty)?)?)?
+    out.untyped = declared.is_none()
     out.binders = xs.len()
     out.levels = s.terms_elab.level_names.clone()
     if m.name == 0 {
@@ -328,6 +343,11 @@ priv fn command_mutual_groups(mut s: State, ms: Vec<MutualMember>, funs: Vec<u64
 priv fn command_mutual_group(mut s: State, ms: Vec<MutualMember>, funs: Vec<u64>, consts: Vec<u64>, types: Vec<u64>, sources: Vec<u64>, params: Vec<u64>, recursive: bool) fails { ElabError } {
     let names = [m.name for m in ms]
     let raw = recursive && (ms[0].is_unsafe || ms[0].partial)
+    if recursive { for m in ms {
+        if raw && m.partial && m.kind == "abbrev" { fail command_fail(s, m.d, "failed to set reducibility status, `${s.names.show(m.name)}` is not a definition") }
+        if !raw && (m.kind == "opaque" || m.kind == "abbrev") { fail .Unsupported("recursive mutual ${m.kind}") }
+        if m.untyped { fail .Unsupported("recursion without a declared type") }
+    } }
     let values = sources.clone()
     if raw && ms[0].partial {
         for i in 0..ms.len() {
@@ -365,7 +385,7 @@ priv fn command_mutual_add(mut s: State, m: MutualMember, closed: u64, compiled:
     if !(raw && m.is_unsafe) { ty = command_cleanup_lets(mut s, ty)? }
     if !proof && !recursive && m.kind != "opaque" && level != 0 { value = command_cleanup_lets(mut s, value)? }
     let abbreviation = m.kind == "abbrev"
-    let kind: ConstKind = if m.kind == "opaque" || (raw && m.partial) { .Opaque(value) } else if proof { .Theorem(value) }
+    let kind: ConstKind = if raw && m.partial || m.kind == "opaque" && !raw { .Opaque(value) } else if proof { .Theorem(value) }
         else { .Definition { value, abbreviation, height: if abbreviation || raw { 0 } else { command_height(mut s, value)? } } }
     let id = s.add_const(ConstInfo { name: m.name, params: params.clone(), ty, kind: move kind, safety: if m.is_unsafe { .Unsafe } else { .Safe }, opaque_hint: raw && m.is_unsafe })
     if s.scope.strict_check && (!(raw && m.partial) || s.scope.noncomputable) { command_check_computable(mut s, id, m.noncomputable || s.scope.noncomputable)? }
@@ -384,7 +404,8 @@ priv fn command_mutual_attrs(mut s: State, m: MutualMember) fails { ElabError } 
         if !induct_is_prop(mut s, m.ty)? { s.env.reducibility.insert(m.name, .Instances) }
     }
     if s.matching.private_aux && !m.is_private { let _ = s.scope.unexposed.insert(m.name) }
-    if command_rfl_value(s, s.stx_arg(m.d, m.sig + 1)) { command_mark_defeq(mut s, m.name)? }
+    if command_rfl_value(s, s.stx_arg(m.d, m.sig + 1)) { command_mark_defeq(mut s, m.name, s.scope.module_mode && !m.is_private)? }
+    if command_by_rfl(s, s.stx_arg(m.d, m.sig + 1)) && !tactic_is_defeq(mut s, m.name) { tactic_tag(mut s, "defeq", m.name) }
     command_apply_attrs(mut s, m.name, m.attrs)?
     command_collect_raw(mut s, m.name, s.stx_arg(s.stx_arg(s.stx_arg(m.mods, 1), 0), 1))?
     if m.protected { let _ = s.env.protected.insert(m.name) }

@@ -17,6 +17,9 @@ priv fn tactic_simp_run(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticS
     tactic_simp_expr(mut s,e,mut set)?
 }
 
+/// The equality of expressions, which compares neither the names nor the kinds of binders.
+priv fn tactic_eqv(mut s: State, a: u64, b: u64) -> bool { a == b || command_proof_key(mut s,a) == command_proof_key(mut s,b) }
+
 priv fn tactic_simp_expr(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticSimpStep fails { ElabError } {
     if meta_is_proof(mut s,e)? { return TacticSimpStep { expr: e } }
     // Lean's cache ignores the names and the kinds of binders, so the result can have others than `e`.
@@ -27,7 +30,7 @@ priv fn tactic_simp_expr(mut s: State, e: u64, mut set: TacticSimpSet) -> Tactic
     set.depth += 1
     defer set.depth -= 1
     let r = tactic_simp_loop(mut s,e,mut set)?
-    if set.config.memoize { set.cache.insert(key,TacticSimpStep { expr: r.expr,proof: r.proof }) }
+    if set.config.memoize && !r.uncached { set.cache.insert(key,TacticSimpStep { expr: r.expr,proof: r.proof }) }
     r
 }
 
@@ -42,7 +45,7 @@ priv fn tactic_simp_loop(mut s: State, e: u64, mut set: TacticSimpSet) -> Tactic
         r = tactic_trans(mut s,r,p)?
         if p.done { return r }
     }
-    if set.config.single_pass || r.expr == e { return r }
+    if set.config.single_pass || tactic_eqv(mut s,r.expr,e) { return r }
     tactic_trans(mut s,r,tactic_simp_expr(mut s,r.expr,mut set)?)?
 }
 
@@ -201,6 +204,9 @@ priv fn tactic_unfold_match_def(mut s: State, id: u64, name: u64, levels: u64, a
 priv fn tactic_simp_app(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticSimpStep fails { ElabError } {
     if tactic_special_congr(mut s,e,mut set)? is .Some(r) { return r }
     if tactic_generated_congr(mut s,e,mut set)? is .Some(r) { return tactic_trans(mut s,r,tactic_simp_head(mut s,r.expr,mut set)?)? }
+    let outer = set.parent
+    defer set.parent = outer
+    set.parent = .Some(e)
     let fun = s.terms.head(e)
     let args = s.terms.args(e)
     let infos = tactic_infos(mut s,fun,.Some(args.len()),mut set)?
@@ -260,7 +266,7 @@ priv fn tactic_congr_fixed(mut s: State, e: u64, fun: u64, f: TacticSimpStep, ar
 priv fn tactic_simp_head(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticSimpStep fails { ElabError } {
     let fun = s.terms.head(e)
     let r = tactic_simp_expr(mut s,fun,mut set)?
-    if r.expr == fun { return TacticSimpStep { expr: e } }
+    if tactic_eqv(mut s,r.expr,fun) { return TacticSimpStep { expr: e } }
     tactic_step_extra(mut s,r,s.terms.args(e))?
 }
 
@@ -320,7 +326,7 @@ priv fn tactic_generated_congr(mut s: State, e: u64, mut set: TacticSimpSet) -> 
         if c.kinds[i] == tactic_kind_fixed() { r.expr = tactic_dsimp(mut s,args[i],mut set)? }
         else if c.kinds[i] == tactic_kind_eq() { r = tactic_simp_expr(mut s,args[i],mut set)? }
         else if c.kinds[i] == tactic_kind_cast() { cast = true }
-        changed = changed || r.expr != args[i]
+        changed = changed || !tactic_eqv(mut s,r.expr,args[i])
         proved = proved || r.proof.is_some()
         next.push(r.expr)
         steps.push(r)
@@ -401,6 +407,9 @@ priv fn tactic_simp_proj(mut s: State, e: u64, mut set: TacticSimpSet) -> Tactic
 }
 
 priv fn tactic_simp_lambda(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticSimpStep fails { ElabError } {
+    let outer = set.parent
+    defer set.parent = outer
+    set.parent = .Some(e)
     let old = s.ctx
     defer s.ctx = old
     let xs: Vec<u64> = []
@@ -426,6 +435,7 @@ priv fn tactic_simp_lambda(mut s: State, e: u64, mut set: TacticSimpSet) -> Tact
 priv fn tactic_simp_let(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticSimpStep fails { ElabError } {
     let t = if s.terms.at(e) is .Let { nondep: false, .. } && set.config.let_to_have { let_to_have(mut s,e)? } else { e }
     if s.terms.at(t) is .Let { nondep: false, .. } { return TacticSimpStep { expr: tactic_dsimp(mut s,t,mut set)? } }
+    if set.wf { return TacticSimpStep { expr: tactic_simp_haves(mut s,t,mut set)? } }
     // simpHaveTelescope, without its congruence proof for a telescope in which something changes.
     let old = s.ctx
     defer s.ctx = old
@@ -447,6 +457,18 @@ priv fn tactic_simp_let(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticS
     }
     if !same { fail .Unsupported("simp let telescope") }
     TacticSimpStep { expr: t }
+}
+
+/// The expression of simpHaveTelescope.
+priv fn tactic_simp_haves(mut s: State, e: u64, mut set: TacticSimpSet) -> u64 fails { ElabError } {
+    let .Let { name,ty,value,body,nondep: true } = s.terms.at(e) else { return tactic_simp_expr(mut s,e,mut set)?.expr }
+    let old = s.ctx
+    defer s.ctx = old
+    let dom = tactic_dsimp(mut s,ty,mut set)?
+    let v = tactic_simp_expr(mut s,value,mut set)?.expr
+    let x = s.push_local(LocalDecl { name,info: .Default,ty: dom,value: .Some(v),nondep: true })
+    let b = tactic_simp_haves(mut s,s.terms.instantiate(body,[x]),mut set)?
+    s.terms.mk(.Let { name,ty: dom,value: v,body: s.terms.abstract_over(b,[x]),nondep: true })
 }
 
 priv fn tactic_implies_congr(mut s: State, name: u64, info: BinderInfo, a: TacticSimpStep, b: TacticSimpStep) -> TacticSimpStep fails { ElabError } {
@@ -480,6 +502,9 @@ priv fn tactic_simp_arrow(mut s: State, e: u64, mut set: TacticSimpSet) -> Tacti
 
 priv fn tactic_simp_forall(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticSimpStep fails { ElabError } {
     let .Pi { name,info,ty,body } = s.terms.at(e) else { return TacticSimpStep { expr: e } }
+    let outer = set.parent
+    defer set.parent = outer
+    set.parent = .Some(e)
     if s.terms.facts[body].loose == 0 { return tactic_simp_arrow(mut s,e,mut set)? }
     if term_type_level(mut s,e)? != 0 { return TacticSimpStep { expr: tactic_dsimp(mut s,e,mut set)? } }
     let old = s.ctx

@@ -8,32 +8,24 @@ pub struct FileRuntime {
     vm:loeb.rt.Vm = loeb.rt.Vm {}, env:loeb.rt.Value = .Tagged(0),
     session:Option<loeb.rt.Value> = .None, source_value:loeb.rt.Value = .Tagged(0),
     source:str, file:str, search:Vec<str>, imports:Vec<u64>, main_module:u64,
-    journal:Vec<FileCommand> = [], ids:Vec<u64> = [], kinds:Set<u64> = Set.new(), applied:u64 = 0, blocked:Option<str> = .None,
+    journal:Vec<FileCommand> = [], ids:Vec<u64> = [], applied:u64 = 0, blocked:Option<str> = .None,
     initialized_ns:u64 = 0, synchronized_ns:u64 = 0, ir_ns:u64 = 0, init_ns:u64 = 0, header_ns:u64 = 0,
 }
 
 pub fn file_runtime_new(s:State,source:str,file:str,search:Vec<str>,imports:Vec<u64>) -> FileRuntime {
-    FileRuntime {source:source.clone(),file:file.clone(),search:search.clone(),imports:imports.clone(),main_module:s.scope.main_module,kinds:fr_kinds(s)}
+    FileRuntime {source:source.clone(),file:file.clone(),search:search.clone(),imports:imports.clone(),main_module:s.scope.main_module}
 }
 
-/// Imported syntax that can need a compiled elaborator, itself or after its expansion. The native
-/// side expands and elaborates the syntax of Lean's own library.
-priv fn fr_kinds(s:State) -> Set<u64> {
-    let out = s.modules.extensions.tactic_handlers.clone()
-    for kind in s.modules.extensions.term_handlers.keys_view() { if term_needs_compiled(s,kind) { let _ = out.insert(kind) } }
-    for m in s.modules.extensions.macros {
-        let .Some((image,_)) = s.modules.constants.get_cloned(m.2) else {continue}
-        let n = s.modules.owners.get_cloned(image) ?? 0
-        while s.names.parent(n) != 0 {n = s.names.parent(n)}
-        let root = s.names.last(n)
-        if root != "Init" && root != "Std" && root != "Lean" {let _ = out.insert(m.1)}
-    }
-    out
-}
-
-pub fn file_runtime_accept(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>) {
+/// The mirror takes these constants without another check, so `b` must have accepted them.
+pub fn file_runtime_accept(mut rt:FileRuntime,s:State,b:Bridge,cmd:u64,ids:Vec<u64>) {
     if rt.blocked.is_some() { return }
     if cmd >= s.stx.len() || s.scope.main_module != rt.main_module { file_runtime_unavailable(mut rt,"foreign command journal"); return }
+    for id in ids {
+        if s.env.consts[id].safety == .Safe && !b.admitted.contains(id) {
+            file_runtime_unavailable(mut rt,"not accepted by the kernel: ${s.names.show(s.env.consts[id].name)}")
+            return
+        }
+    }
     if (try rt.vm.undo_keep()).is_err() { file_runtime_unavailable(mut rt,"invalid undo log"); return }
     let first = rt.ids.len()
     rt.ids.append_copy(ids)
@@ -42,8 +34,8 @@ pub fn file_runtime_accept(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>) {
 
 /// The command is accepted, but Lean generates more declarations than the native side did. The
 /// mirror has them all; an answer that uses one of them is refused when the kernel looks it up.
-pub fn file_runtime_accept_partial(mut rt:FileRuntime,s:State,cmd:u64,ids:Vec<u64>) {
-    file_runtime_accept(mut rt,s,cmd,ids)
+pub fn file_runtime_accept_partial(mut rt:FileRuntime,s:State,b:Bridge,cmd:u64,ids:Vec<u64>) {
+    file_runtime_accept(mut rt,s,b,cmd,ids)
     if rt.blocked.is_none() { rt.journal[rt.journal.len()-1].partial = true }
 }
 
@@ -65,7 +57,9 @@ pub fn file_runtime_unavailable(mut rt:FileRuntime,reason:str) {
 /// after the answers of the last command are released: they live in this heap.
 pub fn file_runtime_release(mut rt:FileRuntime) {
     if rt.blocked.is_none() || rt.vm.heap.is_empty() { return }
+    let files = std.mem.replace(mut rt.vm.ir.files,ModuleFiles {})
     rt.vm = loeb.rt.Vm {}
+    rt.vm.ir.files = move files
     rt.session = .None
     rt.env = .Tagged(0)
     rt.source_value = .Tagged(0)
@@ -97,6 +91,7 @@ priv fn fr_start(mut rt:FileRuntime,s:State)
     roots.append_cloned(rt.search)
     let ir_start = std.time.Timer.start()
     rt.vm.fuel = 1000000000
+    rt.vm.aot_stack()
     if std.sys.Env.var("LOEB_AOT") is .Some(n) { rt.vm.aot.limit = std.num.parse_u64(n) ?? rt.vm.aot.limit; rt.vm.aot.off = rt.vm.aot.limit == 0 }
     rt.vm.import_ir(roots,"FileRuntime")?
     for mod in rt.imports {
@@ -207,6 +202,9 @@ priv fn fr_commit(mut rt:FileRuntime,s:State,row:FileCommand,direct:u64)
             mode = rt.vm.ctor(1,[row_mode],0)?
         }
         fr_io(mut rt.vm,"Loeb.FileRuntime.add",[saved,pos,arr,main,cached,prot,attrs,inst,rfl,mode])?
+    } else if fr_direct_variables(s,row.cmd) {
+        let binders = fr_syntax(mut rt,s,s.stx_arg(row.cmd,1))?
+        fr_io(mut rt.vm,"Loeb.FileRuntime.addVariables",[saved,pos,binders])?
     } else {
         let input = fr_syntax(mut rt,s,row.cmd)?
         fr_io(mut rt.vm,"Loeb.FileRuntime.replay",[saved,pos,input])?
@@ -255,6 +253,27 @@ priv fn fr_command(s:State,stx:u64) -> u64 {
     cmd
 }
 
+/// A `variable` command whose binders all have types, which the native side has checked. A tactic
+/// in a type could make a declaration.
+priv fn fr_direct_variables(s:State,cmd:u64) -> bool {
+    if s.names.show(s.stx_kind(cmd)) != "Lean.Parser.Command.variable" {return false}
+    for binder in command_args(s,s.stx_arg(cmd,1)) {
+        let typed = match s.names.show(s.stx_kind(binder)) {
+            "Lean.Parser.Term.explicitBinder" | "Lean.Parser.Term.implicitBinder" | "Lean.Parser.Term.strictImplicitBinder" => command_present(s,s.stx_arg(binder,2)),
+            "Lean.Parser.Term.instBinder" => command_present(s,s.stx_arg(binder,1)) || !(s.stx[s.stx_arg(binder,2)].node is .Ident {..}),
+            _ => false,
+        }
+        if !typed {return false}
+    }
+    let todo:Vec<u64> = [cmd]
+    while !todo.is_empty() {
+        let id = todo.pop() ?? 0
+        if s.names.show(s.stx_kind(id)) == "Lean.Parser.Term.byTactic" {return false}
+        if s.stx[id].node is .Node {args,..} {todo.append_copy(args)}
+    }
+    true
+}
+
 priv fn fr_flag(b:bool) -> loeb.rt.Value { .Tagged(if b {1u64} else {0u64}) }
 
 priv fn fr_is_definition(s:State,stx:u64) -> bool {
@@ -269,10 +288,12 @@ priv fn fr_is_plain(s:State,stx:u64) -> bool {
     true
 }
 
-/// Whether the definition `d` with the constants `ids` calls nothing but earlier functions: Lean
-/// keeps more about a recursive one than its constants.
+/// As `fr_direct`, for the definition `d`. Lean keeps more about a recursive definition than its
+/// constants; the accepted value of such a one calls a recursor for it or a fixed point.
 priv fn fr_plain_definition(s:State,mods:u64,d:u64,name:u64,ids:Vec<u64>) -> u64 {
-    if !fr_is_plain(s,s.stx_arg(d,3)) || command_present(s,s.stx_arg(d,4)) {return 0}
+    let value = s.stx_arg(d,3)
+    let fields = s.names.show(s.stx_kind(value)) == "Lean.Parser.Command.whereStructInst" && !command_present(s,s.stx_arg(value,2))
+    if (!fields && !fr_is_plain(s,value)) || command_present(s,s.stx_arg(d,4)) {return 0}
     if command_present(s,s.stx_arg(mods,4)) && command_atom(s,s.stx_arg(s.stx_arg(s.stx_arg(mods,4),0),0)) != "noncomputable" {return 0}
     for i in 5..7 {if command_present(s,s.stx_arg(mods,i)) {return 0}}
     for stx in command_args(s,s.stx_arg(s.stx_arg(s.stx_arg(mods,1),0),1)) {
@@ -282,15 +303,6 @@ priv fn fr_plain_definition(s:State,mods:u64,d:u64,name:u64,ids:Vec<u64>) -> u64
         if attr == "expose" || attr == "no_expose" {return 0}
     }
     let last = s.names.last(name)
-    let todo:Vec<u64> = [s.stx_arg(d,3)]
-    while !todo.is_empty() {
-        let id = todo.pop() ?? 0
-        if s.stx[id].node is .Node {args,..} {todo.append_copy(args)}
-        if s.stx[id].node is .Ident {name:n,..} {
-            let part = n
-            while part != 0 {if s.names.last(part) == last {return 0}; part = s.names.parent(part)}
-        }
-    }
     for i in 0..ids.len() {
         let info = s.env.consts[ids[i]]
         if info.safety != .Safe {return 0}
@@ -301,7 +313,7 @@ priv fn fr_plain_definition(s:State,mods:u64,d:u64,name:u64,ids:Vec<u64>) -> u64
         if (try command_uses(s.terms,mut use,value)).is_err() {return 0}
         for n in use.consts.items_view() {
             let short = s.names.last(n)
-            if short == "brecOn" || short == "binductionOn" || short.starts_with("fix") {return 0}
+            if short.starts_with("brecOn") || short.starts_with("binductionOn") || short.starts_with("fix") {return 0}
         }
         return i+1
     }

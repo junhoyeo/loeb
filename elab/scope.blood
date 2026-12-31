@@ -3,7 +3,7 @@ namespace loeb.elab
 pub enum CommandOpen { Simple { ns: u64, hiding: Vec<u64> }, Explicit { alias: u64, target: u64 } }
 
 priv struct CommandFrame {
-    annotations: u64, header: u64, ns: u64, ctx: u64, universes: u64, stars: u64, opens: u64, scoped: u64, simp_erased: u64,
+    annotations: u64, header: u64, ns: u64, ctx: u64, universes: u64, stars: u64, opens: u64, scoped: u64, simp_erased: u64, variable_scopes: u64,
     included: Vec<u64>, omitted: Vec<u64>, options: Map<u64, str>,
     noncomputable: bool, public_scope: bool, expose: bool, meta_scope: bool,
 }
@@ -15,11 +15,14 @@ pub struct ScopeState {
     /// The imported replacements of `@[csimp]`, which the compiler makes before it looks for code.
     code_replacements: Map<u64,u64> = Map.new(),
     star_levels: Vec<u64> = [],
+    /// The macro scopes that runTermElabM takes: Lean elaborates the binders of `variable` in every command.
+    variable_scopes: u64 = 0,
     universes: Vec<u64> = [], opens: Vec<CommandOpen> = [], scoped: Vec<u64> = [],
     included: Vec<u64> = [], omitted: Vec<u64> = [], options: Map<u64, str> = Map.new(),
     noncomputable: bool = false, public_scope: bool = false, expose: bool = false, meta_scope: bool = false,
     spellings: Vec<(u64,u64,Vec<u64>)> = [],
-    proof_keys: Map<u64,u64> = Map.new(), proof_owner: u64 = 0, proof_index: u64 = 1, attr_aux: Option<(u64,u64)> = .None, proof_cache: Map<(u64,bool),u64> = Map.new(),
+    proof_keys: Map<u64,u64> = Map.new(), proof_owner: u64 = 0, export_unnamed: bool = false, proof_index: u64 = 1,
+    attr_aux: Option<(u64,u64)> = .None, proof_cache: Map<(u64,bool),u64> = Map.new(),
     generators: Vec<CommandGeneratorCall> = [], standalone_attr: bool = false,
     pending_instance: u64 = 0,
     /// An earlier command of the file failed or is incomplete, so an instance can be missing.
@@ -47,6 +50,59 @@ priv fn command_lookup(mut s: State, name: u64) -> Option<u64> fails { ElabError
     command_lookup_private(mut s, name)?
 }
 
+/// Lean's Environment.isExporting: the statement of a public declaration, and a body that other
+/// modules see, use only what these modules see. A tactic block for a proof is outside of it.
+priv fn scope_exports(s: State) -> bool {
+    (s.scope.proof_owner != 0 || s.scope.export_unnamed) && !s.tactics.compiled.in_proof
+}
+
+/// The other modules see a definition with a hidden body as a constant without a value.
+priv fn scope_hides_body(s: State, name: u64) -> bool {
+    scope_exports(s) && (s.scope.unexposed.contains(name) || s.modules.hidden_bodies.contains(name))
+}
+
+/// Whether a constant that elaboration has found is missing in the exported scope: it is private
+/// (isInaccessiblePrivateName), or its module is not imported publicly.
+priv fn scope_hides_name(mut s: State, name: u64) -> bool fails { ElabError } {
+    if !scope_exports(s) { return false }
+    if command_project(s.names,name) == s.name("_private") { return !scope_exported_private(mut s,name) }
+    s.scope.module_mode && !module_exports(mut s,name)?
+}
+
+/// Under `backward.privateInPublic` a statement sees the private constants that were declared under
+/// it, and every inductive type with its constructors and recursor, which the kernel adds.
+priv fn scope_exported_private(mut s: State, name: u64) -> bool {
+    if !scope_private_in_public(mut s) { return false }
+    if s.modules.constants.contains(name) || s.env.exported_private.contains(name) { return true }
+    s.env.by_name.get_cloned(name) is .Some(id) && s.env.consts[id].kind is .Inductive { .. } | .Constructor { .. } | .Recursor { .. }
+}
+
+priv fn scope_private_in_public(mut s: State) -> bool {
+    s.scope.options.get_cloned(s.name("backward.privateInPublic")) == .Some("true")
+}
+
+/// Whether an unknown name has one meaning outside of the exported scope.
+priv fn scope_only_private(mut s: State, name: u64) -> bool fails { ElabError } {
+    let inside = s.tactics.compiled.in_proof
+    defer s.tactics.compiled.in_proof = inside
+    s.tactics.compiled.in_proof = true
+    resolve_global(mut s,name)?.len() == 1
+}
+
+/// The lookup of a name in source text, unlike `command_lookup`, which asks if a name is free.
+priv fn command_resolve_name(mut s: State, name: u64) -> Option<u64> fails { ElabError } {
+    if find_const(mut s, name)?.is_some() && !scope_hides_name(mut s,name)? { return .Some(name) }
+    if command_resolve_private(mut s, name)? is .Some(p) { return .Some(p) }
+    let .Some(made) = match_reserved(mut s, name)? else { return .None }
+    if scope_hides_name(mut s,made)? { .None } else { .Some(made) }
+}
+
+priv fn command_resolve_private(mut s: State, name: u64) -> Option<u64> fails { ElabError } {
+    if scope_exports(s) && !scope_private_in_public(mut s) { return .None }
+    let .Some(found) = command_lookup_private(mut s, name)? else { return .None }
+    if scope_hides_name(mut s,found)? { .None } else { .Some(found) }
+}
+
 // resolvePrivateName: the current module, then the modules of an `import all`.
 priv fn command_lookup_private(mut s: State, name: u64) -> Option<u64> fails { ElabError } {
     if s.scope.main_module != 0 {
@@ -71,7 +127,7 @@ priv fn command_qualified(mut s: State, ns: u64, name: u64, mut out: Vec<u64>) f
     let n = s.names.append(ns, name)
     let atomic = s.names.parent(name) == 0
     if !atomic || !s.env.protected.contains(n) {
-        if command_lookup(mut s, n)? is .Some(x) { out.push(x) }
+        if command_resolve_name(mut s, n)? is .Some(x) { out.push(x) }
     }
     command_aliases(s, n, atomic, mut out)
 }
@@ -104,7 +160,7 @@ priv fn command_resolve_id(mut s: State, id: u64) -> Vec<u64> fails { ElabError 
     if !atomic {
         let root = s.name("_root_")
         let exact = command_replace_prefix(mut s.names, id, root, 0) ?? id
-        if command_lookup(mut s, exact)? is .Some(n) { return [n] }
+        if command_resolve_name(mut s, exact)? is .Some(n) { return [n] }
     }
     command_aliases(s, id, atomic, mut out)
     // Lean folds newest first and prepends each group; the resulting order is oldest first.
@@ -121,12 +177,12 @@ priv fn command_resolve_id(mut s: State, id: u64) -> Vec<u64> fails { ElabError 
             },
             .Explicit { alias, target } => {
                 if alias == id { out.push(target) }
-                else if command_replace_prefix(mut s.names, id, alias, target) is .Some(n) && find_const(mut s, n)?.is_some() { out.push(n) }
+                else if command_replace_prefix(mut s.names, id, alias, target) is .Some(n) && find_const(mut s, n)?.is_some() && !scope_hides_name(mut s,n)? { out.push(n) }
             },
         }
     }
-    if command_lookup_private(mut s, id)? is .Some(p) { out.push(p) }
-    if find_const(mut s, id)?.is_some() { out.push(id) }
+    if command_resolve_private(mut s, id)? is .Some(p) { out.push(p) }
+    if find_const(mut s, id)?.is_some() && !scope_hides_name(mut s,id)? { out.push(id) }
     out
 }
 
@@ -156,7 +212,7 @@ pub fn resolve_global(mut s: State, name: u64) -> Vec<(u64, u64)> fails { ElabEr
 priv fn command_push_scope(mut s: State, header: u64, ns: bool) {
     s.scope.frames.push(CommandFrame {
         annotations: s.scope.annotation_trail.len(), header, ns: s.scope.curr_namespace, ctx: s.ctx, universes: s.scope.universes.len(), stars: s.scope.star_levels.len(),
-        opens: s.scope.opens.len(), scoped: s.scope.scoped.len(), simp_erased: s.scope.simp_erased.len(), included: s.scope.included.clone(),
+        opens: s.scope.opens.len(), scoped: s.scope.scoped.len(), simp_erased: s.scope.simp_erased.len(), variable_scopes: s.scope.variable_scopes, included: s.scope.included.clone(),
         omitted: s.scope.omitted.clone(), options: s.scope.options.clone(), noncomputable: s.scope.noncomputable,
         public_scope: s.scope.public_scope, expose: s.scope.expose, meta_scope: s.scope.meta_scope,
     })
@@ -186,6 +242,7 @@ priv fn command_end_scope(mut s: State, header: u64, pos: u64) fails { ElabError
         s.scope.opens.truncate(frame.opens)
         s.scope.scoped.truncate(frame.scoped)
         s.scope.simp_erased.truncate(frame.simp_erased)
+        s.scope.variable_scopes = frame.variable_scopes
         s.scope.included = frame.included
         s.scope.omitted = frame.omitted
         s.scope.options = frame.options
