@@ -1,0 +1,158 @@
+namespace loeb
+
+// Lean v4.35.0's default. Numeral sizes below use the 64-bit Lean representation.
+priv const NAT_MAX_BYTES: u64 = 128 * 1024 * 1024
+
+priv fn nat_size_in_bytes(n: BigNat) -> u64 {
+    8 * std.num.max(1, (n.limbs.len() + 1) / 2)
+}
+
+/// Lean's `check_nat_size` on a `Nat` literal.
+priv fn check_nat_size(n: BigNat) fails { Error } {
+    if nat_size_in_bytes(n) > NAT_MAX_BYTES { fail .BadLiteral }
+}
+
+/// Lean's `get_count_arg` for `Nat.pow` and `Nat.shiftLeft`.
+priv fn nat_count_arg(n: BigNat) -> u64 fails { Error } {
+    let .Some(count) = n.to_u64() else { fail .BadLiteral }
+    if count > std.u32.MAX.to_u64() { fail .BadLiteral }
+    count
+}
+
+priv fn known_at(mut k: Kernel, name: Known, move us: Vec<u64>) -> Option<u64> {
+    let .Some(decl) = known(k, name) else { return .None }
+    if k.env[decl].arity != us.len() { return .None }
+    .Some(intern(mut k, decl, move us))
+}
+
+priv fn is_mono_const(k: Kernel, t: u64, name: Known) -> bool {
+    let .Const { id, levels } = k.nodes[t] else { return false }
+    known(k, name) == .Some(id) && k.instances[levels].us.is_empty()
+}
+
+/// Lean's `is_nat_lit_ext` together with `get_nat_val`.
+priv fn nat_value(k: Kernel, t: u64) -> Option<BigNat> {
+    if k.nodes[t] is .NatLit(id) { return .Some(k.nats[id].clone()) }
+    if is_mono_const(k, t, .NatZero) { return .Some(BigNat.zero()) }
+    .None
+}
+
+/// Lean's `reduce_pow` after both operands have been reduced to numerals.
+priv fn nat_reduce_pow(a: BigNat, b: BigNat) -> BigNat fails { Error } {
+    let exponent = nat_count_arg(b)?
+    if a.cmp(BigNat.from_u64(1)) is .Greater && exponent != 0 && nat_size_in_bytes(a) > NAT_MAX_BYTES / exponent {
+        fail .BadLiteral
+    }
+    a.pow(exponent)
+}
+
+/// Lean's `reduce_shiftLeft` after both operands have been reduced to numerals.
+priv fn nat_reduce_shift_left(a: BigNat, b: BigNat) -> BigNat fails { Error } {
+    if a.is_zero() { return BigNat.zero() }
+    let count = nat_count_arg(b)?
+    if nat_size_in_bytes(a) + count / 8 + 1 > NAT_MAX_BYTES { fail .BadLiteral }
+    a.shift_left(count)
+}
+
+/// Lean's `reduce_nat`, with `reduce_bin_nat_op` and `reduce_bin_nat_pred`.
+priv fn nat_reduce(mut k: Kernel, t: u64) -> Option<u64> fails { Error } {
+    let (head, nargs) = spine(k, t)
+    if nargs == 1 && is_mono_const(k, head, .NatSucc) {
+        let arg = tc_whnf(mut k, spine_args(k, t, 1)[0])?
+        let .Some(n) = nat_value(k, arg) else { return .None }
+        let r = n.succ()
+        check_nat_size(r)?
+        return .Some(nat_lit(mut k, move r))
+    }
+    if nargs != 2 { return .None }
+    let .Const { id, levels } = k.nodes[head] else { return .None }
+    if !k.instances[levels].us.is_empty() { return .None }
+    let .Some(op) = known_name(k.env[id].name) else { return .None }
+    if !(op is .NatAdd | .NatSub | .NatMul | .NatPow | .NatGcd | .NatMod | .NatDiv | .NatBeq | .NatBle | .NatLand | .NatLor | .NatXor | .NatShiftLeft | .NatShiftRight) {
+        return .None
+    }
+    let args = spine_args(k, t, 2)
+    let first = tc_whnf(mut k, args[0])?
+    let .Some(a) = nat_value(k, first) else { return .None }
+    let second = tc_whnf(mut k, args[1])?
+    let .Some(b) = nat_value(k, second) else { return .None }
+    let r = match op {
+        .NatAdd => a.add(b),
+        .NatSub => a.sub(b),
+        .NatMul => a.mul(b),
+        .NatPow => nat_reduce_pow(a, b)?,
+        .NatGcd => a.gcd(b),
+        .NatMod => a.mod(b),
+        .NatDiv => a.div(b),
+        .NatBeq => return known_at(mut k, if a == b { .BoolTrue } else { .BoolFalse }, []),
+        .NatBle => return known_at(mut k, if a.cmp(b) is .Greater { .BoolFalse } else { .BoolTrue }, []),
+        .NatLand => a.land(b),
+        .NatLor => a.lor(b),
+        .NatXor => a.xor(b),
+        .NatShiftLeft => nat_reduce_shift_left(a, b)?,
+        .NatShiftRight => a.shift_right(b.to_u64() ?? std.u64.MAX),
+        _ => return .None,
+    }
+    if op is .NatAdd | .NatSub | .NatMul { check_nat_size(r)? }
+    .Some(nat_lit(mut k, move r))
+}
+
+/// Lean's `nat_lit_to_constructor`.
+priv fn nat_lit_to_constructor(mut k: Kernel, t: u64) -> Option<u64> {
+    let .NatLit(id) = k.nodes[t] else { return .None }
+    if k.nats[id].is_zero() { return known_at(mut k, .NatZero, []) }
+    let .Some(succ) = known_at(mut k, .NatSucc, []) else { return .None }
+    let n = nat_lit(mut k, k.nats[id].pred())
+    .Some(mk(mut k, .App { fun: succ, arg: n }))
+}
+
+/// Lean's `string_lit_to_constructor`.
+priv fn str_lit_to_constructor(mut k: Kernel, t: u64) -> Option<u64> {
+    let .StrLit(id) = k.nodes[t] else { return .None }
+    let .Some(of_list) = known_at(mut k, .StringOfList, []) else { return .None }
+    let .Some(char_ty) = known_at(mut k, .Char, []) else { return .None }
+    let .Some(nil) = known_at(mut k, .ListNil, [0]) else { return .None }
+    let result = mk_app(mut k, nil, [char_ty])
+    // An export closure can omit constants used only for nonempty strings.
+    if k.strings[id].is_empty() { return .Some(mk_app(mut k, of_list, [result])) }
+    let .Some(of_nat) = known_at(mut k, .CharOfNat, []) else { return .None }
+    let .Some(cons) = known_at(mut k, .ListCons, [0]) else { return .None }
+    let codes: Vec<u32> = []
+    for c in k.strings[id].chars() {
+        let code: u32 = c
+        codes.push(code)
+    }
+    let cons_char = mk_app(mut k, cons, [char_ty])
+    let i = codes.len()
+    while i > 0 {
+        i = i - 1
+        let n = nat_lit(mut k, BigNat.from_u64(codes[i].to_u64()))
+        let char_term = mk_app(mut k, of_nat, [n])
+        result = mk_app(mut k, cons_char, [char_term, result])
+    }
+    .Some(mk_app(mut k, of_list, [result]))
+}
+
+/// Lean's `is_nat_zero`.
+priv fn is_nat_zero(k: Kernel, t: u64) -> bool {
+    if k.nodes[t] is .NatLit(id) { return k.nats[id].is_zero() }
+    is_mono_const(k, t, .NatZero)
+}
+
+/// Lean's `is_nat_succ`.
+priv fn nat_predecessor(mut k: Kernel, t: u64) -> Option<u64> {
+    if k.nodes[t] is .NatLit(id) && !k.nats[id].is_zero() {
+        return .Some(nat_lit(mut k, k.nats[id].pred()))
+    }
+    let .App { fun, arg } = k.nodes[t] else { return .None }
+    if is_mono_const(k, fun, .NatSucc) { .Some(arg) } else { .None }
+}
+
+/// Lean's `is_def_eq_offset`.
+priv fn defeq_offset_nat(mut k: Kernel, a: u64, b: u64) -> Option<bool> fails { Error } {
+    if is_nat_zero(k, a) && is_nat_zero(k, b) { return .Some(true) }
+    let pred_a = nat_predecessor(mut k, a)
+    let pred_b = nat_predecessor(mut k, b)
+    if pred_a is .Some(x) && pred_b is .Some(y) { return .Some(tc_defeq(mut k, x, y)?) }
+    .None
+}
