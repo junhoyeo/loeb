@@ -1,6 +1,6 @@
 namespace loeb.elab
 
-priv fn induct_fields(mut s: State, stx: u64, ps: Vec<u64>, mut names: Vec<u64>, mut overrides: Vec<Map<u64, BinderInfo>>, mut defaults: Vec<Option<u64>>) -> Vec<u64> fails { ElabError } {
+priv fn induct_fields(mut s: State, stx: u64, ps: Vec<u64>, mut parents: InductParents, mut names: Vec<u64>, mut overrides: Vec<Map<u64, BinderInfo>>, mut defaults: Vec<Option<u64>>, mut protected_fields: Vec<u64>) -> Vec<u64> fails { ElabError } {
     let xs: Vec<u64> = []
     for f in term_children(s, stx) {
         let kind = term_kind(s, f)
@@ -8,26 +8,41 @@ priv fn induct_fields(mut s: State, stx: u64, ps: Vec<u64>, mut names: Vec<u64>,
         let implicit = kind == "Lean.Parser.Command.structImplicitBinder"
         let inst = kind == "Lean.Parser.Command.structInstBinder"
         if !simple && !implicit && !inst && kind != "Lean.Parser.Command.structExplicitBinder" { fail .Unsupported(kind) }
-        induct_modifiers(s, s.stx_arg(f, 0))?
+        let mods = s.stx_arg(f,0)
+        induct_modifiers(s,mods,true)?
+        let protected_field = command_present(s,s.stx_arg(mods,3))
         let ids: Vec<u64> = if simple { [s.stx_arg(f, 1)] } else { term_children(s, s.stx_arg(f, 2)) }
         let at: u64 = if simple { 2 } else { 3 }
         let sig = s.stx_arg(f, at)
         let defn = if implicit || inst { 0 } else { s.stx_arg(s.stx_arg(f, at+1), 0) }
+        if simple && parents.fields.contains(term_id(s,ids[0])?) {
+            let n = term_id(s,ids[0])?
+            if defn == 0 || term_kind(s,defn) != "Lean.Parser.Term.binderDefault" { fail .Unsupported("inherited field requires a default value") }
+            if parents.override_rhs.contains(n) { fail .Message { text:"duplicate inherited default",pos:s.stx[f].start } }
+            if induct_sig_type(s,sig) != 0 { fail .Unsupported("ascribed inherited field default") }
+            let expr = s.stx_arg(defn,1)
+            let binders = s.stx_arg(sig,0)
+            if command_present(s,binders) {
+                let body = s.stx_node(s.name("Lean.Parser.Term.basicFun"),[binders,0,0,expr],s.stx[f].start,s.stx[f].end)
+                expr = s.stx_node(s.name("Lean.Parser.Term.fun"),[0,body],s.stx[f].start,s.stx[f].end)
+            }
+            parents.override_rhs.insert(n,expr)
+            continue
+        }
         let saved = s.ctx
+        let pending = s.terms_elab.pending.len()
         let changes: Map<u64, BinderInfo> = Map.new()
         let bs = induct_updated_binders(mut s, sig, ps, mut changes)?
         let ann = if implicit || inst { s.stx_arg(s.stx_arg(sig, 1), 1) } else { induct_sig_type(s, sig) }
         if ann == 0 { fail .Unsupported("structure field type inference") }
         let t = elab_type(mut s, ann)?
-        let ty = mk_pi(mut s, bs, t)?
+        term_synthesize(mut s,pending)?
+        let ty = mk_pi(mut s,bs,instantiate_mvars(mut s,t)?)?
         let default_value: Option<u64> = if defn == 0 { .None } else {
             if term_kind(s, defn) != "Lean.Parser.Term.binderDefault" { fail .Unsupported("autoParam structure field") }
             let rhs = s.stx_arg(defn, 1)
-            if s.terms.at(t) is .Pi { info, .. } && info != .Default && !term_block_implicit(s, rhs) {
-                fail .Unsupported("implicit lambda hygiene in structure default")
-            }
-            let v = term_checked(mut s, rhs, .Some(t))?
-            .Some(mk_lambda(mut s, bs, v)?)
+            let v = elab_term_and_synthesize(mut s,rhs,.Some(t))?
+            .Some(mk_lambda(mut s,bs,v)?)
         }
         s.ctx = saved
         let bi = if implicit { BinderInfo.Implicit } else if inst { BinderInfo.InstImplicit } else { BinderInfo.Default }
@@ -37,6 +52,7 @@ priv fn induct_fields(mut s: State, stx: u64, ps: Vec<u64>, mut names: Vec<u64>,
             defaults.push(default_value)
             overrides.push(changes.clone())
             names.push(name)
+            if protected_field { protected_fields.push(name) }
             xs.push(induct_local(mut s, name, ty, bi))
         }
     }
@@ -121,8 +137,23 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
     let ann = s.stx_arg(s.stx_arg(stx, 4), 1)
     let target: Option<u64> = if ann == 0 { expected } else { .Some(elab_type(mut s, ann)?) }
     let sources = term_children(s, s.stx_arg(s.stx_arg(stx, 1), 0))
-    if sources.len() > 1 { fail .Unsupported("multiple structure sources") }
-    let src: Option<u64> = if sources.is_empty() { .None } else { .Some(elab_term(mut s, sources[0], .None)?) }
+    let outer = s.ctx
+    defer s.ctx = outer
+    let bases: Vec<u64> = []
+    let lets: Vec<u64> = []
+    let i: u64 = 0
+    while i < sources.len() {
+        let term = elab_term(mut s,sources[i],.None)?
+        let val = if s.terms.at(term) is .FVar(_) { term } else {
+            let bound = s.push_local(LocalDecl { name:term_fresh_binder_name(mut s,"__src"),info:.Default,
+                ty:infer_type(mut s,term)?,value:.Some(term),hidden:true,nondep:true })
+            lets.push(bound)
+            bound
+        }
+        bases.push(val)
+        i += 2
+    }
+    let src: Option<u64> = if bases.is_empty() { .None } else { .Some(bases[0]) }
     let ty = if target is .Some(t) { t } else if src is .Some(x) { infer_type(mut s, x)? }
         else { fail .Unsupported("structure instance needs an expected type") }
     let w = whnf(mut s, ty, .SemiReducible)?
@@ -131,9 +162,12 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
     let .Some(si) = s.env.structures.get_cloned(name) else { fail .Unsupported("structure metadata") }
     let inherited = !si.parents.is_empty()
 
-    if src is .Some(x) {
-        let base_ty = infer_type(mut s, x)?
-        if base_ty != w && !is_def_eq(mut s, base_ty, w, .SemiReducible)? { fail .Unsupported("distinct structure source type") }
+    let supplied: Map<u64,u64> = Map.new()
+    let update: Option<u64> = .None
+    for base in bases {
+        let base_ty = whnf(mut s,infer_type(mut s,base)?,.SemiReducible)?
+        if bases.len() == 1 && (base_ty == w || is_def_eq(mut s,base_ty,w,.SemiReducible)?) { update = .Some(base) }
+        induct_source_values(mut s,base_ty,base,mut supplied)?
     }
     let .Inductive { ctors, nparams, .. } = s.env.consts[id].kind else { fail .Unsupported("structure is not inductive") }
     let ps = s.terms.args(w)
@@ -169,10 +203,10 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
         let v = induct_field_rhs(mut s, field, ident)?
         vals.insert(key, v)
     }
-    if inherited && src is .Some(base) {
+    if inherited && update is .Some(base) {
         let updated = induct_update_object(mut s,w,base,mut vals)?
         if !vals.is_empty() { fail .Unsupported("parent subobject or unknown update field") }
-        return updated
+        return mk_lambda(mut s,lets,updated)?
     }
     let t = applied
     let values: Map<u64, u64> = Map.new()
@@ -215,6 +249,7 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
                 } else { false }
                 if blocked { continue }
                 let v: Option<u64> = if provided.get_cloned(field) is .Some(rhs) { .Some(term_checked(mut s,rhs,.Some(domain))?) }
+                    else if supplied.get_cloned(field) is .Some(val) { .Some(val) }
                     else { induct_default_at(mut s,name,field,levels,ps,values)? }
                 if v is .Some(x) {
                     let actual = infer_type(mut s,x)?
@@ -247,18 +282,16 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
             }
         }
         let abstract = s.terms.abstract_over(flat,slots)
-        return s.terms.instantiate(abstract,args)
+        let value = s.terms.instantiate(abstract,args)
+        let reduced: Map<u64,u64> = Map.new()
+        return mk_lambda(mut s,lets,induct_eta_sources(mut s,value,bases,mut reduced)?)?
     }
     for f in si.fields {
         let .Pi { ty: d, body, .. } = s.terms.at(ctor_ty) else { fail .Unsupported("structure constructor field") }
         let v = if vals.get_cloned(f) is .Some(rhs) { term_checked(mut s, rhs, .Some(d))? }
-            else if src is .Some(x) {
-                let proj_name = s.names.append(name, f)
-                let proj = s.terms.mk(.Const { name: proj_name, levels })
-                let pre = s.terms.apps(proj, ps)
-                let p = s.terms.apps(pre, [x])
-                let pty = infer_type(mut s, p)?
-                if pty != d && !is_def_eq(mut s, d, pty, .SemiReducible)? { fail .Unsupported("dependent structure update") }
+            else if supplied.get_cloned(f) is .Some(p) {
+                let actual = infer_type(mut s,p)?
+                if !is_def_eq(mut s,d,actual,.SemiReducible)? { fail .Unsupported("dependent structure source field") }
                 p
             } else if induct_default_at(mut s, name, f, levels, ps, values)? is .Some(v) { v }
             else if ellipsis { mk_mvar(mut s, d, .Natural, 0)? }
@@ -267,7 +300,7 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
         t = s.terms.apps(t, [v])
         ctor_ty = s.terms.instantiate(body, [v])
     }
-    t
+    mk_lambda(mut s,lets,t)?
 }
 
 /// Lean.Elab.Structure.mkFlatCtor for disjoint subobjects and direct fields.

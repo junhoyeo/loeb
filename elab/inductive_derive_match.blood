@@ -58,7 +58,26 @@ priv fn induct_derive_match(mut s: State,ind: ConstInfo,label: str,mut added: Se
     let ret = if label == "BEq" { term_builtin(mut s,"Bool",[])? }
         else if label == "Repr" { term_builtin(mut s,"Std.Format",[])? }
         else { induct_builtin_app(mut s,"Decidable",[],[induct_eq(mut s,x,y)?])? }
-    let code = if label == "Repr" { "#check match deriveLhs with" } else { "#check match deriveLhs, deriveRhs with" }
+    if label == "DecidableEq" {
+        let unary = for c in ctors {
+            let .Some(id) = find_const(mut s,c)? else { break false }
+            if !(s.env.consts[id].kind is .Constructor { nfields:1,.. }) { break false }
+        } else { true }
+        if unary {
+            induct_unary_dec_eq(mut s,ind,wrapper,ps,params,bs,dty,sort,iname,aux,cl,ret,x,y,mut added)?
+            return
+        }
+    }
+    if label == "Repr" && s.env.structures.contains(ind.name) {
+        let repr = induct_record_repr(mut s,ind.name,lvs,ps,x)?
+        induct_finish_method(mut s,label,wrapper,iname,aux,bs,params,dty,u,cl,ret,repr,mut added)?
+        return
+    }
+    if label == "Repr" {
+        induct_data_repr(mut s,ind,wrapper,ps,params,bs,dty,u,iname,aux,cl,ret,x,y,mut added)?
+        return
+    }
+    let code = "#check match deriveLhs, deriveRhs with"
     for i in 0..ctors.len() {
         let ct = s.terms.mk(.Const { name:ctors[i],levels:lvs })
         let fs: Vec<u64> = []
@@ -68,21 +87,11 @@ priv fn induct_derive_match(mut s: State,ind: ConstInfo,label: str,mut added: Se
         let left = pat.clone()
         let right = pat.clone()
         let rhs = "true"
-        let repr = "(Std.Format.text ${std.json.encode(s.names.show(ctors[i]))})"
         for j in 0..fs.len() {
             left.push(" a$j")
             right.push(" b$j")
             let d = induct_decl(s,fs[j])?
             if s.terms.abstract_over(d.ty,fs.slice(0,j)) != d.ty { fail .Unsupported("dependent field in deriving matcher") }
-            if label == "Repr" && d.info == .Default {
-                let piece = if term_type_level(mut s,d.ty)? == 0 || s.terms.at(d.ty) is .Sort(_) { "\"_\"" } else { "(reprArg a$j)" }
-                repr = "($repr ++ Std.Format.line ++ $piece)"
-            }
-        }
-        if label == "Repr" {
-            if s.env.structures.contains(ind.name) { fail .Unsupported("record formatting for deriving Repr") }
-            code.push("\n| $left => Repr.addAppParen (Std.Format.group (Std.Format.nest (if deriveRhs ≥ 1024 then 1 else 2) $repr)) deriveRhs")
-            continue
         }
         if label == "BEq" {
             let k = fs.len()
@@ -123,6 +132,12 @@ priv fn induct_derive_match(mut s: State,ind: ConstInfo,label: str,mut added: Se
     let parsed = try elab_term_and_synthesize(mut s,s.stx_arg(cmd,1),.Some(ret))
     for j in start..s.env.consts.len() { if !s.modules.constants.contains(s.env.consts[j].name) { let _ = added.insert(s.env.consts[j].name) } }
     let val = match parsed { .Ok(v) => v, .Err(e) => fail e }
+    induct_finish_method(mut s,label,wrapper,iname,aux,bs,params,dty,u,cl,ret,val,mut added)?
+}
+
+priv fn induct_finish_method(mut s: State,label: str,wrapper: Vec<u64>,iname: u64,aux: u64,
+            bs: Vec<u64>,params: Vec<u64>,dty: u64,u: u64,cl: u64,ret: u64,val: u64,mut added: Set<u64>) fails { ElabError } {
+    let lvs = induct_levels(mut s.terms,wrapper)
     let body = mk_lambda(mut s,bs,val)?
     let ty = mk_pi(mut s,bs,ret)?
     induct_add(mut s,ConstInfo { name:aux, params:wrapper.clone(),ty,kind:.Definition { value:body,height:command_height(mut s,body)?,abbreviation:false } })?
@@ -130,8 +145,21 @@ priv fn induct_derive_match(mut s: State,ind: ConstInfo,label: str,mut added: Se
     let impl = s.terms.apps(s.terms.mk(.Const { name:aux,levels:lvs }),params)
     let inst = if label == "DecidableEq" { impl } else { induct_builtin_app(mut s,"$label.mk",[u],[dty,impl])? }
     let instance_val = mk_lambda(mut s,params,inst)?
+    // A non-exposed public method is an axiom in the exporting environment.
+    // Its regular height is not visible when elaborating the instance wrapper.
+    let height = if s.scope.module_mode && s.scope.public_scope && (!s.scope.expose || label == "Repr") {
+        let uses = CommandUses {}
+        command_uses(s.terms,mut uses,instance_val)?
+        let h: u64 = 0
+        for name in uses.consts.items_view() {
+            if name != aux && find_const(mut s,name)? is .Some(id) && s.env.consts[id].kind is .Definition { height:other,abbreviation:false,.. } {
+                h = std.num.max(h,other)
+            }
+        }
+        h+1
+    } else { command_height(mut s,instance_val)? }
     induct_add(mut s,ConstInfo { name:iname,params:wrapper.clone(),ty:mk_pi(mut s,params,cl)?,
-        kind:.Definition { value:instance_val,height:command_height(mut s,instance_val)?,abbreviation:false } })?
+        kind:.Definition { value:instance_val,height,abbreviation:false } })?
     let _ = added.insert(iname)
     add_instance(mut s,iname,1000)?
     s.env.reducibility.insert(iname,.Instances)
@@ -147,4 +175,45 @@ priv fn induct_dec_level(mut ts: Terms,l: u64) -> u64 fails { ElabError } {
         },
         _ => fail .Unsupported("deriving on Sort"),
     }
+}
+
+priv fn induct_record_repr(mut s: State,name: u64,us: u64,ps: Vec<u64>,x: u64) -> u64 fails { ElabError } {
+    let .Some(si) = s.env.structures.get_cloned(name) else { fail .Unsupported("record Repr metadata") }
+    let fmt = term_builtin(mut s,"Std.Format",[])?
+    let cat_ty = induct_builtin_app(mut s,"HAppend",[0,0,0],[fmt,fmt,fmt])?
+    let .Some(cat_inst) = synth_instance(mut s,cat_ty)? else { fail .Unsupported("Format append instance") }
+    let cat = induct_builtin_app(mut s,"HAppend.hAppend",[0,0,0],[fmt,fmt,fmt,cat_inst])?
+    let txt = term_builtin(mut s,"Std.Format.text",[])?
+    let sep = s.terms.apps(txt,[s.terms.string(" := ")])
+    let fields = term_builtin(mut s,"Std.Format.nil",[])?
+    for i in 0..si.fields.len() {
+        let field = si.fields[i]
+        let label = s.names.show(field)
+        if i != 0 {
+            fields = s.terms.apps(cat,[fields,s.terms.apps(txt,[s.terms.string(",")])])
+            fields = s.terms.apps(cat,[fields,term_builtin(mut s,"Std.Format.line",[])?])
+        }
+        fields = s.terms.apps(cat,[fields,s.terms.apps(txt,[s.terms.string(label)])])
+        fields = s.terms.apps(cat,[fields,sep])
+        let proj = s.terms.mk(.Const { name:s.names.append(name,field),levels:us })
+        let arg = s.terms.apps(s.terms.apps(proj,ps),[x])
+        let ty = infer_type(mut s,arg)?
+        let lvl = term_type_level(mut s,ty)?
+        let piece = if lvl == 0 || s.terms.at(whnf(mut s,ty,.SemiReducible)?) is .Sort(_) {
+            s.terms.apps(txt,[s.terms.string("_")])
+        } else {
+            let l = induct_dec_level(mut s.terms,lvl)?
+            let inst_ty = induct_builtin_app(mut s,"Repr",[l],[ty])?
+            let .Some(inst) = synth_instance(mut s,inst_ty)? else { fail .Unsupported("field Repr instance") }
+            let v = induct_builtin_app(mut s,"repr",[l],[ty,inst,arg])?
+            let size: u64 = 4
+            for _ in label.chars() { size += 1 }
+            let n = induct_enum_num(mut s,term_builtin(mut s,"Int",[])?,size)?
+            let nest = induct_builtin_app(mut s,"Std.Format.nest",[],[n,v])?
+            let behavior = term_builtin(mut s,"Std.Format.FlattenBehavior.allOrNone",[])?
+            induct_builtin_app(mut s,"Std.Format.group",[],[nest,behavior])?
+        }
+        fields = s.terms.apps(cat,[fields,piece])
+    }
+    induct_builtin_app(mut s,"Std.Format.bracket",[],[s.terms.string("{ "),fields,s.terms.string(" }")])?
 }

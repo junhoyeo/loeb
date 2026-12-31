@@ -52,12 +52,17 @@ priv fn match_local(mut s: State, name: u64, ty: u64) -> u64 {
 
 /// Bare identifiers can bind even if they resolve to an ordinary definition.
 priv fn match_head_const(mut s: State, stx: u64) -> Option<u64> fails { ElabError } {
+    if s.terms_elab.preresolved.get_cloned(stx) is .Some(n) {
+        let .Some(id)=find_const(mut s,n)? else { fail .Unsupported("unavailable quoted pattern head") }
+        if s.env.consts[id].kind is .Constructor { .. } || match_tagged_name(mut s,n) { return .Some(id) }
+        return .None
+    }
     if s.stx[stx].node is .Ident { name,scopes,.. } && !scopes.is_empty() {
         // Imported quotations preserve their pre-resolved global head; scoped identifiers
         // must never be captured by a source local of the same spelling.
         if s.names.parent(name) == 0 { fail .Unsupported("scoped unqualified pattern head") }
         let .Some(i) = find_const(mut s,name)? else { fail .Unsupported("unresolved scoped pattern head") }
-        if s.env.consts[i].kind is .Constructor { .. } || match_tagged_name(mut s,name)? { return .Some(i) }
+        if s.env.consts[i].kind is .Constructor { .. } || match_tagged_name(mut s,name) { return .Some(i) }
         fail .Unsupported("scoped non-constructor pattern")
     }
     let name = match_ident(s, stx)?
@@ -74,7 +79,7 @@ priv fn match_head_const(mut s: State, stx: u64) -> Option<u64> fails { ElabErro
     if fields != 0 { fail .Unsupported("field notation in pattern") }
     let .Some(id) = find_const(mut s, resolved)? else { return .None }
     if s.env.consts[id].kind is .Constructor { .. } { return .Some(id) }
-    if match_tagged_name(mut s, resolved)? { .Some(id) } else { .None }
+    if match_tagged_name(mut s,resolved) { .Some(id) } else { .None }
 }
 
 priv struct MatchFamily { induct: u64, ty: u64, levels: u64, params: Vec<u64>, indices: Vec<u64>, ctors: Vec<u64> }
@@ -113,6 +118,31 @@ priv fn match_pattern(mut s: State, stx: u64, ty: u64, fallback: u64, mut vars: 
 
 priv fn match_pattern_aux(mut s: State, stx: u64, ty: u64, fallback: u64, mut vars: Vec<u64>, mut used: Set<u64>, refine: bool) -> u64 fails { ElabError } {
     let k = s.stx_kind(stx)
+    if k == s.name("Lean.Parser.Term.tuple") {
+        let seq=s.stx_arg(stx,1)
+        let start=s.stx[stx].start
+        let end=s.stx[stx].end
+        let elems: Vec<u64>=[]
+        if s.stx_arg(seq,0)!=0 {
+            elems.push(s.stx_arg(seq,0))
+            elems.append_move(match_separated(s,s.stx_arg(seq,2)))
+        }
+        let n=s.name(if elems.is_empty() { "Unit.unit" } else { "Prod.mk" })
+        s.stx.push(SyntaxNode { node: .Ident { name: n,raw: s.names.show(n),scopes: [] },start,end })
+        let head=s.stx.len()-1
+        s.terms_elab.preresolved.insert(head,n)
+        let t=head
+        if !elems.is_empty() {
+            let i=elems.len()-1
+            t=elems[i]
+            while i>0 {
+                i-=1
+                let args=s.stx_node(s.name("null"),[elems[i],t],start,end)
+                t=s.stx_node(s.name("Lean.Parser.Term.app"),[head,args],start,end)
+            }
+        }
+        return match_pattern_aux(mut s,t,ty,fallback,mut vars,mut used,refine)?
+    }
     if k == s.name("Lean.Parser.Term.paren") {
         return match_pattern_aux(mut s, s.stx_arg(stx, 1), ty, fallback, mut vars, mut used,refine)?
     }
@@ -153,13 +183,13 @@ priv fn match_pattern_aux(mut s: State, stx: u64, ty: u64, fallback: u64, mut va
         if head == stx { id } else { match_head_const(mut s, head)? }
     } else { .None }
     if cid is .Some(ci) && !(s.env.consts[ci].kind is .Constructor { .. }) {
-        return match_tagged(mut s, ci, stx, args, ty, explicit, mut vars, mut used)?
+        return match_tagged(mut s, ci, stx, args, ty, explicit, refine, mut vars, mut used)?
     }
     if k == s.name("Lean.Parser.Term.binop") {
         let op = s.stx_arg(stx, 1)
         let .Some(ci) = match_head_const(mut s, op)? else { fail .Unsupported("unmarked pattern operator") }
         if match_nat_binop(mut s,ci,stx,ty,mut vars,mut used)? is .Some(p) { return p }
-        return match_tagged(mut s, ci, stx, [s.stx_arg(stx, 2), s.stx_arg(stx, 3)], ty, false, mut vars, mut used)?
+        return match_tagged(mut s, ci, stx, [s.stx_arg(stx, 2), s.stx_arg(stx, 3)], ty, false, refine, mut vars, mut used)?
     }
     let fam = match_family(mut s, ty)?
     let ctor = if k == s.name("Lean.Parser.Term.anonymousCtor") {
@@ -179,6 +209,24 @@ priv fn match_pattern_aux(mut s: State, stx: u64, ty: u64, fallback: u64, mut va
         fail .Unsupported(s.names.show(k))
     }
     let (tel, fields) = match_ctor_fields(mut s, fam, ctor)?
+    if k==s.name("Lean.Parser.Term.anonymousCtor") {
+        let t=tel
+        let explicit_count=0u64
+        for _ in 0..fields {
+            let .Pi { body,info,.. }=s.terms.at(t) else { fail .Unsupported("anonymous constructor telescope") }
+            if info==.Default { explicit_count+=1 }
+            t=body
+        }
+        if args.len()>explicit_count {
+            if explicit_count<=1 { fail .Unsupported("nested anonymous constructor with fewer than two fields") }
+            let seq=s.stx_arg(stx,1)
+            let children=match_args(s,seq)
+            let tail=children.slice(2*(explicit_count-1),children.len())
+            let sub=s.stx_node(s.stx_kind(seq),move tail,s.stx[seq].start,s.stx[seq].end)
+            let last=s.stx_node(k,[s.stx_arg(stx,0),sub,s.stx_arg(stx,2)],s.stx[stx].start,s.stx[stx].end)
+            args.truncate(explicit_count-1);args.push(last)
+        }
+    }
     let positional: Vec<u64> = []
     let named: Map<u64,u64> = Map.new()
     let ellipsis = false
@@ -219,14 +267,16 @@ priv fn match_pattern_aux(mut s: State, stx: u64, ty: u64, fallback: u64, mut va
             if i < positional.len() { supplied = .Some(positional[i]); i += 1 }
             else if !ellipsis { fail .Unsupported("missing constructor pattern argument") }
         }
-        let forced = false
-        if fam.indices.len() == 1 && result_args.len() == fam.params.len()+1 &&
-            s.terms.at(result_args[fam.params.len()]) is .BVar { index: offset } && offset == fields-field-1 {
-            forced = supplied.is_none() || (supplied is .Some(a) &&
-                (s.stx_kind(a) == s.name("Lean.Parser.Term.inaccessible") || s.stx_kind(a) == s.name("Lean.Parser.Term.hole")))
+        let forced: Option<u64> = .None
+        if result_args.len() == fam.params.len()+fam.indices.len() && (supplied.is_none() || (supplied is .Some(a) &&
+            (s.stx_kind(a) == s.name("Lean.Parser.Term.inaccessible") || s.stx_kind(a)==s.name("Lean.Parser.Term.hole")))) {
+            for j in 0..fam.indices.len() {
+                if match_force_field(mut s,result_args[fam.params.len()+j],fam.indices[j],fields-field-1)? is .Some(value) {
+                    forced = .Some(value); break
+                }
+            }
         }
-        let p = if forced {
-            let value = fam.indices[0]
+        let p = if forced is .Some(value) {
             if supplied is .Some(a) && s.stx_kind(a) == s.name("Lean.Parser.Term.inaccessible") {
                 let v = match_checked_rhs(mut s,s.stx_arg(a,1),dom)?
                 if !is_def_eq(mut s,v,value,.SemiReducible)? { fail .Unsupported("inaccessible index mismatch") }
@@ -242,9 +292,26 @@ priv fn match_pattern_aux(mut s: State, stx: u64, ty: u64, fallback: u64, mut va
         ps.push(p)
         tel = meta_instantiate_beta(mut s.terms,body,[p])
     }
-    let relax = refine && fam.indices.len() == 1 && s.terms.at(fam.indices[0]) is .FVar { .. }
+    let relax = refine && !fam.indices.is_empty()
     if i != positional.len() || !named.is_empty() || (!relax && !is_def_eq(mut s, tel, ty, .SemiReducible)?) {
         fail .Unsupported("constructor pattern arguments or result type")
     }
     s.terms.apps(match_const(mut s, ctor, fam.levels), ps)
+}
+
+/// Follow constructor fields in a result index to find the value forced for a pattern hole.
+priv fn match_force_field(mut s: State,formal: u64,actual: u64,offset: u64) -> Option<u64> fails { ElabError } {
+    if s.terms.at(formal) is .BVar { index } { return if index==offset { .Some(actual) } else { .None } }
+    let h = s.terms.head(formal)
+    if !(s.terms.at(formal) is .App { .. }) || h != s.terms.head(actual) { return .None }
+    let .Const { name,.. } = s.terms.at(h) else { return .None }
+    let .Some(ci) = find_const(mut s,name)? else { return .None }
+    let .Constructor { nparams,.. } = s.env.consts[ci].kind else { return .None }
+    let xs = s.terms.args(formal)
+    let ys = s.terms.args(actual)
+    if xs.len() != ys.len() { return .None }
+    for i in nparams..xs.len() {
+        if match_force_field(mut s,xs[i],ys[i],offset)? is .Some(v) { return .Some(v) }
+    }
+    .None
 }

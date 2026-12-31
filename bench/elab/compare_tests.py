@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import compare
+from blockers import rank_blockers
 
 
 class WrongResults(unittest.TestCase):
@@ -94,6 +95,67 @@ class WrongResults(unittest.TestCase):
             for n in ("badFlag", "noFlag"):
                 self.assertEqual(results[n], "error")
 
+    def test_missing_generated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "Generated.lean"
+            file.write_text("namespace Generated\n"
+                            "theorem beq_ext (a b : Nat) (h : a = b) : a = b := h\n"
+                            "attribute [ext] beq_ext\nend Generated\n")
+            reference = compare.lean([file, "Generated"])
+            by_name = {r["name"]: r for r in reference}
+            source, sibling = "Generated.beq_ext", "Generated.beq_ext_iff"
+            self.assertEqual(set(by_name), {source, sibling})
+            emit = dict(name=source, status="ok", names=[source], declarations=[by_name[source]])
+            entry = dict(declaration=source, attribute="ext", name=sibling, status="unsupported: ext iff")
+            attr = dict(name="", status="ok", names=[], declarations=[], missing_generated=[entry])
+            evidence = Path(tmp) / "stream"
+            evidence.write_text("\n".join(map(json.dumps, [emit, attr])))
+            report = compare.report(file, "unused", evidence=evidence)
+            self.assertEqual(report["missing_generated"], [entry])
+            self.assertEqual(report["unsupported_commands"], [])
+            self.assertEqual(report["unsupported"], [("ext iff", 1)])
+            self.assertEqual(report["counts"][compare.EXACT], 1)
+            self.assertFalse(report["all_same"])
+
+            def verdicts(cmds):
+                rows, _, diagnostics = compare.compare(reference, cmds, self.fail)
+                return {r["name"]: r["result"] for r in rows}, diagnostics
+
+            # Missing names never become an extra constant or get guessed from the attribute.
+            for n in (None, "Generated.absent"):
+                unknown = dict(entry, name=n)
+                results, diagnostics = verdicts([dict(emit, missing_generated=[unknown])])
+                self.assertEqual(results, {source: compare.EXACT, sibling: "not reached"})
+                self.assertEqual(diagnostics, [unknown])
+            self.assertEqual(verdicts([emit]), ({source: compare.EXACT, sibling: "not reached"}, []))
+            # Listing a missing name alongside the source must not synthesize an evidence record.
+            results, _ = verdicts([dict(emit, names=[source, sibling], missing_generated=[entry])])
+            self.assertEqual(results, {source: compare.EXACT, sibling: "unsupported"})
+            both = dict(emit, names=[source, sibling], declarations=reference)
+            for cmds in ([attr, both], [both, attr]):
+                self.assertEqual(verdicts(cmds)[0], {source: compare.EXACT, sibling: "error"})
+            with self.assertRaises(ValueError):
+                compare.split_stream([dict(attr, missing_generated=[dict(entry, status="ok")])], file)
+
+    def test_later_dependency_impact(self):
+        # Two unavailable siblings A/B, a retained sibling P, a diamond
+        # (A -> X,Y -> Z), a successful user and an unrelated later failure.
+        uses = {"A": [], "B": [], "P": [], "X": ["A"], "Y": ["A", "B"], "Z": ["X", "Y"],
+                "Ok": ["A"], "Other": ["P", "Ok"]}
+        reference = [dict(name=n, id=[n], meta=["theorem"],
+                          nodes=[["const", [dep], []] for dep in ds]) for n, ds in uses.items()]
+        origins = [dict(start=i*10, end=i*10+8, names=ns) for i, ns in enumerate(
+            [["A", "B", "P"], ["X"], ["Y"], ["Z"], ["Ok"], ["Other"]])]
+        rows = [dict(name=n, result=("same term" if n == "Ok" else "not reached" if n == "Z"
+                                     else "unsupported")) for n in uses]
+        cmd = dict(start=0, end=8, name="A", status="unsupported: test", declarations=[{"name":"P","nodes":[]}])
+        succeeded = dict(start=40, end=48, name="Ok", status="ok", declarations=[{"name":"Ok","nodes":[]}])
+        ranked = rank_blockers(reference, origins, [cmd, succeeded], rows, b" " * 60)["ranked"]
+        self.assertEqual(len(ranked), 1)
+        top = ranked[0]
+        self.assertEqual(top["seeds"], ["A", "B"])
+        self.assertEqual((top["direct"], top["later"], top["reached"], top["not_reached"]), (2, 3, 2, 1))
+
     def test_differential(self):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "Probe.lean"
@@ -118,13 +180,15 @@ class WrongResults(unittest.TestCase):
                     del cmd["declarations"]
                     cmd["kernel_accepted"] = True
                 elif n == "unimplemented":
-                    cmd.update(status="unsupported: test feature", names=[n, "sibling"])
+                    cmd.update(status="unsupported: test feature", names=[n, "sibling"],
+                               declarations=[r, {"name": "sibling"}])
                 elif n in ("sibling", "unseen"):
                     continue
                 rows.append(cmd)
             evidence = Path(tmp) / "stream"
             evidence.write_text("\n".join(map(json.dumps, rows)))
-            r = compare.report(file, "unused", evidence=evidence)
+            r = compare.report(file, "unused", evidence=evidence, trust_olean=True)
+            self.assertEqual(r["restored_names"], ["sibling"])
             self.assertFalse(r["all_same"])
             self.assertEqual(r["import_ms"], .25)
             actual = {x["name"]: x["result"] for x in r["declarations"]}
@@ -132,6 +196,9 @@ class WrongResults(unittest.TestCase):
                 badType="different type", badValue="error", missing="error",
                 unimplemented="unsupported", sibling="unsupported", unseen="not reached", cycle="error"))
             self.assertEqual(r["unsupported"], [("test feature", 2)])
+            causes = r["declaration_causes"]
+            self.assertEqual(causes[0], dict(result="unsupported", reason="test feature", declarations=2))
+            self.assertEqual(sum(c["declarations"] for c in causes), 6)
 
 
 if __name__ == "__main__":

@@ -10,9 +10,17 @@ priv fn meta_const(mut s: State, name: str) -> u64 {
 }
 
 priv fn meta_const_inst(mut s: State, i: u64, term: u64, levels: u64) -> u64 fails { ElabError } {
+    if s.terms.lists.keys_view()[levels].len() != s.env.consts[i].params.len() { fail .Message { text: "incorrect number of universe levels", pos: 0 } }
+    if levels == 0 || !s.terms.facts[term].level_param { return term }
+    // Parameter names, argument levels and term ids are immutable interned values.
+    // Inductive elaboration can reuse an environment index, so it is not a cache key.
+    let ps = s.terms.list(s.env.consts[i].params.clone())
+    let key = (term, ps, levels)
+    if s.terms.instantiated.get_cloned(key) is .Some(result) { return result }
     let ls = s.terms.list_at(levels)
-    if ls.len() != s.env.consts[i].params.len() { fail .Message { text: "incorrect number of universe levels", pos: 0 } }
-    s.terms.instantiate_params(term, s.env.consts[i].params, ls)
+    let r = s.terms.instantiate_params(term, s.env.consts[i].params, ls)
+    s.terms.instantiated.insert(key, r)
+    r
 }
 
 priv fn meta_project(mut s: State, strukt: u64, index: u64, value: u64, t: Reducibility) -> Option<u64> fails { ElabError } {
@@ -108,10 +116,16 @@ priv fn meta_find_rule(info: ConstInfo, name: u64) -> Option<RecRule> {
 }
 
 pub fn whnf(mut s: State, term: u64, t: Reducibility) -> u64 fails { ElabError } {
+    match s.terms.at(term) {
+        .Sort { .. } | .Pi { .. } | .Lam { .. } | .NatLit { .. } | .StrLit { .. } | .BVar { .. } => return term,
+        .FVar { id } => { if s.fvars[id].nondep || s.fvars[id].value.is_none() { return term } },
+        .MVar { id } => { if s.mvars[id].value.is_none() && !s.meta.delayed.contains(id) { return term } },
+        _ => {},
+    }
     meta_begin(mut s)
     defer { meta_end(mut s) }
     let cache = meta_closed(s.terms, term)
-    let key = (term, meta_rank(t))
+    let key = (term, meta_rank(t) + (if s.meta.at_matcher { 4 } else { 0 }))
     if cache && s.meta.reductions.get_cloned(key) is .Some(r) { return r }
     let r = meta_whnf_core(mut s, term, t, true)?
     if cache && meta_closed(s.terms, r) { s.meta.reductions.insert(key, r) }
@@ -133,6 +147,7 @@ priv fn meta_whnf_core(mut s: State, term: u64, t: Reducibility, delta: bool) ->
                 } else { return e }
             },
             .FVar { id } => {
+                if s.fvars[id].nondep { return e }
                 let .Some(v) = s.fvars[id].value else { return e }
                 meta_beta_apps(mut s.terms, v, args)
             },
@@ -173,14 +188,9 @@ priv fn meta_whnf_core(mut s: State, term: u64, t: Reducibility, delta: bool) ->
                             }
                         }
                         if !delta { return e }
-                        if meta_rank(status) > meta_rank(t) { return e }
-                        let smart = s.names.str(name, "_sunfold")
-                        if find_const(mut s, smart)?.is_some() {
-                            if args.is_empty() { return e }
-                            fail .Unsupported("smart unfolding annotations")
-                        }
-                        let v = meta_const_inst(mut s, i, value, levels)?
-                        meta_beta_apps(mut s.terms, v, args)
+                        if meta_rank(status) > meta_rank(t) && !meta_match_unfoldable(mut s, name) { return e }
+                        let .Some(v) = meta_unfold_step(mut s, i, value, levels, args, t)? else { return e }
+                        v
                     },
                     .Quot => {
                         if (name == s.name("Quot.lift") || name == s.name("Quot.ind")) && args.len() >= 5 {
@@ -231,7 +241,7 @@ priv fn meta_matcher(mut s: State, i: u64, value: u64, levels: u64, args: Vec<u6
         ty = s.terms.instantiate(body, [x])
     }
     let app = meta_beta_apps(mut s.terms, aux, alts)
-    let w = whnf(mut s, app, mode)?
+    let w = meta_whnf_matcher(mut s, app, mode)?
     let h = s.terms.head(w)
     for j in 0..n {
         if alts[j] == h {
@@ -241,4 +251,67 @@ priv fn meta_matcher(mut s: State, i: u64, value: u64, levels: u64, args: Vec<u6
         }
     }
     .None
+}
+
+priv fn meta_unfold_step(mut s: State, i: u64, value: u64, levels: u64, args: Vec<u64>, mode: Reducibility) -> Option<u64> fails { ElabError } {
+    let name = s.env.consts[i].name
+    let smart = s.names.str(name, "_sunfold")
+    if s.scope.options.get_cloned(s.name("smartUnfolding")) != .Some("false") && find_const(mut s, smart)? is .Some(si) {
+        if args.is_empty() { return .None }
+        if s.env.consts[si].kind is .Definition {
+            if s.terms.lists.keys_view()[levels].len() != s.env.consts[si].params.len() { return .None }
+            let .Some(r) = match_smart_unfold(mut s, name, levels, args, mode)? else { return .None }
+            if !meta_smart_major_ready(mut s, value, args, mode)? { return .None }
+            return .Some(r)
+        }
+    }
+    let v = meta_const_inst(mut s, i, value, levels)?
+    .Some(meta_beta_apps(mut s.terms, v, args))
+}
+
+// The compiled brecOn retains the structural argument even when the source
+// matcher selects a branch using an entirely different discriminant.
+priv fn meta_smart_major_ready(mut s: State, value: u64, args: Vec<u64>, mode: Reducibility) -> bool fails { ElabError } {
+    let b = value
+    let arity = 0u64
+    while s.terms.at(b) is .Lam { body, .. } { arity += 1; b = body }
+    let h = s.terms.at(s.terms.head(b))
+    while h is .Proj { value: v, .. } { b = v; h = s.terms.at(s.terms.head(b)) }
+    let .Const { name, .. } = h else { fail .Unsupported("smart unfolding structural argument") }
+    if s.names.last(name) != "brecOn" { fail .Unsupported("smart unfolding structural argument") }
+    let induct = s.names.parent(name)
+    let .Some(ii) = find_const(mut s, induct)? else { fail .Unsupported("smart unfolding inductive") }
+    let .Inductive { nparams, nindices, .. } = s.env.consts[ii].kind else { fail .Unsupported("smart unfolding inductive") }
+    let .Some(ri) = find_const(mut s, s.names.str(induct, "rec"))? else { fail .Unsupported("smart unfolding recursor") }
+    let .Recursor { nmotives, .. } = s.env.consts[ri].kind else { fail .Unsupported("smart unfolding recursor") }
+    let spine = s.terms.args(b)
+    let major = nparams + nmotives + nindices
+    if major >= spine.len() { fail .Unsupported("smart unfolding brecOn telescope") }
+    let .BVar { index } = s.terms.at(spine[major]) else { fail .Unsupported("computed smart unfolding major premise") }
+    if index >= arity || arity - 1 - index >= args.len() { return false }
+    let w = meta_whnf_matcher(mut s, args[arity-1-index], mode)?
+    if s.terms.at(w) is .NatLit | .StrLit { return true }
+    let .Const { name: ctor, .. } = s.terms.at(s.terms.head(w)) else { return false }
+    let .Some(ci) = find_const(mut s, ctor)? else { return false }
+    s.env.consts[ci].kind is .Constructor
+}
+
+priv fn meta_whnf_matcher(mut s: State, e: u64, mode: Reducibility) -> u64 fails { ElabError } {
+    if mode == .SemiReducible || mode == .Irreducible { return whnf(mut s, e, mode)? }
+    let old = s.meta.at_matcher
+    s.meta.at_matcher = true
+    defer s.meta.at_matcher = old
+    whnf(mut s, e, mode)?
+}
+
+priv fn meta_match_unfoldable(mut s: State, name: u64) -> bool {
+    if !s.meta.at_matcher { return false }
+    if s.env.attributes.get_view(s.name("match_pattern")) is .Some(ns) && ns.contains(name) { return true }
+    match s.names.show(name) {
+        "OfNat.ofNat" | "NatCast.natCast" | "Zero.zero" | "One.one" | "decEq" | "Nat.decEq" |
+        "Char.ofNat" | "Char.ofNatAux" | "String.decEq" | "List.hasDecEq" | "Fin.ofNat" |
+        "UInt8.ofNat" | "UInt8.decEq" | "UInt16.ofNat" | "UInt16.decEq" | "UInt32.ofNat" |
+        "UInt32.decEq" | "UInt64.ofNat" | "UInt64.decEq" | "HMod.hMod" | "Mod.mod" => true,
+        _ => false,
+    }
 }

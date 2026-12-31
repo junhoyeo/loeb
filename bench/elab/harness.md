@@ -1,6 +1,7 @@
 # Comparing source elaborators
 
-Run `python3 bench/elab/compare.py FILE.lean` with `loeb-elab` on PATH or
+Run `python3 bench/elab/compare.py FILE.lean` for paired strict and recovery JSON (use
+`--strict` or `--trust-olean` to inspect only one run) with `loeb-elab` on PATH or
 pass `--loeb-elab /path/to/binary`. Set LEAN_PATH for external imports; pass
 `--mathlib /absolute/path/to/mathlib` for a Mathlib source. The driver is invoked
 as `loeb-elab FILE.lean --search SOURCE_ROOT --search LEAN_LIB [--mathlib DIR]`. Use `--details` for per-constant
@@ -36,7 +37,19 @@ this format. It may contain any number of generated constants. A successful
 named row without evidence is an error, even if it claims kernel acceptance.
 Unsupported or failed rows should include a name and reason; a failure that
 cannot be attributed to a particular declaration is reported separately.
-Missing declarations remain in the denominator. For a different body with
+A command may separately report `missing_generated` entries, each with
+`declaration` (source name), `attribute`, `name` (exact generated name or
+null), and `status` (`unsupported: REASON`). The source keeps its own
+verdict. A named entry matching Lean is unsupported and counted once; if the
+driver also emits it, the contradiction is an error. Null or unknown names
+remain diagnostics and do not add to the denominator. The JSON report retains
+all entries, including their source and attribute. Any missing generation
+precludes a complete run. Omitting the field is equivalent to an empty array.
+
+The JSON `declaration_causes` ranks all named declaration failures by count;
+the report shows the first 20 per file. A failed command naming several
+constants counts once per distinct Lean constant. Unattributed commands
+and not-reached constants are reported separately. Missing declarations remain in the denominator. For a different body with
 identical universes, type and metadata, the oracle decodes the candidate and
 calls Lean's kernel using the reference type. Such a result is weaker than
 exact equality (even a different natural number may typecheck). Rechecks
@@ -46,8 +59,8 @@ No schema field can request or override a passing verdict.
     nice python3 bench/elab/compare_tests.py
 
 With `--trust-olean`, failed commands remain failed for every name even if the
-driver recovered their terms from the installed module. Benchmarks use the
-default without recovery. A recovered declaration is never term evidence.
+driver recovered their terms from the installed module. The six-file benchmark runs both modes with the same executable and source.
+Strict coverage and strict end-to-end timing remain authoritative. A recovered declaration is never term evidence.
 
 Run the 100-file suite with `nice python3 bench/elab/features.py`, optionally
 filtering by substring (e.g. `meta/`) or passing `--loeb-elab /path/to/driver`.
@@ -56,3 +69,12 @@ crash or unsupported response is not a passing negative test. With `--replay`,
 fixtures are built in a temporary project and the installed `loeb-replay`
 second-checks the exact named positive theorems. Exit 2 means incomplete export
 coverage. These replay verdicts are separate from source elaborator results.
+
+`measure.py` reports both modes against one Lean reference and rotates Lean,
+strict and recovery processes through five runs. The strict dependency ranking
+uses `CommandOrigins.lean` to find the first post-command environment containing
+each local constant, including generated siblings. `blockers.py` follows local
+reverse references in the reference DAGs. Rankings overlap and describe
+potential impact rather than a predicted increase in coverage. The JSON
+contains every positively ranked command, its seed names, direct and transitive
+totals, reached and unreached counts, and example dependents.
