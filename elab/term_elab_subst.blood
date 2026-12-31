@@ -1,0 +1,156 @@
+namespace loeb.elab
+
+/// Lean's elabSubst: `h ▸ e`.
+priv fn term_subst(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let target = term_known_expected(mut s,expected)?
+    term_synth(mut s,std.num.min(s.terms_elab.synth_floor,s.terms_elab.pending.len()),.Light)?
+    let heq_stx = s.stx_arg(stx,0)
+    let val_stx = s.stx_arg(stx,2)
+    let start = s.terms_elab.pending.len()
+    let h = elab_term(mut s,heq_stx,.None)?
+    term_synth(mut s,start,.Full)?
+    let eq = TermSubst.open(mut s,h,stx)?
+    let .Some(goal) = target else {
+        let v = elab_term(mut s,val_stx,.None)?
+        let ty = instantiate_mvars(mut s,infer_type(mut s,v)?)?
+        let abs = kabstract(mut s,ty,eq.lhs,.SemiReducible)?
+        if abs == ty {
+            abs = kabstract(mut s,ty,eq.rhs,.SemiReducible)?
+            if abs == ty { fail term_subst_error(s,stx,"neither side of equality occurs in the type") }
+            eq = eq.symm(mut s)?
+        }
+        return eq.cast(mut s,abs,v)? ?? (fail term_subst_error(s,stx,"substitution motive is not type correct"))
+    }
+    let abs = kabstract(mut s,goal,eq.rhs,.SemiReducible)?
+    if abs == goal {
+        abs = kabstract(mut s,goal,eq.lhs,.SemiReducible)?
+        if abs == goal { fail term_subst_error(s,stx,"neither side of equality occurs in the type") }
+        eq = eq.symm(mut s)?
+    }
+    let source = s.terms.instantiate(abs,[eq.lhs])
+    let raw = elab_term(mut s,val_stx,.Some(source))?
+    let value: Option<u64> = .Some(raw)
+    let checked = try ensure_has_type(mut s,source,raw,val_stx)
+    match checked {
+        .Ok(v) => value = .Some(v),
+        .Err(e) => {
+            if !(e is .Message) { fail e }
+            // If the right side occurs in the type of the value, rewrite that type too.
+            let ty = instantiate_mvars(mut s,infer_type(mut s,raw)?)?
+            let inner = kabstract(mut s,ty,eq.rhs,.SemiReducible)?
+            if inner == ty || !is_def_eq(mut s,source,s.terms.instantiate(inner,[eq.lhs]),.SemiReducible)? { fail e }
+            value = eq.symm(mut s)?.cast(mut s,inner,raw)?
+        },
+    }
+    if value is .Some(v) && eq.cast(mut s,abs,v)? is .Some(result) { return result }
+    if !term_subst_candidate(mut s,eq.lhs,eq.rhs)? && !term_subst_candidate(mut s,eq.rhs,eq.lhs)? {
+        fail term_subst_error(s,stx,"substitution motive is not type correct")
+    }
+    term_subst_tactic(mut s,stx,eq,raw,goal)?
+}
+
+priv fn term_subst_error(s: State, stx: u64, text: str) -> ElabError { .Message { text: text.clone(), pos: s.stx[stx].start } }
+
+@derive(Copy)
+priv struct TermSubst { proof: u64, ty: u64, lhs: u64, rhs: u64, level: u64 }
+
+priv fn TermSubst.open(mut s: State, h: u64, stx: u64) -> TermSubst fails { ElabError } {
+    let proof = instantiate_mvars(mut s,h)?
+    let eq = instantiate_mvars(mut s,whnf(mut s,infer_type(mut s,proof)?,.SemiReducible)?)?
+    let args = s.terms.args(eq)
+    if !(s.terms.at(s.terms.head(eq)) is .Const {name,..} && name == s.name("Eq") && args.len() == 3) {
+        fail term_subst_error(s,stx,"substitution requires an equality")
+    }
+    TermSubst { proof,ty:args[0],lhs:args[1],rhs:args[2],level:term_type_level(mut s,args[0])? }
+}
+
+/// Lean's mkEqSymm.
+priv fn TermSubst.symm(e: TermSubst, mut s: State) -> TermSubst fails { ElabError } {
+    let head = s.terms.head(e.proof)
+    let proof = if s.terms.at(head) is .Const {name,..} && name == s.name("Eq.refl") { e.proof }
+        else { s.terms.apps(term_builtin(mut s,"Eq.symm",[e.level])?,[e.ty,e.lhs,e.rhs,e.proof]) }
+    TermSubst { proof,lhs:e.rhs,rhs:e.lhs,..e }
+}
+
+/// Lean's mkEqRec with the motive `fun x h => abs[x]`, or none when the motive is not type correct.
+priv fn TermSubst.cast(e: TermSubst, mut s: State, abs: u64, value: u64) -> Option<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let x = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s,"x"), info: .Default, ty: e.ty })
+    let eq = s.terms.apps(term_builtin(mut s,"Eq",[e.level])?,[e.ty,e.lhs,x])
+    let h = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s,"h"), info: .Default, ty: eq })
+    let family = s.terms.instantiate(abs,[x])
+    let seen: Set<u64> = Set.new()
+    if !term_type_correct(mut s,family,x,mut seen)? { return .None }
+    let refl = s.terms.at(s.terms.head(e.proof)) is .Const {name,..} && name == s.name("Eq.refl")
+    if refl { return .Some(value) }
+    let level = term_type_level(mut s,family)?
+    let motive = mk_lambda(mut s,[x,h],family)?
+    .Some(s.terms.apps(term_builtin(mut s,"Eq.rec",[level,e.level])?,[e.ty,e.lhs,motive,value,e.rhs,e.proof]))
+}
+
+/// Lean's isTypeCorrect for a term that is type correct apart from occurrences of `x`.
+priv fn term_type_correct(mut s: State, t: u64, x: u64, mut seen: Set<u64>) -> bool fails { ElabError } {
+    if s.terms.abstract_over(t,[x]) == t || !seen.insert(t) { return true }
+    match s.terms.at(t) {
+        .App {fun,arg} => {
+            if !term_type_correct(mut s,fun,x,mut seen)? || !term_type_correct(mut s,arg,x,mut seen)? { return false }
+            let ty = whnf(mut s,infer_type(mut s,fun)?,.SemiReducible)?
+            s.terms.at(ty) is .Pi {ty:dom,..} && is_def_eq(mut s,dom,infer_type(mut s,arg)?,.SemiReducible)?
+        },
+        .Lam {name,info,ty,body} | .Pi {name,info,ty,body} => {
+            if !term_type_correct(mut s,ty,x,mut seen)? { return false }
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let y = s.push_local(LocalDecl {name,info,ty})
+            term_type_correct(mut s,s.terms.instantiate(body,[y]),x,mut seen)?
+        },
+        .Let {name,ty,value,body,nondep} => {
+            if !term_type_correct(mut s,ty,x,mut seen)? || !term_type_correct(mut s,value,x,mut seen)? { return false }
+            if !is_def_eq(mut s,ty,infer_type(mut s,value)?,.SemiReducible)? { return false }
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let y = s.push_local(LocalDecl {name,info:.Default,ty,value:.Some(value),nondep})
+            term_type_correct(mut s,s.terms.instantiate(body,[y]),x,mut seen)?
+        },
+        .Proj {value,..} => term_type_correct(mut s,value,x,mut seen)?,
+        _ => true,
+    }
+}
+
+priv fn term_subst_candidate(mut s: State, a: u64, b: u64) -> bool fails { ElabError } {
+    s.terms.at(a) is .FVar && !meta_depends_on(mut s,b,[a])?
+}
+
+/// `by subst h; exact e`, with a local name for a proof or value that is not a variable.
+priv fn term_subst_tactic(mut s: State, stx: u64, eq: TermSubst, raw: u64, goal: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let value = instantiate_mvars(mut s,raw)?
+    let val_stx = s.stx_arg(stx,2)
+    let known = !s.terms.facts[value].mvar
+    let ids: Vec<u64> = [s.stx_arg(stx,0),val_stx]
+    let terms: Vec<u64> = [eq.proof]
+    if known { terms.push(value) }
+    let bound: Vec<(u64,u64)> = []
+    for i in 0..terms.len() {
+        if s.terms.at(terms[i]) is .FVar { continue }
+        let name = term_fresh_binder_name(mut s,"h")
+        let ty = instantiate_mvars(mut s,infer_type(mut s,terms[i])?)?
+        bound.push((s.push_local(LocalDecl {name,info:.Default,ty}),terms[i]))
+        s.stx.push(SyntaxNode {node:.Ident {name,raw:"h",scopes:[]},start:s.stx[ids[i]].start,end:s.stx[ids[i]].end})
+        ids[i] = s.stx.len()-1
+    }
+    let null_kind = s.name("null")
+    let start = s.stx[stx].start
+    let end = s.stx[stx].end
+    let subst = s.stx_node(s.name("Lean.Parser.Tactic.subst"),[0,s.stx_node(null_kind,[ids[0]],start,end)],start,end)
+    let exact = s.stx_node(s.name("Lean.Parser.Tactic.exact"),[0,ids[1]],start,end)
+    let steps = s.stx_node(null_kind,[subst,0,exact],start,end)
+    let seq = s.stx_node(s.name("Lean.Parser.Tactic.tacticSeq1Indented"),[steps],start,end)
+    let tac = s.stx_node(s.name("Lean.Parser.Tactic.tacticSeq"),[seq],start,end)
+    let result = term_pending(mut s,goal,.Tactic {stx:tac})?
+    bound.reverse()
+    for pair in bound { result = s.terms.mk(.App {fun:mk_lambda(mut s,[pair.0],result)?,arg:pair.1}) }
+    result
+}

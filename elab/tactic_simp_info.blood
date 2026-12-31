@@ -1,0 +1,245 @@
+namespace loeb.elab
+
+/// What simp uses of Lean's ParamInfo. `back` are the earlier parameters in the type.
+priv struct TacticParam {
+    back: Vec<u64>, info: BinderInfo, forward: bool = false, result: bool = false,
+    instance: bool = false, prop: bool = false, decidable: bool = false,
+}
+
+priv fn tactic_used_params(ts: Terms, root: u64, xs: Map<u64,u64>) -> Vec<u64> {
+    let found: Set<u64> = Set.new()
+    let todo: Vec<u64> = [root]
+    let seen: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let e = todo.pop() ?? break
+        if !ts.facts[e].fvar || !seen.insert(e) { continue }
+        match ts.at(e) {
+            .FVar { .. } => { if xs.get_cloned(e) is .Some(i) { let _ = found.insert(i) } },
+            .App { fun,arg } => { todo.push(fun); todo.push(arg) },
+            .Pi { ty,body, .. } | .Lam { ty,body, .. } => { todo.push(ty); todo.push(body) },
+            .Let { ty,value,body, .. } => { todo.push(ty); todo.push(value); todo.push(body) },
+            .Proj { value, .. } => todo.push(value),
+            _ => {},
+        }
+    }
+    let out = found.items_view().to_vec()
+    out.sort()
+    out
+}
+
+/// Lean's getFunInfoNArgs, or getFunInfo without `limit`: a type that unfolds to a function
+/// has further parameters.
+priv fn tactic_fun_info(mut s: State, fun: u64, limit: Option<u64>) -> Vec<TacticParam> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let ty = infer_type(mut s,fun)?
+    let index: Map<u64,u64> = Map.new()
+    let out: Vec<TacticParam> = []
+    while limit != .Some(out.len()) {
+        if !(s.terms.at(ty) is .Pi) { ty = whnf(mut s,ty,.SemiReducible)? }
+        let .Pi { name,info,ty: dom,body } = s.terms.at(ty) else { break }
+        let back = tactic_used_params(s.terms,dom,index)
+        for i in back { out[i].forward = true }
+        let instance = info != .Default && class_of(mut s,dom)?.is_some()
+        let prop = term_type_level(mut s,dom)? == 0
+        let decidable = tactic_decidable_family(mut s,dom)?
+        out.push(TacticParam { back: move back,info,instance,prop,decidable })
+        let x = s.push_local(LocalDecl { name,info,ty: dom })
+        index.insert(x,out.len()-1)
+        ty = s.terms.instantiate(body,[x])
+    }
+    for i in tactic_used_params(s.terms,ty,index) { out[i].forward = true; out[i].result = true }
+    out
+}
+
+priv fn tactic_decidable_family(mut s: State, ty: u64) -> bool fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let e = whnf(mut s,ty,.SemiReducible)?
+    while s.terms.at(e) is .Pi { name,info,ty: dom,body } {
+        let x = s.push_local(LocalDecl { name,info,ty: dom })
+        e = whnf(mut s,s.terms.instantiate(body,[x]),.SemiReducible)?
+    }
+    s.terms.at(s.terms.head(e)) is .Const { name, .. } && name == s.name("Decidable")
+}
+
+// Numbers of Lean's CongrArgKind, as in the .olean files.
+priv fn tactic_kind_fixed() -> u64 { 0 }
+priv fn tactic_kind_eq() -> u64 { 2 }
+priv fn tactic_kind_cast() -> u64 { 3 }
+priv fn tactic_kind_subsingleton() -> u64 { 5 }
+
+/// getCongrSimpKinds.
+priv fn tactic_congr_kinds(mut s: State, fun: u64, infos: Vec<TacticParam>) -> Vec<u64> fails { ElabError } {
+    let mask = tactic_subobject_mask(mut s,fun)?
+    let kinds: Vec<u64> = []
+    for i in 0..infos.len() {
+        let p = infos[i]
+        let kind = if p.result { tactic_kind_fixed() }
+            else if p.prop { tactic_kind_cast() }
+            else if p.instance {
+                if i < mask.len() && mask[i] { tactic_kind_eq() }
+                else if p.decidable && (p.back.any { j => kinds[j] == tactic_kind_eq() }) { tactic_kind_subsingleton() }
+                else { tactic_kind_fixed() }
+            } else { tactic_kind_eq() }
+        kinds.push(kind)
+    }
+    for i in 0..infos.len() {
+        for j in (i+1)..infos.len() {
+            if infos[j].back.contains(i) && (kinds[j] == tactic_kind_eq() || kinds[j] == tactic_kind_fixed()) {
+                kinds[i] = tactic_kind_fixed()
+                break
+            }
+        }
+    }
+    kinds
+}
+
+// The parent structures of a class constructor count as ordinary arguments.
+priv fn tactic_subobject_mask(mut s: State, fun: u64) -> Vec<bool> fails { ElabError } {
+    let .Const { name, .. } = s.terms.at(fun) else { return [] }
+    let .Some(id) = find_const(mut s,name)? else { return [] }
+    let .Constructor { induct,nparams, .. } = s.env.consts[id].kind else { return [] }
+    if !s.env.classes.contains(induct) { return [] }
+    let mask: Vec<bool> = []
+    let ty = s.env.consts[id].ty
+    while s.terms.at(ty) is .Pi { name: field,body, .. } {
+        let sub = mask.len() >= nparams && s.env.structures.get_view(induct) is .Some(info) && info.subobjects.contains(field)
+        mask.push(sub)
+        ty = body
+    }
+    mask
+}
+
+priv struct TacticCongr { proof: u64, ty: u64, kinds: Vec<u64> }
+
+/// Simp.mkCongrSimp?: nothing when plain congruence gives a smaller proof.
+priv fn tactic_simp_congr_theorem(mut s: State, fun: u64) -> Option<TacticCongr> fails { ElabError } {
+    let head = s.terms.at(fun)
+    if head is .Const { name, .. } && (s.matching.rec_info.contains(name) || s.modules.extensions.matchers.contains(name)) { return .None }
+    let infos = tactic_fun_info(mut s,fun,.None)?
+    let kinds = tactic_congr_kinds(mut s,fun,infos)?
+    if !(kinds.any { k => k != tactic_kind_fixed() && k != tactic_kind_eq() }) { return .None }
+    if head is .Const { name,levels } && tactic_congr_const(mut s,name)? is .Some(lemma) {
+        if s.tactics.simp.generated.get_cloned(lemma) == .Some(kinds.clone()) && find_const(mut s,lemma)? is .Some(id) {
+            let ty = meta_const_inst(mut s,id,s.env.consts[id].ty,levels)?
+            return .Some(TacticCongr { proof: s.terms.mk(.Const { name: lemma,levels }),ty,kinds: move kinds })
+        }
+    }
+    tactic_congr_build(mut s,fun,infos,kinds,true)?
+}
+
+/// mkCongrSimpForConst?: the theorem `f.congr_simp`, declared on its first use.
+priv fn tactic_congr_const(mut s: State, name: u64) -> Option<u64> fails { ElabError } {
+    let lemma = s.names.str(name,"congr_simp")
+    if s.tactics.simp.generated.contains(lemma) && find_const(mut s,lemma)?.is_some() { return .Some(lemma) }
+    let .Some(id) = find_const(mut s,name)? else { return .None }
+    let params = s.env.consts[id].params.clone()
+    let us = [s.terms.level(.Param { name: n }) for n in params]
+    let fun = s.terms.mk(.Const { name,levels: s.terms.list(move us) })
+    let infos = tactic_fun_info(mut s,fun,.None)?
+    let kinds = tactic_congr_kinds(mut s,fun,infos)?
+    let .Some(thm) = tactic_congr_build(mut s,fun,infos,kinds,true)? else { return .None }
+    let _ = s.add_const(ConstInfo { name: lemma,params: move params,ty: thm.ty,kind: .Theorem { value: thm.proof } })
+    s.tactics.simp.generated.insert(lemma,thm.kinds.clone())
+    .Some(lemma)
+}
+
+/// mkCongrSimpCore?: when the casts cannot be built, these arguments stay fixed.
+priv fn tactic_congr_build(mut s: State, fun: u64, infos: Vec<TacticParam>, kinds: Vec<u64>, inst_rhs: bool) -> Option<TacticCongr> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let xs: Vec<u64> = []
+    let ds: Vec<u64> = []
+    let ty = infer_type(mut s,fun)?
+    for i in 0..kinds.len() {
+        if !(s.terms.at(ty) is .Pi) { ty = whnf(mut s,ty,.SemiReducible)? }
+        let .Pi { name,info,ty: dom,body } = s.terms.at(ty) else { return .None }
+        let x = s.push_local(LocalDecl { name,info: if kinds[i] == tactic_kind_subsingleton() { .Implicit } else { info },ty: dom })
+        xs.push(x)
+        ds.push(dom)
+        ty = s.terms.instantiate(body,[x])
+    }
+    let rhs: Vec<u64> = []
+    let hyps: Vec<u64> = []
+    let eqs: Vec<Option<u64>> = []
+    for i in 0..kinds.len() {
+        let x = xs[i]
+        hyps.push(x)
+        let r = x
+        let e = Option.None<u64>
+        let .FVar { id } = s.terms.at(x) else { fail .Unsupported("congruence parameter") }
+        let d = s.fvars[id]
+        if kinds[i] == tactic_kind_eq() {
+            r = s.push_local(d)
+            let eq_name = s.names.str(0,"e_${s.names.last(tactic_case_name(s.names,d.name))}")
+            let h = s.push_local(LocalDecl { name: eq_name,info: .Default,ty: match_eq(mut s,d.ty,x,.Some(r))? })
+            hyps.push(r)
+            hyps.push(h)
+            e = .Some(h)
+        } else if kinds[i] == tactic_kind_subsingleton() {
+            let dom = s.terms.instantiate(s.terms.abstract_over(ds[i],xs.slice(0,i)),rhs)
+            r = s.push_local(LocalDecl { name: d.name,info: if inst_rhs { .InstImplicit } else { .Implicit },ty: dom })
+            hyps.push(r)
+        } else if kinds[i] == tactic_kind_cast() {
+            let dom = s.terms.instantiate(s.terms.abstract_over(ds[i],xs.slice(0,i)),rhs)
+            let steps: Vec<(u64,u64,u64,u64)> = []
+            for j in infos[i].back {
+                if kinds[j] == tactic_kind_subsingleton() { fail .Unsupported("congruence cast along a decidable instance") }
+                let .Some(h) = eqs[j] else { continue }
+                let motive = mk_lambda(mut s,[rhs[j]],dom)?
+                steps.push((j,motive,term_type_level(mut s,dom)?,h))
+                dom = s.terms.instantiate(s.terms.abstract_over(dom,[rhs[j]]),[xs[j]])
+            }
+            let n = steps.len()
+            while n > 0 {
+                n -= 1
+                let (j,motive,u,h) = steps[n]
+                r = tactic_constant_app(mut s,"Eq.ndrec",[u,term_type_level(mut s,ds[j])?],[ds[j],xs[j],motive,r,rhs[j],h])?
+            }
+        }
+        rhs.push(r)
+        eqs.push(e)
+    }
+    let lhs = s.terms.apps(fun,xs)
+    let conclusion = match_eq(mut s,infer_type(mut s,lhs)?,lhs,.Some(s.terms.apps(fun,rhs)))?
+    let signature = mk_pi(mut s,hyps,conclusion)?
+    s.ctx = old
+    let proof = tactic_congr_prove(mut s,signature,kinds,0)?
+    .Some(TacticCongr { proof,ty: signature,kinds: kinds.clone() })
+}
+
+// Specialize the congruence type by reflexivity at each equality binder. Then
+// abstract the right endpoint and equality again to build Eq.rec.
+priv fn tactic_congr_prove(mut s: State, ty: u64, kinds: Vec<u64>, i: u64) -> u64 fails { ElabError } {
+    if i == kinds.len() {
+        let .Some((_,a,_)) = tactic_match_eq(mut s,ty)? else { fail .Unsupported("generated congruence result") }
+        return tactic_mk_refl(mut s,a)?
+    }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let (x,rest) = match_open_pi(mut s,ty)?
+    if kinds[i] == tactic_kind_subsingleton() {
+        let (y,tail) = match_open_pi(mut s,rest)?
+        let minor_ty = s.terms.instantiate(s.terms.abstract_over(tail,[y]),[x])
+        let minor = tactic_congr_prove(mut s,minor_ty,kinds,i+1)?
+        let dom = infer_type(mut s,x)?
+        let u = term_type_level(mut s,dom)?
+        let cls = tactic_constant_app(mut s,"Subsingleton",[u],[dom])?
+        let .Some(inst) = synth_instance(mut s,cls)? else { fail .Unsupported("congruence subsingleton decision instance") }
+        let eq = tactic_constant_app(mut s,"Subsingleton.elim",[u],[dom,inst,x,y])?
+        let motive = mk_lambda(mut s,[y],tail)?
+        let pr = tactic_constant_app(mut s,"Eq.ndrec",[term_type_level(mut s,tail)?,u],[dom,x,motive,minor,y,eq])?
+        return mk_lambda(mut s,[x,y],pr)?
+    }
+    if kinds[i] != tactic_kind_eq() { return mk_lambda(mut s,[x],tactic_congr_prove(mut s,rest,kinds,i+1)?)? }
+    let (y,after_y) = match_open_pi(mut s,rest)?
+    let (h,after_h) = match_open_pi(mut s,after_y)?
+    let refl = tactic_mk_refl(mut s,x)?
+    let at_refl = s.terms.instantiate(s.terms.abstract_over(after_h,[y,h]),[x,refl])
+    let minor = tactic_congr_prove(mut s,at_refl,kinds,i+1)?
+    let motive = mk_lambda(mut s,[y,h],after_h)?
+    let alpha = infer_type(mut s,x)?
+    let pr = tactic_constant_app(mut s,"Eq.rec",[term_type_level(mut s,after_h)?,term_type_level(mut s,alpha)?],[alpha,x,motive,minor,y,h])?
+    mk_lambda(mut s,[x,y,h],pr)?
+}
