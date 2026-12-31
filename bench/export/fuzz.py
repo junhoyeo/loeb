@@ -99,8 +99,9 @@ class Record:
 
 
 class Model:
-    def __init__(self, meta, records, meta_raw=None):
+    def __init__(self, meta, records, meta_raw=None, const_table=None):
         self.meta, self.records, self.meta_raw = meta, records, meta_raw
+        self._const_table = const_table  # shared by copies: edits never change expression indices
 
     @classmethod
     def parse(cls, text: str) -> "Model":
@@ -123,7 +124,15 @@ class Model:
         return cls(meta, records, lines[0])
 
     def copy(self) -> "Model":
-        return Model(self.meta, [Record(r.kind, r.idx, copy.deepcopy(r.obj)) for r in self.records])
+        """A copy that shares the records: a mutation replaces the records it changes (see `edit`)."""
+        return Model(self.meta, list(self.records), self.meta_raw, self.const_table())
+
+    def edit(self, pos: int) -> Record:
+        """A private deep copy of the record at `pos`, for a mutation to change in place."""
+        r = self.records[pos]
+        new = Record(r.kind, r.idx, copy.deepcopy(r.obj))
+        self.records[pos] = new
+        return new
 
     def render(self) -> str:
         """The file text. Primitives are numbered again in file order (index 0 is anonymous and
@@ -174,25 +183,39 @@ class Model:
     def universe_params(self) -> set[int]:
         return {n for r in self.decls() for p in self.parts(r) for n in p["levelParams"]}
 
+    def const_table(self) -> dict[int, set[int]]:
+        """For every expression index, the names of the constants it mentions (memoized; an
+        expression only mentions earlier expressions, so one pass in file order fills it)."""
+        table = getattr(self, "_const_table", None)
+        if table is None:
+            table = {}
+            for r in self.records:
+                if r.kind != "expr":
+                    continue
+                obj = r.obj
+                names = set()
+                if "const" in obj:
+                    names.add(obj["const"]["name"])
+                for key in ("fn", "arg", "type", "body", "value", "struct", "expr"):
+                    ref = obj.get(key)
+                    if isinstance(ref, int):
+                        names |= table[ref]
+                table[r.idx] = names
+            self._const_table = table
+        return table
+
     def const_names_used(self, record: Record) -> set[int]:
         """Names of the constants a declaration mentions through its expressions."""
-        table = {r.idx: r.obj for r in self.primitives("expr")}
         body = record.obj[record.decl_kind]
         if record.decl_kind == "inductive":
             roots = [t["type"] for t in body["types"]] + [c["type"] for c in body["ctors"]] \
                 + [rc["type"] for rc in body["recs"]] + [rule["rhs"] for rc in body["recs"] for rule in rc["rules"]]
         else:
             roots = [body["type"]] + ([body["value"]] if "value" in body else [])
-        seen, names, stack = set(), set(), list(roots)
-        while stack:
-            e = stack.pop()
-            if e in seen:
-                continue
-            seen.add(e)
-            obj = table[e]
-            if "const" in obj:
-                names.add(obj["const"]["name"])
-            stack += [obj[k] for k in ("fn", "arg", "type", "body", "value", "struct", "expr") if isinstance(obj.get(k), int)]
+        table = self.const_table()
+        names = set()
+        for e in roots:
+            names |= table[e]
         return names
 
     def name_positions(self) -> dict[int, int]:
@@ -218,7 +241,7 @@ def m_bvar(m, rng):
     if r is None:
         return None
     out = m.copy()
-    rec = out.records[m.position(r)]
+    rec = out.edit(m.position(r))
     rec.obj["bvar"] = rec.obj["bvar"] + rng.choice([1, -1]) if rec.obj["bvar"] > 0 else rec.obj["bvar"] + 1
     return out
 
@@ -228,7 +251,7 @@ def m_app_swap(m, rng):
     if r is None:
         return None
     out = m.copy()
-    obj = out.records[m.position(r)].obj["app"]
+    obj = out.edit(m.position(r)).obj["app"]
     obj["fn"], obj["arg"] = obj["arg"], obj["fn"]
     return out
 
@@ -246,7 +269,7 @@ def m_const_name(m, rng):
     same = [n for n, k in declared if k == len(const["us"])]
     name = pick(rng, same) if same and rng.random() < 0.8 else pick(rng, declared)[0]
     out = m.copy()
-    out.records[m.position(r)].obj["const"]["name"] = name
+    out.edit(m.position(r)).obj["const"]["name"] = name
     return out
 
 
@@ -274,7 +297,7 @@ def m_level_succ(m, rng):
         return None
     out = m.copy()
     r, path = hit
-    rec = out.records[m.position(r)]
+    rec = out.edit(m.position(r))
     holder, key = at(rec.obj, path)
     new = Record("level", m.new_index("level"), {"il": None, "succ": holder[key]})
     new.obj["il"] = new.idx
@@ -289,7 +312,7 @@ def m_level_zero(m, rng):
         return None
     out = m.copy()
     r, path = hit
-    holder, key = at(out.records[m.position(r)].obj, path)
+    holder, key = at(out.edit(m.position(r)).obj, path)
     holder[key] = 0
     return out
 
@@ -299,7 +322,7 @@ def m_max_imax(m, rng):
     if r is None:
         return None
     out = m.copy()
-    obj = out.records[m.position(r)].obj
+    obj = out.edit(m.position(r)).obj
     obj["imax" if "max" in obj else "max"] = obj.pop("max" if "max" in obj else "imax")
     return out
 
@@ -313,7 +336,7 @@ def m_level_param(m, rng):
     if not others:
         return None
     out = m.copy()
-    out.records[m.position(r)].obj["param"] = pick(rng, others)
+    out.edit(m.position(r)).obj["param"] = pick(rng, others)
     return out
 
 
@@ -322,7 +345,7 @@ def m_level_swap(m, rng):
     if r is None:
         return None
     out = m.copy()
-    us = out.records[m.position(r)].obj["const"]["us"]
+    us = out.edit(m.position(r)).obj["const"]["us"]
     i, j = rng.sample(range(len(us)), 2)
     us[i], us[j] = us[j], us[i]
     return out
@@ -338,7 +361,7 @@ def m_sort_level(m, rng):
     if not earlier:
         return None
     out = m.copy()
-    out.records[pos].obj["sort"] = pick(rng, earlier)
+    out.edit(pos).obj["sort"] = pick(rng, earlier)
     return out
 
 
@@ -347,7 +370,7 @@ def m_lam_forall(m, rng):
     if r is None:
         return None
     out = m.copy()
-    obj = out.records[m.position(r)].obj
+    obj = out.edit(m.position(r)).obj
     obj["forallE" if "lam" in obj else "lam"] = obj.pop("lam" if "lam" in obj else "forallE")
     return out
 
@@ -357,7 +380,7 @@ def m_proj_index(m, rng):
     if r is None:
         return None
     out = m.copy()
-    proj = out.records[m.position(r)].obj["proj"]
+    proj = out.edit(m.position(r)).obj["proj"]
     proj["idx"] = proj["idx"] + rng.choice([1, -1]) if proj["idx"] > 0 else proj["idx"] + 1
     return out
 
@@ -374,7 +397,7 @@ def m_proj_type(m, rng):
     if not types:
         return None
     out = m.copy()
-    out.records[pos].obj["proj"]["typeName"] = pick(rng, types)
+    out.edit(pos).obj["proj"]["typeName"] = pick(rng, types)
     return out
 
 
@@ -383,7 +406,7 @@ def m_natval(m, rng):
     if r is None:
         return None
     out = m.copy()
-    obj = out.records[m.position(r)].obj
+    obj = out.edit(m.position(r)).obj
     value = int(obj["natVal"])
     obj["natVal"] = str(value + 1 if value == 0 else value + rng.choice([1, -1]))
     return out
@@ -394,7 +417,7 @@ def m_hint(m, rng):
     if r is None:
         return None
     out = m.copy()
-    body = out.records[m.position(r)].obj["def"]
+    body = out.edit(m.position(r)).obj["def"]
     body["hints"] = pick(rng, [h for h in HINTS if h != body["hints"]])
     return out
 
@@ -406,7 +429,7 @@ def m_thm_def(m, rng):
     if r is None:
         return None
     out = m.copy()
-    rec = out.records[m.position(r)]
+    rec = out.edit(m.position(r))
     body = rec.obj.pop(rec.decl_kind)
     if rec.decl_kind == "thm":
         rec.obj["def"] = {**body, "hints": "opaque", "safety": "safe"}
@@ -415,12 +438,20 @@ def m_thm_def(m, rng):
     return out
 
 
+def users_of(m):
+    """For every declaration, the first later declaration that names one of its constants."""
+    decls = m.decls()
+    names = [{p["name"] for p in m.parts(d)} for d in decls]
+    uses = [m.const_names_used(d) for d in decls]
+    return decls, names, uses
+
+
 def m_drop_decl(m, rng):
     """Drop a declaration, preferring one that a later declaration still names."""
-    decls = m.decls()
+    decls, names, uses = users_of(m)
     if len(decls) < 2:
         return None
-    used = [d for i, d in enumerate(decls) for later in decls[i + 1:] if {p["name"] for p in m.parts(d)} & m.const_names_used(later)]
+    used = [d for i, d in enumerate(decls[:-1]) if any(names[i] & u for u in uses[i + 1:])]
     d = pick(rng, used) if used and rng.random() < 0.8 else pick(rng, decls[:-1])
     out = m.copy()
     del out.records[m.position(d)]
@@ -431,13 +462,12 @@ def m_move_decl(m, rng):
     """Move a declaration line after the first later declaration that names it. The primitives of
     the file stay where they are, so the file is still valid NDJSON; the user now names a constant
     that is not declared yet."""
-    decls = m.decls()
+    decls, names, uses = users_of(m)
     moves = []
     for i, d in enumerate(decls[:-1]):
-        names = {p["name"] for p in m.parts(d)}
-        for later in decls[i + 1:]:
-            if names & m.const_names_used(later):
-                moves.append((d, later))
+        for j in range(i + 1, len(decls)):
+            if names[i] & uses[j]:
+                moves.append((d, decls[j]))
                 break
     hit = pick(rng, moves)
     if hit is None:
@@ -455,7 +485,7 @@ def m_ind_num_params(m, rng):
     if r is None:
         return None
     out = m.copy()
-    types = out.records[m.position(r)].obj["inductive"]["types"]
+    types = out.edit(m.position(r)).obj["inductive"]["types"]
     n = types[0]["numParams"]
     delta = 1 if n == 0 else rng.choice([1, -1])
     for t in types:
@@ -468,7 +498,7 @@ def m_ind_num_indices(m, rng):
     if r is None:
         return None
     out = m.copy()
-    types = out.records[m.position(r)].obj["inductive"]["types"]
+    types = out.edit(m.position(r)).obj["inductive"]["types"]
     n = types[0]["numIndices"]
     delta = 1 if n == 0 else rng.choice([1, -1])
     for t in types:
@@ -493,7 +523,7 @@ def m_ind_ctor_type(m, rng):
     if not others:
         return None
     out = m.copy()
-    target = [c for c in out.records[pos].obj["inductive"]["ctors"] if c["name"] == hit["name"]][0]
+    target = [c for c in out.edit(pos).obj["inductive"]["ctors"] if c["name"] == hit["name"]][0]
     target["type"] = pick(rng, others)
     return out
 
@@ -503,7 +533,7 @@ def m_ind_ctor_order(m, rng):
     if r is None:
         return None
     out = m.copy()
-    types = out.records[m.position(r)].obj["inductive"]["types"]
+    types = out.edit(m.position(r)).obj["inductive"]["types"]
     ctors = types[0]["ctors"]
     rotation = ctors[1:] + ctors[:1]
     for t in types:
@@ -522,7 +552,7 @@ def m_ind_rec_rule(m, rng):
     if not others:
         return None
     out = m.copy()
-    target = [r2 for rc2 in out.records[pos].obj["inductive"]["recs"] if rc2["name"] == rc["name"]
+    target = [r2 for rc2 in out.edit(pos).obj["inductive"]["recs"] if rc2["name"] == rc["name"]
               for r2 in rc2["rules"] if r2["ctor"] == rule["ctor"]][0]
     target["rhs"] = pick(rng, others)
     return out
@@ -535,7 +565,7 @@ def m_ind_k(m, rng):
         return None
     d, rc = hit
     out = m.copy()
-    target = [rc2 for rc2 in out.records[m.position(d)].obj["inductive"]["recs"] if rc2["name"] == rc["name"]][0]
+    target = [rc2 for rc2 in out.edit(m.position(d)).obj["inductive"]["recs"] if rc2["name"] == rc["name"]][0]
     target["k"] = not target["k"]
     return out
 
@@ -679,7 +709,10 @@ def run(args):
     def parse(parent):
         """The model of a closure; rendering it without a mutation must give the file back."""
         text = Path(parent["path"]).read_text(encoding="utf-8")
-        model = Model.parse(text)
+        try:
+            model = Model.parse(text)
+        except (ValueError, json.JSONDecodeError) as e:
+            raise HarnessError(f"{parent['path']} is not a lean4export file: {e}")
         if not model.render_check(text):
             raise HarnessError(f"rendering {parent['path']} without a mutation changed it")
         return model

@@ -1,0 +1,322 @@
+namespace loeb
+
+@derive(Copy, Eq)
+priv struct PinDigest { raw: [u8; 32] }
+
+@derive(Copy, Eq, Show)
+priv enum PinKind { Definition, Theorem, Opaque, Axiom, Quot, Inductive, Constructor, Recursor }
+
+priv fn pin_kind(kind: DeclKind) -> PinKind {
+    match kind {
+        .Definition { .. } => .Definition,
+        .Theorem(_) => .Theorem,
+        .Opaque(_) => .Opaque,
+        .Axiom => .Axiom,
+        .Quot(_) => .Quot,
+        .Inductive(_) => .Inductive,
+        .Constructor(_) => .Constructor,
+        .Recursor(_) => .Recursor,
+    }
+}
+
+priv struct PrimitivePin { kind: PinKind, lean435: str, lean437: str }
+
+@derive(Copy, Eq, Hash)
+priv enum PinJob {
+    Level { id: u64 },
+    Term { id: u64, block: Option<u64> },
+    Declaration { id: u64 },
+    Block { root: u64 },
+}
+
+/// A member's position within the original inductive block. A constructor is numbered
+/// within its type. A recursor is numbered first by type, then by nested auxiliary type.
+@derive(Copy)
+priv enum PinMemberRole { Type, Constructor, Recursor }
+
+@derive(Copy)
+priv struct PinMember { block: u64, role: PinMemberRole, index: u64, constructor: u64 = 0 }
+
+priv fn pin_type_position(k: Kernel, id: u64) -> (u64, u64) fails { Error } {
+    let .Inductive(info) = k.env[id].kind else { fail .BadDeclaration }
+    let all = k.inductives[info].all
+    for i in 0..all.len() { if all[i] == id { return (all[0], i) } }
+    fail .BadDeclaration
+}
+
+priv fn pin_member(k: Kernel, id: u64) -> Option<PinMember> fails { Error } {
+    match k.env[id].kind {
+        .Inductive(_) => {
+            let (block, index) = pin_type_position(k, id)?
+            .Some(PinMember { block, role: .Type, index })
+        },
+        .Constructor(c) => {
+            let info = k.constructors[c]
+            let (block, index) = pin_type_position(k, info.induct)?
+            .Some(PinMember { block, role: .Constructor, index, constructor: info.cidx })
+        },
+        .Recursor(r) => {
+            let all = k.recursors[r].all
+            if all.is_empty() { fail .BadDeclaration }
+            let block = all[0]
+            for i in 0..all.len() {
+                if k.env[id].name == recursor_name(k.env[all[i]].name) {
+                    return .Some(PinMember { block, role: .Recursor, index: i })
+                }
+            }
+            let .Inductive(info) = k.env[block].kind else { fail .BadDeclaration }
+            for i in 0..k.inductives[info].nnested {
+                if k.env[id].name == aux_recursor_name(k.env[block].name, i) {
+                    return .Some(PinMember { block, role: .Recursor, index: all.len() + i })
+                }
+            }
+            fail .BadDeclaration
+        },
+        .Definition { .. } | .Theorem(_) | .Opaque(_) | .Axiom | .Quot(_) => .None,
+    }
+}
+
+priv fn pin_local_member(k: Kernel, block: Option<u64>, id: u64) -> Option<PinMember> fails { Error } {
+    if block is .Some(root) && pin_member(k, id)? is .Some(m) && m.block == root { return .Some(m) }
+    .None
+}
+
+priv fn pin_level(id: u64) -> PinJob { .Level(id) }
+priv fn pin_term(id: u64, block: Option<u64>) -> PinJob { .Term { id, block } }
+priv fn pin_declaration(id: u64) -> PinJob { .Declaration(id) }
+
+priv fn pin_ref_input(k: Kernel, mut inputs: Vec<PinJob>, block: Option<u64>, id: u64) fails { Error } {
+    if pin_local_member(k, block, id)?.is_none() { inputs.push(pin_declaration(id)) }
+}
+
+priv fn pin_block_inputs(k: Kernel, root: u64) -> Vec<PinJob> fails { Error } {
+    let .Inductive(info) = k.env[root].kind else { fail .BadDeclaration }
+    let inputs: Vec<PinJob> = []
+    let scope = Option.Some(root)
+    for ty in k.inductives[info].all {
+        let .Inductive(t) = k.env[ty].kind else { fail .BadDeclaration }
+        inputs.push(pin_term(k.env[ty].ty, scope))
+        for ctor in k.inductives[t].ctors { inputs.push(pin_term(k.env[ctor].ty, scope)) }
+    }
+    inputs
+}
+
+priv fn pin_inputs(k: Kernel, j: PinJob) -> Vec<PinJob> fails { Error } {
+    match j {
+        .Level(id) => match k.levels[id] {
+            .Zero | .Param(_) => [],
+            .Succ(x) => [pin_level(x)],
+            .Max { a, b } | .IMax { a, b } => [pin_level(a), pin_level(b)],
+        },
+        .Term { id, block } => match k.nodes[id] {
+            .Sort(level) => [pin_level(level)],
+            .Var(_) | .NatLit(_) | .StrLit(_) => [],
+            .FVar(_) => fail .BadDeclaration,
+            .App { fun, arg } => [pin_term(fun, block), pin_term(arg, block)],
+            .Lam { domain, body } | .Pi { domain, body } => [pin_term(domain, block), pin_term(body, block)],
+            .Let { ty, value, body } => [pin_term(ty, block), pin_term(value, block), pin_term(body, block)],
+            .Const { id: d, levels } => {
+                let inputs = [pin_level(l) for l in k.instances[levels].us]
+                pin_ref_input(k, mut inputs, block, d)?
+                inputs
+            },
+            .Proj { strukt, value, .. } => {
+                let inputs: Vec<PinJob> = [pin_term(value, block)]
+                pin_ref_input(k, mut inputs, block, strukt)?
+                inputs
+            },
+        },
+        .Declaration(id) => match k.env[id].kind {
+            .Definition { value, .. } => [pin_term(k.env[id].ty, .None), pin_term(value, .None)],
+            .Axiom | .Theorem(_) | .Opaque(_) => [pin_term(k.env[id].ty, .None)],
+            .Quot(_) => [],
+            .Inductive(_) | .Constructor(_) | .Recursor(_) => {
+                let .Some(m) = pin_member(k, id)? else { fail .BadDeclaration }
+                let inputs: Vec<PinJob> = [PinJob.Block(m.block)]
+                // The block determines the recursor, but its motive's universe rank may
+                // change when the input parameters are renamed. Commit its signature too.
+                if m.role is .Recursor { inputs.push(pin_term(k.env[id].ty, .Some(m.block))) }
+                inputs
+            },
+        },
+        .Block(root) => pin_block_inputs(k, root)?,
+    }
+}
+
+priv fn pin_append_str(mut b: std.bytes.Bytes, text: str) {
+    b.push_u64_le(text.len())
+    b.push_str(text)
+}
+
+priv fn pin_append_digest(mut b: std.bytes.Bytes, cache: Map<PinJob, PinDigest>, j: PinJob) fails { Error } {
+    let .Some(digest) = cache.lookup(j) else { fail .BadDeclaration }
+    b.push_bytes(digest.raw)
+}
+
+priv fn pin_append_member(mut b: std.bytes.Bytes, m: PinMember) {
+    b.push_byte(match m.role { .Type => 0, .Constructor => 1, .Recursor => 2 })
+    b.push_u64_le(m.index)
+    if m.role is .Constructor { b.push_u64_le(m.constructor) }
+}
+
+priv fn pin_append_ref(k: Kernel, mut b: std.bytes.Bytes, cache: Map<PinJob, PinDigest>, block: Option<u64>, id: u64) fails { Error } {
+    if pin_local_member(k, block, id)? is .Some(m) {
+        b.push_byte(0)
+        pin_append_member(mut b, m)
+    } else {
+        b.push_byte(1)
+        pin_append_digest(mut b, cache, pin_declaration(id))?
+    }
+}
+
+priv fn pin_write_level(k: Kernel, mut b: std.bytes.Bytes, cache: Map<PinJob, PinDigest>, id: u64) fails { Error } {
+    match k.levels[id] {
+        .Zero => b.push_byte(0),
+        .Param(i) => { b.push_byte(1); b.push_u64_le(i) },
+        .Succ(x) => { b.push_byte(2); pin_append_digest(mut b, cache, pin_level(x))? },
+        .Max { a, b: r } => {
+            b.push_byte(3)
+            pin_append_digest(mut b, cache, pin_level(a))?
+            pin_append_digest(mut b, cache, pin_level(r))?
+        },
+        .IMax { a, b: r } => {
+            b.push_byte(4)
+            pin_append_digest(mut b, cache, pin_level(a))?
+            pin_append_digest(mut b, cache, pin_level(r))?
+        },
+    }
+}
+
+priv fn pin_write_term(k: Kernel, mut b: std.bytes.Bytes, cache: Map<PinJob, PinDigest>, id: u64, block: Option<u64>) fails { Error } {
+    match k.nodes[id] {
+        .Sort(level) => { b.push_byte(0); pin_append_digest(mut b, cache, pin_level(level))? },
+        .Var(i) => { b.push_byte(1); b.push_u64_le(i) },
+        .FVar(_) => fail .BadDeclaration,
+        .Const { id: d, levels } => {
+            b.push_byte(2)
+            pin_append_ref(k, mut b, cache, block, d)?
+            b.push_u64_le(k.instances[levels].us.len())
+            for l in k.instances[levels].us { pin_append_digest(mut b, cache, pin_level(l))? }
+        },
+        .App { fun, arg } => {
+            b.push_byte(3)
+            pin_append_digest(mut b, cache, pin_term(fun, block))?
+            pin_append_digest(mut b, cache, pin_term(arg, block))?
+        },
+        .Lam { domain, body } => {
+            b.push_byte(4)
+            pin_append_digest(mut b, cache, pin_term(domain, block))?
+            pin_append_digest(mut b, cache, pin_term(body, block))?
+        },
+        .Pi { domain, body } => {
+            b.push_byte(5)
+            pin_append_digest(mut b, cache, pin_term(domain, block))?
+            pin_append_digest(mut b, cache, pin_term(body, block))?
+        },
+        .Let { ty, value, body } => {
+            b.push_byte(6)
+            pin_append_digest(mut b, cache, pin_term(ty, block))?
+            pin_append_digest(mut b, cache, pin_term(value, block))?
+            pin_append_digest(mut b, cache, pin_term(body, block))?
+        },
+        .Proj { strukt, index, value } => {
+            b.push_byte(7)
+            pin_append_ref(k, mut b, cache, block, strukt)?
+            b.push_u64_le(index)
+            pin_append_digest(mut b, cache, pin_term(value, block))?
+        },
+        .NatLit(n) => {
+            b.push_byte(8)
+            b.push_u64_le(k.nats[n].limbs.len())
+            for word in k.nats[n].limbs { b.push_u32_le(word) }
+        },
+        .StrLit(s) => {
+            b.push_byte(9)
+            pin_append_str(mut b, k.strings[s])
+        },
+    }
+}
+
+priv fn pin_write_signature(k: Kernel, mut b: std.bytes.Bytes, cache: Map<PinJob, PinDigest>, id: u64, block: Option<u64>) fails { Error } {
+    b.push_u64_le(k.env[id].arity)
+    pin_append_digest(mut b, cache, pin_term(k.env[id].ty, block))?
+}
+
+priv fn pin_write_decl(k: Kernel, mut b: std.bytes.Bytes, cache: Map<PinJob, PinDigest>, id: u64) fails { Error } {
+    match k.env[id].kind {
+        .Axiom => {
+            b.push_byte(0)
+            pin_append_str(mut b, k.env[id].name)
+            pin_write_signature(k, mut b, cache, id, .None)?
+        },
+        .Definition { value, .. } => {
+            b.push_byte(1)
+            pin_write_signature(k, mut b, cache, id, .None)?
+            pin_append_digest(mut b, cache, pin_term(value, .None))?
+        },
+        .Theorem(_) => { b.push_byte(2); pin_write_signature(k, mut b, cache, id, .None)? },
+        .Opaque(_) => { b.push_byte(3); pin_write_signature(k, mut b, cache, id, .None)? },
+        .Quot(kind) => {
+            b.push_byte(4)
+            b.push_byte(match kind { .Type => 0, .Mk => 1, .Lift => 2, .Ind => 3 })
+        },
+        .Inductive(_) | .Constructor(_) | .Recursor(_) => {
+            let .Some(m) = pin_member(k, id)? else { fail .BadDeclaration }
+            b.push_byte(5)
+            pin_append_digest(mut b, cache, .Block(m.block))?
+            pin_append_member(mut b, m)
+            if m.role is .Recursor { pin_write_signature(k, mut b, cache, id, .Some(m.block))? }
+        },
+    }
+}
+
+priv fn pin_write_block(k: Kernel, mut b: std.bytes.Bytes, cache: Map<PinJob, PinDigest>, root: u64) fails { Error } {
+    let .Inductive(info) = k.env[root].kind else { fail .BadDeclaration }
+    let all = k.inductives[info].all
+    let scope = Option.Some(root)
+    b.push_u64_le(k.inductives[info].nparams)
+    b.push_u64_le(all.len())
+    for ty in all {
+        let .Inductive(t) = k.env[ty].kind else { fail .BadDeclaration }
+        pin_append_str(mut b, k.env[ty].name)
+        pin_write_signature(k, mut b, cache, ty, scope)?
+        b.push_u64_le(k.inductives[t].ctors.len())
+        for ctor in k.inductives[t].ctors {
+            pin_append_str(mut b, k.env[ctor].name)
+            pin_write_signature(k, mut b, cache, ctor, scope)?
+        }
+    }
+}
+
+priv fn pin_finish(k: Kernel, cache: Map<PinJob, PinDigest>, j: PinJob) -> PinDigest fails { Error } {
+    let b = std.bytes.Bytes.with_capacity(80)
+    b.push_str("loeb.primitive.v1")
+    match j {
+        .Level(id) => { b.push_byte(0); pin_write_level(k, mut b, cache, id)? },
+        .Term { id, block } => { b.push_byte(1); pin_write_term(k, mut b, cache, id, block)? },
+        .Declaration(id) => { b.push_byte(2); pin_write_decl(k, mut b, cache, id)? },
+        .Block(root) => { b.push_byte(3); pin_write_block(k, mut b, cache, root)? },
+    }
+    PinDigest { raw: std.crypto.sha256(b.view_of()) }
+}
+
+/// Hash the checked DAG, not its arena numbering. The explicit stack handles a long
+/// definition chain without making one host call per definition.
+priv fn pin_digest(k: Kernel, mut cache: Map<PinJob, PinDigest>, id: u64) -> PinDigest fails { Error } {
+    let root = pin_declaration(id)
+    let pending: Vec<(PinJob, bool)> = [(root, false)]
+    while !pending.is_empty() {
+        let last = pending.len() - 1
+        let (j, ready) = pending[last]
+        pending.truncate(last)
+        if cache.contains(j) { continue }
+        if ready {
+            cache.insert(j, pin_finish(k, cache, j)?)
+        } else {
+            pending.push((j, true))
+            for dep in pin_inputs(k, j)? { if !cache.contains(dep) { pending.push((dep, false)) } }
+        }
+    }
+    let .Some(result) = cache.lookup(root) else { fail .BadDeclaration }
+    result
+}
