@@ -84,6 +84,29 @@ noncomputable def mapList (α β : Type) (f : α → β) : List α → List β :
 /-- A `match` would bring `Unit` and `PUnit`, so recursion uses the builtin recursor. -/
 noncomputable def notBool : Bool → Bool := Bool.rec (motive := fun _ => Bool) Bool.false Bool.true
 
+/-- Declared as `v, u`, but the kernel orders the names `u, v`: `u` is parameter 0. -/
+def swap.{v, u} (α : Sort v) (_β : Sort u) : Sort v := α
+
+/-- Two instances of `swap`, whose level for `u` goes first on the wire. -/
+def useSwap.{b, a} (α : Sort b) (β : Sort a) : Sort b := swap.{b, 1} (swap.{b, a} α β) Nat
+
+/- The elaborator cannot make universe parameters with numeric limbs. `manyParams` has
+   the type `Sort p₀ → Sort p₁ → … → Prop` for its parameters in the declared order, and
+   `useMany` instantiates each one with its own explicit level. -/
+open Elab Command in
+run_cmd do
+  let declared := [`x.b, .num `x 10, .str .anonymous "x", .num .anonymous 7, `x.a.z, .num `x 9, `w.z.z]
+  let sorts (levels : List Level) (body : Expr) :=
+    levels.foldr (fun l e => .forallE `x (.sort l) e .default) body
+  let lams (levels : List Level) (body : Expr) :=
+    levels.foldr (fun l e => .lam `x (.sort l) e .default) body
+  let params := declared.map Level.param
+  let explicit := (List.range declared.length).map fun n => (List.range n).foldl (fun l _ => .succ l) Level.zero
+  let define (name : Name) (levelParams : List Name) (type value : Expr) :=
+    liftCoreM <| addDecl <| .defnDecl { name, levelParams, type, value, hints := .abbrev, safety := .safe }
+  define `LoebBundle.manyParams declared (sorts params (.sort .zero)) (lams params (.const ``True []))
+  define `LoebBundle.useMany [] (sorts explicit (.sort .zero)) (.const `LoebBundle.manyParams explicit)
+
 /-! ## Rejected examples -/
 
 theorem usesPropext : (True → True) = True := propext (Iff.intro (fun _ => True.intro) (fun _ h => h))
@@ -138,8 +161,13 @@ private def popTerm (stack : Array Entry) : Except String (Expr × Array Entry) 
   let some (.term e) := stack.back? | throw "term expected"
   return (e, stack.pop)
 
-/-- Apply one opcode line. `const` names a builtin or an earlier block, with its arity. -/
-private def step (blocks : Array Block) (params : List Name) (stack : Array Entry) (line : String) :
+/-- Universe parameters in the order of `param N`. -/
+private def ranked (params : List Name) : List Name :=
+  params.mergeSort (Loeb.Bundle.nameCmp · · |>.isLE)
+
+/-- Apply one opcode line. `const` names a builtin or an earlier block, with its arity.
+    `params` is in rank order. -/
+private def step (find : Name → Option ConstantInfo) (blocks : Array Block) (params : List Name) (stack : Array Entry) (line : String) :
     Except String (Array Entry) := do
   match line.splitOn " " with
   | ["zero"] => return stack.push (.level .zero)
@@ -192,6 +220,10 @@ private def step (blocks : Array Block) (params : List Name) (stack : Array Entr
       | none, some block => pure block.arity
       | none, none => throw s!"`const {name}` is neither a builtin nor an earlier block"
     unless arity == k do throw s!"`const {name} {k}`: arity {arity}"
+    -- Back from rank order to the declaration order of `Expr.const`.
+    if (Loeb.Bundle.builtinArity (token name)).isNone then
+      let some info := find (token name) | throw s!"unknown constant `{name}`"
+      levels := info.levelParams.map fun p => levels[(ranked info.levelParams).idxOf p]!
     return stack.push (.term (.const (token name) levels))
   | _ => throw s!"unknown opcode `{line}`"
 
@@ -213,13 +245,13 @@ private def decode (find : Name → Option ConstantInfo) (lines : Array String) 
     if name.isEmpty || name.any Char.isWhitespace then throw s!"bad name `{name}`"
     if blocks.any (·.name == name) then throw s!"duplicate block `{name}`"
     let params := match find (token name) with
-      | some info => info.levelParams
+      | some info => ranked info.levelParams
       | none => (List.range arity).map (fun i => Name.mkSimple s!"u{i}")
     i := i + 1
     let mut stack : Array Entry := #[]
     let mut count := 0
     while i < lines.size && lines[i]! != "end" do
-      stack ← step blocks params stack lines[i]!
+      stack ← step find blocks params stack lines[i]!
       count := count + 1
       i := i + 1
     unless i < lines.size do throw "missing `end`"
@@ -303,11 +335,81 @@ private def wide : Nat → Expr → Expr
 private def headers (lines : Array String) : Array String :=
   lines.filter fun l => l.startsWith "def " || l.startsWith "theorem "
 
+/-- Names in the kernel's order. The last two would change places in UTF-16. -/
+private def ascending : List Name :=
+  let root := Name.str .anonymous
+  [.anonymous, .num .anonymous 2, .str (.num .anonymous 2) "a", .num .anonymous 10, root "", root "B",
+   root "a", .num `a 2, .num (.num `a 2) 0, .num `a 10, .num `a (2 ^ 64), `a.B, `a.b, .str (.num `a.b 1) "z", `a.b.c,
+   `a.c, `b, `b.a, `u, `u_1, `u_10, `u_2, `v, root "é", root "α", root "α₁", root "ａ", root "𝒰"]
+
+/-- Lean's kernel on the question whether `p` precedes `q`. With `r` after both, and
+    `N` the normal form of `R = max p (max (q+1) r)`, `mk_imax p N` is `mk_max p N`, which
+    is `N` only if `p` is the left child of `N`, the least of the three. So `imax p R` and
+    `R` are equivalent exactly when `p` is the least. They are compared as sorts, without
+    a successor around them, because `normalize` moves a successor into `max` but not
+    into `imax`. -/
+private def kernelLt (env : Environment) (p q : Name) : CommandElabM Bool := do
+  let r := Name.mkSimple (String.singleton (Char.ofNat 0x10ffff))
+  let rhs : Level := .max (.param p) (.max (.succ (.param q)) (.param r))
+  let lhs : Level := .imax (.param p) rhs
+  let prop : Expr := .sort .zero
+  let predicate : Expr := .forallE `x (.sort lhs) prop .default
+  let decl : Declaration := .defnDecl {
+    name := `LoebBundle.probe, levelParams := [q, r, p]
+    type := .forallE `f predicate (.forallE `x (.sort rhs) prop .default) .default
+    value := .lam `f predicate (.lam `x (.sort rhs) (.app (.bvar 1) (.bvar 0)) .default) .default
+    hints := .abbrev, safety := .safe }
+  match env.toKernelEnv.addDeclCore 0 0 decl none with
+  | .ok _ => return true
+  | .error (.appTypeMismatch ..) => return false
+  | .error e => throwError "probe {p} {q}: {e.toMessageData {}}"
+
+/-- Export `root` and compare the text of the bundle. -/
+private def expectLines (env : Environment) (root : Name) (expected : List String) : CommandElabM Unit := do
+  match Loeb.Bundle.exportDecl env root with
+  | .error msg => throwError msg
+  | .ok lines => unless lines.toList == expected do throwError "{root}: {lines}"
+
 run_cmd do
   let env ← getEnv
+  -- `nameCmp` is the kernel's order of universe parameters, for every pair in both directions.
+  let names := ascending.toArray
+  for i in [0:names.size] do
+    for j in [0:names.size] do
+      let (p, q) := (names[i]!, names[j]!)
+      unless Loeb.Bundle.nameCmp p q == compare i j do throwError "nameCmp {p} {q}"
+      if i != j then
+        unless (← kernelLt env p q) == (i < j) do throwError "Lean's kernel: {p} {q}"
+  -- `param N` is a rank, and the levels of `const` follow the ranks of its declaration.
+  expectLines env ``useSwap [
+    "loeb 2",
+    "def LoebBundle.swap 2",
+    "param 1", "sort", "param 0", "sort", "param 1", "sort", "pi", "pi",
+    "param 1", "sort", "param 0", "sort", "var 1", "lam", "lam",
+    "end",
+    "def LoebBundle.useSwap 2",
+    "param 1", "sort", "param 0", "sort", "param 1", "sort", "pi", "pi",
+    "param 1", "sort", "param 0", "sort",
+    "zero", "succ", "param 1", "const LoebBundle.swap 2",
+    "param 0", "param 1", "const LoebBundle.swap 2", "var 1", "app", "var 0", "app", "app",
+    "const Nat 0", "app",
+    "lam", "lam",
+    "end"]
+  -- Ranks: 7, w.z.z, x, x.9, x.10, x.a.z, x.b. Declared: x.b, x.10, x, 7, x.a.z, x.9, w.z.z.
+  let sorts (levels : List (List String)) (body close : String) :=
+    levels.flatMap (· ++ ["sort"]) ++ body :: levels.map fun _ => close
+  let params := [6, 4, 2, 0, 5, 3, 1].map fun n : Nat => [s!"param {n}"]
+  let explicit (n : Nat) := "zero" :: List.replicate n "succ"
+  let telescope (levels : List (List String)) :=
+    levels.flatMap (· ++ ["sort"]) ++ ["zero", "sort"] ++ levels.map fun _ => "pi"
+  expectLines env `LoebBundle.useMany <|
+    ["loeb 2", "def LoebBundle.manyParams 7"] ++ telescope params ++ sorts params "const True 0" "lam" ++ ["end"]
+    ++ ["def LoebBundle.useMany 0"] ++ telescope ((List.range 7).map explicit)
+    ++ [3, 6, 2, 5, 1, 4, 0].flatMap explicit ++ ["const LoebBundle.manyParams 7", "end"]
   let positives : Array Name := #[``trueIntro, ``polyId, ``eqTrans, ``rewrite, ``andSwap, ``iffMp, ``orSwap, ``exNat,
     ``exElim, ``falseElim, ``trueRec, ``letTrue, ``typeOne, ``maxSort, ``imaxSort, ``rawLit, ``double, ``doubleZero,
-    ``chain1, ``chain2, ``chainEq, ``andTrue, ``length, ``lengthCons, ``mapList, ``notBool]
+    ``chain1, ``chain2, ``chainEq, ``andTrue, ``length, ``lengthCons, ``mapList, ``notBool,
+    ``swap, ``useSwap, `LoebBundle.manyParams, `LoebBundle.useMany]
   -- The whitelist agrees with Lean 4.35.0.
   for (n, k) in [(``Eq, 1), (``Eq.refl, 1), (``Eq.rec, 2), (``And, 0), (``And.intro, 0),
       (``And.left, 0), (``And.right, 0), (``And.rec, 1), (``Exists, 1), (``Exists.intro, 1), (``Exists.rec, 1),
@@ -420,6 +522,6 @@ end Check
   LoebBundle.iffMp LoebBundle.orSwap LoebBundle.exNat LoebBundle.exElim LoebBundle.falseElim LoebBundle.trueRec
   LoebBundle.letTrue LoebBundle.typeOne LoebBundle.maxSort LoebBundle.imaxSort LoebBundle.rawLit LoebBundle.double
   LoebBundle.doubleZero LoebBundle.chainEq LoebBundle.andTrue LoebBundle.length LoebBundle.lengthCons
-  LoebBundle.mapList LoebBundle.notBool
+  LoebBundle.mapList LoebBundle.notBool LoebBundle.useSwap LoebBundle.useMany
 
 end LoebBundle
