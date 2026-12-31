@@ -291,7 +291,8 @@ bundle through Lean's kernel API, without the elaborator. The test fails when
 one verdict is different, in either direction. It has three parts:
 
 1. **Universe levels.** [levels.py](bench/differential/levels.py) generates
-   proofs that use levels in every place where the kernel looks at them.
+   proofs that use levels in every place where the kernel looks at them, and
+   typed terms whose `let` variables must unfold.
 2. **Primitives.** [Primitives.lean](bench/differential/Primitives.lean) has
    173 definitions and theorems that use all 37 primitives.
 3. **Mathlib.** The 181 theorems of the Mathlib benchmark.
@@ -305,7 +306,7 @@ Results for seeds 1 to 3, with 20 mutants for each proof:
 
 | Proofs | Accepted by both | Rejected by both | Different verdict | Crashes |
 | --- | --- | --- | --- | --- |
-| Generated uses of universe levels | 10,013 | 4,987 | 0 | 0 |
+| Generated uses of universe levels | 10,021 | 4,979 | 0 | 0 |
 | Declarations about the primitives | 173 | 0 | 0 | 0 |
 | Mutants of them | 1,246 | 8,750 | 0 | 0 |
 | Mathlib theorems | 181 | 0 | 0 | 0 |
