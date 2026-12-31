@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast check of twelve library files against a recorded result, by declaration name.
+"""Fast check of thirteen library files against a recorded result, by declaration name.
 
     canary.sh BASE.json                     prints lost names and newly wrong types
     canary.py --from-survey DIR OUT.json    make BASE.json from a library survey
@@ -39,6 +39,7 @@ FILES = {
     "Init.Data.Array.MinMax": (100, 3),                           # native tactics
     "Std.Tactic.BVDecide.Bitblast.BVExpr.Circuit.Impl.Operations.Extract": (140, 1),  # inductive headers
     "Mathlib.Probability.ConditionalProbability": (5450, 31),     # scoped macros, unexpanders
+    "Mathlib.AlgebraicGeometry.EllipticCurve.Affine.AddSubMap": (6000, 40),  # numbering of the helper proofs
     "Mathlib.Tactic.DefEqAbuse": (310, 4),                        # syntax, elab and elab_rules commands
 }
 PYTHON_MB = 150
