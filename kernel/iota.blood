@@ -1,0 +1,121 @@
+namespace loeb
+
+// The reduction of recursors, from the tables that an inductive declaration fills: a port of
+// inductive.h and of the functions of inductive.cpp that it calls.
+
+/// Lean's `inductive_reduce_rec`.
+priv fn inductive_reduce_rec(mut k: Kernel, e: u64) -> Option<u64> fails { Error } {
+    let (head, n) = spine(k, e)
+    let .Const { id, levels } = k.nodes[head] else { return .None }
+    let .Recursor(info) = k.env[id].kind else { return .None }
+    let first_index = k.recursors[info].nparams + k.recursors[info].nmotives + k.recursors[info].nminors
+    let major_at = first_index + k.recursors[info].nindices
+    if major_at >= n { return .None }
+    let args = spine_args(k, e, n)
+    let family = major_induct(k, id, major_at)
+    let major = args[major_at]
+    if k.recursors[info].k { major = to_cnstr_when_k(mut k, info, family, major)? }
+    major = tc_whnf(mut k, major)?
+    major = match k.nodes[major] {
+        .NatLit(_) => nat_lit_to_constructor(mut k, major) ?? major,
+        .StrLit(_) => tc_whnf(mut k, str_lit_to_constructor(mut k, major) ?? major)?,
+        _ => to_cnstr_when_structure(mut k, family, major)?,
+    }
+    let .Some(rule) = rec_rule_for(k, info, major) else { return .None }
+    let (_, count) = spine(k, major)
+    if rule.nfields > count { return .None }
+    let fields = spine_args(k, major, rule.nfields)
+    let rhs = rule_at(mut k, levels, rule.rhs)
+    // The parameters, the motives and the minor premises. The constructor of a nested type has
+    // another number of parameters than the recursor, so its fields are counted from the end.
+    let applied = mk_app(mut k, rhs, args[0..first_index].to_vec())
+    let reduced = mk_app(mut k, applied, fields)
+    .Some(mk_app(mut k, reduced, args[major_at + 1..n].to_vec()))
+}
+
+/// Lean's `get_major_induct`: the inductive type of the major premise.
+priv fn major_induct(k: Kernel, recursor: u64, major_at: u64) -> Option<u64> {
+    let ty = k.env[recursor].ty
+    for _ in 0..major_at {
+        let .Pi { body, .. } = k.nodes[ty] else { return .None }
+        ty = body
+    }
+    let .Pi { domain, .. } = k.nodes[ty] else { return .None }
+    let .Const { id, .. } = k.nodes[spine(k, domain).0] else { return .None }
+    .Some(id)
+}
+
+/// Lean's `get_rec_rule_for`.
+priv fn rec_rule_for(k: Kernel, info: u64, major: u64) -> Option<RecRule> {
+    let .Const { id, .. } = k.nodes[spine(k, major).0] else { return .None }
+    for rule in k.recursors[info].rules { if rule.ctor == id { return .Some(rule) } }
+    .None
+}
+
+/// The right side of a rule at the levels of the recursor.
+priv fn rule_at(mut k: Kernel, instance: u64, rhs: u64) -> u64 {
+    let key = pair_key(instance, rhs)
+    if cache_get(k.rule_cache, key) is .Some(r) { return r }
+    let own = canon(mut k, rhs)
+    let r = instantiate_params(mut k, own, k.instances[instance].us.clone())
+    cache_put(mut k.rule_cache, key, r)
+    r
+}
+
+/// Lean's `to_cnstr_when_K`: any proof of a type with K counts as its constructor when the
+/// type is the one of the constructor.
+priv fn to_cnstr_when_k(mut k: Kernel, info: u64, family: Option<u64>, e: u64) -> u64 fails { Error } {
+    let ty = tc_infer(mut k, e)?
+    let app_type = tc_whnf(mut k, ty)?
+    let (head, n) = spine(k, app_type)
+    let .Const { id, levels } = k.nodes[head] else { return e }
+    if family != Option.Some(id) { return e }
+    // Lean's `mk_nullary_cnstr`.
+    let .Some(ctor) = first_ctor(k, id) else { return e }
+    let args = spine_args(k, app_type, n)
+    let ctor_term = intern(mut k, ctor, k.instances[levels].us.clone())
+    let nparams = std.num.min(k.recursors[info].nparams, n)
+    let new = mk_app(mut k, ctor_term, args[0..nparams].to_vec())
+    let new_type = tc_infer(mut k, new)?
+    if tc_defeq(mut k, app_type, new_type)? { new } else { e }
+}
+
+/// Lean's `get_first_cnstr`.
+priv fn first_ctor(k: Kernel, decl: u64) -> Option<u64> {
+    let .Inductive(info) = k.env[decl].kind else { return .None }
+    if k.inductives[info].ctors.is_empty() { .None } else { .Some(k.inductives[info].ctors[0]) }
+}
+
+/// Lean's `is_non_rec_structure`.
+priv fn is_non_rec_structure(k: Kernel, decl: u64) -> bool {
+    let .Inductive(info) = k.env[decl].kind else { return false }
+    k.inductives[info].ctors.len() == 1 && k.inductives[info].nindices == 0 && !k.inductives[info].is_rec
+}
+
+/// Lean's `to_cnstr_when_structure`: `e` as `mk e.1 .. e.n`. Not for a proposition, because
+/// its projections need not exist.
+priv fn to_cnstr_when_structure(mut k: Kernel, family: Option<u64>, e: u64) -> u64 fails { Error } {
+    let .Some(induct) = family else { return e }
+    if !is_non_rec_structure(k, induct) || is_constructor_app(k, e) { return e }
+    let ty = tc_infer(mut k, e)?
+    let e_type = tc_whnf(mut k, ty)?
+    let (head, n) = spine(k, e_type)
+    let .Const { id, levels } = k.nodes[head] else { return e }
+    if id != induct || tc_is_prop(mut k, e_type)? { return e }
+    // Lean's `expand_eta_struct`.
+    let .Some(ctor) = first_ctor(k, id) else { return e }
+    let .Constructor(info) = k.env[ctor].kind else { return e }
+    let args = spine_args(k, e_type, n)
+    let ctor_term = intern(mut k, ctor, k.instances[levels].us.clone())
+    let nparams = std.num.min(k.constructors[info].nparams, n)
+    let result = mk_app(mut k, ctor_term, args[0..nparams].to_vec())
+    for index in 0..k.constructors[info].nfields {
+        let arg = mk(mut k, .Proj { strukt: id, index, value: e })
+        result = mk(mut k, .App { fun: result, arg })
+    }
+    result
+}
+
+priv fn is_constructor_app(k: Kernel, e: u64) -> bool {
+    k.nodes[spine(k, e).0] is .Const { id, .. } && k.env[id].kind is .Constructor(_)
+}
