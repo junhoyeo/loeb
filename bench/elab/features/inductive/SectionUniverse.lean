@@ -20,3 +20,26 @@ structure Two (β : Type _) (b : Box α 0) where
   y : β
 structure Late where
   b : Box α 0
+structure Two' (β : Type _) (b : Box α 0) : Type _ where
+  y : β
+inductive Three (β : Type _) (b : Box α 0) : Type _
+  | mk : β → Three β b
+def two (β : Type _) (b : Box α 0) : Type _ := β × α
+
+structure Vc (α : Type) [Hashable α] [DecidableEq α] (n : Nat) where
+  xs : List α
+structure Vd (α : Type u) [Hashable α] (n : Nat) where
+  xs : List α
+section Hash
+variable [Hashable α] [DecidableEq α]
+structure T1 (aig : List α) (len : Nat) where
+  {w : Nat}
+  start : Nat
+structure T2 (aig : List α) (len : Nat) where
+  start : Nat
+structure T3 (aig : List α) where
+  {w : Nat}
+  vec : Vd α w
+inductive T4 (aig : List α)
+  | mk (n : Nat) : T4 aig
+end Hash
