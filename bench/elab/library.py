@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Frozen strict library survey. Atomic per-file checkpoints; at most two independent files."""
+"""Frozen strict library survey. Atomic per-file checkpoints; files run in parallel within a memory budget."""
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +20,7 @@ import tempfile
 import threading
 import time
 
-from compare import CLASSES, DUMP, HERE, LEAN, SAME_TERMS, absolute, frontend, lean, report
+from compare import CLASSES, DUMP, HERE, LEAN, SAME_TERMS, Killed, absolute, frontend, lean, report
 from declarations import digest, unmatched
 from measure import MODULES
 from library_roots import analyze
@@ -27,6 +29,7 @@ from parser_holdout_sample import stratified
 SEED = 270031
 GROUPS = ("Init", "Std", "Lean", "Mathlib")
 LIMIT = 120
+MIN_MB = 2048  # Lean alone needs about this much for a Mathlib file
 ACTIVE = set()
 LOCK = threading.Lock()
 CANCELLED = threading.Event()
@@ -78,13 +81,54 @@ def run_measured(command, out, err):
     return p.returncode, round(used.ru_maxrss/unit)
 
 
+def reference(file, mod, cache):
+    """Lean's survey of a source file. Cached under everything that determines it."""
+    if not cache:
+        return lean(["--survey", file, mod])
+    key = json.dumps([mod, digest(file), digest(HERE/"DumpEnv.lean"), task_lean(), os.environ.get("LEAN_PATH", "")])
+    path = Path(cache)/f"{mod}-{hashlib.sha256(key.encode()).hexdigest()[:16]}.json.gz"
+    if path.exists():
+        with gzip.open(path, "rt") as f:
+            return json.load(f)
+    rows = lean(["--survey", file, mod])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}")
+    with gzip.open(tmp, "wt", compresslevel=3) as f:
+        json.dump(rows, f, ensure_ascii=False)
+    tmp.replace(path)
+    return rows
+
+
+def task_lean():
+    return subprocess.check_output([*LEAN, "--version"], text=True).strip()
+
+
+class Budget:
+    """Admit a file when its expected memory fits beside the running ones. One file may always run."""
+    def __init__(self, limit):
+        self.limit, self.used, self.running, self.ready = limit, 0, 0, threading.Condition()
+
+    def __call__(self, need, action):
+        with self.ready:
+            self.ready.wait_for(lambda: CANCELLED.is_set() or not self.running or self.used+need <= self.limit)
+            self.used += need
+            self.running += 1
+        try:
+            return action()
+        finally:
+            with self.ready:
+                self.used -= need
+                self.running -= 1
+                self.ready.notify_all()
+
+
 def worker(task, stage):
     file, exe, mod = Path(task["source"]), task["exe"], task["module"]
     mathlib = Path(task["mathlib"]) if mod.startswith("Mathlib.") else None
     stage.write_text("Lean source oracle")
     oracle_error = None
     try:
-        survey = lean(["--survey", file, mod])
+        survey = reference(file, mod, task.get("cache"))
     except (OSError, ValueError) as exc:
         # Still run the strict driver. Its first failed command is observable
         # without Lean; no declaration count or dependency weight is inferred.
@@ -96,6 +140,8 @@ def worker(task, stage):
     evidence, errors = stage.with_suffix(".jsonl"), stage.with_suffix(".err")
     code, peak = run_measured(frontend(exe, file, mathlib), evidence, errors)
     stage.with_suffix(".peak").write_text(str(peak))
+    if code == -signal.SIGKILL:
+        raise Killed("strict frontend")
     stdout, stderr = evidence.read_text(), errors.read_text()
     from roots import failures
     from compare import lines, split_stream
@@ -128,6 +174,12 @@ def worker(task, stage):
 
 
 def run_one(task, directory):
+    """Repeat a killed file once. It never becomes a checkpoint, so the next run measures it again."""
+    row = attempt(task, directory)
+    return attempt(task, directory) if row["status"] == "killed" else row
+
+
+def attempt(task, directory):
     dest = directory / (task["module"]+".json")
     if dest.exists():
         return json.loads(dest.read_text())
@@ -148,6 +200,8 @@ def run_one(task, directory):
             stdout, stderr = proc.communicate(json.dumps(task), timeout=task.get("limit", LIMIT))
             if proc.returncode == 0:
                 row = json.loads(stdout)
+            elif proc.returncode == -signal.SIGKILL:
+                row = dict(status="killed", diagnostic="survey worker")
             else:
                 row = dict(status="harness error", diagnostic=stderr[-750:])
         except subprocess.TimeoutExpired:
@@ -181,7 +235,8 @@ def run_one(task, directory):
         row.update(total=task["built_count"], counts={k:0 for k in CLASSES},
                    unverified=task["built_count"], wrong_types=[], causes=[], complete=False)
     row.update(module=task["module"], elapsed_s=round(time.monotonic()-start, 2))
-    atomic(dest, row)
+    if row["status"] != "killed":
+        atomic(dest, row)
     print(f"{row['module']} {row['status']}: {sum(row['counts'][k] for k in SAME_TERMS)}/{row['total']}"
           f" {row['elapsed_s']:.0f} s {row.get('peak_mb', '?')} MB", flush=True)
     return row
@@ -204,6 +259,8 @@ def main():
     if sys.argv[1:2] == ["--worker"]:
         try:
             row = worker(json.load(sys.stdin), Path(sys.argv[2]))
+        except Killed as exc:
+            row = dict(status="killed", diagnostic=str(exc))
         except Exception as exc:
             row = dict(status="harness error", diagnostic=str(exc)[-750:])
         used = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -214,7 +271,9 @@ def main():
     ap.add_argument("--mathlib", required=True, type=absolute)
     ap.add_argument("--loeb-elab", required=True, type=absolute)
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--jobs", choices=(1,2), type=int, default=1)
+    ap.add_argument("--jobs", choices=range(1,17), type=int, default=1)
+    ap.add_argument("--memory", type=float, default=6, help="GB for all files that run at the same time")
+    ap.add_argument("--cache", type=absolute, help="directory for the Lean references")
     ap.add_argument("--manifest", type=Path, default=HERE/"library-sample.json")
     ap.add_argument("--report", type=Path)
     ap.add_argument("--base", help="frontend source revision to print alongside its binary digest")
@@ -222,6 +281,11 @@ def main():
     ap.add_argument("--final-seed-file", type=absolute, help="final check only: private integer seed file")
 
     args=ap.parse_args()
+    base=None
+    if args.base:
+        # A copy without .git must be given the full revision.
+        base=args.base if re.fullmatch("[0-9a-f]{40}",args.base) else subprocess.check_output(
+            ["git","rev-parse","--verify",args.base+"^{commit}"],text=True).strip()
     prefix=Path(subprocess.check_output([*LEAN,"--print-prefix"],text=True).strip())
     src,lib=prefix/"src/lean",prefix/"lib/lean"
     if args.final_seed_file:
@@ -250,9 +314,9 @@ def main():
         ap.error("invalid sample allocation")
     tasks=[dict(module=m,source=str((args.mathlib if m.startswith("Mathlib.") else src)
                      .joinpath(*m.split(".")).with_suffix(".lean")),exe=str(args.loeb_elab),
-                mathlib=str(args.mathlib), limit=args.limit) for m in mods]
+                mathlib=str(args.mathlib), limit=args.limit, cache=str(args.cache) if args.cache else None) for m in mods]
     sig=dict(binary=digest(args.loeb_elab), modules=mods, sources=[digest(Path(t["source"])) for t in tasks],
-             lean=subprocess.check_output([*LEAN,"--version"],text=True).strip(),
+             lean=task_lean(),
              mathlib=subprocess.check_output(["git","-C",args.mathlib,"rev-parse","HEAD"],text=True).strip(),
              search=os.environ.get("LEAN_PATH",""), protocol=3,
              roots=[digest(HERE/name) for name in ("roots.py","library_roots.py","blockers.py")],
@@ -286,10 +350,19 @@ def main():
     # Workers have their own process groups, so a plain SIGTERM would orphan them.
     signal.signal(signal.SIGTERM, interrupt)
     pool=ThreadPoolExecutor(max_workers=args.jobs)
+    budget=Budget(args.memory*1024)
+    costs=json.loads((HERE/"library-cost.json").read_text())
+    begin=time.monotonic()
     try:
-        results=list(pool.map(lambda t:run_one(t,directory),tasks))
+        # Long files first, so that none of them runs alone at the end.
+        futures={t["module"]:pool.submit(budget,max(MIN_MB,costs.get(t["module"],[MIN_MB])[0]),
+                                         lambda t=t:run_one(t,directory))
+                 for t in sorted(tasks,key=lambda t:-costs.get(t["module"],[0,0])[1])}
+        results=[futures[m].result() for m in mods]
     except KeyboardInterrupt:
         CANCELLED.set()
+        with budget.ready:
+            budget.ready.notify_all()
         with LOCK:
             for pid in ACTIVE:
                 try:
@@ -302,13 +375,16 @@ def main():
         pool.shutdown()
     finally:
         lockfile.close()
+    killed=[r["module"] for r in results if r["status"]=="killed"]
+    if killed:
+        raise SystemExit("incomplete, killed from outside twice (memory?): "+", ".join(killed)+". Run the same command again.")
     if args.report:
         from library_report import render
         provenance = dict(sig)
-        if args.base:
-            provenance["base"] = subprocess.check_output(["git","rev-parse","--verify",args.base+"^{commit}"],text=True).strip()
+        if base:
+            provenance["base"] = base
         args.report.write_text(render(results,manifest,provenance))
-    print(f"{len(results)} files recorded",flush=True)
+    print(f"{len(results)} files recorded in {time.monotonic()-begin:.0f} s",flush=True)
 
 
 if __name__=="__main__":

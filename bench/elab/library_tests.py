@@ -1,6 +1,9 @@
 """Exercise survey recovery and timeout behavior without running the corpus."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -38,6 +41,44 @@ class Survey(unittest.TestCase):
             self.assertFalse(list(directory.glob(".work-*")))
             with patch("library.subprocess.Popen",side_effect=AssertionError("reran completed module")):
                 self.assertEqual(library.run_one(task,directory),result)
+
+    def test_a_killed_file_is_repeated_and_never_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, log = Path(tmp)/"dies.py", Path(tmp)/"runs"
+            code.write_text(f"import os\nopen({str(log)!r},'a').write('x')\nos.kill(os.getpid(),9)\n")
+            out = Path(tmp)/"out"
+            out.mkdir()
+            with patch.object(library, "__file__", str(code)):
+                result = library.run_one(dict(module="Example", built_count=3), out)
+            self.assertEqual((result["status"], log.read_text(), list(out.iterdir())), ("killed", "xx", []))
+
+    def test_budget_bounds_the_running_files(self):
+        budget, lock, now, peak = library.Budget(6), threading.Lock(), [0], [0]
+        def job(need):
+            with lock:
+                now[0] += need
+                peak[0] = max(peak[0], now[0])
+            time.sleep(.01)
+            with lock:
+                now[0] -= need
+        with ThreadPoolExecutor(8) as pool:
+            for f in [pool.submit(budget, n, lambda n=n: job(n)) for n in (4, 3, 3, 2, 9, 1, 5, 2)]:
+                f.result(timeout=5)
+        # 9 is above the budget, so it must run alone.
+        self.assertEqual(peak[0], 9)
+
+    def test_reference_is_reused_until_its_source_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp)/"A.lean"
+            file.write_text("def a := 1")
+            with patch.object(library, "lean", return_value=[{"name": "a"}]) as run, \
+                    patch.object(library, "task_lean", return_value="4.35.0"):
+                first = library.reference(file, "A", Path(tmp)/"cache")
+                self.assertEqual(library.reference(file, "A", Path(tmp)/"cache"), first)
+                self.assertEqual(run.call_count, 1)
+                file.write_text("def a := 2")
+                library.reference(file, "A", Path(tmp)/"cache")
+                self.assertEqual(run.call_count, 2)
 
     def test_roots_weight_declarations_not_command_count(self):
         source = b"def Alpha := bad\ndef Beta := Alpha\ndef Gamma := Beta\ndef Delta := 0\ndef Tail := 0\n"
