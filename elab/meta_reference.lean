@@ -142,3 +142,26 @@ run_meta do
   unless (← instantiateLevelMVars v) == .max .one u do throwError "ordinary level instantiation"
   let r := (← getMCtx).levelMVarToParam (fun _ => false) (fun _ => true) (mkSort v)
   unless r.expr == mkSort u do throwError "section level instantiation"
+
+namespace MetaTransparencyOracle
+def Carrier := Nat
+@[implicit_reducible] def ImplicitCarrier := Nat
+
+run_meta do
+  let nat := mkConst `Nat
+  let carrier := mkConst `MetaTransparencyOracle.Carrier
+  let implicitCarrier := mkConst `MetaTransparencyOracle.ImplicitCarrier
+  for (parent, types, ok) in [(true, true, false), (true, false, true), (false, true, true)] do
+    withOptions (fun o => (o.setBool `backward.isDefEq.respectTransparency parent).setBool `backward.isDefEq.respectTransparency.types types) do
+      for (domain, expected) in [(carrier, ok), (implicitCarrier, true)] do
+        withLocalDeclD `x domain fun x => withTransparency .reducible do
+          let m ← mkFreshExprMVar nat
+          unless (← isDefEq m x) == expected do throwError "assignment transparency"
+          unless (← m.mvarId!.isAssigned) == expected do throwError "assignment rollback"
+      let source ← mkArrow carrier nat
+      let target ← mkArrow nat nat
+      withLocalDeclD `f source fun f => withTransparency .reducible do
+        let m ← mkFreshExprMVar target
+        m.mvarId!.markInstanceTyped
+        unless (← isDefEq m f) == ok do throwError "instance telescope transparency"
+end MetaTransparencyOracle
