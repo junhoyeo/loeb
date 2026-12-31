@@ -1,0 +1,121 @@
+namespace loeb.elab
+
+priv fn command_decl(mut s: State, stx: u64) fails { ElabError } {
+    let d = s.stx_arg(stx, 1)
+    let kind = s.names.show(s.stx_kind(d))
+    match kind {
+        "Lean.Parser.Command.inductive" | "Lean.Parser.Command.classInductive" => elab_inductive(mut s, stx)?,
+        "Lean.Parser.Command.structure" | "Lean.Parser.Command.class" => elab_structure(mut s, stx)?,
+        "Lean.Parser.Command.definition" | "Lean.Parser.Command.abbrev" | "Lean.Parser.Command.theorem" |
+        "Lean.Parser.Command.opaque" | "Lean.Parser.Command.axiom" | "Lean.Parser.Command.example" |
+        "Lean.Parser.Command.instance" => command_def_like(mut s, s.stx_arg(stx, 0), d)?,
+        _ => fail .Unsupported(kind.clone()),
+    }
+}
+
+priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
+    let kind = s.names.last(s.stx_kind(d))
+    let example = kind == "example"
+    let instance = kind == "instance"
+    let theorem = kind == "theorem"
+    let sig_idx: u64 = if instance { 4 } else if example { 1 } else { 2 }
+    let decl_id = if instance { s.stx_arg(s.stx_arg(d, 3), 0) } else { s.stx_arg(d, 1) }
+    if instance && decl_id == 0 { fail .Unsupported("generated instance name") }
+    if instance && (command_present(s, s.stx_arg(d, 2)) || command_present(s, s.stx_arg(s.stx_arg(d, 0), 0))) {
+        fail .Unsupported("instance priority or scope")
+    }
+    if command_present(s, s.stx_arg(mods, 5)) || command_present(s, s.stx_arg(mods, 6)) { fail .Unsupported("unsafe, partial or nonrec declaration") }
+    let mode = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 4), 0), 0))
+    if mode == "meta" { fail .Unsupported("meta declaration") }
+    let vis = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 2), 0), 0))
+    let protected_decl = command_present(s, s.stx_arg(mods, 3))
+    let attrs = command_attrs(mut s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 1), 0), 1))?
+    let outer = s.ctx
+    let scope_count = s.scope.universes.len()
+    let namespace_id = s.scope.curr_namespace
+    defer s.ctx = outer
+    defer s.scope.curr_namespace = namespace_id
+    defer s.scope.universes.truncate(scope_count)
+    let name: u64 = 0
+    if !example {
+        let ident = command_ident(s, s.stx_arg(decl_id, 0))?
+        let root = s.name("_root_")
+        name = command_replace_prefix(mut s.names, ident, root, 0) ?? s.names.append(namespace_id, ident)
+        s.scope.curr_namespace = s.names.parent(name)
+        if protected_decl && s.scope.curr_namespace == 0 { fail command_fail(s, d, "protected declaration outside a namespace") }
+        if command_lookup(mut s, name)?.is_some() { fail command_fail(s, decl_id, "already declared: ${s.names.show(name)}") }
+        if vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public") {
+            name = command_private_name(mut s, name)
+        }
+        command_add_universes(mut s, s.stx_arg(s.stx_arg(decl_id, 1), 1))?
+    }
+    let old_levels = s.terms_elab.level_names.clone()
+    let old_auto = s.terms_elab.auto_bound_levels
+    defer s.terms_elab.level_names = old_levels
+    defer s.terms_elab.auto_bound_levels = old_auto
+    s.terms_elab.level_names = s.scope.universes.clone()
+    s.terms_elab.auto_bound_levels = (s.scope.options.get_cloned(s.name("autoImplicit")) ?? "true") == "true"
+    let sig = s.stx_arg(d, sig_idx)
+    let binders = command_args(s, s.stx_arg(sig, 0))
+    let xs = if binders.is_empty() { Vec.new<u64>() } else { elab_binders(mut s, binders)? }
+    let spec = s.stx_arg(sig, 1)
+    if s.names.show(s.stx_kind(sig)) == "Lean.Parser.Command.optDeclSig" { spec = s.stx_arg(spec, 0) }
+    let expected: Option<u64> = if spec == 0 { .None } else { .Some(elab_type(mut s, s.stx_arg(spec, 1))?) }
+    s.terms_elab.auto_bound_levels = false
+    let value: Option<u64> = .None
+    let selected: Vec<u64> = []
+    if theorem && expected is .Some(t) {
+        let header = mk_pi(mut s, xs, instantiate_mvars(mut s, t)?)?
+        selected = command_section_vars(mut s, outer, header, .None, true)?
+        command_restrict_ctx(mut s, selected, xs)
+    }
+    if kind != "axiom" {
+        let rhs = s.stx_arg(d, sig_idx + 1)
+        if kind == "opaque" { rhs = s.stx_arg(rhs, 0) }
+        if s.names.show(s.stx_kind(rhs)) != "Lean.Parser.Command.declValSimple" { fail .Unsupported("declaration body without :=") }
+        if command_present(s, s.stx_arg(d, sig_idx + 2)) || command_present(s, s.stx_arg(rhs, 3)) { fail .Unsupported("deriving or where declarations") }
+        for hint in command_args(s, s.stx_arg(rhs, 2)) { if command_present(s, hint) { fail .Unsupported("termination hint") } }
+        value = .Some(elab_term_and_synthesize(mut s, s.stx_arg(rhs, 1), expected)?)
+    }
+    let ty = if expected is .Some(t) { instantiate_mvars(mut s, t)? }
+        else if value is .Some(v) { infer_type(mut s, v)? } else { fail command_fail(s, d, "missing declaration type") }
+    ty = mk_pi(mut s, xs, ty)?
+    if value is .Some(v) { value = .Some(mk_lambda(mut s, xs, v)?) }
+    if !theorem { selected = command_section_vars(mut s, outer, ty, value, false)? }
+    ty = mk_pi(mut s, selected, ty)?
+    if value is .Some(v) { value = .Some(mk_lambda(mut s, selected, v)?) }
+    let params = command_params(s, scope_count, ty, value)?
+    let info: ConstKind = if value is .Some(v) {
+        if theorem { .Theorem(v) } else if kind == "opaque" { .Opaque(v) }
+        else { .Definition { value: v, abbreviation: kind == "abbrev", height: if kind == "abbrev" { 0 } else { command_height(mut s, v)? } } }
+    } else { .Axiom }
+    let id = s.add_const(ConstInfo { name, params: move params, ty, kind: move info })
+    if example { let _ = s.env.by_name.remove(name); return }
+    errdefer command_forget(mut s, id)
+    if instance { add_instance(mut s, name, 1000)? }
+    command_apply_attrs(mut s, name, attrs)?
+    if protected_decl { let _ = s.env.protected.insert(name) }
+    if kind == "abbrev" { s.env.reducibility.insert(name, .Reducible) }
+    let ns = s.scope.curr_namespace
+    while ns != 0 { let _ = s.env.namespaces.insert(ns); ns = s.names.parent(ns) }
+}
+
+priv fn command_forget(mut s: State, id: u64) {
+    let name = s.env.consts[id].name
+    let _ = s.env.by_name.remove(name)
+    let _ = s.env.protected.remove(name)
+    let _ = s.env.reducibility.remove(name)
+    let _ = s.env.classes.remove(name)
+    let _ = s.env.structures.remove(name)
+    let _ = s.env.projections.remove(name)
+    s.env.instances.retain { e => e.name != name }
+    s.env.default_instances.retain { e => e.name != name }
+    let attrs = s.env.attributes.keys_view().to_vec()
+    for a in attrs {
+        if s.env.attributes.get_view(a) is .Some(xs) && xs.contains(name) {
+            let names = s.env.attributes.remove(a) ?? []
+            names.retain { n => n != name }
+            s.env.attributes.insert(a, move names)
+        }
+    }
+}
