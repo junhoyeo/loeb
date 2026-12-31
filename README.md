@@ -374,11 +374,12 @@ Results for seed 1, with 20 mutants for each file:
 | Corpus | Mutants | Accepted by both | Rejected by both | Refused by Löb's stricter rules only | Different verdict | Crashes |
 | --- | --- | --- | --- | --- | --- | --- |
 | Lean core, 189 files | 3,754 | 205 | 3,535 | 14 | 0 | 0 |
+| Mathlib, 1,139 files | 22,780 | 1,386 | 21,377 | 17 | 0 | 0 |
 
-The 14 are mutants that Lean's kernel accepts and that Löb refuses by a rule
-of its own (see [Limits](#limits)): 13 change a universe level or a numeral
-inside `Nat`, `List`, `Char` or `String`, and one changes the axiom
-`Classical.choice`. They are not counted as different verdicts.
+The 31 are mutants that Lean's kernel accepts and that Löb refuses by a rule
+of its own (see [Limits](#limits)): 30 change a universe level or a numeral
+inside `Nat`, `Nat.div`, `Bool`, `List`, `Char` or `String`, and one changes
+the axiom `Classical.choice`. They are not counted as different verdicts.
 
 [oracle.py](bench/inductive/oracle.py) asks Lean's kernel about 133
 hand-written inductive declarations, 46 of which it rejects. Löb gives the
