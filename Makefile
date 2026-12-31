@@ -72,6 +72,8 @@ verify-audit: build
 verify-elab: build
 	$(BLOOD) build loeb.elab.main --release -o .build/loeb-elab
 	$(BLOOD) build loeb.replay.main --release -o .build/loeb-replay-olean
+	.build/loeb check examples/project
+	.build/loeb check examples/project --deep
 	python3 bench/elab/axioms_tests.py .build/loeb .build/loeb-replay-olean $(LEAN)
 	LEAN_PATH="$$($(LEAN) --print-libdir)" python3 runtime/live/check.py .build/loeb-elab
 	LEAN_PATH="$$($(LEAN) --print-libdir)" python3 runtime/live/check.py .build/loeb-elab failed
