@@ -1,0 +1,129 @@
+namespace loeb.elab
+
+priv struct MetaScopeCheck {
+    id: u64,
+    ctx: u64,
+    seen: Map<u64, Option<u64>> = Map.new(),
+}
+
+/// Check the RHS and all metavariable types reachable from it (including
+/// dependencies hidden in those types). Rebuild only when pruning or zeta is needed.
+priv fn meta_scope_check(mut s: State, t: u64, mut c: MetaScopeCheck) -> Option<u64> fails { ElabError } {
+    let facts = s.terms.facts[t]
+    if !facts.mvar && !facts.fvar { return .Some(t) }
+    if c.seen.get_cloned(t) is .Some(v) { return v }
+    c.seen.insert(t, .None)
+    let r = match s.terms.at(t) {
+        .FVar { id } => {
+            if meta_ctx_has(s, c.ctx, id) { t }
+            else if s.fvars[id].value is .Some(v) {
+                let .Some(x) = meta_scope_check(mut s, v, mut c)? else { return .None }
+                x
+            } else { return .None }
+        },
+        .MVar { id } => {
+            if id == c.id { return .None }
+            let d = s.mvars[id]
+            if d.value is .Some(v) { return meta_scope_check(mut s, v, mut c)? }
+            let .Some(ty) = meta_scope_check(mut s, d.ty, mut c)? else { return .None }
+            let small = true
+            if c.ctx != d.ctx {
+                for l in s.locals(d.ctx) { if !meta_ctx_has(s, c.ctx, l) { small = false; break } }
+            }
+            if small { t } else {
+                if d.depth != s.depth || d.kind == .SyntheticOpaque || s.meta.delayed.contains(id) { return .None }
+                let old = s.ctx
+                defer { s.ctx = old }
+                s.ctx = 0
+                for l in s.locals(d.ctx) {
+                    if meta_ctx_has(s, c.ctx, l) {
+                        s.contexts.push(Context { parent: s.ctx, fvar: l })
+                        s.ctx = s.contexts.len() - 1
+                    }
+                }
+                let aux = mk_mvar(mut s, ty, .Natural, 0)?
+                meta_set_expr(mut s, id, aux)
+                aux
+            }
+        },
+        .App { fun, arg } => {
+            let .Some(f) = meta_scope_check(mut s, fun, mut c)? else { return .None }
+            let .Some(a) = meta_scope_check(mut s, arg, mut c)? else { return .None }
+            s.terms.mk(.App { fun: f, arg: a })
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            let .Some(d) = meta_scope_check(mut s, ty, mut c)? else { return .None }
+            let .Some(b) = meta_scope_check(mut s, body, mut c)? else { return .None }
+            if s.terms.at(t) is .Pi { s.terms.mk(.Pi { name, info, ty: d, body: b }) }
+            else { s.terms.mk(.Lam { name, info, ty: d, body: b }) }
+        },
+        .Let { name, ty, value, body } => {
+            let .Some(d) = meta_scope_check(mut s, ty, mut c)? else { return .None }
+            let .Some(v) = meta_scope_check(mut s, value, mut c)? else { return .None }
+            let .Some(b) = meta_scope_check(mut s, body, mut c)? else { return .None }
+            s.terms.mk(.Let { name, ty: d, value: v, body: b })
+        },
+        .Proj { strukt, index, value } => {
+            let .Some(v) = meta_scope_check(mut s, value, mut c)? else { return .None }
+            s.terms.mk(.Proj { strukt, index, value: v })
+        },
+        _ => t,
+    }
+    c.seen.insert(t, .Some(r))
+    .Some(r)
+}
+
+priv fn meta_assign_core(mut s: State, mvar: u64, value: u64, transparency: Reducibility, explicit: bool) -> bool fails { ElabError } {
+    let .MVar { id } = s.terms.at(mvar) else { return false }
+    let d = s.mvars[id]
+    if d.depth != s.depth || s.meta.delayed.contains(id) || (!explicit && d.kind == .SyntheticOpaque) { return false }
+    if d.value is .Some(v) { return meta_eq(mut s, v, value, transparency)? }
+    let v = instantiate_mvars(mut s, value)?
+    if s.terms.facts[v].loose != 0 || mvar == v { return false }
+    let c = MetaScopeCheck { id, ctx: d.ctx }
+    let .Some(r) = meta_scope_check(mut s, v, mut c)? else { return false }
+    let old = s.ctx
+    s.ctx = d.ctx
+    defer { s.ctx = old }
+    let ty = infer_type(mut s, r)?
+    if !meta_eq(mut s, d.ty, ty, transparency)? { return false }
+    // Type unification can itself solve unknowns occurring in the proposed value.
+    if s.mvars[id].value is .Some(now) { return meta_eq(mut s, now, r, transparency)? }
+    let final_value = instantiate_mvars(mut s, r)?
+    let again = MetaScopeCheck { id, ctx: d.ctx }
+    let .Some(checked) = meta_scope_check(mut s, final_value, mut again)? else { return false }
+    meta_set_expr(mut s, id, checked)
+    true
+}
+
+pub fn assign(mut s: State, mvar: u64, value: u64) -> bool fails { ElabError } {
+    let pt = save(mut s)?
+    errdefer { meta_rollback(mut s, pt) }
+    let ok = meta_assign_core(mut s, mvar, value, .SemiReducible, true)?
+    if !ok { restore(mut s, pt)? }
+    ok
+}
+
+priv fn meta_pattern(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails { ElabError } {
+    let h = s.terms.head(lhs)
+    let .MVar { id } = s.terms.at(h) else { return false }
+    let d = s.mvars[id]
+    if d.kind == .SyntheticOpaque || d.depth != s.depth || s.meta.delayed.contains(id) { return false }
+    if h == lhs { return meta_assign_core(mut s, h, rhs, t, false)? }
+    if s.terms.head(rhs) == h { return false }
+    let args = s.terms.args(lhs)
+    let vars: Set<u64> = Set.new()
+    for a in args {
+        let .FVar { id: fid } = s.terms.at(a) else { return false }
+        if !vars.insert(fid) || meta_ctx_has(s, d.ctx, fid) || s.fvars[fid].value.is_some() { return false }
+    }
+    let v = rhs
+    let n = args.len()
+    while n > 0 {
+        n -= 1
+        let x = args[n]
+        if s.terms.at(v) is .App { fun, arg } && arg == x && s.terms.abstract_over(fun, [x]) == fun && !s.terms.facts[fun].mvar { v = fun }
+        else { v = mk_lambda(mut s, [x], v)? }
+    }
+    meta_assign_core(mut s, h, v, t, false)?
+}
