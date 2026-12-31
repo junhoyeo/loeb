@@ -13,7 +13,7 @@ The runner copies the written declaration without its attributes, renames it to 
 
 This tests the verdict on these sources, not completeness of the elaborator or a proof of soundness. In particular it does not test arbitrary command attributes, module visibility, or every combination of compiler options. The standalone CLI also has regression cases for missing generated declarations and computability.
 
-Result on `12cbd7b`: 1,000 mutations, no false accept, no timeout. All 92 parents are accepted.
+Result on `12cbd7b`, and the same table on `70e3a88`: 1,000 mutations, no false accept, no timeout. All 92 parents are accepted.
 
 | Mutation | Both accept | Lean accepts, Löb rejects | Lean accepts, Löb unsupported | Both reject | Lean rejects, Löb unsupported | False accepts | Tool failures |
 |---|---:|---:|---:|---:|---:|---:|---:|

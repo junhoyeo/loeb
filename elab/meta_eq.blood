@@ -93,47 +93,6 @@ priv fn meta_congr(mut s: State, a: u64, b: u64, t: Reducibility) -> bool fails 
     true
 }
 
-// Lean.Meta.isDefEqArgsFirstPass defers nontrivial implicit arguments. At an
-// instance binder, try resolving the pending instance before comparing its value.
-priv fn meta_eq_args(mut s:State,h:u64,xs:Vec<u64>,ys:Vec<u64>,t:Reducibility) -> bool fails {ElabError} {
-    if xs==ys {return true}
-    let ty=infer_type(mut s,h)?
-    let respect=meta_respects(mut s,"backward.isDefEq.respectTransparency")
-    let bump=meta_respects(mut s,"backward.isDefEq.implicitBump")
-    let delayed:Vec<(u64,bool)>=[]
-    for i in 0..xs.len() {
-        let w=if s.terms.at(ty) is .Pi {ty} else {whnf(mut s,ty,.SemiReducible)?}
-        if s.terms.at(w) is .Pi {info,ty:dom,body,..} {
-            // Proof irrelevance answers for a proof that is not itself a hole.
-            if xs[i]!=ys[i] && !meta_open_hole(s,xs[i]) && !meta_open_hole(s,ys[i]) && meta_is_prop(mut s,dom)? {
-                ty=s.terms.instantiate(body,[xs[i]])
-                continue
-            }
-            if xs[i]!=ys[i] {
-                let a=instance_eta(s.terms,xs[i])
-                let b=instance_eta(s.terms,ys[i])
-                let easy=meta_assignable_head(s,a) || meta_assignable_head(s,b)
-                if info!=.Default && !easy {delayed.push((i,info==.InstImplicit))}
-                else if info!=.Default && respect && (info==.InstImplicit || bump) {
-                    if !meta_eq_at_least(mut s,xs[i],ys[i],t,.Implicit)? {return false}
-                } else if !meta_eq(mut s,xs[i],ys[i],t)? {return false}
-            }
-            ty=s.terms.instantiate(body,[xs[i]])
-        } else if !meta_eq(mut s,xs[i],ys[i],t)? {return false}
-    }
-    for slot in delayed {
-        let i=slot.0
-        if slot.1 {
-            let _=meta_try_pending(mut s,xs[i],t)?
-            let _=meta_try_pending(mut s,ys[i],t)?
-        }
-        if !respect || slot.1 || bump {
-            if !meta_eq_at_least(mut s,xs[i],ys[i],t,if respect {.Implicit} else {.SemiReducible})? {return false}
-        } else if !meta_eq(mut s,xs[i],ys[i],t)? {return false}
-    }
-    true
-}
-
 /// isAbstractedUnassignedMVar. The annotation of an inaccessible pattern hides its hole.
 priv fn meta_open_hole(s:State,e:u64) -> bool {
     let t=e
@@ -141,11 +100,6 @@ priv fn meta_open_hole(s:State,e:u64) -> bool {
     let h=s.terms.head(t)
     if s.terms.at(h) is .MVar(id) && s.matching.inaccessible.contains(id) {return false}
     meta_assignable_head(s,h)
-}
-
-priv fn meta_is_prop(mut s:State,ty:u64) -> bool fails {ElabError} {
-    let sort=whnf(mut s,infer_type(mut s,ty)?,.SemiReducible)?
-    s.terms.at(sort) is .Sort {level} && level==0
 }
 
 priv fn meta_assignable_head(s:State,e:u64) -> bool {
@@ -161,12 +115,34 @@ priv fn meta_consume_let(ts: Terms, t: u64) -> u64 {
     e
 }
 
+/// Two spellings that are equal once their metavariables are instantiated. Lean compares terms
+/// before it instantiates them, so it still visits the arguments of these, where it synthesizes
+/// pending instances: they can become an instance that a later assignment would not choose.
+priv fn meta_eq_spelled(mut s: State, lhs: u64, rhs: u64, e: u64, t: Reducibility) -> bool fails { ElabError } {
+    if !s.terms.facts[e].mvar { return true }
+    let a = if s.terms.at(s.terms.head(lhs)) is .MVar { e } else { lhs }
+    let b = if s.terms.at(s.terms.head(rhs)) is .MVar { e } else { rhs }
+    if a == b { return true }
+    match (s.terms.at(a), s.terms.at(b)) {
+        (.Pi { name, info, ty, body }, .Pi { ty: d, body: c, .. }) |
+        (.Lam { name, info, ty, body }, .Lam { ty: d, body: c, .. }) =>
+            meta_eq(mut s, ty, d, t)? && meta_eq_binder(mut s, name, info, ty, body, c, false, t)?,
+        (.App, .App) => {
+            let args = s.terms.args(e)
+            meta_is_proof(mut s, e)? || meta_eq_args(mut s, s.terms.head(e), args, args, t)?
+        },
+        _ => true,
+    }
+}
+
 priv fn meta_eq(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails { ElabError } {
     if lhs == rhs { return true }
     s.tick()?
+    meta_nest(mut s)?
+    defer s.meta.nesting -= 1
     let a = meta_consume_let(s.terms, instantiate_mvars(mut s, lhs)?)
     let b = meta_consume_let(s.terms, instantiate_mvars(mut s, rhs)?)
-    if a == b { return true }
+    if a == b { return meta_eq_spelled(mut s, lhs, rhs, a, t)? }
     let x = s.terms.at(a)
     let y = s.terms.at(b)
     match (x, y) {
@@ -218,7 +194,8 @@ priv fn meta_eq(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails
     let wa = meta_whnf_core(mut s, a, t, false, true)?
     let wb = meta_whnf_core(mut s, b, t, false, true)?
     if wa != a || wb != b { return meta_eq(mut s, wa, wb, t)? }
-    let cache = meta_settled(s.terms, a) && meta_settled(s.terms, b) && s.meta.zeta_set.len() == 0
+    // A unification hint does not apply inside itself, so what is decided there holds only there.
+    let cache = meta_cacheable(s, a) && meta_cacheable(s, b) && s.meta.zeta_set.len() == 0 && s.meta.active_hints.len() == 0
     let mode = meta_rank(t) + (if s.meta.zeta_delta { 8 } else { 0 }) + (if s.meta.proof_irrel { 16 } else { 0 }) +
         (if s.meta.stuck_ex { 32 } else { 0 }) + (if s.meta.hints_enabled { 64 } else { 0 }) + (if s.meta.at_matcher { 128 } else { 0 })
     let key = if a < b { (a, b, mode) } else { (b, a, mode) }
@@ -244,21 +221,51 @@ priv fn meta_eq_slow(mut s: State, a: u64, b: u64, t: Reducibility) -> bool fail
     let wa = meta_whnf_core(mut s, a, t, false)?
     let wb = meta_whnf_core(mut s, b, t, false)?
     if wa != a || wb != b { return meta_eq(mut s, wa, wb, t)? }
+    if meta_eq_nat(mut s,a,b,t)? is .Some(ok) {return ok}
     if meta_eq_offset(mut s,a,b,t)? is .Some(ok) {return ok}
-    if s.meta.hints_enabled && (s.meta.hints.len() != 0 || !s.meta.wildcard_hints.is_empty()) && (meta_try_hint(mut s, a, b, t)? || meta_try_hint(mut s, b, a, t)?) { return true }
     if meta_eq_delta(mut s, a, b, t)? is .Some(ok) { return ok }
     for (l, r) in alternatives {
         let pt = save(mut s)?
         if meta_eq_struct(mut s, l, r, t)? { return true }
         restore(mut s, pt)?
     }
+    if x is .Const && y is .Const { return meta_eq_app(mut s, a, b, t)? }
+    if !(x is .App && y is .App) {
+        if meta_eq_late(mut s, a, b, t)? is .Some(ok) { return ok }
+        return meta_eq_failure(mut s, a, b, t)?
+    }
     if meta_eq_app(mut s, a, b, t)? { return true }
+    // isDefEqAppFallback: the late cases unfold the class projections that show which instance is
+    // missing, so they come second. They can still decide a comparison that is stuck.
+    let pt = save(mut s)?
+    let first = try meta_eq_failure(mut s, a, b, t)
+    match first {
+        .Ok(true) => return true,
+        .Ok(false) => {},
+        .Err(.Postpone) => restore(mut s, pt)?,
+        .Err(e) => fail e.clone(),
+    }
+    if meta_eq_late(mut s, a, b, t)? == .Some(true) { return true }
+    if first is .Err(_) { fail .Postpone }
+    false
+}
+
+/// Lean's isDefEqLateSpecialCases.
+priv fn meta_eq_late(mut s: State, a: u64, b: u64, t: Reducibility) -> Option<bool> fails { ElabError } {
     let l = meta_project_instance(mut s, a, t)?
     let r = meta_project_instance(mut s, b, t)?
-    if l.is_some() || r.is_some() { return meta_eq(mut s, l ?? a, r ?? b, t)? }
-    if !(x is .Sort | .Pi | .Lam) && !(y is .Sort | .Pi | .Lam) && meta_unit_like(mut s, a, b, t)? { return true }
-    if meta_try_pending(mut s, a, t,true)? || meta_try_pending(mut s, b, t,true)? { return meta_eq(mut s, a, b, t)? }
-    false
+    if l.is_some() || r.is_some() { return .Some(meta_eq(mut s, l ?? a, r ?? b, t)?) }
+    let x = s.terms.at(a)
+    let y = s.terms.at(b)
+    if !(x is .Sort | .Pi | .Lam) && !(y is .Sort | .Pi | .Lam) && meta_unit_like(mut s, a, b, t)? { return .Some(true) }
+    .None
+}
+
+/// Lean's isDefEqOnFailure: synthesize the instance that blocks a side, then try unification hints.
+priv fn meta_eq_failure(mut s: State, a: u64, b: u64, t: Reducibility) -> bool fails { ElabError } {
+    if meta_try_pending(mut s, a, t, true)? || meta_try_pending(mut s, b, t, true)? { return meta_eq(mut s, a, b, t)? }
+    s.meta.hints_enabled && (s.meta.hints.len() != 0 || !s.meta.wildcard_hints.is_empty()) &&
+        (meta_try_hint(mut s, a, b, t)? || meta_try_hint(mut s, b, a, t)?)
 }
 
 priv fn meta_delta_candidate(mut s: State, e: u64, t: Reducibility) -> Option<(u64, u64, u64)> fails { ElabError } {

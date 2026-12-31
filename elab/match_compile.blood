@@ -6,6 +6,7 @@ priv enum MatchPat {
     Var { x: u64 },
     Ctor { name: u64, levels: u64, params: Vec<u64>, fields: Vec<MatchPat> },
     Val { e: u64 },
+    Array { levels: u64, ty: u64, pats: Vec<MatchPat> },
     As { x: u64, p: Vec<MatchPat>, h: u64 },
 }
 
@@ -26,12 +27,41 @@ priv fn match_pat_term(mut s: State, p: MatchPat, annotate: bool) -> u64 fails {
             for f in fields { args.push(match_pat_term(mut s, f, annotate)?) }
             s.terms.apps(match_const(mut s, name, levels), args)
         },
+        .Array { levels, ty, pats } => {
+            let xs: Vec<u64> = []
+            for q in pats { xs.push(match_pat_term(mut s, q, annotate)?) }
+            match_array_term(mut s, levels, ty, xs)
+        },
         .As { x, p: sub, h } => {
             let t = match_pat_term(mut s, sub[0], annotate)?
             if !annotate { return t }
             let ty = infer_type(mut s, x)?
             match_builtin_app(mut s, "namedPattern", [match_sort_level(mut s, ty)?], [ty, x, t, h])?
         },
+    }
+}
+
+/// The pattern as a term in which a variable with the value `e` stands for Lean's annotation of an
+/// inaccessible `e`. A comparison with the plain term has to look through it.
+priv fn match_pat_marked(mut s: State, p: MatchPat) -> u64 fails { ElabError } {
+    match p {
+        .Inaccessible { e } => {
+            let ty = infer_type(mut s, e)?
+            s.push_local(LocalDecl { name: s.name("x"), info: .Default, ty, value: .Some(e) })
+        },
+        .Ctor { name, levels, params, fields } => {
+            let args = params.clone()
+            for f in fields { args.push(match_pat_marked(mut s, f)?) }
+            s.terms.apps(match_const(mut s, name, levels), args)
+        },
+        .Array { levels, ty, pats } => {
+            let xs: Vec<u64> = []
+            for q in pats { xs.push(match_pat_marked(mut s, q)?) }
+            match_array_term(mut s, levels, ty, xs)
+        },
+        .As { p: sub, .. } => match_pat_marked(mut s, sub[0])?,
+        .Val { e } => e,
+        .Var { x } => x,
     }
 }
 
@@ -54,6 +84,11 @@ priv fn match_pat_subst(mut s: State, p: MatchPat, from: Vec<u64>, to: Vec<u64>,
             let fs: Vec<MatchPat> = []
             for f in fields { fs.push(match_pat_subst(mut s, f, from, to, renamed)) }
             .Ctor { name, levels, params: move ps, fields: move fs }
+        },
+        .Array { levels, ty, pats } => {
+            let qs: Vec<MatchPat> = []
+            for q in pats { qs.push(match_pat_subst(mut s, q, from, to, renamed)) }
+            .Array { levels, ty: match_replace_vars(mut s, ty, from, to), pats: move qs }
         },
         .As { x, p: sub, h } => {
             let q = match_pat_subst(mut s, sub[0], from, to, renamed)
@@ -170,7 +205,7 @@ priv fn match_process(mut s: State, move p: MatchProblem, mut run: MatchRun) -> 
     let has_ctor = p.alts.any { r => r.pats[0] is .Ctor { .. } }
     let has_done = p.alts.any { r => r.pats[0] is .Inaccessible { .. } }
     let has_val = p.alts.any { r => r.pats[0] is .Val { .. } }
-    if has_val && (has_ctor || !variable || !has_done) && match_expand_values(mut s, mut p)? {
+    if has_val && (has_ctor || !variable || !has_done) && match_expand_values(mut s, mut p, has_done)? {
         return match_process(mut s, move p, mut run)?
     }
     if !variable {
@@ -199,6 +234,9 @@ priv fn match_process(mut s: State, move p: MatchProblem, mut run: MatchRun) -> 
         return match_process(mut s, move p, mut run)?
     }
     if has_val && has_done && !has_ctor { return match_step_values(mut s, p, mut run)? }
+    if has_done && p.alts.any({ r => r.pats[0] is .Array { .. } }) && p.alts.all({ r => r.pats[0] is .Array { .. } | .Inaccessible { .. } }) {
+        return match_step_arrays(mut s, p, mut run)?
+    }
     fail .Message { text: "Failed to compile pattern matching", pos: run.pos }
 }
 
@@ -413,20 +451,33 @@ priv fn match_value_chain(mut s: State, p: MatchProblem, x: u64, values: Vec<u64
     match_builtin_app(mut s, "dite", [u], [g.target, eq, inst, yes, no])?
 }
 
-/// expandNatValuePattern and its siblings: values as constructor applications.
-priv fn match_expand_values(mut s: State, mut p: MatchProblem) -> bool fails { ElabError } {
+/// The transitions isNatValueTransition to isBitVecValueTransition, with their expansions of
+/// values to constructor applications. False when no value of the column expands.
+priv fn match_expand_values(mut s: State, mut p: MatchProblem, has_done: bool) -> bool fails { ElabError } {
     let some = false
+    let one = std.bigint.BigInt.one()
     for r in mut p.alts {
         let .Val { e } = r.pats[0] else { continue }
-        let .Some(d) = match_nat_digits(mut s, e) else {
-            if s.terms.at(e) is .StrLit { .. } || s.terms.head(e) == match_const(mut s, s.name("Char.ofNat"), 0) { continue }
-            fail .Unsupported("constructor form of a value pattern")
+        let .Some(lit) = match_literal(mut s, e)? else { continue }
+        r.pats[0] = match lit {
+            .Nat { v } => if v.is_zero() { MatchPat.Ctor { name: s.name("Nat.zero"), levels: 0, params: [], fields: [] } } else {
+                MatchPat.Ctor { name: s.name("Nat.succ"), levels: 0, params: [], fields: [.Val { e: match_big_nat(mut s, v.sub(one)) }] }
+            },
+            .Int { neg, v } => if neg {
+                MatchPat.Ctor { name: s.name("Int.negSucc"), levels: 0, params: [], fields: [.Val { e: match_big_nat(mut s, v.sub(one)) }] }
+            } else { MatchPat.Ctor { name: s.name("Int.ofNat"), levels: 0, params: [], fields: [.Val { e: match_big_nat(mut s, v) }] } },
+            .Fin { n, v } => {
+                if has_done { continue }
+                let h = match_less_proof(mut s, match_big_nat(mut s, v), match_big_nat(mut s, n))?
+                MatchPat.Ctor { name: s.name("Fin.mk"), levels: 0, params: [match_big_nat(mut s, n)], fields: [.Val { e: match_big_nat(mut s, v) }, .Inaccessible { e: h }] }
+            },
+            .BitVec { w, v } => {
+                if has_done { continue }
+                let field = match_literal_term(mut s, .Fin { n: match_modulus(w)?, v: v.clone() })?
+                MatchPat.Ctor { name: s.name("BitVec.ofFin"), levels: 0, params: [match_big_nat(mut s, w)], fields: [.Val { e: field }] }
+            },
         }
         some = true
-        r.pats[0] = if d == "0" { .Ctor { name: s.name("Nat.zero"), levels: 0, params: [], fields: [] } } else {
-            let n = std.bigint.BigInt.parse(d) ?? fail ElabError.Unsupported("invalid Nat pattern")
-            .Ctor { name: s.name("Nat.succ"), levels: 0, params: [], fields: [.Val { e: match_nat_lit(mut s, n.sub(std.bigint.BigInt.one()).to_str()) }] }
-        }
     }
     some
 }
@@ -444,7 +495,12 @@ priv fn match_pat_of_term(mut s: State, t: u64, vars: Vec<u64>, forced: bool, mu
     }
     if s.terms.at(t) is .NatLit { .. } || s.terms.at(t) is .StrLit { .. } || (match_nat_digits(mut s, t)).is_some() { return .Val { e: t } }
     let h = s.terms.head(t)
-    if h == match_const(mut s, s.name("Char.ofNat"), 0) || match_const(mut s, s.name("OfNat.ofNat"), 0) == h { return .Val { e: t } }
+    if h == match_const(mut s, s.name("Char.ofNat"), 0) || match_const(mut s, s.name("OfNat.ofNat"), 0) == h || match_literal(mut s, t)?.is_some() { return .Val { e: t } }
+    if match_array_lit(mut s, t) is .Some((levels, ty, xs)) {
+        let pats: Vec<MatchPat> = []
+        for x in xs { pats.push(match_pat_of_term(mut s, x, vars, false, mut seen)?) }
+        return .Array { levels, ty, pats: move pats }
+    }
     let .Some((name, args)) = match_ctor_spine(mut s, t)? else { return .Inaccessible { e: match_unannotate(mut s, t) } }
     let .Const { levels, .. } = s.terms.at(h) else { fail .Unsupported("pattern constructor head") }
     let nparams = match_ctor_params(mut s, name)?
