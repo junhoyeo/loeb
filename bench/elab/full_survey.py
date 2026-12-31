@@ -108,7 +108,7 @@ def run(args):
             raise SystemExit("incomplete module inventory")
         atomic(sizes_path, sizes)
     sizes = json.loads(sizes_path.read_text())
-    tasks = [dict(module=m, exe=p["exe"], mathlib=p["mathlib"], limit=p["limit"], cache=None, built_count=sizes[m],
+    tasks = [dict(module=m, exe=p["exe"], mathlib=p["mathlib"], limit=p["limit"], rss_mb=args.file_memory*1024, cache=None, built_count=sizes[m],
                   source=str(Path(p["mathlib"] if m.startswith("Mathlib") else p["src"]).joinpath(*m.split("."))
                              .with_suffix(".lean"))) for m in mods]
     costs = json.loads((HERE/"library-cost.json").read_text())
@@ -190,7 +190,8 @@ def main():
     d.add_argument("--file", required=True, type=Path)
     b.add_argument("--part", required=True, type=int)
     b.add_argument("--jobs", type=int, default=8)
-    b.add_argument("--memory", type=float, default=15)
+    b.add_argument("--memory", type=float, default=15, help="GB for all files that run at the same time")
+    b.add_argument("--file-memory", type=float, default=8, help="GB; a driver above it is stopped and recorded as such")
     args = ap.parse_args()
     if args.action == "plan" and (args.sample is None) != (args.seed is None):
         ap.error("--sample and --seed belong together")
