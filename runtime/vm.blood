@@ -6,6 +6,8 @@ priv struct Frame {
     extra: Vec<Value> = [],
     /// One more than the step whose `next` is `pc`, or 0 after a branch, a jump or a call.
     link: u64 = 0,
+    /// The delayed state that this call computes.
+    force: Option<u64> = .None,
 }
 
 priv fn reg(f: Frame, i: u64) -> Value fails { RtError } {
@@ -26,7 +28,7 @@ priv fn arguments(f: Frame, ids: Vec<u64>) -> Vec<Value> fails { RtError } {
 }
 
 priv enum Action {
-    Next, Return { v: Value }, Invoke { name: u64, args: Vec<Value>, dest: u64, tail: bool, extra: Vec<Value> },
+    Next, Force { slot: u64 }, Return { v: Value }, Invoke { name: u64, args: Vec<Value>, dest: u64, tail: bool, extra: Vec<Value> },
 }
 
 priv fn make_ctor(mut vm: Vm, f: Frame, c: Ctor, ids: Vec<u64>) -> Value fails { RtError } {
@@ -89,6 +91,14 @@ priv fn expr(mut vm: Vm, f: Frame, op: Op, ty: u64, dest: u64, tail: bool) -> Ac
     .Return { v }
 }
 
+/// The object that an operation looks into.
+priv fn op_reads(f: Frame, op: Op) -> Value fails { RtError } {
+    match op {
+        .Proj { x, .. } => reg(f,x)?, .Shared { x } => reg(f,x)?, .Reset { x, .. } => reg(f,x)?, .Scalar { x, .. } => reg(f,x)?,
+        _ => .Tagged(0),
+    }
+}
+
 priv fn run_step(mut vm: Vm, mut f: Frame) -> Action fails { RtError } {
     vm.last_function = f.name
     vm.last_pc = f.pc
@@ -102,6 +112,7 @@ priv fn run_step(mut vm: Vm, mut f: Frame) -> Action fails { RtError } {
     let step = vm.ir.code[id]
     match step {
         .Let { x,ty,op,next,tail } => {
+            if vm.delayed != 0 && delayed_slot(vm,op_reads(f,op)?) is .Some(slot) { return .Force { slot } }
             f.pc = next; f.link = id+1
             let result = expr(mut vm,f,op,ty,x,tail)?
             if result is .Return { v } { put(mut f,x,v)? }
@@ -130,6 +141,7 @@ priv fn run_step(mut vm: Vm, mut f: Frame) -> Action fails { RtError } {
             f.pc = next; f.link = id+1
         },
         .Case { x,alts } => {
+            if vm.delayed != 0 && delayed_slot(vm,reg(f,x)?) is .Some(slot) { return .Force { slot } }
             let tag = vm.tag(reg(f,x)?)?
             for alt in alts { if alt.0 == tag || alt.0 == std.u64.MAX { f.pc = alt.1; return .Next } }
             fail .Panic
@@ -152,7 +164,7 @@ priv fn run_step(mut vm: Vm, mut f: Frame) -> Action fails { RtError } {
 /// call replaces its caller. All instruction and call boundaries consume fuel.
 pub fn Vm.call(mut vm: Vm, name: u64, move args: Vec<Value>) -> Value fails { RtError } {
     let eval = start_eval(name,move args)
-    errdefer { vm.active_constants.clear() }
+    errdefer { vm.active_constants.clear(); delayed_fail(mut vm) }
     while true {
         match run_until_extern(mut vm,mut eval)? {
             .Done { v } => return v,
@@ -194,6 +206,13 @@ priv fn run_until_extern(mut vm: Vm, mut ev: Eval) -> Event fails { RtError } {
                 ev.action = run_step(mut vm,mut ev.frames[ev.frames.len()-1])?
                 if ev.action is .Return { .. } {
                     let frame = ev.frames.pop() ?? Frame { image: 0,pc: 0 }
+                    if frame.force is .Some(slot) && ev.action is .Return { v } {
+                        // The reader runs its step again.
+                        delayed_finish(mut vm,slot,v)?
+                        if ev.frames.is_empty() { return .Done { v:.Tagged(0) } }
+                        ev.action = .Next
+                        continue
+                    }
                     if frame.constant is .Some(key) && ev.action is .Return { v } {
                         vm.persist(v)?
                         vm.constants.insert(key,v)
@@ -202,6 +221,11 @@ priv fn run_until_extern(mut vm: Vm, mut ev: Eval) -> Event fails { RtError } {
                     ev.dest = frame.dest
                     ev.extra = frame.extra
                 }
+            },
+            .Force { slot } => {
+                if ev.frames.len() >= 65536 { fail .Timeout }
+                ev.frames.push(delayed_start(mut vm,slot)?)
+                ev.action = .Next
             },
             .Invoke { name: fun,args: xs,dest: slot,tail,extra: more } => {
                 vm.last_function = fun
@@ -216,7 +240,7 @@ priv fn run_until_extern(mut vm: Vm, mut ev: Eval) -> Event fails { RtError } {
                     let caller = ev.frames[ev.frames.len()-1]
                     // Leave the return continuation in place for a cached nullary
                     // declaration or a closure with unapplied trailing arguments.
-                    if caller.constant.is_none() && caller.extra.is_empty() {
+                    if caller.constant.is_none() && caller.force.is_none() && caller.extra.is_empty() {
                         ev.dest = caller.dest
                         ev.frames.truncate(ev.frames.len()-1)
                     }
@@ -227,6 +251,11 @@ priv fn run_until_extern(mut vm: Vm, mut ev: Eval) -> Event fails { RtError } {
                     parent_constant = .Some(fun)
                 }
                 if d.ext is .Some(id) {
+                    if id >= DELAY_OP && id < EXTERN_MISSING {
+                        if delayed_make(mut vm,id-DELAY_OP,fun,xs)? is .Some(v) { ev.action = .Return { v } }
+                        else { ev.action = .Invoke { name:native_original(mut vm,fun),args:move xs,dest:ev.dest,tail:false,extra:std.mem.replace(mut ev.extra,[]) } }
+                        continue
+                    }
                     // Some C names are forward declarations of exported Lean definitions.
                     // Match the *lowered* ABI: the two Lean signatures need not have
                     // their erased type or world-token arguments in the same positions.
