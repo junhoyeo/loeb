@@ -1,0 +1,163 @@
+namespace loeb.elab
+
+priv fn tactic_proc_number(mut s: State, e: u64, type: str) -> Option<std.bigint.BigInt> fails { ElabError } {
+    let lit = e
+    if s.terms.at(s.terms.head(e)) is .Const {name,..} && name == s.name("OfNat.ofNat") {
+        let a = s.terms.args(e)
+        if a.len() != 3 { return .None }
+        let t = whnf(mut s,a[0],.SemiReducible)?
+        if !(s.terms.at(s.terms.head(t)) is .Const {name: n,..} && n == s.name(type)) { return .None }
+        lit = a[1]
+    } else if type != "Nat" { return .None }
+    if s.terms.at(lit) is .NatLit {id} { return .Some(std.bigint.BigInt.parse(s.terms.nats.keys_view()[id]) ?? (fail .Unsupported("invalid literal"))) }
+    .None
+}
+
+// Recognize raw and elaborated literals before reducing at instances transparency.
+// For offset forms not handled by the shared evaluator, do not guess their constructor.
+priv fn tactic_proc_ctor(mut s: State, e: u64) -> Option<u64> fails { ElabError } {
+    let t = e
+    for i in 0..2 {
+        if tactic_proc_number(mut s,t,"Nat")? is .Some(n) { return .Some(s.name(if n.is_zero() {"Nat.zero"} else {"Nat.succ"})) }
+        if s.terms.at(s.terms.head(t)) is .Const {name,..} {
+            if find_const(mut s,name)? is .Some(ci) && s.env.consts[ci].kind is .Constructor {nparams,nfields,..} &&
+                s.terms.args(t).len() == nparams+nfields { return .Some(name) }
+            if i == 0 && (name == s.name("Nat.add") || name == s.name("HAdd.hAdd") || name == s.name("Add.add")) {
+                if match_offset(mut s,t)? is .Some(v) {
+                    if s.terms.at(s.terms.head(v)) is .Const {name: k,..} && k == s.name("Nat.succ") { return .Some(k) }
+                }
+                fail .Unsupported("simproc: reduceCtorEq (natural offset)")
+            }
+        }
+        if i == 0 {
+            let w = whnf(mut s,t,.Instances)?
+            if w == t { break }
+            t = w
+        }
+    }
+    .None
+}
+
+priv fn tactic_proc_step(mut s: State, name: u64, e: u64, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    let .Const {name: op,levels} = s.terms.at(s.terms.head(e)) else { return .None }
+    let args = s.terms.args(e)
+    let nm = s.names.show(name)
+    if nm == "reduceCtorEq" {
+        if set.defeq || op != s.name("Eq") || args.len() != 3 { return .None }
+        let .Some(left) = tactic_proc_ctor(mut s,args[1])? else { return .None }
+        let .Some(right) = tactic_proc_ctor(mut s,args[2])? else { return .None }
+        if left == right { return .None }
+        let target = term_builtin(mut s,"False",[])?
+        let ctx = s.ctx
+        defer s.ctx = ctx
+        let h = s.push_local(LocalDecl {name: s.name("h"),ty: e,info: .Default})
+        let family = match_family(mut s,args[0])?
+        let idx = s.names.str(family.induct,"ctorIdx")
+        if find_const(mut s,idx)?.is_none() { fail .Unsupported("constructor equality without ctorIdx") }
+        let params = family.params.clone()
+        params.append_copy(family.indices)
+        let fnidx = s.terms.apps(match_const(mut s,idx,family.levels),params)
+        let contra = tactic_constant_app(mut s,"noConfusion_of_Nat",s.terms.list_at(levels),[args[0],fnidx,args[1],args[2],h])?
+        let neg = mk_lambda(mut s,[h],contra)?
+        let pr = tactic_constant_app(mut s,"eq_false'",[],[e,neg])?
+        return .Some(TacticSimpStep {expr: target,proof: .Some(pr),done: true})
+    }
+    if nm == "reduceIte" || nm == "reduceDIte" || nm == "dreduceIte" || nm == "dreduceDIte" {
+        let dep = nm == "reduceDIte" || nm == "dreduceDIte"
+        let d = nm == "dreduceIte" || nm == "dreduceDIte"
+        if d != set.defeq || args.len() != 5 || op != s.name(if dep {"dite"} else {"ite"}) { return .None }
+        let r = tactic_simp_expr(mut s,args[1],mut set)?
+        let yes = r.expr == meta_const(mut s,"True")
+        if !yes && r.expr != meta_const(mut s,"False") { return .None }
+        let branch = args[if yes {3u64} else {4u64}]
+        if d {
+            let dec = s.name("Decidable")
+            let decision = whnf(mut s,s.terms.mk(.Proj {strukt: dec,index: 0,value: args[2]}),.SemiReducible)?
+            if decision != meta_const(mut s,"Bool.true") && decision != meta_const(mut s,"Bool.false") { return .None }
+            let test_true = decision == meta_const(mut s,"Bool.true")
+            let selected = args[if test_true {3u64} else {4u64}]
+            if !dep { return .Some(TacticSimpStep {expr: selected}) }
+            let pv = s.terms.mk(.Proj {strukt: dec,index: 1,value: args[2]})
+            let ty = if test_true { args[1] } else { tactic_constant_app(mut s,"Not",[],[args[1]])? }
+            let h = tactic_constant_app(mut s,"id",[0],[ty,pv])?
+            return .Some(TacticSimpStep {expr: meta_beta_apps(mut s.terms,selected,[h])})
+        }
+        let proof = tactic_eq_proof(mut s,args[1],r)?
+        let b = if dep {
+            let h = tactic_constant_app(mut s,if yes {"of_eq_true"} else {"of_eq_false"},[],[args[1],proof])?
+            meta_beta_apps(mut s.terms,branch,[h])
+        } else { branch }
+        let th = (if dep {"dite"} else {"ite"}).clone()
+        th.push(if yes {"_eq_left_of_eq_true"} else {"_eq_right_of_eq_false"})
+        args.push(proof)
+        return .Some(TacticSimpStep {expr: b,proof: .Some(tactic_constant_app(mut s,th,s.terms.list_at(levels),args)?)})
+    }
+    if nm == "Nat.reduceLT" || nm == "Nat.reduceLE" || nm == "Nat.reduceGT" || nm == "Nat.reduceGE" ||
+        nm == "Int.reduceLT" || nm == "Int.reduceLE" || nm == "Int.reduceGT" || nm == "Int.reduceGE" {
+        let suffix = s.names.last(name)
+        let fnname = match suffix { "reduceLT" => "LT.lt", "reduceLE" => "LE.le", "reduceGT" => "GT.gt", _ => "GE.ge" }
+        if set.defeq || args.len() != 4 || op != s.name(fnname) { return .None }
+        let ty = s.names.show(s.names.parent(name))
+        let .Some(a) = tactic_proc_integer(mut s,args[2],ty)? else { return .None }
+        let .Some(b) = tactic_proc_integer(mut s,args[3],ty)? else { return .None }
+        let yes = match suffix { "reduceLT" => a < b,"reduceLE" => a <= b,"reduceGT" => a > b,_ => a >= b }
+        let decision = tactic_constant_app(mut s,"Decidable",[],[e])?
+        let .Some(inst) = synth_instance(mut s,decision)? else { fail .Unsupported("numeric simproc decision instance") }
+        let v = meta_const(mut s,if yes {"Bool.true"} else {"Bool.false"})
+        let refl = tactic_eq_proof(mut s,v,TacticSimpStep {expr: v})?
+        let pr = tactic_constant_app(mut s,if yes {"eq_true_of_decide"} else {"eq_false_of_decide"},[],[e,inst,refl])?
+        return .Some(TacticSimpStep {expr: meta_const(mut s,if yes {"True"} else {"False"}),proof: .Some(pr),done: true})
+    }
+    if nm == "List.reduceReplicate" {
+        if op != s.name("List.replicate") || args.len() != 3 { return .None }
+        let .Some(n) = tactic_proc_number(mut s,args[1],"Nat")? else { return .None }
+        let k = n.to_u64_checked() ?? (fail .Timeout)
+        if k > s.fuel { fail .Timeout }
+        let v = tactic_constant_app(mut s,"List.nil",s.terms.list_at(levels),[args[0]])?
+        let c = tactic_constant_app(mut s,"List.cons",s.terms.list_at(levels),[args[0],args[2]])?
+        for _ in 0..k { s.tick()?; v = s.terms.apps(c,[v]) }
+        return .Some(TacticSimpStep {expr: v,done: true})
+    }
+    if nm == "BitVec.reduceCast" {
+        if op != s.name("BitVec.cast") || args.len() != 4 { return .None }
+        let head = s.terms.at(s.terms.head(args[3]))
+        if !(head is .Const {name: c,..} && (c == s.name("OfNat.ofNat") || c == s.name("BitVec.ofNat") || c == s.name("BitVec.ofNatLT"))) { return .None }
+        fail .Unsupported("simproc: BitVec.reduceCast (literal)")
+    }
+    if nm == "Nat.reduceAdd" || nm == "Nat.reduceSub" || nm == "Nat.reduceMul" || nm == "Nat.reduceDiv" || nm == "Nat.reduceMod" {
+        let fnname = match nm { "Nat.reduceAdd" => "HAdd.hAdd", "Nat.reduceSub" => "HSub.hSub", "Nat.reduceMul" => "HMul.hMul", "Nat.reduceDiv" => "HDiv.hDiv", _ => "HMod.hMod" }
+        if args.len() != 6 || op != s.name(fnname) { return .None }
+        let .Some(a) = tactic_proc_number(mut s,args[4],"Nat")? else { return .None }
+        let .Some(b) = tactic_proc_number(mut s,args[5],"Nat")? else { return .None }
+        let n = match nm {
+            "Nat.reduceAdd" => a.add(b), "Nat.reduceSub" => if a < b { std.bigint.BigInt.zero() } else { a.sub(b) },
+            "Nat.reduceMul" => a.mul(b), "Nat.reduceDiv" => a.div(b) ?? std.bigint.BigInt.zero(), _ => a.rem(b) ?? a.clone(),
+        }
+        return .Some(TacticSimpStep {expr: match_nat_lit(mut s,n.to_str()),done: true})
+    }
+    if nm == "Fin.reduceFinMk" {
+        if args.len() != 3 || op != s.name("Fin.mk") { return .None }
+        let .Some(v) = tactic_proc_number(mut s,args[1],"Nat")? else { return .None }
+        let bound = tactic_proc_number(mut s,args[0],"Nat")?
+        if bound.is_none() && args[0] == meta_const(mut s,"Nat.zero") { return .None }
+        if bound.is_none() && s.terms.at(args[0]) is .FVar { return .None }
+        let .Some(n) = bound else { fail .Unsupported("simproc: Fin.reduceFinMk (computed bound)") }
+        if n.is_zero() { return .None }
+        let size = match_nat_lit(mut s,n.to_str())
+        let nz = tactic_constant_app(mut s,"Nat.instNeZeroSucc",[],[match_nat_lit(mut s,n.sub(std.bigint.BigInt.one()).to_str())])?
+        let val = s.terms.nat((v.rem(n) ?? (fail .Unsupported("invalid Fin modulus"))).to_str())
+        let inst = tactic_constant_app(mut s,"Fin.instOfNat",[],[size,nz,val])?
+        let fin = tactic_constant_app(mut s,"Fin",[],[size])?
+        return .Some(TacticSimpStep {expr: tactic_constant_app(mut s,"OfNat.ofNat",[0],[fin,val,inst])?,done: true})
+    }
+    fail .Unsupported("simproc: $nm")
+}
+
+priv fn tactic_proc_integer(mut s: State,e: u64,ty: str) -> Option<std.bigint.BigInt> fails { ElabError } {
+    if ty == "Int" && s.terms.at(s.terms.head(e)) is .Const {name,..} && name == s.name("Neg.neg") {
+        let a = s.terms.args(e)
+        if a.len() == 3 && tactic_proc_number(mut s,a[2],ty)? is .Some(n) { return .Some(std.bigint.BigInt.zero().sub(n)) }
+        return .None
+    }
+    tactic_proc_number(mut s,e,ty)?
+}

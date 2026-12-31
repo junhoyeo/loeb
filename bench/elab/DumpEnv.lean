@@ -194,6 +194,10 @@ unsafe def main (args : List String) : IO Unit := do
   enableInitializersExecution
   initSearchPath (← findSysroot)
   match args with
+  | "--counts" :: mods =>
+    for mod in mods do
+      IO.println <| (Json.mkObj [("module", toJson mod),
+        ("count", toJson (← Harness.moduleConstants mod).size)]).compress
   | ["--check", path, mod, candidates] =>
     let env ← Harness.fileEnv path (some mod)
     for line in (← IO.FS.readFile candidates).splitOn "\n" do
