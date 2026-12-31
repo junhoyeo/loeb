@@ -1,0 +1,134 @@
+namespace loeb.elab
+
+/// Headers are elaborated before making any of the mutual names available;
+/// constructors see every header as a local family.
+priv fn induct_mutual(mut s: State, stx: u64) fails { ElabError } {
+    let old_ctx = s.ctx
+    let old_levels = s.terms_elab.level_names.clone()
+    let old_auto = s.terms_elab.auto_bound_levels
+    let pending = s.terms_elab.pending.len()
+    defer s.ctx = old_ctx
+    defer s.terms_elab.level_names = old_levels
+    defer s.terms_elab.auto_bound_levels = old_auto
+    defer s.terms_elab.pending.truncate(pending)
+    let added: Set<u64> = Set.new()
+    let first = s.env.consts.len()
+    errdefer induct_restore_env(mut s, first, added)
+    s.terms_elab.level_names = s.scope.universes.clone()
+    s.terms_elab.auto_bound_levels = (s.scope.options.get_cloned(s.name("autoImplicit")) ?? "true") == "true"
+    let decls: Vec<u64> = []
+    let shorts: Vec<u64> = []
+    let names: Vec<u64> = []
+    let headers: Vec<u64> = []
+    let types: Vec<u64> = []
+    let ps: Vec<u64> = []
+    let inferred: Option<bool> = .None
+    let shared = mk_level_mvar(mut s)?
+    for cmd in term_children(s, s.stx_arg(stx, 1)) {
+        s.ctx = old_ctx
+        let d = induct_unwrap(s, cmd)?
+        if term_kind(s, d) != "Lean.Parser.Command.inductive" { fail .Unsupported("mixed mutual declarations") }
+        let mods = s.stx_arg(cmd, 0)
+        if command_present(s, s.stx_arg(mods, 2)) || command_present(s, s.stx_arg(mods, 3)) ||
+            (s.scope.module_mode && !s.scope.public_scope) { fail .Unsupported("mutual declaration visibility") }
+        if command_present(s, s.stx_arg(d, 5)) || command_present(s, s.stx_arg(s.stx_arg(d, 6), 0)) ||
+            command_present(s, s.stx_arg(d, 7)) { fail .Unsupported("mutual deriving or computed field") }
+        let ident = s.stx_arg(d, 1)
+        if command_present(s, s.stx_arg(ident, 1)) { fail .Unsupported("explicit mutual universes") }
+        let short = term_id(s, s.stx_arg(ident, 0))?
+        if s.names.parent(short) != 0 { fail .Unsupported("qualified mutual declaration name") }
+        let name = s.names.append(s.scope.curr_namespace, short)
+        if names.contains(name) || command_lookup(mut s, name)?.is_some() { fail command_fail(s, d, "duplicate mutual inductive name") }
+        let sig = s.stx_arg(d, 2)
+        let xs = induct_sig_binders(mut s, sig)?
+        let ann = induct_sig_type(s, sig)
+        if inferred is .Some(v) && v != (ann == 0) { fail .Unsupported("mixed explicit and inferred mutual universes") }
+        inferred = .Some(ann == 0)
+        let result = if ann == 0 { s.terms.mk(.Sort(shared)) } else { elab_type(mut s, ann)? }
+        let header = mk_pi(mut s, xs, result)?
+        if names.is_empty() { ps = xs.clone() }
+        if xs.len() != ps.len() { fail command_fail(s, d, "mutual parameter counts differ") }
+        let t = header
+        for p in ps {
+            let .Pi { name: n, ty, body, info } = s.terms.at(t) else { fail .Unsupported("mutual parameter telescope") }
+            let pd = induct_decl(s, p)?
+            if n != pd.name || info != pd.info || ty != pd.ty { fail .Unsupported("mutual parameter correspondence") }
+            t = s.terms.instantiate(body, [p])
+        }
+        if s.terms.at(t) is .Pi { .. } { fail .Unsupported("mutual index promotion") }
+        decls.push(d)
+        shorts.push(short)
+        names.push(name)
+        types.push(t)
+        headers.push(header)
+    }
+    if names.is_empty() { fail .Unsupported("empty mutual inductive block") }
+    command_restrict_ctx(mut s, [s.terms.mk(.FVar(id)) for id in s.locals(old_ctx)], ps)
+    let families: Vec<u64> = []
+    for i in 0..names.len() { families.push(induct_local(mut s, shorts[i], headers[i], .Default)) }
+    let specs: Vec<InductSpec> = []
+    let bound: Map<u64, u64> = Map.new()
+    let prop = true
+    let any = false
+    let collected: Vec<InductCtor> = []
+    for i in 0..names.len() {
+        let cs = induct_source_ctors(mut s, decls[i], names[i], families[i], ps, false)?
+        let .Sort(l) = s.terms.at(types[i]) else { fail .Unsupported("mutual type former") }
+        for c in cs {
+            let ctx = s.ctx
+            let ty = induct_apply_pi(mut s.terms, c.ty, ps)?
+            let xs: Vec<u64> = []
+            let _ = induct_open(mut s, ty, mut xs, std.u64.MAX)
+            for x in xs {
+                any = true
+                let ft = induct_decl(s, x)?.ty
+                let v = term_type_level(mut s, ft)?
+                if v != 0 { prop = false }
+                if inferred == .Some(true) { induct_constraint(s.terms, v, 0, shared, mut bound)? }
+                else if l != 0 && !induct_geq(mut s.terms, l, v) { fail .Unsupported("mutual universe constraint") }
+            }
+            s.ctx = ctx
+        }
+        prop = prop && cs.len() <= 1
+        collected.append_copy(cs)
+        specs.push(InductSpec { name: names[i], ty: headers[i], ctors: move cs })
+    }
+    if inferred == .Some(true) {
+        if !any || !prop { bound.insert(0, std.num.max(1u64, bound.get_cloned(0) ?? 0)) }
+        let level = induct_solve_bounds(mut s, bound)
+        let .MVar(id) = s.terms.level_at(shared) else { fail .Unsupported("mutual universe") }
+        meta_set_level(mut s, id, level)
+    }
+    term_synthesize(mut s, pending)?
+    for i in 0..collected.len() { collected[i].ty = instantiate_mvars(mut s, collected[i].ty)? }
+    for i in 0..headers.len() {
+        headers[i] = instantiate_mvars(mut s, headers[i])?
+        collected.push(InductCtor { name: names[i], ty: headers[i] })
+        let level = induct_pi_end(s.terms, headers[i])
+        if s.terms.at(level) is .Sort(l) && l != 0 && !meta_nonzero(s.terms, l) { fail .Unsupported("mutual sort polymorphism") }
+    }
+    let us = induct_universes(s, headers[0], collected, s.scope.universes, [])?
+    let levels = induct_levels(mut s.terms, us)
+    let constants: Vec<u64> = []
+    for n in names { constants.push(s.terms.mk(.Const { name: n, levels })) }
+    for i in 0..specs.len() {
+        specs[i].ty = headers[i]
+        for j in 0..specs[i].ctors.len() {
+            let cty = instantiate_mvars(mut s, specs[i].ctors[j].ty)?
+            let t = s.terms.abstract_over(cty, families)
+            specs[i].ctors[j].ty = s.terms.instantiate(t, constants)
+        }
+    }
+    let out = induct_recursors(mut s, specs, us, ps.len())?
+    for c in out { induct_add(mut s, c.clone())?; let _ = added.insert(c.name) }
+    let unit = s.name("PUnit")
+    let has_unit = (find_const(mut s, unit)?).is_some()
+    for i in 0..names.len() {
+        for suffix in ["casesOn", "recOn"] {
+            let n = s.names.str(names[i], suffix)
+            if (find_const(mut s, n)?).is_none() { let _ = added.insert(n) }
+        }
+        induct_aux_rec(mut s, out[out.len()-names.len()+i], out[i], has_unit)?
+    }
+    for name in names { let _ = s.env.namespaces.insert(name) }
+}
