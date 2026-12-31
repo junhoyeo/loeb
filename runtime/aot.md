@@ -98,6 +98,44 @@ theorems, without waiting threads: `nlinarith` 25% and 16%, `aesop` 21%, `linari
 functions from outside of Lean's library. So native tactics alone make at most 1.1 to 1.34 times
 Lean's speed, and only when everything else is as fast as in Lean.
 
+### One more theorem for each tactic
+
+`runtime/aot_goals.py` proves each goal in a file with few and with many copies. The difference is the
+cost of one theorem, without the start. Instructions; Lean and Löb prove all 20 goals. `simp1` is not
+in the table: Löb proves it without compiled code, and the cost is below what can be measured.
+
+| Goal | Lean | Löb, translated | Ratio |
+| --- | --- | --- | --- |
+| `aesop1` | 47 M | 446 M | 10 |
+| `aesop2` | 88 M | 823 M | 9 |
+| `fieldsimp1` | 107 M | 5473 M | 51 |
+| `gcongr1` | 100 M | 4989 M | 50 |
+| `gcongr2` | 87 M | 2036 M | 23 |
+| `linarith1` | 140 M | 6285 M | 45 |
+| `linarith2` | 176 M | 7441 M | 42 |
+| `nlinarith1` | 311 M | 9271 M | 30 |
+| `nlinarith2` | 949 M | 14570 M | 15 |
+| `nlinarith3` | 322 M | 9082 M | 28 |
+| `normnum1` | 26 M | 1186 M | 45 |
+| `normnum2` | 61 M | 5631 M | 92 |
+| `normnum3` | 24 M | 4881 M | 203 |
+| `omega1` | 87 M | 5284 M | 61 |
+| `positivity1` | 84 M | 5513 M | 66 |
+| `positivity2` | 99 M | 6476 M | 66 |
+| `ring1` | 223 M | 2912 M | 13 |
+| `ring2` | 247 M | 2876 M | 12 |
+| `ring3` | 231 M | 5047 M | 22 |
+
+Most of this is not the tactic. After the start, 76 to 88% of the samples of `omega1`, `positivity1` and
+`linarith1` are in `kernel_add`: `add_value` (lean_add_decl.blood) makes a new kernel for each
+declaration that Lean's code adds, and this kernel checks all imported dependencies again. In
+`normnum2`, 64% is the same for a request: `command_replay_attempts` checks the answer in a copy of the
+kernel and drops the copy.
+
+Five goals were also measured with the functions of `aot_mathlib.txt` translated: `linarith2`,
+`nlinarith1`, `nlinarith2` and `ring1` need 5 to 11% fewer instructions, and `aesop2` 40% fewer. That
+build takes 93 s.
+
 ## Open
 
 * The functions with a loop of their own are not split; the largest has 55 KB of text.
