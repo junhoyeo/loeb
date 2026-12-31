@@ -1,142 +1,484 @@
 namespace loeb.elab
 
+/// WF.replaceRecApps. `recursive` takes `fixed` arguments before the packed one.
 priv struct MatchWF {
-    recursive: u64,
-    fn_arg: u64,
-    tactic: u64,
-    owner: u64,
-    proofs: Vec<ConstInfo> = [],
-    by_type: Map<u64,u64> = Map.new(),
+    recursive: u64, fixed: u64, slot: u64 = 0,
+    /// Lean keeps the result of a term as long as the last variable of its context is in scope.
+    cache: Map<u64, (u64, u64)> = Map.new(),
+    /// The function whose body has each goal.
+    slots: Map<u64, u64> = Map.new(),
+    mentions: Map<u64, bool> = Map.new(),
 }
 
-priv fn match_wf_proof(mut s: State, mut w: MatchWF, ty: u64) -> u64 fails { ElabError } {
-    if w.tactic == 0 { fail .Unsupported("default decreasing_tactic") }
-    let m = mk_mvar(mut s,ty,.SyntheticOpaque,0)?
-    run_tactic(mut s,m,w.tactic)?
-    let v = instantiate_mvars(mut s,m)?
-    if s.terms.facts[v].mvar || !is_def_eq(mut s,infer_type(mut s,v)?,ty,.SemiReducible)? {
-        fail .Unsupported("unsolved decreasing_by goal")
+priv fn match_wf_replace(mut s: State, mut w: MatchWF, rec: u64, t: u64) -> u64 fails { ElabError } {
+    if !match_mentions(s.terms, t, [w.recursive], mut w.mentions) { return t }
+    if w.cache.get_cloned(t) is .Some((v, last)) && meta_ctx_has(s, s.ctx, last) { return v }
+    s.tick()?
+    let v = match_wf_step(mut s, mut w, rec, t)?
+    w.cache.insert(t, (v, s.contexts[s.ctx].fvar))
+    v
+}
+
+priv fn match_wf_step(mut s: State, mut w: MatchWF, rec: u64, t: u64) -> u64 fails { ElabError } {
+    match s.terms.at(t) {
+        .App { .. } | .FVar { .. } => {
+            let h = s.terms.head(t)
+            let args = s.terms.args(t)
+            if h == w.recursive {
+                if args.len() <= w.fixed { fail .Unsupported("unsaturated well-founded recursive call") }
+                let call = s.terms.apps(rec, [match_wf_replace(mut s, mut w, rec, args[w.fixed])?])
+                let .Pi { ty, .. } = s.terms.at(whnf(mut s, infer_type(mut s, call)?, .SemiReducible)?) else { fail .Unsupported("well-founded decreasing premise") }
+                let ctx = s.ctx
+                s.ctx = match_wf_cleanup(mut s, ty)?
+                let goal = mk_mvar(mut s, ty, .SyntheticOpaque, 0)?
+                s.ctx = ctx
+                w.slots.insert(goal, w.slot)
+                let r = s.terms.apps(call, [goal])
+                return s.terms.apps(r, [match_wf_replace(mut s, mut w, rec, a)? for a in args.slice(w.fixed + 1, args.len())])
+            }
+            if s.terms.at(h) is .Const { name, levels } && match_matcher_app(mut s, name, levels, args.len())? is .Some(shape) {
+                if match_wf_matcher(mut s, mut w, rec, t, shape)? is .Some(e) { return e }
+            }
+            let f = match_wf_replace(mut s, mut w, rec, h)?
+            s.terms.apps(f, [match_wf_replace(mut s, mut w, rec, a)? for a in args])
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let x = s.push_local(LocalDecl { name, info, ty: match_wf_replace(mut s, mut w, rec, ty)? })
+            let b = match_wf_replace(mut s, mut w, rec, s.terms.instantiate(body, [x]))?
+            if s.terms.at(t) is .Lam { mk_lambda(mut s, [x], b)? } else { mk_pi(mut s, [x], b)? }
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let d = match_wf_replace(mut s, mut w, rec, ty)?
+            let v = match_wf_replace(mut s, mut w, rec, value)?
+            let x = s.push_local(LocalDecl { name, ty: d, info: .Default, value: .Some(v), nondep })
+            let b = match_wf_replace(mut s, mut w, rec, s.terms.instantiate(body, [x]))?
+            let r = meta_revert_deps(mut s, x, [x], instantiate_mvars(mut s, b)?)?
+            s.terms.mk(.Let { name, ty: d, value: v, body: s.terms.abstract_over(r, [x]), nondep })
+        },
+        .Proj { strukt, index, value } => s.terms.mk(.Proj { strukt, index, value: match_wf_replace(mut s, mut w, rec, value)? }),
+        _ => t,
     }
-    let proof = match_builtin_app(mut s,"id",[0],[ty,v])?
-    let use = CommandUses { locals_only: true }
-    command_uses(s.terms,mut use,proof)?
-    let xs: Vec<u64> = []
-    let cs = s.locals(s.ctx)
-    let i = cs.len()
-    while i > 0 {
-        i -= 1
-        let local = cs[i]
-        if use.fvars.contains(local) {
-            let d = s.fvars[local]
-            if d.value.is_some() { fail .Unsupported("decreasing proof with a let dependency") }
-            command_uses(s.terms,mut use,d.ty)?
-            xs.push(s.terms.mk(.FVar { id: local }))
+}
+
+priv fn match_wf_matcher(mut s: State, mut w: MatchWF, rec: u64, t: u64, shape: (u64, u64, Vec<u64>, Option<u64>)) -> Option<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let .Some(m) = match_add_arg(mut s, t, rec, shape)? else { return .None }
+    let alts: Vec<u64> = []
+    for i in 0..m.bodies.len() {
+        match_push_vars(mut s, m.vars[i])
+        let v = match_wf_replace(mut s, mut w, m.vars[i][m.vars[i].len() - 1], m.bodies[i])?
+        alts.push(mk_lambda(mut s, m.vars[i], v)?)
+        s.ctx = ctx
+    }
+    let args = s.terms.args(m.app)
+    for i in shape.0 + 1..args.len() { args[i] = match_wf_replace(mut s, mut w, rec, args[i])? }
+    .Some(s.terms.apps(s.terms.apps(s.terms.apps(s.terms.head(m.app), args), alts), m.rest))
+}
+
+/// MVarId.cleanup: the context with the variables that the goal needs, and what is known of them.
+priv fn match_wf_cleanup(mut s: State, ty: u64) -> u64 fails { ElabError } {
+    let used: Set<u64> = Set.new()
+    let locals = s.locals(s.ctx)
+    let seen: Set<u64> = Set.new()
+    match_wf_vars(s.terms, instantiate_mvars(mut s, ty)?, mut seen, mut used)
+    loop {
+        let before = used.len()
+        // The variables that the used ones need. Later variables only mention earlier ones.
+        let i = locals.len()
+        while i > 0 {
+            i -= 1
+            if !used.contains(locals[i]) { continue }
+            let d = s.fvars[locals[i]]
+            match_wf_vars(s.terms, instantiate_mvars(mut s, d.ty)?, mut seen, mut used)
+            if d.value is .Some(v) { match_wf_vars(s.terms, instantiate_mvars(mut s, v)?, mut seen, mut used) }
+        }
+        for id in locals {
+            if used.contains(id) { continue }
+            let d = s.fvars[id]
+            let near = meta_is_prop(mut s, d.ty)? && match_wf_near(mut s, d.ty, used)?
+            if near || (d.value is .Some(v) && match_wf_near(mut s, v, used)?) { let _ = used.insert(id) }
+        }
+        if used.len() == before { break }
+    }
+    let ctx = 0u64
+    for id in locals {
+        if !used.contains(id) { continue }
+        s.contexts.push(Context { parent: ctx, fvar: id })
+        ctx = s.contexts.len() - 1
+    }
+    ctx
+}
+
+priv fn match_wf_near(mut s: State, t: u64, known: Set<u64>) -> bool fails { ElabError } {
+    let own: Set<u64> = Set.new()
+    let seen: Set<u64> = Set.new()
+    match_wf_vars(s.terms, instantiate_mvars(mut s, t)?, mut seen, mut own)
+    own.items_view().any { f => known.contains(f) }
+}
+
+/// CollectFVars, which ignores metavariables.
+priv fn match_wf_vars(ts: Terms, t: u64, mut seen: Set<u64>, mut out: Set<u64>) {
+    if !ts.facts[t].fvar || !seen.insert(t) { return }
+    match ts.at(t) {
+        .FVar { id } => { let _ = out.insert(id) },
+        .App { fun, arg } => { match_wf_vars(ts, fun, mut seen, mut out); match_wf_vars(ts, arg, mut seen, mut out) },
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } => { match_wf_vars(ts, ty, mut seen, mut out); match_wf_vars(ts, body, mut seen, mut out) },
+        .Let { ty, value, body, .. } => { match_wf_vars(ts, ty, mut seen, mut out); match_wf_vars(ts, value, mut seen, mut out); match_wf_vars(ts, body, mut seen, mut out) },
+        .Proj { value, .. } => match_wf_vars(ts, value, mut seen, mut out),
+        _ => {},
+    }
+}
+
+/// Move the recursive hypothesis through the same sum and tuple eliminations as the argument packer.
+priv fn match_wf_cases(mut s: State, mut w: MatchWF, x: u64, rec: u64, t: u64, slot: u64, last: u64) -> u64 fails { ElabError } {
+    let ps = s.terms.args(t)
+    let label = if s.terms.at(s.terms.head(t)) is .Const { name, .. } { s.names.show(name) } else { "" }
+    let pair = label == "PSigma.casesOn" && ps.len() == 5 && ps[3] == x
+    let sum = label == "PSum.casesOn" && ps.len() == 6 && ps[3] == x && slot < last
+    let .Const { levels, .. } = s.terms.at(s.terms.head(t)) else { w.slot = slot; return match_wf_replace(mut s, mut w, rec, t)? }
+    if !pair && !sum { w.slot = slot; return match_wf_replace(mut s, mut w, rec, t)? }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let ft = infer_type(mut s, rec)?
+    let (y, cod) = match_open_lambda(mut s, ps[2])?
+    let arrow = s.terms.mk(.Pi { name: s.name("a"), info: .Default, ty: match_replace_vars(mut s, ft, [x], [y]), body: cod })
+    let us = s.terms.list_at(levels)
+    us[0] = match_sort_level(mut s, arrow)?
+    let args = ps.slice(0, 2)
+    args.push(mk_lambda(mut s, [y], arrow)?)
+    args.push(x)
+    for j in 4..ps.len() {
+        s.ctx = ctx
+        let (a, body) = match_open_lambda(mut s, ps[j])?
+        let xs: Vec<u64> = [a]
+        if pair { let (b, rest) = match_open_lambda(mut s, body)?; xs.push(b); body = rest }
+        let ctor = if pair { "PSigma.mk" } else if j == 4 { "PSum.inl" } else { "PSum.inr" }
+        let ctor_args = ps.slice(0, 2)
+        ctor_args.append_copy(xs)
+        let made = match_builtin_app(mut s, ctor, s.terms.list_at(levels).slice(1, 3), ctor_args)?
+        let next = match_local(mut s, s.name("a"), match_replace_vars(mut s, ft, [x], [made]))
+        let minor = match_wf_cases(mut s, mut w, xs[xs.len() - 1], next, body, if sum && j == 5 { slot + 1 } else { slot }, if sum && j == 4 { slot } else { last })?
+        xs.push(next)
+        args.push(mk_lambda(mut s, xs, minor)?)
+    }
+    args.push(rec)
+    match_builtin_app(mut s, label, us, args)?
+}
+
+/// getMVarsNoDelayed: the goals in the order of the value.
+priv fn match_wf_goals(mut s: State, t: u64, mut seen: Set<u64>, mut out: Vec<u64>) fails { ElabError } {
+    if !s.terms.facts[t].mvar || !seen.insert(t) { return }
+    match s.terms.at(t) {
+        .MVar { id } => {
+            if s.mvars[id].value is .Some(v) { match_wf_goals(mut s, v, mut seen, mut out)? }
+            else if s.meta.delayed.get_view(id) is .Some(d) { match_wf_goals(mut s, d.pending, mut seen, mut out)? }
+            else { out.push(t) }
+        },
+        .App { fun, arg } => { match_wf_goals(mut s, fun, mut seen, mut out)?; match_wf_goals(mut s, arg, mut seen, mut out)? },
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } => { match_wf_goals(mut s, ty, mut seen, mut out)?; match_wf_goals(mut s, body, mut seen, mut out)? },
+        .Let { ty, value, body, .. } => {
+            match_wf_goals(mut s, ty, mut seen, mut out)?
+            match_wf_goals(mut s, value, mut seen, mut out)?
+            match_wf_goals(mut s, body, mut seen, mut out)?
+        },
+        .Proj { value, .. } => match_wf_goals(mut s, value, mut seen, mut out)?,
+        _ => {},
+    }
+}
+
+/// assignSubsumed: a goal whose context extends the one of an equal goal takes its proof.
+priv fn match_wf_subsume(mut s: State, goals: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let gone: Set<u64> = Set.new()
+    for i in 0..goals.len() {
+        for j in i + 1..goals.len() {
+            if gone.contains(goals[i]) || gone.contains(goals[j]) { continue }
+            let a = s.mvars[tactic_id(s, goals[i])?]
+            let b = s.mvars[tactic_id(s, goals[j])?]
+            if instantiate_mvars(mut s, a.ty)? != instantiate_mvars(mut s, b.ty)? { continue }
+            let (keep, drop) = if match_wf_within(s, a.ctx, b.ctx) { (goals[i], goals[j]) }
+                else if match_wf_within(s, b.ctx, a.ctx) { (goals[j], goals[i]) } else { continue }
+            meta_set_expr(mut s, tactic_id(s, drop)?, keep)
+            let _ = gone.insert(drop)
         }
     }
-    xs.reverse()
-    let closed = mk_pi(mut s,xs,ty)?
-    let val = mk_lambda(mut s,xs,proof)?
-    if s.terms.facts[closed].fvar || s.terms.facts[val].fvar || s.terms.facts[closed].level_param {
-        fail .Unsupported("open well-founded proof")
-    }
-    let seen: Map<u64,u64> = Map.new()
-    let key = match_key(mut s.terms,closed,mut seen)
-    let name = if w.by_type.get_cloned(key) is .Some(n) { n } else {
-        let n = s.names.str(w.owner,"_proof_${w.proofs.len()+1}")
-        if (find_const(mut s,n)?).is_some() { fail .Unsupported("well-founded proof name conflict") }
-        w.proofs.push(ConstInfo { name: n,params: [],ty: closed,kind: .Theorem { value: val } })
-        w.by_type.insert(key,n)
-        n
-    }
-    s.terms.apps(match_const(mut s,name,0),xs)
+    [g for g in goals if !gone.contains(g)]
 }
 
-priv fn match_wf_replace(mut s: State,mut w: MatchWF,t: u64) -> u64 fails { ElabError } {
-    if !s.terms.facts[t].fvar || s.terms.abstract_over(t,[w.recursive]) == t { return t }
+priv fn match_wf_within(s: State, a: u64, b: u64) -> bool {
+    let xs = s.locals(a)
+    let i = 0u64
+    for y in s.locals(b) { if i < xs.len() && xs[i] == y { i += 1 } }
+    i == xs.len()
+}
+
+/// solveDecreasingGoals. A `decreasing_by` block gets all goals of its function.
+priv fn match_wf_solve(mut s: State, w: MatchWF, value: u64, names: Vec<u64>, hints: Vec<MatchHint>) fails { ElabError } {
+    let owner = s.matching.decl_name
+    let parents = std.mem.replace(mut s.matching.parent_indices, [])
+    defer { s.matching.decl_name = owner; s.matching.parent_indices = parents }
+    let seen: Set<u64> = Set.new()
+    let found: Vec<u64> = []
+    match_wf_goals(mut s, value, mut seen, mut found)?
+    let goals = match_wf_subsume(mut s, found)?
+    for k in 0..names.len() {
+        s.matching.decl_name = names[k]
+        s.matching.parent_indices = []
+        let own = [g for g in goals if w.slots.get_cloned(g) == .Some(k)]
+        if own.is_empty() { continue }
+        let at = hints[k].term
+        let clean = match_syntax(mut s, "tacticClean_wf", [parser_matom(mut s, "clean_wf", at)], at)
+        let all = match_syntax(mut s, "Lean.Parser.Tactic.allGoals", [parser_matom(mut s, "all_goals", at), match_tactic_seq(mut s, clean, at)], at)
+        if hints[k].decreasing != 0 {
+            match_wf_run(mut s, own, [all, s.stx_arg(hints[k].decreasing, 1)])?
+        } else {
+            let last = match_syntax(mut s, "tacticDecreasing_tactic", [parser_matom(mut s, "decreasing_tactic", at)], at)
+            for g in own { match_wf_run(mut s, [g], [all, last])? }
+        }
+    }
+}
+
+priv fn match_tactic_seq(mut s: State, tactic: u64, at: u64) -> u64 {
+    let items = match_syntax(mut s, "null", [tactic], at)
+    match_syntax(mut s, "Lean.Parser.Tactic.tacticSeq", [match_syntax(mut s, "Lean.Parser.Tactic.tacticSeq1Indented", [items], at)], at)
+}
+
+priv fn match_wf_run(mut s: State, goals: Vec<u64>, tactics: Vec<u64>) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let f = TacticFrame { goals: goals.clone() }
+    for t in tactics { tactic_eval(mut s, mut f, t)?; tactic_prune(s, mut f)? }
+    let at = tactics[tactics.len() - 1]
+    tactic_done(s, f, at)?
+    tactic_close(mut s, mut f, at)?
+}
+
+/// unfoldDeclsFrom: replace the declarations that the decreasing proofs added by their values.
+priv fn match_wf_unfold(mut s: State, t: u64, added: Set<u64>, mut memo: Map<u64, u64>) -> u64 fails { ElabError } {
+    if memo.get_cloned(t) is .Some(v) { return v }
     s.tick()?
-    let h = s.terms.head(t)
-    if h == w.recursive {
-        let args = s.terms.args(t)
-        if args.len() != 1 { fail .Unsupported("unsaturated well-founded recursive call") }
-        let a = match_wf_replace(mut s,mut w,args[0])?
-        let call = s.terms.apps(w.fn_arg,[a])
-        let ft = whnf(mut s,infer_type(mut s,call)?,.SemiReducible)?
-        let .Pi { ty,.. } = s.terms.at(ft) else { fail .Unsupported("well-founded decreasing premise") }
-        return s.terms.apps(call,[match_wf_proof(mut s,mut w,ty)?])
-    }
-    match s.terms.at(t) {
-        .App { fun,arg } => {
-            if s.terms.at(h) is .Const { name,.. } && (s.matching.rec_info.contains(name) || s.modules.extensions.matchers.contains(name)) {
-                fail .Unsupported("matcher argument refinement in well-founded recursion")
-            }
-            let a = match_wf_replace(mut s,mut w,fun)?
-            let b = match_wf_replace(mut s,mut w,arg)?
-            s.terms.apps(a,[b])
+    let v = match s.terms.at(t) {
+        .Const { name, levels } => {
+            if !added.contains(name) { return t }
+            let .Some(id) = s.env.by_name.get_cloned(name) else { fail .Unsupported("lost auxiliary declaration") }
+            let c = s.env.consts[id].clone()
+            let .Theorem(value) | .Definition { value, .. } = c.kind else { fail .Unsupported("auxiliary declaration without a value") }
+            match_wf_unfold(mut s, s.terms.instantiate_params(value, c.params, s.terms.list_at(levels)), added, mut memo)?
         },
-        .Lam { name,info,ty,body } | .Pi { name,info,ty,body } => {
-            let old = s.ctx
-            defer s.ctx = old
-            let dom = match_wf_replace(mut s,mut w,ty)?
-            let x = s.push_local(LocalDecl { name,info,ty: dom })
-            let rhs = match_wf_replace(mut s,mut w,s.terms.instantiate(body,[x]))?
-            if s.terms.at(t) is .Lam { mk_lambda(mut s,[x],rhs)? } else { mk_pi(mut s,[x],rhs)? }
+        .App { fun, arg } => {
+            let f = match_wf_unfold(mut s, fun, added, mut memo)?
+            s.terms.mk(.App { fun: f, arg: match_wf_unfold(mut s, arg, added, mut memo)? })
         },
-        .Proj { strukt,index,value } => s.terms.mk(.Proj { strukt,index,value: match_wf_replace(mut s,mut w,value)? }),
-        _ => fail .Unsupported("well-founded recursion under let"),
+        .Lam { name, info, ty, body } => {
+            let d = match_wf_unfold(mut s, ty, added, mut memo)?
+            s.terms.mk(.Lam { name, info, ty: d, body: match_wf_unfold(mut s, body, added, mut memo)? })
+        },
+        .Pi { name, info, ty, body } => {
+            let d = match_wf_unfold(mut s, ty, added, mut memo)?
+            s.terms.mk(.Pi { name, info, ty: d, body: match_wf_unfold(mut s, body, added, mut memo)? })
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let d = match_wf_unfold(mut s, ty, added, mut memo)?
+            let e = match_wf_unfold(mut s, value, added, mut memo)?
+            s.terms.mk(.Let { name, ty: d, value: e, body: match_wf_unfold(mut s, body, added, mut memo)?, nondep })
+        },
+        .Proj { strukt, index, value } => s.terms.mk(.Proj { strukt, index, value: match_wf_unfold(mut s, value, added, mut memo)? }),
+        _ => t,
     }
+    memo.insert(t, v)
+    v
 }
 
-/// Unary WF.mkFix after a command elaborates the termination measure into a lambda.
-/// The decreasing proof is a tacticSeq; admitted proof helpers are emitted before the definition.
-pub fn match_wf_fix(mut s: State, name: u64, f: u64, ty: u64, value: u64, measure: u64, decreasing: u64) -> u64 fails { ElabError } {
-    if s.terms.at(value) is .Lam { body,.. } && s.terms.at(body) is .Lam { .. } {
-        match_wf_group(mut s,[name],[f],[ty],[value],[measure],[decreasing])?[0]
-    } else { match_wf_unary(mut s,name,f,ty,value,measure,[decreasing])? }
-}
-
-priv fn match_wf_unary(mut s: State,name: u64,f: u64,ty: u64,value: u64,measure: u64,tactics: Vec<u64>) -> u64 fails { ElabError } {
-    let original = s.ctx
-    defer s.ctx = original
-    if s.terms.facts[ty].level_param || s.terms.facts[ty].level_mvar || s.terms.facts[measure].fvar {
-        fail .Unsupported("polymorphic or open well-founded measure")
-    }
-    let .Pi { ty: dom,body,.. } = s.terms.at(ty) else { fail .Unsupported("well-founded unary definition type") }
-    let (x,src) = match_open_lambda(mut s,value)?
-    let cod = s.terms.instantiate(body,[x])
-    let u = match_sort_level(mut s,dom)?
-    let v = match_sort_level(mut s,cod)?
-    let mt = whnf(mut s,infer_type(mut s,measure)?,.SemiReducible)?
-    let .Pi { ty: input,body: range,.. } = s.terms.at(mt) else { fail .Unsupported("termination measure function") }
-    if !is_def_eq(mut s,input,dom,.SemiReducible)? || s.terms.facts[range].loose != 0 {
-        fail .Unsupported("dependent or mismatched termination measure")
-    }
-    let mu = match_sort_level(mut s,range)?
-    let cls = match_builtin_app(mut s,"WellFoundedRelation",[mu],[range])?
-    let .Some(inst) = synth_instance(mut s,cls)? else { fail .Unsupported("WellFoundedRelation of measure") }
-    let motive = mk_lambda(mut s,[x],cod)?
-    let nat = match_const(mut s,s.name("Nat"),0)
-    let fix = if range == nat && is_def_eq(mut s,inst,match_const(mut s,s.name("Nat.lt_wfRel"),0),.SemiReducible)? {
-        match_builtin_app(mut s,"WellFounded.Nat.fix",[u,v],[dom,motive,measure])?
+/// WF.mkFix below the fixed parameters. `value` is the function that takes the packed argument.
+priv fn match_wf_fix(mut s: State, mut w: MatchWF, names: Vec<u64>, hints: Vec<MatchHint>, ty: u64, value: u64, measure: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let .Pi { name: label, ty: dom, body, .. } = s.terms.at(whnf(mut s, ty, .SemiReducible)?) else { fail .Unsupported("well-founded unary definition type") }
+    let mt = whnf(mut s, infer_type(mut s, measure)?, .SemiReducible)?
+    let .Pi { body: range, .. } = s.terms.at(mt) else { fail .Unsupported("termination measure function") }
+    if s.terms.facts[range].loose != 0 { fail .Message { text: "the type of a termination measure depends on the parameters", pos: 0 } }
+    let x = match_local(mut s, label, dom)
+    let cod = s.terms.instantiate(body, [x])
+    let u = match_sort_level(mut s, dom)?
+    let v = match_sort_level(mut s, cod)?
+    let mu = match_sort_level(mut s, range)?
+    let .Some(inst) = synth_instance(mut s, match_builtin_app(mut s, "WellFoundedRelation", [mu], [range])?)? else { fail .Unsupported("WellFoundedRelation of measure") }
+    let motive = mk_lambda(mut s, [x], cod)?
+    let nat = match_const(mut s, s.name("Nat"), 0)
+    let fix = if is_def_eq(mut s, range, nat, .SemiReducible)? && is_def_eq(mut s, inst, match_const(mut s, s.name("Nat.lt_wfRel"), 0), .SemiReducible)? {
+        match_builtin_app(mut s, "WellFounded.Nat.fix", [u, v], [dom, motive, measure])?
     } else {
-        let rel_inst = match_builtin_app(mut s,"invImage",[u,mu],[dom,range,measure,inst])?
-        let wf = s.name("WellFoundedRelation")
-        let rel = s.terms.mk(.Proj { strukt: wf,index: 0,value: rel_inst })
-        let proof = s.terms.mk(.Proj { strukt: wf,index: 1,value: rel_inst })
-        let opaque = match_builtin_app(mut s,"Lean.opaqueId",[0],[infer_type(mut s,proof)?,proof])?
-        match_builtin_app(mut s,"WellFounded.fix",[u,v],[dom,motive,rel,opaque])?
+        let rel_inst = match_builtin_app(mut s, "invImage", [u, mu], [dom, range, measure, inst])?
+        let strukt = s.name("WellFoundedRelation")
+        let rel = s.terms.mk(.Proj { strukt, index: 0, value: rel_inst })
+        let proof = s.terms.mk(.Proj { strukt, index: 1, value: rel_inst })
+        let opaque = match_builtin_app(mut s, "Lean.opaqueId", [0], [infer_type(mut s, proof)?, proof])?
+        match_builtin_app(mut s, "WellFounded.fix", [u, v], [dom, motive, rel, opaque])?
     }
-    let .Pi { ty: functional,.. } = s.terms.at(whnf(mut s,infer_type(mut s,fix)?,.SemiReducible)?) else {
-        fail .Unsupported("expected fix functional")
+    let .Pi { ty: functional, .. } = s.terms.at(whnf(mut s, infer_type(mut s, fix)?, .SemiReducible)?) else { fail .Unsupported("expected fix functional") }
+    let .Pi { body: arrow, .. } = s.terms.at(functional) else { fail .Unsupported("fix major premise") }
+    let .Pi { ty: rec_ty, .. } = s.terms.at(s.terms.instantiate(arrow, [x])) else { fail .Unsupported("fix recursive argument") }
+    let rec = s.push_local(LocalDecl { name: s.name("a"), info: .Default, ty: rec_ty })
+    let rhs = match_wf_cases(mut s, mut w, x, rec, meta_beta_apps(mut s.terms, value, [x]), 0, names.len() - 1)?
+    match_wf_solve(mut s, w, rhs, names, hints)?
+    let body_term = mk_lambda(mut s, [x, rec], instantiate_mvars(mut s, rhs)?)?
+    if s.terms.facts[body_term].mvar { fail .Unsupported("unsolved well-founded body") }
+    s.terms.apps(fix, [body_term])
+}
+
+/// FixedParamPerms: the position of each parameter among the fixed ones, or std.u64.MAX.
+priv fn match_wf_perms(info: MatchFixed) -> Vec<Vec<u64>> fails { ElabError } {
+    let perms: Vec<Vec<u64>> = []
+    for k in 0..info.graph.len() {
+        let perm: Vec<u64> = []
+        let count = 0u64
+        for row in info.graph[k] {
+            if row.is_empty() { perm.push(std.u64.MAX) } else if k == 0 { perm.push(count); count += 1 }
+            else if row[0] == std.u64.MAX { fail .Unsupported("fixed parameter of an uncalled function") } else { perm.push(perms[0][row[0]]) }
+        }
+        perms.push(move perm)
     }
-    let .Pi { body: ar,.. } = s.terms.at(functional) else { fail .Unsupported("fix major premise") }
-    let .Pi { name: rn,info,ty: rec_ty,.. } = s.terms.at(s.terms.instantiate(ar,[x])) else { fail .Unsupported("fix recursive argument") }
-    let rec = s.push_local(LocalDecl { name: rn,info,ty: rec_ty,hidden: true })
-    let w = MatchWF { owner: name,recursive: f,fn_arg: rec,tactic: tactics[0] }
-    let rhs = match_wf_cases(mut s,mut w,x,src,tactics,0)?
-    let body_term = mk_lambda(mut s,[x,rec],rhs)?
-    let result = s.terms.apps(fix,[body_term])
-    if s.terms.facts[result].fvar || s.terms.facts[result].mvar { fail .Unsupported("open well-founded body") }
-    for c in move w.proofs { let _ = s.add_const(move c) }
-    s.env.reducibility.insert(name,.Irreducible)
-    result
+    perms
+}
+
+/// FixedParamPerm.instantiateForall and instantiateLambda.
+priv fn match_wf_instantiate(mut s: State, t: u64, perm: Vec<u64>, ys: Vec<u64>, pi: bool) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let own: Vec<u64> = []
+    let e = t
+    for p in perm {
+        if pi && !(s.terms.at(e) is .Pi { .. }) { e = whnf(mut s, e, .SemiReducible)? }
+        let (name, info, ty, body) = match s.terms.at(e) {
+            .Pi { name, info, ty, body } if pi => (name, info, ty, body),
+            .Lam { name, info, ty, body } if !pi => (name, info, ty, body),
+            _ => fail .Unsupported("telescope of a well-founded function"),
+        }
+        let x = if p != std.u64.MAX { ys[p] } else { s.push_local(LocalDecl { name, info, ty }) }
+        if p == std.u64.MAX { own.push(x) }
+        e = s.terms.instantiate(body, [x])
+    }
+    if pi { mk_pi(mut s, own, e)? } else { mk_lambda(mut s, own, e)? }
+}
+
+/// wfRecursion.
+priv fn match_wf(mut s: State, names: Vec<u64>, vars: Vec<u64>, types: Vec<u64>, values: Vec<u64>, hints: Vec<MatchHint>) -> Vec<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    if match_rec_close(mut s, names, vars, types, values)? is .Some((captures, lifted, ty, value)) {
+        let out = match_wf(mut s, names, [lifted], [ty], [value], hints)?
+        return [meta_beta_apps(mut s.terms, out[0], captures)]
+    }
+    let n = vars.len()
+    let headers = [command_generalize(mut s, t)? for t in types]
+    // The variables of the functions need not be in the context of the caller.
+    let fs = [match_local(mut s, names[k], headers[k]) for k in 0..n]
+    let sources = [match_replace_vars(mut s, instantiate_mvars(mut s, v)?, vars, fs) for v in values]
+    let params = command_params(s, s.scope.universes.len(), headers[0], .Some(sources[0]))?
+    let levels = s.terms.list([s.terms.level(.Param { name: p }) for p in params])
+    let perms = match_wf_perms(match_fixed_params(mut s, fs, sources)?)?
+    let labels: Vec<Vec<u64>> = []
+    for k in 0..n {
+        let own: Vec<u64> = []
+        let t = headers[k]
+        for p in perms[k] {
+            if !(s.terms.at(t) is .Pi { .. }) { t = whnf(mut s, t, .SemiReducible)? }
+            let .Pi { name, body, .. } = s.terms.at(t) else { fail .Unsupported("type of a well-founded function") }
+            if p == std.u64.MAX { own.push(name) }
+            t = body
+        }
+        if own.is_empty() { fail .Message { text: "well-founded recursion cannot be used, a function has only fixed arguments", pos: 0 } }
+        labels.push(move own)
+    }
+    let measures = [match_measure(mut s, names[k], headers[k], perms[k].len(), hints[k])? for k in 0..n]
+    // The fixed parameters come from the type of the first function.
+    let ys: Vec<u64> = []
+    let t = headers[0]
+    for p in perms[0] {
+        if !(s.terms.at(t) is .Pi { .. }) { t = whnf(mut s, t, .SemiReducible)? }
+        let .Pi { name, info, ty, body } = s.terms.at(t) else { fail .Unsupported("type of a well-founded function") }
+        let point = s.ctx
+        let x = s.push_local(LocalDecl { name, info, ty })
+        if p == std.u64.MAX { s.ctx = point } else { ys.push(x) }
+        t = s.terms.instantiate(body, [x])
+    }
+    let prefix = for j in 0..perms[0].len() { if (perms[0][j] == std.u64.MAX) != (j >= ys.len()) { break false } } else { true }
+    let alone = n == 1 && labels[0].len() == 1 && prefix
+    let unary = if alone { names[0] } else { s.names.str(names[0], if n > 1 { "_mutual" } else { "_unary" }) }
+    if !alone && find_const(mut s, unary)?.is_some() { fail .Unsupported("packed definition name conflict") }
+    let own_types = [match_wf_instantiate(mut s, headers[k], perms[k], ys, true)? for k in 0..n]
+    let own_values = [match_wf_instantiate(mut s, sources[k], perms[k], ys, false)? for k in 0..n]
+    let own_measures = [match_wf_instantiate(mut s, measures[k], perms[k], ys, false)? for k in 0..n]
+    let packed_types = [match_uncurry_type(mut s, labels[k], own_types[k])? for k in 0..n]
+    let packed_ty = if alone { own_types[0] } else { match_uncurry_types(mut s, packed_types)? }
+    let domains: Vec<u64> = []
+    for p in packed_types { let .Pi { ty, .. } = s.terms.at(p) else { fail .Unsupported("packed function type") }; domains.push(ty) }
+    let packer = MatchPacker { domains: domains.clone(), arities: [l.len() for l in labels], sum: match_pack_sum(mut s, domains)? }
+    let whole_ty = mk_pi(mut s, ys, packed_ty)?
+    let recursive = if alone { fs[0] } else { match_local(mut s, unary, whole_ty) }
+    let packed = own_values[0]
+    if !alone {
+        let joined = match_uncurry_all(mut s, [match_uncurry(mut s, labels[k], own_values[k])? for k in 0..n], true)?
+        let calls = MatchPackCalls { fs: fs.clone(), types: headers.clone(), perms: [p.clone() for p in perms], packed: s.terms.apps(recursive, ys), packer: MatchPacker { domains: domains.clone(), arities: packer.arities.clone(), sum: packer.sum } }
+        let memo: Map<u64, u64> = Map.new()
+        packed = match_pack_calls(mut s, joined, calls, mut memo)?
+    }
+    let ready = match_wf_prepare(mut s, mk_lambda(mut s, ys, packed)?)?
+    let measure = match_uncurry_all(mut s, [match_uncurry(mut s, labels[k], own_measures[k])? for k in 0..n], false)?
+    let start = s.env.consts.len()
+    let before = s.scope.proof_cache.len()
+    let w = MatchWF { recursive, fixed: ys.len() }
+    let fixed = mk_lambda(mut s, ys, match_wf_fix(mut s, mut w, names, hints, packed_ty, meta_beta_apps(mut s.terms, ready, ys), measure)?)?
+    let added: Set<u64> = Set.new()
+    for i in start..s.env.consts.len() {
+        let c = s.env.consts[i].name
+        if !s.modules.constants.contains(c) && !s.modules.kernel_private.ids.contains(c) { let _ = added.insert(c) }
+    }
+    if added.len() != 0 {
+        let memo: Map<u64, u64> = Map.new()
+        fixed = match_wf_unfold(mut s, fixed, added, mut memo)?
+        induct_restore_env(mut s, start, added)
+        s.scope.proof_cache.retain { _, c => !added.contains(c) }
+        s.tactics.simp_lemmas.retain { _, c => !added.contains(c) }
+    }
+    if s.terms.facts[fixed].fvar || s.terms.facts[fixed].mvar { fail .Unsupported("open well-founded definition") }
+    s.ctx = 0
+    let proof = match_sort_level(mut s, whole_ty)? == 0
+    let cached = s.scope.proofs_uncached
+    defer s.scope.proofs_uncached = cached
+    s.scope.proofs_uncached = true
+    let g = MatchRecGroup { names: [unary], fs: [recursive], args: [], bodies: [], results: [], params: params.clone(), levels }
+    fixed = match_rec_proofs(mut s, g, [whole_ty], 0, fixed)?
+    let out: Vec<u64> = [fixed]
+    if !alone {
+        let ty = command_cleanup_lets(mut s, whole_ty)?
+        let kind = if proof { ConstKind.Theorem(fixed) } else { ConstKind.Definition { value: fixed, height: command_height(mut s, fixed)?, abbreviation: false } }
+        let _ = s.add_const(ConstInfo { name: unary, params: params.clone(), ty, kind: move kind })
+        out = []
+        for k in 0..n {
+            s.ctx = 0
+            let xs: Vec<u64> = []
+            let ty = headers[k]
+            for _ in perms[k] {
+                if !(s.terms.at(ty) is .Pi { .. }) { ty = whnf(mut s, ty, .SemiReducible)? }
+                let .Pi { name, info, ty: dom, body } = s.terms.at(ty) else { fail .Unsupported("type of a well-founded function") }
+                let x = s.push_local(LocalDecl { name, info, ty: dom })
+                xs.push(x)
+                ty = s.terms.instantiate(body, [x])
+            }
+            let first = Vec.filled(ys.len(), 0u64)
+            for i in 0..xs.len() { if perms[k][i] != std.u64.MAX { first[perms[k][i]] = xs[i] } }
+            let here = MatchPacker { domains: [match_replace_vars(mut s, d, ys, first) for d in domains], arities: packer.arities.clone(), sum: match_replace_vars(mut s, packer.sum, ys, first) }
+            let arg = match_packed_arg(mut s, here, k, [xs[i] for i in 0..xs.len() if perms[k][i] == std.u64.MAX])?
+            first.push(arg)
+            out.push(mk_lambda(mut s, xs, s.terms.apps(match_const(mut s, unary, levels), first))?)
+        }
+    }
+    s.ctx = 0
+    if !proof { for name in names { s.env.reducibility.insert(name, .Irreducible) } }
+    out
 }

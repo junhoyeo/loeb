@@ -1,0 +1,109 @@
+namespace loeb.elab
+
+/// WF.preprocess, which runs simp with the set `wf_preprocess`. Its lemma on `if` is applied here.
+/// The others attach membership to a list or array that comes from a parameter, and are refused.
+priv fn match_wf_prepare(mut s: State, value: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let xs: Vec<u64> = []
+    let t = let_to_have(mut s, value)?
+    let params: Set<u64> = Set.new()
+    while s.terms.at(t) is .Lam { .. } {
+        let (x, b) = match_open_lambda(mut s, t)?
+        xs.push(x)
+        let _ = params.insert(x)
+        t = b
+    }
+    mk_lambda(mut s, xs, match_wf_visit(mut s, t, params)?)?
+}
+
+/// Whether simp has a term as `wfParam`: a parameter, a part of one that a match binds, or a projection.
+priv fn match_wf_param(s: State, t: u64, params: Set<u64>) -> bool {
+    if params.contains(t) { return true }
+    match s.terms.at(t) {
+        .Proj { value, .. } => match_wf_param(s, value, params),
+        .App { arg, .. } => s.terms.at(s.terms.head(t)) is .Const { name, .. } && s.env.projections.contains(name) && match_wf_param(s, arg, params),
+        _ => false,
+    }
+}
+
+priv fn match_wf_visit(mut s: State, t: u64, params: Set<u64>) -> u64 fails { ElabError } {
+    if command_proof_atomic(s.terms, t) { return t }
+    s.tick()?
+    if meta_is_proof(mut s, t)? { return t }
+    match s.terms.at(t) {
+        .App { .. } => match_wf_visit_app(mut s, t, params)?,
+        .Proj { strukt, index, value } => s.terms.mk(.Proj { strukt, index, value: match_wf_visit(mut s, value, params)? }),
+        .Lam { name, info, ty, body } => {
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let x = s.push_local(LocalDecl { name, info, ty })
+            let b = match_wf_visit(mut s, s.terms.instantiate(body, [x]), params)?
+            s.terms.mk(.Lam { name, info, ty, body: s.terms.abstract_over(b, [x]) })
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let prop = meta_is_prop(mut s, ty)?
+            let v = if prop { value } else { match_wf_visit(mut s, value, params)? }
+            let x = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(v), nondep: nondep && prop })
+            let known = params.clone()
+            if !prop && match_wf_param(s, v, params) { let _ = known.insert(x) }
+            let b = match_wf_visit(mut s, s.terms.instantiate(body, [x]), known)?
+            s.terms.mk(.Let { name, ty, value: v, body: s.terms.abstract_over(b, [x]), nondep: nondep && prop })
+        },
+        _ => t,
+    }
+}
+
+priv fn match_wf_visit_app(mut s: State, t: u64, params: Set<u64>) -> u64 fails { ElabError } {
+    let h = s.terms.head(t)
+    let args = s.terms.args(t)
+    let .Const { name, levels } = s.terms.at(h) else {
+        let f = match_wf_visit(mut s, h, params)?
+        return s.terms.apps(f, [match_wf_visit(mut s, a, params)? for a in args])
+    }
+    let label = s.names.show(name)
+    if label == "ite" && args.len() >= 5 {
+        let no = s.terms.apps(match_const(mut s, s.name("Not"), 0), [args[1]])
+        let arms: Vec<u64> = []
+        for (j, ty) in [(3u64, args[1]), (4u64, no)] {
+            let b = match_wf_visit(mut s, args[j], params)?
+            arms.push(s.terms.mk(.Lam { name: s.name("h"), info: .Default, ty, body: b }))
+        }
+        let e = s.terms.apps(match_const(mut s, s.name("dite"), levels), [args[0], args[1], args[2], arms[0], arms[1]])
+        return s.terms.apps(e, [match_wf_visit(mut s, a, params)? for a in args.slice(5, args.len())])
+    }
+    if label == "ForIn.forIn" { fail .Unsupported("well-founded recursion with a for loop") }
+    let owner = s.names.show(s.names.parent(name))
+    if owner == "List" || owner == "Array" {
+        let attached = match s.names.last(name) {
+            "map" | "foldl" | "foldr" | "filter" | "reverse" | "filterMap" | "flatMap" | "foldlM" | "foldrM" | "mapM" | "filterMapM" | "flatMapM" => true,
+            _ => false,
+        }
+        if attached && args.any({ a => match_wf_param(s, a, params) }) { fail .Unsupported("well-founded recursion through the elements of a parameter") }
+    }
+    if match_matcher_app(mut s, name, levels, args.len())? is .Some((np, nd, arity, _)) {
+        let bound = for i in np + 1..np + 1 + nd { if match_wf_param(s, args[i], params) { break true } } else { false }
+        let ctx = s.ctx
+        defer s.ctx = ctx
+        for i in 0..args.len() {
+            let k = i - std.num.min(i, np + 1 + nd)
+            if i <= np { continue }
+            if i < np + 1 + nd || k >= arity.len() { args[i] = match_wf_visit(mut s, args[i], params)?; continue }
+            s.ctx = ctx
+            let known = params.clone()
+            let xs: Vec<u64> = []
+            let alt = args[i]
+            while bound && s.terms.at(alt) is .Lam { .. } {
+                let (x, b) = match_open_lambda(mut s, alt)?
+                xs.push(x)
+                let _ = known.insert(x)
+                alt = b
+            }
+            args[i] = mk_lambda(mut s, xs, match_wf_visit(mut s, alt, known)?)?
+        }
+        return s.terms.apps(h, args)
+    }
+    s.terms.apps(h, [match_wf_visit(mut s, a, params)? for a in args])
+}
