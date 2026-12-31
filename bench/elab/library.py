@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Frozen strict library survey. Atomic per-file checkpoints; at most two independent files."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from compare import CLASSES, DUMP, HERE, LEAN, SAME_TERMS, absolute, frontend, lean, report
+from measure import MODULES
+from parser_holdout_sample import stratified
+
+SEED = 270031
+GROUPS = ("Init", "Std", "Lean", "Mathlib")
+LIMIT = 120
+ACTIVE = set()
+LOCK = threading.Lock()
+CANCELLED = threading.Event()
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def atomic(path, obj):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, sort_keys=True, indent=1) + "\n")
+    tmp.replace(path)
+
+
+def select(src, lib, mathlib, seed, exclude=()):
+    excluded = set(MODULES) | set(exclude)
+    parser_sample = json.loads((HERE / "parser_holdout_files.json").read_text())
+    for k in ("excluded", "tune", "macro", "final"):
+        excluded.update(parser_sample[k])
+    # Exclude modules named in the repository's earlier benchmarks and implementation tests.
+    pattern = re.compile(r'\b(?:Init|Std|Lean|Mathlib)(?:\.[\w\']+)+')
+    for base in (HERE.parent, HERE.parent.parent/"elab"):
+        for p in base.rglob("*"):
+            if p.suffix in (".py", ".md", ".blood", ".json", ".lean") and not p.name.startswith("library"):
+                excluded.update(pattern.findall(p.read_text(errors="replace")))
+    pools = {}
+    for g in GROUPS:
+        root, objs = (mathlib, mathlib/".lake/build/lib/lean") if g == "Mathlib" else (src, lib)
+        pool = []
+        for p in (root/g).rglob("*.lean"):
+            rel = p.relative_to(root)
+            mod = ".".join(rel.with_suffix("").parts)
+            if mod not in excluded and (objs/rel.with_suffix(".olean")).is_file():
+                pool.append(mod)
+        pools[g] = pool
+    rng = random.Random(seed)
+    # Balance the two core families, then round-robin the eligible Mathlib folders.
+    mods = stratified(pools["Init"]+pools["Std"], 25, rng, lambda n: n.split(".")[0])
+    mods += rng.sample(sorted(pools["Lean"]), 10)
+    mods += stratified(pools["Mathlib"], 45, rng, lambda n: n.split(".")[1])
+    rng.shuffle(mods)
+    return mods
+
+
+def worker(task, stage):
+    file, exe, mod = Path(task["source"]), task["exe"], task["module"]
+    mathlib = Path(task["mathlib"]) if mod.startswith("Mathlib.") else None
+    stage.write_text("Lean source oracle")
+    ref = lean([file, mod])
+    stage.write_text("strict frontend")
+    p = subprocess.run(frontend(exe, file, mathlib), text=True, capture_output=True)
+    stage.write_text("independent comparison")
+    evidence = stage.with_suffix(".jsonl")
+    evidence.write_text(p.stdout)
+    r = report(file, exe, mathlib, evidence=evidence, reference=ref)
+    crash = p.returncode not in (0, 1) or (p.returncode != 0 and (
+        not p.stdout.strip() or "trap" in p.stderr.lower() or "panic" in p.stderr.lower()))
+    status = "crash" if crash else ("protocol error" if r["driver_error"] else "ok")
+    return dict(status=status, exit=p.returncode, diagnostic=(r["driver_error"] or p.stderr)[-750:],
+                total=r["total"], counts=r["counts"], causes=r["declaration_causes"],
+                wrong_types=[x["name"] for x in r["declarations"] if x["result"]=="different type"],
+                complete=r["all_same"] and p.returncode==0, unnamed=r["unmatched_commands"][:1])
+
+
+def run_one(task, directory):
+    dest = directory / (task["module"]+".json")
+    if dest.exists():
+        return json.loads(dest.read_text())
+    if CANCELLED.is_set():
+        raise KeyboardInterrupt
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix=".work-", dir=directory) as tmp:
+        stage = Path(tmp)/"stage"
+        stage.write_text("startup")
+        proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker", str(stage)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+        with LOCK:
+            ACTIVE.add(proc.pid)
+            if CANCELLED.is_set():
+                os.killpg(proc.pid,signal.SIGKILL)
+        try:
+            stdout, stderr = proc.communicate(json.dumps(task), timeout=LIMIT)
+            if proc.returncode == 0:
+                row = json.loads(stdout)
+            else:
+                row = dict(status="harness error", diagnostic=stderr[-750:])
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            row = dict(status="timeout", diagnostic=stage.read_text() or "worker")
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise
+        finally:
+            with LOCK:
+                ACTIVE.discard(proc.pid)
+    if CANCELLED.is_set():
+        raise KeyboardInterrupt
+    if "total" not in row:
+        # The source oracle did not finish comparing the file. Keep the entire
+        # built-module denominator in coverage, without inventing a verdict.
+        row.update(total=task["built_count"], counts={k:0 for k in CLASSES},
+                   unverified=task["built_count"], wrong_types=[], causes=[], complete=False)
+    row.update(module=task["module"], elapsed_s=round(time.monotonic()-start, 2))
+    atomic(dest, row)
+    print(f"{row['module']} {row['status']}: {sum(row['counts'][k] for k in SAME_TERMS)}/{row['total']}", flush=True)
+    return row
+
+
+def main():
+    if sys.argv[1:2] == ["--worker"]:
+        try:
+            row = worker(json.load(sys.stdin), Path(sys.argv[2]))
+        except Exception as exc:
+            row = dict(status="harness error", diagnostic=str(exc)[-750:])
+        print(json.dumps(row))
+        return
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--mathlib", required=True, type=absolute)
+    ap.add_argument("--loeb-elab", required=True, type=absolute)
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--jobs", choices=(1,2), type=int, default=1)
+    ap.add_argument("--manifest", type=Path, default=HERE/"library-sample.json")
+    ap.add_argument("--report", type=Path)
+    ap.add_argument("--final-seed-file", type=absolute, help="final check only: private integer seed file")
+
+    args=ap.parse_args()
+    prefix=Path(subprocess.check_output([*LEAN,"--print-prefix"],text=True).strip())
+    src,lib=prefix/"src/lean",prefix/"lib/lean"
+    if args.final_seed_file:
+        # Never derive a final sample during discovery, or write one into the project.
+        root = HERE.parents[1]
+        paths = [args.manifest, args.out, args.final_seed_file] + ([args.report] if args.report else [])
+        if any(p.resolve().is_relative_to(root) for p in paths):
+            ap.error("final seed, manifest, results and report must be outside the repository")
+        if args.final_seed_file.stat().st_mode & 0o077:
+            ap.error("private final seed file must be accessible only to its owner")
+        os.umask(0o077)
+    seed = int(args.final_seed_file.read_text().strip()) if args.final_seed_file else SEED
+    if args.final_seed_file and seed == SEED:
+        ap.error("the final seed must differ from the discovery seed")
+    discovery = json.loads((HERE/"library-sample.json").read_text())["modules"] if args.final_seed_file else []
+    if args.manifest.exists():
+        manifest=json.loads(args.manifest.read_text())
+    else:
+        manifest=dict(seed=seed,modules=select(src,lib,args.mathlib,seed,discovery))
+        atomic(args.manifest, manifest)
+    mods=manifest["modules"]
+    if manifest["seed"] != seed or set(mods).intersection(discovery):
+        ap.error("manifest seed or holdout partition differs")
+    counts=Counter(n.split(".")[0] for n in mods)
+    if len(set(mods))!=80 or counts["Init"]+counts["Std"]!=25 or counts["Lean"]!=10 or counts["Mathlib"]!=45:
+        ap.error("invalid sample allocation")
+    tasks=[dict(module=m,source=str((args.mathlib if m.startswith("Mathlib.") else src)
+                     .joinpath(*m.split(".")).with_suffix(".lean")),exe=str(args.loeb_elab),
+                mathlib=str(args.mathlib)) for m in mods]
+    sig=dict(binary=digest(args.loeb_elab), modules=mods, sources=[digest(Path(t["source"])) for t in tasks],
+             lean=subprocess.check_output([*LEAN,"--version"],text=True).strip(),
+             mathlib=subprocess.check_output(["git","-C",args.mathlib,"rev-parse","HEAD"],text=True).strip(),
+             search=os.environ.get("LEAN_PATH",""), protocol=1,
+             oracle=digest(HERE/"DumpEnv.lean"), comparator=digest(HERE/"compare.py"), limit_s=LIMIT)
+    directory=args.out
+    directory.mkdir(parents=True,exist_ok=True)
+    lockfile=(directory/".lock").open("a")
+    try:
+        fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        ap.error("another survey owns this checkpoint directory")
+    for stale in directory.glob(".work-*"):
+        shutil.rmtree(stale)
+    manifest_path=directory/"run.json"
+    if manifest_path.exists():
+        saved=json.loads(manifest_path.read_text())
+        if sig!=saved["inputs"]:
+            ap.error("checkpoint inputs changed; use another output directory")
+        sizes=saved["counts"]
+    else:
+        p=subprocess.run([*DUMP,"--counts",*mods],text=True,capture_output=True)
+        if p.returncode:
+            raise SystemExit("could not establish independent .olean denominators: "+(p.stderr+p.stdout)[-1000:])
+        sizes={row["module"]:row["count"] for row in map(json.loads,p.stdout.splitlines())}
+        if set(sizes)!=set(mods):
+            raise SystemExit("incomplete module inventory")
+        atomic(manifest_path,dict(inputs=sig,counts=sizes))
+    for t in tasks:
+        t["built_count"]=sizes[t["module"]]
+    pool=ThreadPoolExecutor(max_workers=args.jobs)
+    try:
+        results=list(pool.map(lambda t:run_one(t,directory),tasks))
+    except KeyboardInterrupt:
+        CANCELLED.set()
+        with LOCK:
+            for pid in ACTIVE:
+                try:
+                    os.killpg(pid,signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        pool.shutdown(wait=True,cancel_futures=True)
+        raise
+    else:
+        pool.shutdown()
+    finally:
+        lockfile.close()
+    if args.report:
+        from library_report import render
+        args.report.write_text(render(results,manifest,sig))
+    print(f"{len(results)} files recorded",flush=True)
+
+
+if __name__=="__main__":
+    main()
