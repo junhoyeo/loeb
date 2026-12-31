@@ -61,7 +61,7 @@ structure AuxTheorem where
   matcher : Array Nat := #[]
 
 def AuxTheorem.toDeclaration (d : AuxTheorem) : Declaration :=
-  if d.cached == 2 then
+  if d.cached >= 2 then
     .defnDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value, hints := .abbrev, safety := .safe}
   else .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
 
