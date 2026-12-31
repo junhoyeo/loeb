@@ -1,0 +1,157 @@
+namespace loeb.rt
+
+priv fn kernel_export(mut vm: Vm,symbol: str,move args: Vec<Value>) -> Value fails { RtError } {
+    let .Some(f) = vm.ir.exports.get_cloned_str(symbol) else { fail .Missing {name:symbol.clone()} }
+    vm.call_boxed(f,move args)?
+}
+
+priv fn rt_names(vm: Vm,mut s: loeb.elab.State,ls: Value) -> Vec<u64> fails { RtError } {
+    let names: Vec<u64> = []
+    let p = ls
+    while p != .Tagged(0) {
+        if names.len() > vm.heap.len() { fail .Panic }
+        names.push(name_from_vm(vm,mut s.names,vm.field(p,0)?)?)
+        p = vm.field(p,1)?
+    }
+    names
+}
+
+/// Mirror only declarations actually reachable from this particular kernel
+/// environment. A fresh check cannot accidentally inherit another branch's axioms.
+priv fn kernel_info(vm: Vm,mut s: loeb.elab.State,tag: u64,v: Value) -> loeb.elab.ConstInfo fails { RtError } {
+    let base = vm.field(v,0)?
+    let name = name_from_vm(vm,mut s.names,vm.field(base,0)?)?
+    let params = rt_names(vm,mut s,vm.field(base,1)?)?
+    let ty = expr_from_vm(vm,mut s,vm.field(base,2)?)?
+    let safety: loeb.elab.DeclSafety = .Safe
+    let opaque_hint = false
+    let kind: loeb.elab.ConstKind = match tag {
+        0 => { if vm.scalar(v,1,0,1)? != 0 { safety = .Unsafe }; .Axiom },
+        1 => {
+            safety = match vm.scalar(v,4,0,1)? { 0=>.Unsafe,1=>.Safe,2=>.Partial,_=>fail .Panic }
+            let h = vm.field(v,2)?
+            opaque_hint = h == .Tagged(0)
+            let height = if h is .Ref { .. } { vm.scalar(h,0,0,4)? } else { 0u64 }
+            .Definition { value:expr_from_vm(vm,mut s,vm.field(v,1)?)?,height,abbreviation:h == .Tagged(1) }
+        },
+        2 => .Theorem {value:expr_from_vm(vm,mut s,vm.field(v,1)?)?},
+        3 => {
+            if vm.scalar(v,3,0,1)? != 0 { safety = .Unsafe }
+            .Opaque {value:expr_from_vm(vm,mut s,vm.field(v,1)?)?}
+        },
+        4 => .Quot,
+        5 => {
+            if vm.scalar(v,6,1,1)? != 0 { safety = .Unsafe }
+            .Inductive { nparams:convert_u64(vm,vm.field(v,1)?)?,nindices:convert_u64(vm,vm.field(v,2)?)?,
+                all:rt_names(vm,mut s,vm.field(v,3)?)?,ctors:rt_names(vm,mut s,vm.field(v,4)?)?,
+                nested:convert_u64(vm,vm.field(v,5)?)? != 0,recursive:vm.scalar(v,6,0,1)? != 0 }
+        },
+        6 => {
+            if vm.scalar(v,5,0,1)? != 0 { safety = .Unsafe }
+            .Constructor {induct:name_from_vm(vm,mut s.names,vm.field(v,1)?)?,index:convert_u64(vm,vm.field(v,2)?)?,
+                nparams:convert_u64(vm,vm.field(v,3)?)?,nfields:convert_u64(vm,vm.field(v,4)?)?}
+        },
+        7 => {
+            if vm.scalar(v,7,1,1)? != 0 { safety = .Unsafe }
+            let rules: Vec<loeb.elab.RecRule> = []
+            let ls = vm.field(v,6)?
+            while ls != .Tagged(0) {
+                let rule = vm.field(ls,0)?
+                rules.push(loeb.elab.RecRule { ctor:name_from_vm(vm,mut s.names,vm.field(rule,0)?)?,nfields:convert_u64(vm,vm.field(rule,1)?)?,
+                    rhs:expr_from_vm(vm,mut s,vm.field(rule,2)?)? })
+                ls = vm.field(ls,1)?
+            }
+            .Recursor {all:rt_names(vm,mut s,vm.field(v,1)?)?,nparams:convert_u64(vm,vm.field(v,2)?)?,nindices:convert_u64(vm,vm.field(v,3)?)?,
+                nmotives:convert_u64(vm,vm.field(v,4)?)?,nminors:convert_u64(vm,vm.field(v,5)?)?,rules:move rules,k:vm.scalar(v,7,0,1)? != 0 }
+        },
+        _ => fail .Panic,
+    }
+    loeb.elab.ConstInfo {name,params:move params,ty,kind:move kind,safety,opaque_hint}
+}
+
+priv fn kernel_lookup(mut vm: Vm,kenv: Value,n: Value) -> Value fails { RtError } {
+    let env = expr_copy(mut vm,kenv)?
+    kernel_export(mut vm,"lean_environment_find",[env,n])?
+}
+
+priv fn kernel_admit(mut vm: Vm,kenv: Value,tag: u64,val: Value,budget: u64) fails { RtError } {
+    let s = loeb.elab.State.new()
+    s.fuel = budget
+    let info = kernel_info(vm,mut s,tag,val)?
+    let name = info.name
+    let n = vm.lean_name(s.names,name)?
+    let prev = kernel_lookup(mut vm,kenv,n)?
+    if prev != .Tagged(0) { vm.dec(prev,1)?; fail .Missing {name:"duplicate kernel declaration"} }
+    let id = s.add_const(move info)
+    let stack: Vec<u64> = [name]
+    let visited: Set<u64> = Set.new()
+    while !stack.is_empty() {
+        let dep = stack.pop() ?? (fail .Panic)
+        if !visited.insert(dep) { continue }
+        if !s.env.by_name.contains(dep) {
+            let lookup = vm.lean_name(s.names,dep)?
+            let opt = kernel_lookup(mut vm,kenv,lookup)?
+            if opt == .Tagged(0) { fail .Missing {name:"kernel dependency: ${s.names.show(dep)}"} }
+            let ci = vm.field(opt,0)?
+            let c = kernel_info(vm,mut s,vm.tag(ci)?,vm.field(ci,0)?)?
+            if c.name != dep { fail .Panic }
+            let _ = s.add_const(move c)
+            vm.dec(opt,1)?
+        }
+        let cid = s.env.by_name.get_cloned(dep) ?? (fail .Panic)
+        for n in loeb.elab.rt_kernel_deps(mut s,cid)? { stack.push(n) }
+    }
+    try { loeb.elab.rt_kernel_check(mut s,id,budget)? } catch {
+        loeb.elab.ElabError.Kernel {error, name} => fail RtError.Missing {name:"kernel rejected $name: $error"},
+        loeb.elab.ElabError.Message {text,..} => fail RtError.Missing {name:text.clone()},
+        loeb.elab.ElabError.Unsupported {what} => fail RtError.Missing {name:what.clone()},
+        _ => fail RtError.Panic,
+    }
+}
+
+priv fn lean_elab_add(mut vm: Vm,args: Vec<Value>) -> Value fails { RtError } {
+    if args.len() != 5 { fail .Panic }
+    if args[4] != .Tagged(0) {
+        let token = expr_copy(mut vm,vm.field(args[4],0)?)?
+        let check = vm.ir.names.of("IO.CancelToken.isSet")
+        if vm.call_boxed(check,[token,.Tagged(0)])? != .Tagged(0) { fail .Timeout }
+    }
+    let env = args[0]
+    let decl = args[3]
+    let tag = vm.tag(decl)?
+    if tag > 3 { fail .Missing {name:"new mutual or inductive declaration in runtime kernel bridge"} }
+    let value = vm.field(decl,0)?
+    let env_arg = expr_copy(mut vm,env)?
+    let kenv = kernel_export(mut vm,"lean_elab_environment_to_kernel_env",[env_arg])?
+    kernel_admit(mut vm,kenv,tag,value,vm.fuel)?
+    let info = vm.ctor(tag,[expr_copy(mut vm,value)?],0)?
+    let updated = kernel_export(mut vm,"lean_environment_add",[kenv,info])?
+    let e = kernel_export(mut vm,"lean_elab_environment_update_base_after_kernel_add",[env,updated,expr_copy(mut vm,decl)?])?
+    vm.ctor(1,[e],0)?
+}
+
+namespace loeb.elab
+
+pub fn rt_kernel_deps(mut s: State,id: u64) -> Vec<u64> fails { loeb.rt.RtError } {
+    let c = s.env.consts[id]
+    let deps = module_dependencies(s.terms,c)
+    let use = CommandUses {}
+    try {
+        command_uses(s.terms,mut use,c.ty)?
+        if c.kind is .Definition {value,..} | .Theorem {value} | .Opaque {value} { command_uses(s.terms,mut use,value)? }
+    } catch { _ => fail loeb.rt.RtError.Panic }
+    if use.nat { let _ = deps.insert(s.name("Nat")) }
+    if use.string { let _ = deps.insert(s.name("String")) }
+    if c.kind is .Inductive {all,ctors,..} {
+        for n in all { let _ = deps.insert(n); let _ = deps.insert(s.names.str(n,"rec")) }
+        for n in ctors { let _ = deps.insert(n) }
+    }
+    if c.kind is .Quot { for text in ["Eq","Quot","Quot.mk","Quot.lift","Quot.ind"] { let _ = deps.insert(s.name(text)) } }
+    deps.items_view().to_vec()
+}
+
+pub fn rt_kernel_check(mut s: State,id: u64,budget: u64) fails { ElabError } {
+    let bridge = Bridge.new(budget)
+    let seen: Set<u64> = Set.new()
+    command_admit_tree(mut bridge,mut s,id,mut seen)?
+}
