@@ -4,3 +4,5 @@ theorem secondCongr (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) (h : a = b)
 theorem twice (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) (h : a = b) :
     a.head ha = b.head hb ∧ b.head hb = a.head ha := ⟨by grind, by grind⟩
 theorem last (p : Prop) (h : p) : p := by grind
+-- Lean makes the splitter and the equations of the matcher of `List.filter`.
+theorem filtered (l : List Nat) (p : Nat → Bool) : (l.filter p).length ≤ l.length := by induction l with grind
