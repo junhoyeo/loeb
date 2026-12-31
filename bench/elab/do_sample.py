@@ -7,15 +7,18 @@
 
 Each file imports one module and states definitions of it again under fresh names, in the scope
 of the original. Lean must accept a definition alone, or the next one in the draw replaces it.
+`draw` and `run` stop after --minutes and continue from the finished files when it is started again.
 """
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import random
 import re
 import subprocess
 import tempfile
+import time
 
 from compare import HERE, LEAN, SAME_TERMS, absolute, frontend, lines, report
 
@@ -81,6 +84,15 @@ def draw(args):
     src = prefix/"src/lean"
     rng = random.Random(SEED)
     args.out.mkdir(parents=True, exist_ok=True)
+    stop = time.monotonic() + 60*args.minutes
+    # Modules without three usable definitions, so that a later run does not try them again.
+    skipped = args.out/"skipped.txt"
+    unusable = set(skipped.read_text().split()) if skipped.exists() else set()
+
+    def skip(module):
+        with skipped.open("a") as f:
+            f.write(module + "\n")
+
     for top, count, names in modules(src, rng):
         done = 0
         for file in names:
@@ -88,10 +100,16 @@ def draw(args):
                 break
             module = ".".join(file.relative_to(src).with_suffix("").parts)
             target = args.out/f"{top}{done:02}.lean"
-            if target.exists():
+            if module in unusable:
+                continue
+            # The JSON file is written last: without it the Lean file is from an interrupted run.
+            if target.with_suffix(".json").exists():
                 if json.loads(target.with_suffix(".json").read_text())["module"] == module:
                     done += 1
                 continue
+            if time.monotonic() > stop:
+                print(f"stopped at {target.name}; run again to continue")
+                return 3
             found = lean(["--run", HERE/"do_candidates.lean", file, module])
             cands = [json.loads(l) for l in found.stdout.splitlines() if l.startswith("{")]
             rng2 = random.Random(f"{SEED}:{module}")
@@ -108,10 +126,12 @@ def draw(args):
                     origin.append(raw[slice(*cand["name"])].decode())
             target.unlink(missing_ok=True)
             if len(kept) < PER_FILE:
+                skip(module)
                 continue
             target.write_text(header(raw, module) + "\n".join(kept))
             if not accepts(target):
                 target.unlink()
+                skip(module)
                 continue
             target.with_suffix(".json").write_text(json.dumps(dict(module=module, definitions=origin)))
             done += 1
@@ -120,11 +140,22 @@ def draw(args):
 
 def run(args):
     totals, causes = Counter(), Counter()
-    for file in sorted(args.out.glob("*.lean")):
+    stop = time.monotonic() + 60*args.minutes
+    # One result per file and executable.
+    done = args.out/("run-" + hashlib.sha256(args.loeb_elab.read_bytes()).hexdigest()[:12])
+    done.mkdir(exist_ok=True)
+    for meta in sorted(args.out.glob("*.json")):
+        file = meta.with_suffix(".lean")
         if args.only and args.only not in file.name:
             continue
-        origin = json.loads(file.with_suffix(".json").read_text())
-        rows = {r["name"]: r for r in report(file, str(args.loeb_elab))["declarations"]}
+        origin = json.loads(meta.read_text())
+        result = done/meta.name
+        if not result.exists():
+            if time.monotonic() > stop:
+                print(f"stopped at {file.name}; run again to continue")
+                return 3
+            result.write_text(json.dumps(report(file, str(args.loeb_elab))["declarations"]))
+        rows = {r["name"]: r for r in json.loads(result.read_text())}
         for i, name in enumerate(origin["definitions"], 1):
             hits = [r for n, r in rows.items() if re.search(rf"(^|\.)doSpecimen{i}$", n)]
             row = hits[0] if len(hits) == 1 else dict(result="error", reason="not in the reference")
@@ -165,6 +196,7 @@ def main():
     ap.add_argument("action", choices=("draw", "run", "reject"))
     ap.add_argument("--out", type=Path)
     ap.add_argument("--loeb-elab", type=absolute)
+    ap.add_argument("--minutes", type=float, default=12, help="time limit of one draw or run")
     ap.add_argument("--only", help="part of a file name")
     args = ap.parse_args()
     return dict(draw=draw, run=run, reject=reject)[args.action](args)
