@@ -1,0 +1,115 @@
+namespace loeb.elab
+
+priv fn match_open_pi(mut s: State, t: u64) -> (u64, u64) fails { ElabError } {
+    let .Pi { name, info, ty, body } = s.terms.at(t) else { fail .Unsupported("sparse casesOn telescope") }
+    let x = s.push_local(LocalDecl { name, info, ty })
+    (x, s.terms.instantiate(body, [x]))
+}
+
+priv fn match_beta(mut s: State, t: u64, mut done: Map<u64, u64>) -> u64 {
+    if done.get_cloned(t) is .Some(v) { return v }
+    let r = match s.terms.at(t) {
+        .App { fun, arg } => meta_beta_apps(mut s.terms, match_beta(mut s, fun, mut done), [match_beta(mut s, arg, mut done)]),
+        .Lam { name, info, ty, body } => s.terms.mk(.Lam { name, info, ty: match_beta(mut s, ty, mut done), body: match_beta(mut s, body, mut done) }),
+        .Pi { name, info, ty, body } => s.terms.mk(.Pi { name, info, ty: match_beta(mut s, ty, mut done), body: match_beta(mut s, body, mut done) }),
+        _ => t,
+    }
+    done.insert(t, r)
+    r
+}
+
+priv fn match_mask(mut s: State, ctors: Vec<u64>, selected: Vec<u64>) -> u64 {
+    let mask = std.bigint.BigInt.zero()
+    for i in 0..ctors.len() {
+        if selected.contains(ctors[i]) { mask = mask.bit_or(std.bigint.BigInt.one().shl(i)) }
+    }
+    s.terms.nat(mask.to_str())
+}
+
+priv fn match_not_bit(mut s: State, fam: MatchFamily, mask: u64, major: u64) -> u64 {
+    let idx = s.names.str(fam.induct, "ctorIdx")
+    let c = s.terms.apps(match_const(mut s, idx, fam.levels), fam.params)
+    s.terms.apps(match_const(mut s, s.name("Nat.hasNotBit"), 0), [mask, s.terms.apps(c, [major])])
+}
+
+priv fn match_not_bit_proof(mut s: State, mask: u64, idx: u64) -> u64 fails { ElabError } {
+    let pred = s.terms.apps(match_const(mut s, s.name("Nat.hasNotBit"), 0), [mask, s.terms.nat("$idx")])
+    let .Some(info) = find_const(mut s, s.name("Nat.hasNotBit"))? else { fail .Unsupported("missing hasNotBit") }
+    let .Definition { value, .. } = s.env.consts[info].kind else { fail .Unsupported("opaque hasNotBit") }
+    let ne = meta_beta_apps(mut s.terms, value, s.terms.args(pred))
+    let args = s.terms.args(ne)
+    if s.terms.head(ne) != match_const(mut s, s.name("Ne"), s.terms.list([s.terms.level(.Succ { of: 0 })])) || args.len() != 3 {
+        fail .Unsupported("unrecognized hasNotBit definition")
+    }
+    let b = match_const(mut s, s.name("Bool.false"), 0)
+    let rfl = match_eq(mut s, match_const(mut s, s.name("Bool"), 0), b, .None)?
+    s.terms.apps(match_const(mut s, s.name("Nat.ne_of_beq_eq_false"), 0), [args[1], args[2], rfl])
+}
+
+priv fn match_sparse_name(mut s: State, fam: MatchFamily, ctors: Vec<u64>) -> u64 fails { ElabError } {
+    let owner = match_aux_owner(mut s)?
+    let key = (fam.induct, ctors.clone(), owner.1 && s.scope.module_mode)
+    if s.matching.sparse.get_cloned(key) is .Some(id) {
+        let n = s.env.consts[id].name
+        if (find_const(mut s, n)?) == .Some(id) { return n }
+    }
+    let saved = s.ctx
+    defer s.ctx = saved
+    let name = match_aux_name(mut s, owner.0, "_sparseCasesOn")?
+    let cases = s.names.str(fam.induct, "casesOn")
+    let .Some(ci) = find_const(mut s, cases)? else { fail .Unsupported("missing casesOn") }
+    let .Definition { value, .. } = s.env.consts[ci].kind else { fail .Unsupported("opaque casesOn") }
+    let us = s.env.consts[ci].params.clone()
+    let tel = s.env.consts[ci].ty
+    let params: Vec<u64> = []
+    for _ in fam.params { let (x, t) = match_open_pi(mut s, tel)?; params.push(x); tel = t }
+    let (motive, tail) = match_open_pi(mut s, tel)?
+    let (major, tail2) = match_open_pi(mut s, tail)?
+    tel = tail2
+    let minors: Vec<u64> = []
+    for _ in fam.ctors { let (x, t) = match_open_pi(mut s, tel)?; minors.push(x); tel = t }
+    let original = match_family(mut s, infer_type(mut s, major)?)?
+    let mask = match_mask(mut s, fam.ctors, ctors)
+    let result = s.terms.apps(motive, [major])
+    let hyp = match_local(mut s, s.name("h"), match_not_bit(mut s, original, mask, major))
+    let catch_ty = mk_pi(mut s, [hyp], result)?
+    let motive_body = s.terms.mk(.Pi { name: s.name("else"), info: .Default, ty: catch_ty, body: result })
+    let new_motive = mk_lambda(mut s, [major], motive_body)?
+    let app = meta_beta_apps(mut s.terms, value, params)
+    app = meta_beta_apps(mut s.terms, app, [new_motive, major])
+    let alt_ty = infer_type(mut s, app)?
+    for i in 0..fam.ctors.len() {
+        let .Pi { ty: d, body: rest, .. } = s.terms.at(alt_ty) else { fail .Unsupported("sparse constructor branch type") }
+        let ys: Vec<u64> = []
+        let w = d
+        while true {
+            if !(s.terms.at(w) is .Pi { .. }) { w = whnf(mut s, w, .SemiReducible)? }
+            if !(s.terms.at(w) is .Pi { .. }) { break }
+            let (y, t) = match_open_pi(mut s, w)?
+            ys.push(y)
+            w = t
+        }
+        if ys.is_empty() { fail .Unsupported("sparse catch-all parameter") }
+        let v = if ctors.contains(fam.ctors[i]) {
+            s.terms.apps(minors[i], ys.slice(0, ys.len()-1))
+        } else { s.terms.apps(ys[ys.len()-1], [match_not_bit_proof(mut s, mask, i)?]) }
+        let rhs = mk_lambda(mut s, ys, v)?
+        app = meta_beta_apps(mut s.terms, app, [rhs])
+        alt_ty = s.terms.instantiate(rest, [rhs])
+    }
+    let done: Map<u64,u64> = Map.new()
+    let body = match_beta(mut s, app, mut done)
+    let xs = params.clone()
+    xs.push(motive)
+    xs.push(major)
+    for c in ctors {
+        let .Some(i) = fam.ctors.find_index { n => n == c } else { fail .Unsupported("sparse constructor index") }
+        xs.push(minors[i])
+    }
+    let val = mk_lambda(mut s, xs, body)?
+    let ty = infer_type(mut s, val)?
+    let id = s.add_const(ConstInfo { name, params: move us, ty, kind: .Definition { value: val, abbreviation: true, height: 0 } })
+    s.env.reducibility.insert(name, .Reducible)
+    s.matching.sparse.insert(key, id)
+    name
+}
