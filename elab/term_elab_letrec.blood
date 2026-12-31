@@ -2,8 +2,6 @@ namespace loeb.elab
 
 priv struct LetRecView {
     name: u64, short: u64, ty: u64, body: u64, attrs: Vec<u64>, raw_attrs: u64, typed: bool,
-    /// Arguments of an application that gave an untyped helper its type.
-    args: Vec<u64> = [],
     /// The context around the `let rec`, the variables that stand for the helper inside and around it,
     /// and its value.
     outer: u64 = 0, fun: u64 = 0, handle: u64 = 0, value: u64 = 0,
@@ -21,15 +19,18 @@ priv fn term_letrec(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails 
     let entries = [e for e in term_children(s,s.stx_arg(s.stx_arg(stx,1),0)) if term_kind(s,e) == "Lean.Parser.Term.letRecDecl"]
     if entries.is_empty() { fail .Unsupported("local recursion syntax") }
     for entry in entries {
-        let view = term_letrec_view(mut s,entry,s.stx_arg(stx,3),expected,entries.len() == 1)?
+        let view = term_letrec_view(mut s,entry)?
         for old in views { if old.name == view.name { fail .Message {text:"local recursive name already declared",pos:s.stx[entry].start} } }
         view.outer = outer
         views.push(move view)
         s.ctx = outer
     }
     let around = term_letrec_around(mut s,outer)
+    let start = s.terms_elab.pending.len()
+    let open = views.any({ v => s.terms.facts[v.ty].mvar })
     for i in 0..views.len() {
-        let ty = term_letrec_bind(mut s,around,views[i].ty,true)?
+        // The variables of `around` have to stay visible in a type that is not complete.
+        let ty = if open { views[i].ty } else { term_letrec_bind(mut s,around,views[i].ty,true)? }
         views[i].handle = s.push_local(LocalDecl {name:views[i].short,info:.Default,ty,lifted:true})
         s.ctx = outer
     }
@@ -39,7 +40,14 @@ priv fn term_letrec(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails 
         let v = views[i].clone()
         views[i].value = if v.typed { term_letrec_value(mut s,v.name,v.body,v.ty)? } else { term_checked(mut s,v.body,.Some(v.ty))? }
     }
-    let result = if views[0].args.is_empty() { term_checked(mut s,s.stx_arg(stx,3),expected)? } else { s.terms.apps(views[0].fun,views[0].args) }
+    let result = term_checked(mut s,s.stx_arg(stx,3),expected)?
+    if open {
+        term_synth(mut s,start,.Full)?
+        for v in views {
+            let ty = term_letrec_bind(mut s,around,instantiate_mvars(mut s,v.ty)?,true)?
+            if s.terms.at(v.handle) is .FVar {id} { s.fvars[id].ty = ty }
+        }
+    }
     // Under binders the helper has to follow its context, as the metavariable does that Lean uses.
     let funs = [v.fun for v in views]
     result = meta_beta_apps(mut s.terms,mk_lambda(mut s,funs,result)?,[s.terms.apps(v.handle,around) for v in views])
@@ -71,7 +79,6 @@ priv fn term_letrec_finish(mut s: State, t: u64, main: Option<u64>) -> u64 fails
     let funs = [v.fun for v in views]
     for i in 0..views.len() {
         views[i].uses = term_letrec_put(mut s,views[i].value,views,funs)?
-        if !views[i].typed && s.terms.abstract_over(views[i].uses,funs) == views[i].uses { fail .Unsupported("nonrecursive local equation helper") }
     }
     let e = t
     let open: Vec<u64> = if main is .Some(f) { [f] } else { [] }
@@ -218,7 +225,7 @@ priv fn term_letrec_joint(mut s: State, views: Vec<LetRecView>, g: LetRecJoint, 
     compiled[views.len()]
 }
 
-priv fn term_letrec_view(mut s: State, entry: u64, cont: u64, expected: Option<u64>, single: bool) -> LetRecView fails { ElabError } {
+priv fn term_letrec_view(mut s: State, entry: u64) -> LetRecView fails { ElabError } {
     let hint = s.stx_arg(entry,3)
     let decl = s.stx_arg(s.stx_arg(entry,2),0)
     let direct = term_kind(s,decl) == "Lean.Parser.Term.letIdDecl"
@@ -236,46 +243,33 @@ priv fn term_letrec_view(mut s: State, entry: u64, cont: u64, expected: Option<u
     let attrs = command_attrs(mut s,raw_attrs)?
     let alts = s.stx_arg(decl,3)
     let type_spec = s.stx_arg(s.stx_arg(decl,2),0)
-    let args: Vec<u64> = []
-    if !direct && binders && type_spec == 0 { fail .Unsupported("local recursive equations with parameters and no type") }
     let params = 0u64
-    let ty = if direct || binders {
-        let xs = elab_binders(mut s,term_children(s,s.stx_arg(decl,1)))?
+    let ty = {
+        let xs = if direct || binders { elab_binders(mut s,term_children(s,s.stx_arg(decl,1)))? } else { [] }
         params = xs.len()
         // Without a type the value of the helper and the body fix it.
-        let result = if type_spec == 0 { term_fresh_type(mut s)? } else { elab_type(mut s,s.stx_arg(type_spec,1))? }
+        let result = if type_spec != 0 { elab_type(mut s,s.stx_arg(type_spec,1))? } else if direct { term_fresh_type(mut s)? } else { term_letrec_infer(mut s,alts)? }
         mk_pi(mut s,xs,result)?
-    } else if type_spec != 0 { elab_type(mut s,s.stx_arg(type_spec,1))? } else {
-        if !single { fail .Unsupported("untyped helper in a local recursive group") }
-        term_letrec_infer(mut s,alts,short,cont,expected,mut args)?
     }
     let value = if direct { s.stx_arg(decl,4) } else { s.stx_node(s.name("Lean.Parser.Term.fun"),[0,alts],s.stx[decl].start,s.stx[decl].end) }
     let body = if direct || binders { term_branch_lambda(mut s,s.stx_arg(decl,1),value) } else { value }
-    LetRecView {name,short,ty:instantiate_mvars(mut s,ty)?,body,attrs:move attrs,raw_attrs,typed:direct || type_spec != 0,args:move args,hint:match_hint(s,hint)? ?? MatchHint {},params}
+    LetRecView {name,short,ty:instantiate_mvars(mut s,ty)?,body,attrs:move attrs,raw_attrs,typed:direct || type_spec != 0,hint:match_hint(s,hint)? ?? MatchHint {},params}
 }
 
-/// Infer the missing telescope of an equation-style local helper from its saturated
-/// use in the continuation.
-priv fn term_letrec_infer(mut s: State, alts: u64, short: u64, cont: u64, expected: Option<u64>, mut inferred: Vec<u64>) -> u64 fails { ElabError } {
+/// The type of equations without one: `fun x₁ .. => match x₁, .. with` has a new type for every
+/// variable, and the `match` waits until the body fixes them.
+priv fn term_letrec_infer(mut s: State, alts: u64) -> u64 fails { ElabError } {
     let rows = match_alts(mut s,alts)?
     if rows.is_empty() { fail .Unsupported("empty local recursion") }
-    let arity = rows[0].pats.len()
-    if term_kind(s,cont) != "Lean.Parser.Term.app" || !(s.stx[s.stx_arg(cont,0)].node is .Ident {name:n,..} && n == short) {
-        fail .Unsupported("local recursion needs a type or a saturated result application")
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let xs: Vec<u64> = []
+    for _ in rows[0].pats {
+        let ty = term_fresh_type(mut s)?
+        xs.push(s.push_local(LocalDecl {name:term_fresh_binder_name(mut s,"x"),info:.Default,ty}))
     }
-    let args = term_children(s,s.stx_arg(cont,1))
-    if args.len() != arity || arity == 0 { fail .Unsupported("cannot infer local recursive telescope") }
-    let .Some(result) = expected else { fail .Postpone }
-    let doms: Vec<u64> = []
-    for a in args {
-        if term_kind(s,a) == "Lean.Parser.Term.namedArgument" { fail .Unsupported("named local recursive inference argument") }
-        let v = elab_term_and_synthesize(mut s,a,.None)?
-        inferred.push(v)
-        doms.push(infer_type(mut s,v)?)
-    }
-    doms.reverse()
-    for dom in doms { result = s.terms.mk(.Pi {name:term_fresh_binder_name(mut s,"x"),info:.Default,ty:dom,body:result}) }
-    result
+    let result = term_fresh_type(mut s)?
+    mk_pi(mut s,xs,result)?
 }
 
 /// Declare the helpers. A helper takes the variables that it uses, and those of every helper
