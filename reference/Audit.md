@@ -110,9 +110,9 @@ metadata expression records, unsafe or partial definitions, mutual blocks
 outside inductives, and name segments containing spaces, dots or guillemets.
 It validates structural references, not every Lean typing condition.
 
-For replay, the importer translates the actual types and values into the same
-typed instructions as the [bundle importer](Format.md). A fresh kernel checks
-them in dependency order. Built-in signatures must agree with kernel-generated
+For replay, the actual types and values become kernel terms. Universe
+parameters are numbered by name, as in the [bundle format](Format.md). A fresh
+kernel checks each declaration once, in dependency order. Built-in signatures must agree with kernel-generated
 types. The kernel uses its own reductions, never equations supplied by the
 file. The replay does not check arbitrary inductive families, raw projections,
 projection definitions, literal expressions, opaque declarations, quotients or
@@ -125,7 +125,7 @@ substitutes for replaying the original proof.
 | Evaluation | Unsigned 64-bit naturals, 2,048 steps per evaluation, depth below 64, up to 16 reduction steps shown plus policy and outcome |
 | Type scan | 16,384 visits, path and application limits of 128, 64 findings plus an incomplete marker |
 | Comparison | 1,000,000 work units per pass, including incoming edges and text comparisons |
-| Replay | 256 declarations, 32 universe parameters, 128 combined nesting levels, 4,096 instructions per declaration, 65,536 work units, 100,000 steps per kernel query |
+| Replay | 256 declarations, 32 universe parameters, 128 combined nesting levels, 4,096 expanded nodes per declaration, 65,536 in total, 1,000,000 steps per kernel query |
 
 These are not a sandbox. Use small files from a controlled build. The kernel
 has [known resource and compatibility limits](../README.md#limits).

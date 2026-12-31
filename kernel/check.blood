@@ -6,13 +6,9 @@ pub enum Error {
     ExpectedType, ExpectedFunction, TypeMismatch, OutOfFuel,
 }
 
+/// A bound variable in scope. A `let` variable has a value, and conversion unfolds it.
 @derive(Copy)
-priv struct Declaration {
-    ty: u64,
-    unfolding: Option<u64>,
-    rec_rule: Option<u64> = .None,
-    builtin_id: Option<u64> = .None,
-}
+priv struct Local { ty: u64, value: Option<u64> = .None }
 
 pub struct Kernel {
     priv nodes: Vec<Expr>,
@@ -20,9 +16,11 @@ pub struct Kernel {
     priv env: Vec<Declaration>,
     priv rules: Vec<Rule>,
     priv builtins: Vec<Builtin>,
-    priv library: Vec<Template>,
+    priv library: Vec<Named>,
     priv instances: Vec<Instance>,
-    priv locals: Vec<u64>,
+    priv locals: Vec<Local>,
+    /// The number of universe parameters in scope, Lean's `m_lparams`. `.None` allows all.
+    priv arity: Option<u64>,
     priv budget: u64,
     priv remaining: u64,
 }
@@ -33,7 +31,7 @@ pub fn Kernel.new(budget: u64) -> Kernel {
     let _ = zero(mut levels)
     Kernel {
         nodes: [], levels: move levels, env: [], rules: [], builtins: [],
-        library: [], instances: [], locals: [], budget, remaining: 0,
+        library: [], instances: [], locals: [], arity: .None, budget, remaining: 0,
     }
 }
 
@@ -48,12 +46,12 @@ pub fn Kernel.successor(mut k: Kernel, level: u64) -> u64 fails { Error } {
 
 pub fn Kernel.maximum(mut k: Kernel, a: u64, b: u64) -> u64 fails { Error } {
     if a >= k.levels.len() || b >= k.levels.len() { fail .BadLevel }
-    lmax(mut k.levels, a, b)
+    raw_max(mut k.levels, a, b)
 }
 
 pub fn Kernel.imaximum(mut k: Kernel, a: u64, b: u64) -> u64 fails { Error } {
     if a >= k.levels.len() || b >= k.levels.len() { fail .BadLevel }
-    imax(mut k.levels, a, b)
+    raw_imax(mut k.levels, a, b)
 }
 
 pub fn Kernel.expr(k: Kernel, id: u64) -> Expr fails { Error } {
@@ -66,7 +64,11 @@ pub fn Kernel.term(mut k: Kernel, e: Expr) -> u64 fails { Error } {
     let n = k.nodes.len()
     match e {
         .Sort(level) => if level >= k.levels.len() { fail .BadLevel },
-        .Const(id) => if id >= k.env.len() { fail .UnknownConstant },
+        .Const { id, levels } => {
+            if id >= k.env.len() { fail .UnknownConstant }
+            if levels >= k.instances.len() || k.instances[levels].decl != id { fail .BadLevel }
+            return k.instances[levels].term
+        },
         .Var(_) => (),
         .App { fun, arg } => if fun >= n || arg >= n { fail .BadTerm },
         .Lam { domain, body } => if domain >= n || body >= n { fail .BadTerm },
@@ -82,7 +84,7 @@ priv fn tick(mut k: Kernel) fails { Error } {
 }
 
 priv fn pop_local(mut k: Kernel) {
-    let _ = k.locals.pop() ?? 0
+    k.locals.truncate(k.locals.len() - 1)
 }
 
 priv fn begin_query(mut k: Kernel, term: u64) fails { Error } {
@@ -92,43 +94,47 @@ priv fn begin_query(mut k: Kernel, term: u64) fails { Error } {
 
 pub fn Kernel.infer(mut k: Kernel, term: u64) -> u64 fails { Error } {
     begin_query(mut k, term)?
-    infer_core(mut k, term)?
+    infer_core(mut k, term, false)?
 }
 
 pub fn Kernel.check(mut k: Kernel, term: u64, expected: u64) fails { Error } {
     begin_query(mut k, term)?
     if expected >= k.nodes.len() { fail .BadTerm }
-    let _ = sort_of(mut k, expected)?
+    let _ = sort_of(mut k, expected, false)?
     check_core(mut k, term, expected)?
 }
 
-/// Install a closed definition only after checking its type and value against
-/// the previous environment. Opaque declarations never unfold in conversion.
-pub fn Kernel.define(mut k: Kernel, ty: u64, value: u64, opaque: bool) -> u64 fails { Error } {
-    k.check(value, ty)?
-    let id = k.env.len()
-    let unfolding: Option<u64> = if opaque { .None } else { .Some(value) }
-    k.env.push(Declaration { ty, unfolding })
-    add(mut k.nodes, .Const(id))
-}
-
 priv fn check_core(mut k: Kernel, term: u64, expected: u64) fails { Error } {
-    let actual = infer_core(mut k, term)?
+    let actual = infer_core(mut k, term, false)?
     if !convert(mut k, actual, expected)? { fail .TypeMismatch }
 }
 
-priv fn sort_of(mut k: Kernel, term: u64) -> u64 fails { Error } {
-    let ty = infer_core(mut k, term)?
+/// Lean's `ensure_sort` on the type of `term`.
+priv fn sort_of(mut k: Kernel, term: u64, infer_only: bool) -> u64 fails { Error } {
+    let ty = infer_core(mut k, term, infer_only)?
     let head = whnf_core(mut k, ty)?
     let .Sort(level) = k.nodes[head] else { fail .ExpectedType }
     level
 }
 
-priv fn infer_core(mut k: Kernel, term: u64) -> u64 fails { Error } {
+/// Whether the type `ty` is a proposition. Its sort can be `imax 1 0`, not only `0`.
+priv fn is_prop(mut k: Kernel, ty: u64) -> bool fails { Error } {
+    let level = sort_of(mut k, ty, true)?
+    normalizes_to_zero(k.levels, level)
+}
+
+priv fn check_level(k: Kernel, level: u64) fails { Error } {
+    if k.arity is .Some(n) && level_param_bound(k.levels, level) > n { fail .BadLevel }
+}
+
+/// Lean's `infer_type_core`. Conversion infers types of terms that were checked, or that
+/// reduction made from checked terms, with `infer_only`. The full check can fail on those,
+/// because level equality is incomplete and a reduct can need an equality it does not prove.
+priv fn infer_core(mut k: Kernel, term: u64, infer_only: bool) -> u64 fails { Error } {
     tick(mut k)?
-    let e = k.nodes[term]
-    match e {
+    match k.nodes[term] {
         .Sort(level) => {
+            if !infer_only { check_level(k, level)? }
             let next = succ(mut k.levels, level)
             add(mut k.nodes, .Sort(next))
         },
@@ -136,38 +142,50 @@ priv fn infer_core(mut k: Kernel, term: u64) -> u64 fails { Error } {
             let n = k.locals.len()
             if index >= n { fail .UnboundVariable }
             // Each hypothesis was typed before it and all newer binders entered scope.
-            let ty = k.locals[n - 1 - index]
+            let ty = k.locals[n - 1 - index].ty
             lift(mut k.nodes, ty, index + 1, 0)
         },
-        .Const(id) => k.env[id].ty,
+        .Const { id, levels } => {
+            if !infer_only {
+                for u in k.instances[levels].us { check_level(k, u)? }
+                if k.arity.is_some() && k.env[id].open { fail .BadLevel }
+            }
+            type_at(mut k, levels)
+        },
         .App { fun, arg } => {
-            let ty = infer_core(mut k, fun)?
+            let ty = infer_core(mut k, fun, infer_only)?
             let head = whnf_core(mut k, ty)?
             let .Pi { domain, body } = k.nodes[head] else { fail .ExpectedFunction }
-            check_core(mut k, arg, domain)?
+            if !infer_only { check_core(mut k, arg, domain)? }
             instantiate(mut k.nodes, body, arg)
         },
         .Pi { domain, body } => {
-            let u = sort_of(mut k, domain)?
-            k.locals.push(domain)
+            let u = sort_of(mut k, domain, infer_only)?
+            k.locals.push(Local { ty: domain })
             defer pop_local(mut k)
-            let v = sort_of(mut k, body)?
-            let level = imax(mut k.levels, u, v)
+            let v = sort_of(mut k, body, infer_only)?
+            let level = mk_imax(mut k.levels, u, v)
             add(mut k.nodes, .Sort(level))
         },
         .Lam { domain, body } => {
-            let _ = sort_of(mut k, domain)?
-            k.locals.push(domain)
+            if !infer_only { let _ = sort_of(mut k, domain, false)? }
+            k.locals.push(Local { ty: domain })
             defer pop_local(mut k)
-            let ty = infer_core(mut k, body)?
+            let ty = infer_core(mut k, body, infer_only)?
             add(mut k.nodes, .Pi { domain, body: ty })
         },
         .Let { ty, value, body } => {
-            let _ = sort_of(mut k, ty)?
-            check_core(mut k, value, ty)?
-            // Substituting now makes the local definition visible to conversion.
-            let expanded = instantiate(mut k.nodes, body, value)
-            infer_core(mut k, expanded)?
+            if !infer_only {
+                let _ = sort_of(mut k, ty, false)?
+                check_core(mut k, value, ty)?
+            }
+            // The variable keeps its declared type: the type of `value` can live in another
+            // sort, and level equality does not always prove products over the two equal.
+            k.locals.push(Local { ty, value: .Some(value) })
+            defer pop_local(mut k)
+            let result = infer_core(mut k, body, infer_only)?
+            if mentions(k.nodes, result, 0) { add(mut k.nodes, .Let { ty, value, body: result }) }
+            else { instantiate(mut k.nodes, result, value) }
         },
     }
 }

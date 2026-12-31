@@ -12,9 +12,11 @@ Löb interchange v2 exporter for Lean 4.35.
 
 Blocks come dependency first: every `const NAME K` names a whitelist builtin or
 an earlier block, so a single declaration's block is the last one. `ARITY` is the
-declaration's number of universe parameters and `param N` the 0-based ordinal in
-that list. `const NAME K` pops the `K` level arguments pushed first, in
-declaration order (the last on top), and pushes the instantiated constant. Safe
+declaration's number of universe parameters and `param N` the one whose name has
+the 0-based rank `N` in the kernel's name order (`nameCmp`), because the kernel's
+level normalization depends on that order. `const NAME K` pops `K` level arguments
+and pushes the instantiated constant. The level for parameter 0 is pushed first:
+rank order for an earlier block, Lean's declaration order for a builtin. Safe
 definitions become `def` blocks, which the importer installs transparently, and
 theorems become `theorem` blocks, installed opaquely but checked against their
 exported value.
@@ -63,13 +65,34 @@ def builtinArity : Name → Option Nat
   | ``Nat | ``Nat.zero | ``Nat.succ | ``Bool | ``Bool.true | ``Bool.false => some 0
   | _ => none
 
+/-- The limbs of a name, root first. -/
+private def limbs : Name → List (Nat ⊕ String)
+  | .anonymous => []
+  | .num p n => limbs p ++ [.inl n]
+  | .str p s => limbs p ++ [.inr s]
+
+/-- `name::cmp_core` in Lean's src/util/name.cpp, the order in which the kernel sorts
+    universe parameters. `Name.cmp` differs for names of different depth: it puts `b`
+    before `a.b`. `compare` on strings is the bytewise order of the C++ `string_ref`. -/
+def nameCmp (a b : Name) : Ordering := go (limbs a) (limbs b)
+where
+  go : List (Nat ⊕ String) → List (Nat ⊕ String) → Ordering
+    | [], [] => .eq
+    | [], _ :: _ => .lt
+    | _ :: _, [] => .gt
+    | .inl m :: as, .inl n :: bs => (compare m n).then (go as bs)
+    | .inr s :: as, .inr t :: bs => (compare s t).then (go as bs)
+    | .inl _ :: _, .inr _ :: _ => .lt
+    | .inr _ :: _, .inl _ :: _ => .gt
+
 private inductive Kind where
   | defn
   | thm
 
 private inductive Status where
   | visiting
-  | done (arity : Nat)
+  /-- Universe parameters in Lean's declaration order, which `Expr.const` follows. -/
+  | done (params : List Name)
 
 private structure State where
   /-- Lookup in the exported environment. -/
@@ -99,7 +122,7 @@ private def emit (line : String) : EmitM Unit := do
   if st.bytes + line.utf8ByteSize + 1 > maxBytes then throw s!"bundle exceeds {maxBytes} bytes"
   set { st with block := st.block.push line, ops := st.ops + 1, bytes := st.bytes + line.utf8ByteSize + 1 }
 
-/-- Opcodes for one level; the result is its nesting depth. -/
+/-- Opcodes for one level; `params` is in rank order; the result is its nesting depth. -/
 private def levelOps (params : List Name) : Level → EmitM Nat
   | .zero => do emit "zero"; return 1
   | .succ l => do
@@ -122,21 +145,26 @@ private def levelOps (params : List Name) : Level → EmitM Nat
     | none => throw s!"undeclared universe parameter `{p}`"
   | .mvar _ => throw "universe metavariable"
 
-/-- Opcodes for one expression, then its nesting depth; `visit` handles each constant. -/
-private partial def exprOps (params : List Name) (visit : Name → EmitM Nat) : Expr → EmitM Nat
+/-- Opcodes for one expression, then its nesting depth; `visit` exports a constant that is
+    not a builtin and returns its universe parameters in declaration order. -/
+private partial def exprOps (params : List Name) (visit : Name → EmitM (List Name)) : Expr → EmitM Nat
   | .bvar n => do emit s!"var {n}"; return 1
   | .sort l => do
     let d ← levelOps params l
     emit "sort"
     return d + 1
   | .const n ls => do
-    let arity ← match builtinArity n with
-      | some arity => pure arity
-      | none => visit n
-    unless ls.length == arity do
-      throw s!"`{n}` has {arity} universe parameters but is applied to {ls.length}"
+    let checkArity (arity : Nat) : EmitM Unit :=
+      unless ls.length == arity do
+        throw s!"`{n}` has {arity} universe parameters but is applied to {ls.length}"
+    let ranked ← match builtinArity n with
+      | some arity => do checkArity arity; pure ls
+      | none => do
+        let declared ← visit n
+        checkArity declared.length
+        pure <| (declared.zip ls).mergeSort (fun a b => nameCmp a.1 b.1 |>.isLE) |>.map (·.2)
     let mut depth := 0
-    for l in ls do depth := max depth (← levelOps params l)
+    for l in ranked do depth := max depth (← levelOps params l)
     emit s!"const {n} {ls.length}"
     return depth + 1
   | .app f a => do
@@ -196,7 +224,7 @@ private def cycleError (path : Array Name) (n : Name) : String :=
 
 /-- A constant mentioned by the declaration being visited: its block comes first,
     and a refusal names the declaration that mentions it. -/
-private def useConst (visit : Name → EmitM Nat) (n : Name) : EmitM Nat := do
+private def useConst (visit : Name → EmitM (List Name)) (n : Name) : EmitM (List Name) := do
   let st ← get
   match st.status.get? n with
   | some .visiting => throw (cycleError st.path n)
@@ -208,24 +236,26 @@ private def useConst (visit : Name → EmitM Nat) (n : Name) : EmitM Nat := do
         | none => ""
       throw (msg ++ suffix)
 
-/-- Append the block for `n` after its dependencies, unless already exported; its arity. -/
-private partial def visitDecl (n : Name) : EmitM Nat := do
+/-- Append the block for `n` after its dependencies, unless already exported; its universe
+    parameters in declaration order. -/
+private partial def visitDecl (n : Name) : EmitM (List Name) := do
   let st ← get
   match st.status.get? n with
-  | some (.done arity) => return arity
+  | some (.done params) => return params
   | some .visiting => throw (cycleError st.path n)
   | none =>
     let some info := st.find n | throw s!"unknown declaration `{n}`"
     checkName n
     let (kind, params, type, value) ← declParts info
     let arity := List.length params
+    let ranked := params.mergeSort (nameCmp · · |>.isLE)
     if arity > maxArity then throw s!"`{n}` has {arity} universe parameters, more than {maxArity}"
     if st.decls + 1 > maxDecls then throw s!"bundle exceeds {maxDecls} declarations"
     let outer := st.block
     set { st with decls := st.decls + 1, status := st.status.insert n .visiting,
                   path := st.path.push n, block := #[] }
     for expression in [type, value] do
-      let depth ← exprOps params (useConst visitDecl) expression
+      let depth ← exprOps ranked (useConst visitDecl) expression
       if depth > maxDepth then throw s!"`{n}` nests {depth} levels, more than {maxDepth}"
     let st ← get
     let header := match kind with
@@ -235,9 +265,9 @@ private partial def visitDecl (n : Name) : EmitM Nat := do
     let frame := header.utf8ByteSize + "end".utf8ByteSize + 2
     if st.bytes + frame > maxBytes then throw s!"bundle exceeds {maxBytes} bytes"
     set { st with lines := (st.lines.push header).append st.block |>.push "end", block := outer,
-                  bytes := st.bytes + frame, status := st.status.insert n (.done arity),
+                  bytes := st.bytes + frame, status := st.status.insert n (.done params),
                   path := st.path.pop }
-    return arity
+    return params
 
 /-- Bundle lines for `roots` and their dependency closure, looked up with `find`:
     every block follows the blocks it mentions, and the roots are visited in order. -/
@@ -265,7 +295,7 @@ syntax (name := loebBundle) "#loeb_bundle " ident+ : command
 /-- Each `DeclName` resolved against the current namespace and `open` declarations. -/
 private def resolveDeclNames (stx : Syntax) : CommandElabM (Array Name) := do
   let env ← getEnv
-  stx[1].getSepArgs.mapM fun arg => do
+  stx[1].getArgs.mapM fun arg => do
     let declName := arg.getId
     let found := (← resolveGlobalName declName).filterMap fun (n, projs) =>
       if projs.isEmpty && env.contains n then some n else none

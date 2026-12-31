@@ -114,7 +114,7 @@ build or import an unfamiliar Lean project on a trusted machine.
 | Primitives | 37 constants for `Eq`, `And`, `Or`, `Iff`, `Exists`, `True`, `False`, `Nat`, `Bool` and `List`, with types compared against Lean. | No general Lean inductive declarations or structures ([#11](https://github.com/junhoyeo/loeb/issues/11)), quotients or standard axioms ([#12](https://github.com/junhoyeo/loeb/issues/12)). |
 | Source | One theorem with typed and implicit binders, `@`, `_` arguments and four tactics. | No imports, definitions, constants, notation, type classes or general tactic framework ([#13](https://github.com/junhoyeo/loeb/issues/13)). |
 | Mathlib v4.35.0 | The custom `.proof` exporter and kernel checked 181 of 1,139 theorems in 12 modules. | The other 958 were not exported. These are **not** statistics for the NDJSON reader. |
-| Kernel agreement | Both kernels accepted the 181 Mathlib bundles. | Of 10,860 mutations, Löb accepted 19 that Lean rejected. See [the differential test](#differential-test) and [#9](https://github.com/junhoyeo/loeb/issues/9). |
+| Kernel agreement | The same verdict as the kernel of Lean 4.35.0 on 181 Mathlib proofs, 173 declarations about the primitives, 20,856 mutated proofs and 15,000 generated uses of universe levels. See [the differential test](#differential-test). | Lean unfolds a theorem when a recursor needs it ([#14](https://github.com/junhoyeo/loeb/issues/14)). |
 
 ## Install a release
 
@@ -137,10 +137,11 @@ the kernel accepts every declaration. Rejection exits with 1.
 | --- | --- | --- |
 | `make test` | Blood type checker and linter, the test suite on the VM and native engines, the demo, the source examples and the committed proof fixtures | Blood |
 | `make verify-audit` | Export real Lean examples, check the fixtures, exercise the audit CLI and test a corrupted proof. | Lean 4.35.0 through `elan`, Python 3 |
-| `make verify` | `make test` and `make verify-audit`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. | Lean 4.35.0 through `elan`, Python 3 |
+| `make verify` | `make test` and `make verify-audit`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. The verdicts on 160 recorded proofs and 3,200 questions about universe levels equal those of Lean's kernel. | Lean 4.35.0 through `elan`, Python 3 |
 | `make verify-mathlib MATHLIB=DIR` | Lean regenerates the three [Mathlib fixtures](reference/Mathlib.md) from a built checkout. | A built Mathlib v4.35.0 checkout |
 | `make benchmark MATHLIB=DIR` | The [Mathlib benchmark](#mathlib-benchmark) | A built Mathlib v4.35.0 checkout |
-| `make differential MATHLIB=DIR` | The [differential test](#differential-test) against Lean's kernel. It exits with 2 while [#9](https://github.com/junhoyeo/loeb/issues/9) is open. | A built Mathlib v4.35.0 checkout |
+| `make differential-lean` | The parts of the [differential test](#differential-test) that need no Mathlib | Lean 4.35.0 through `elan`, Python 3 |
+| `make differential MATHLIB=DIR` | The whole [differential test](#differential-test) against Lean's kernel | A built Mathlib v4.35.0 checkout |
 
 ## Project layout
 
@@ -175,10 +176,14 @@ proof can report an accepted replay. Semantic findings have a separate path.
    applications, lambdas, dependent products and typed lets. Index zero is the
    innermost binder. Lifting and instantiation avoid capture. Universe levels
    have zero, parameters, successor, `max` and `imax`.
+   [levels.blood](kernel/levels.blood) is a port of `level.cpp` from Lean's
+   kernel. It compares normal forms as Lean does, so some levels that are
+   equal for all values are not equal for the kernel.
 2. **Type checking.** `Kernel.infer` synthesizes the type of a closed term.
    `Kernel.check` also checks that the expected type is a type. A product
    lives in `Sort (imax u v)`, so a product that returns a proposition stays
-   in `Prop`.
+   in `Prop`. A declaration with universe parameters is checked once, for all
+   their values, and each use instantiates it.
 3. **Conversion.** `Kernel.whnf` reduces applications (β), lets (ζ),
    transparent definitions (δ) and recursors on constructors (ι).
    `Kernel.defeq` checks types first, compares under binders and handles
@@ -244,9 +249,8 @@ through a universe-polymorphic definition that is used at two levels. Its
 
 The importer rejects forward references, cycles, repeated names, axioms and
 constants that are not primitives. Theorems are opaque and definitions unfold.
-When a reference uses new universe levels, the kernel substitutes them in the
-exported declaration and checks the result again. A failed import installs
-nothing. The older [single-term format](reference/Export.lean) remains for
+The kernel checks a declaration once for all values of its universe
+parameters. A failed import installs nothing. The older [single-term format](reference/Export.lean) remains for
 terms without constants.
 
 ## Mathlib benchmark
@@ -280,42 +284,44 @@ an estimate for all of Mathlib.
 
 ## Differential test
 
-`make differential MATHLIB=DIR` replays proof bundles in the kernel of Lean
-4.35.0 and compares the two verdicts.
+`make differential MATHLIB=DIR` gives the same proof bundles to Löb and to the
+kernel of Lean 4.35.0 and compares the two verdicts.
 [Replay.lean](bench/differential/Replay.lean) adds each declaration of a
-bundle through Lean's kernel API, without the elaborator.
-[fuzz.py](bench/differential/fuzz.py) first runs the 181 bundles of the
-Mathlib benchmark. Then it mutates them: it changes variable indices, swaps
-subterms, constants and universe levels, exchanges `lam` and `pi`, drops or
-moves declarations, and replaces statements.
+bundle through Lean's kernel API, without the elaborator. The test fails when
+one verdict is different, in either direction. It has three parts:
 
-Results for seeds 1 to 3 with 20 mutants for each bundle:
+1. **Universe levels.** [levels.py](bench/differential/levels.py) generates
+   proofs that use levels in every place where the kernel looks at them, and
+   typed terms whose `let` variables must unfold.
+2. **Primitives.** [Primitives.lean](bench/differential/Primitives.lean) has
+   173 definitions and theorems that use all 37 primitives.
+3. **Mathlib.** The 181 theorems of the Mathlib benchmark.
 
-| Class | Bundles |
-| --- | --- |
-| Mathlib bundles accepted by both | 181 of 181 |
-| Mutants rejected by both | 9,347 |
-| Mutants accepted by both | 1,494 |
-| Mutants accepted by Lean and rejected by Löb | 0 |
-| Mutants accepted by Löb and rejected by Lean | 19 |
-| Crashes | 0 |
+[fuzz.py](bench/differential/fuzz.py) also mutates the proofs of parts 2 and 3:
+it changes variable indices, swaps subterms, constants and universe levels,
+exchanges `lam` and `pi`, drops or moves declarations, and replaces
+statements.
 
-The 19 mutants have one cause. Löb treats two universe levels as equal when
-they are equal for all values of their parameters, for example `imax u 1` and
-`max u 1`. Lean's kernel compares normal forms that keep these two apart.
-Nothing false is proved, and Lean cannot export such a declaration. It is
-still a difference from Lean, tracked in
-[#9](https://github.com/junhoyeo/loeb/issues/9).
+Results for seeds 1 to 3, with 20 mutants for each proof:
 
-The Mathlib bundles do not use `List`, `And.rec`, `True.rec`, `False.rec` or
-`Iff.rec`. For those, the comparison covers only the 20 hand-written cases
-that the test runs first.
+| Proofs | Accepted by both | Rejected by both | Different verdict | Crashes |
+| --- | --- | --- | --- | --- |
+| Generated uses of universe levels | 10,021 | 4,979 | 0 | 0 |
+| Declarations about the primitives | 173 | 0 | 0 | 0 |
+| Mutants of them | 1,246 | 8,750 | 0 | 0 |
+| Mathlib theorems | 181 | 0 | 0 | 0 |
+| Mutants of them | 1,493 | 9,367 | 0 | 0 |
+
+`make differential` runs seed 1. [cases](bench/differential/cases) has 160
+small proofs, one for each behaviour of Lean's kernel that an audit of its
+source found. `make verify` checks them. One of them has a different verdict:
+Lean unfolds a theorem there ([#14](https://github.com/junhoyeo/loeb/issues/14)).
 
 ## Limits
 
 - Each kernel query has a step budget. `OutOfFuel` means the check is not
   complete. It does not mean the terms are different. The demo uses 10,000
-  steps and the CLI uses 100,000.
+  steps and the CLI uses 1,000,000.
 - The budget does not bound memory, recursion depth or substitution. Source
   files and single-term proofs are limited to 64 KiB and 1,024 tokens.
   Bundles have [their own limits](reference/Format.md). Use small inputs
@@ -323,9 +329,9 @@ that the test runs first.
 - Theorems never unfold. Lean can unfold a theorem when a recursor needs a
   constructor. This matters only for elimination into a type, not for proofs
   ([#14](https://github.com/junhoyeo/loeb/issues/14)).
-- Löb compares universe levels by their values. It accepts some equalities
-  that Lean's kernel rejects ([#9](https://github.com/junhoyeo/loeb/issues/9)).
-  Under a nested `imax` it can also miss an equality.
+- Lean's kernel keeps a universe level as it is when an instantiation puts the
+  same object back into it. Löb has no such object identity and always
+  simplifies. A proof whose verdict depends on this can differ.
 - Term, level and declaration IDs are `u64` values of one `Kernel`. Do not mix
   them between kernels.
 
