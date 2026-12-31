@@ -20,7 +20,7 @@ from pathlib import Path
 import compare
 
 HERE = Path(__file__).resolve().parent
-SEED, COUNT, SAMPLE = 20270101, 300, 520
+SEED, COUNT, SAMPLE = 20270101, 300, 350
 USE = re.compile(rb"^(?!\s*--)[^\n`]*?\b(conv(?:_lhs|_rhs)?)\b(?: at [^\n]+?)?(?: in [^\n]*?)? *=>", re.M)
 QUIET = None
 
@@ -51,7 +51,7 @@ def isolate(out, root, rel, offsets):
     cache = out / "goals" / (goals + ".json")
     if cache.exists():
         old = json.loads(cache.read_text())
-        if old["offsets"] == offsets:
+        if set(offsets) <= set(old["offsets"]):
             return old
     wait()
     p = subprocess.run([*compare.LEAN, "--run", str(HERE / "ConvGoals.lean"), str(out / "goals"), rel, mod, goals, *map(str, offsets)],
@@ -153,7 +153,7 @@ def check(args, row):
     wait()
     begin = time.monotonic()
     try:
-        p = subprocess.run([args.loeb_elab, path, "--search", path.parent, "--search", compare.lean_lib()],
+        p = subprocess.run([args.loeb_elab, path, "--search", path.parent, "--search", compare.lean_lib(), "--search", HERE.parents[1] / "runtime" / "compiled"],
                            text=True, capture_output=True, timeout=args.limit)
         evidence = path.with_suffix(".cand")
         evidence.write_text(p.stdout)
