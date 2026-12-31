@@ -19,6 +19,8 @@ priv struct DispatchRequest {
 priv struct DispatchAnswer {
     key:str, kind:CompiledKind, value:loeb.rt.Value, next_scope:u64, rejection:Option<str> = .None,
     aux:loeb.rt.Value = .Tagged(0), aux_index:u64 = 1,
+    /// The goals that a tactic left.
+    goals:Vec<RuntimeResidual> = [],
 }
 
 priv struct DispatchDecoded { term:u64 = 0, aux:Vec<(ConstInfo,bool)> = [] }
@@ -31,6 +33,8 @@ pub struct CompiledTranscript {
     /// The first constant of the command, and the theorems of compiled tactics after it.
     priv first:u64 = 0,
     priv made:Vec<(u64,bool)> = [],
+    /// Inside the tactic block of a proof, where Lean makes private theorems.
+    in_proof:bool = false,
 }
 
 priv const COMPILED_SUSPEND: str = "compiled dispatch: service requested"
@@ -79,7 +83,7 @@ pub fn compiled_end_command(mut s:State) fails {ElabError} {
 priv fn dispatch_snapshot(mut s:State) -> DispatchContext fails {ElabError} {
     let decl = s.matching.decl_name
     DispatchContext {decl,parents:s.matching.parent_indices.clone(),aux_index:compiled_aux_index(mut s),
-        exporting:s.scope.proof_owner != 0,aux:if decl == 0 {[]} else {compiled_aux_theorems(mut s)?},
+        exporting:s.scope.proof_owner != 0 && !s.tactics.compiled.in_proof,aux:if decl == 0 {[]} else {compiled_aux_theorems(mut s)?},
         ns:s.scope.curr_namespace, quote:s.parser.registry.quot_context ?? s.scope.main_module,
         opens:s.scope.opens.clone(),scoped:s.scope.scoped.clone(),options:s.scope.options.clone(),
         universes:s.terms_elab.level_names.clone(),next_scope:s.terms_elab.next_macro_scope}
@@ -140,7 +144,7 @@ priv fn dispatch_request(mut s:State,kind:CompiledKind,stx:u64,g:RuntimeGoal,exp
     DispatchRequest {kind,key:std.json.encode(key),syntax:stx,closed:g.clone(),scope:move scope,expected,macro_decl:decl}
 }
 
-priv fn dispatch_next(mut s:State,move req:DispatchRequest) -> (u64,u64) fails {ElabError} {
+priv fn dispatch_next(mut s:State,move req:DispatchRequest) -> (u64,u64,Vec<RuntimeResidual>) fails {ElabError} {
     let cursor = s.tactics.compiled.cursor
     if cursor < s.tactics.compiled.answers.len() {
         let a = s.tactics.compiled.answers[cursor]
@@ -151,9 +155,10 @@ priv fn dispatch_next(mut s:State,move req:DispatchRequest) -> (u64,u64) fails {
         if a.rejection is .Some(text) {fail .Message {text:text.clone(),pos:s.stx[req.syntax].start}}
         let next = a.next_scope
         let index = a.aux_index
+        let goals = a.goals.clone()
         let term = s.tactics.compiled.decoded[cursor].term
         if a.kind != .Macro {compiled_publish_aux(mut s,cursor,index)?}
-        return (term,next)
+        return (term,next,move goals)
     }
     s.tactics.compiled.pending = .Some(move req)
     fail .Unsupported(COMPILED_SUSPEND)
@@ -186,7 +191,7 @@ pub fn compiled_service_request(mut s:State,mut vm:loeb.rt.Vm,env:loeb.rt.Value,
     let .Some(req) = std.mem.take(mut s.tactics.compiled.pending) else {fail .Unsupported("no compiled request")}
     if s.tactics.compiled.cursor!=s.tactics.compiled.answers.len() {fail .Unsupported("invalid compiled replay cursor")}
     let r = try dispatch_vm_answer(mut s,mut vm,env,req)
-    let (value,ty,next,aux,aux_index) = match move r {
+    let (value,ty,next,aux,aux_index,goals) = match move r {
         .Ok(payload) => payload,
         .Err(e) => {
             if e is .Lean {value:err} {
@@ -209,14 +214,14 @@ pub fn compiled_service_request(mut s:State,mut vm:loeb.rt.Vm,env:loeb.rt.Value,
         if req.kind != .Macro {
             let result = loeb.rt.expr_from_vm_for_kernel(vm,mut s,value) ?? (fail ElabError.Unsupported("invalid compiled result"))
             let inferred = loeb.rt.expr_from_vm_for_kernel(vm,mut s,ty) ?? (fail ElabError.Unsupported("invalid compiled result type"))
-            if next>0 && (req.kind!=.Tactic || next>1024) {fail ElabError.Unsupported("invalid residual goal count")}
-            let check_ty=if next>0 {inferred} else if req.expected {req.closed.target} else {inferred}
+            if !goals.is_empty() && (req.kind!=.Tactic || goals.len()>1024) {fail ElabError.Unsupported("invalid residual goal count")}
+            let check_ty=if !goals.is_empty() {inferred} else if req.expected {req.closed.target} else {inferred}
             compiled_check_aux(mut s,mut bridge,vm,aux,check_ty,result)?
         } else if next <= req.scope.next_scope {fail ElabError.Unsupported("invalid macro scope counter")}
     }
     vm.dec(ty,1) ?? (fail .Unsupported("invalid compiled type ownership"))
     if checked is .Err(e) {vm.dec(aux,1) ?? (fail .Unsupported("invalid compiled auxiliary ownership")); vm.dec(value,1) ?? (fail .Unsupported("invalid compiled result ownership")); fail e.clone()}
-    s.tactics.compiled.answers.push(DispatchAnswer {key:req.key.clone(),kind:req.kind,value,next_scope:next,aux,aux_index})
+    s.tactics.compiled.answers.push(DispatchAnswer {key:req.key.clone(),kind:req.kind,value,next_scope:next,aux,aux_index,goals:move goals})
 }
 
 pub fn run_lean_term(mut s:State,stx:u64,expected:Option<u64>) -> u64 fails {ElabError} {
@@ -224,7 +229,7 @@ pub fn run_lean_term(mut s:State,stx:u64,expected:Option<u64>) -> u64 fails {Ela
     let hole = mk_mvar(mut s,ty,.SyntheticOpaque,0)?
     let g = close_runtime_goal(mut s,hole)?
     let req = dispatch_request(mut s,.Term,stx,g,expected.is_some(),0)?
-    let (closed,_) = dispatch_next(mut s,move req)?
+    let (closed,_,_) = dispatch_next(mut s,move req)?
     let value = open_runtime_result(mut s,g,closed)?
     if expected is .Some(t) && !is_def_eq(mut s,t,infer_type(mut s,value)?,.SemiReducible)? {
         fail .Unsupported("compiled term no longer has its expected type")
@@ -235,7 +240,7 @@ pub fn run_lean_term(mut s:State,stx:u64,expected:Option<u64>) -> u64 fails {Ela
 pub fn run_command_macro(mut s:State,decl:u64,stx:u64) -> Option<u64> fails {ElabError} {
     let g = RuntimeGoal {mvar:0,ctx:0,target:s.terms.mk(.Sort {level:0}),hidden:[],args:[]}
     let req = dispatch_request(mut s,.Macro,stx,g,false,decl)?
-    let (out,next) = dispatch_next(mut s,move req)?
+    let (out,next,_) = dispatch_next(mut s,move req)?
     if out==0 {return .None}
     s.parser.registry.scope = next-1
     .Some(out)

@@ -58,13 +58,45 @@ def replay (s : Session) (pos : Nat) (stx : Syntax) : IO Session := runAt s pos 
   Command.withInitQuotContext (text.map (hash ·.toString.trimAscii.copy)) do
     Command.elabCommand stx
 
+/-- The declarations that the statement of the last one needs, and the rest. -/
+private def splitStatement (ds : Array Declaration) : Array Declaration × Array Declaration := Id.run do
+  let some (.thmDecl main) := ds.back? | return (ds, #[])
+  let mut used := main.type.getUsedConstantsAsSet
+  let mut statement := #[]
+  let mut proof := #[ds.back!]
+  for d in ds.pop.reverse do
+    if d.getNames.any used.contains then
+      statement := statement.push d
+      used := d.foldExprM (m := Id) (fun u e => e.getUsedConstantsAsSet.foldl (·.insert ·) u) used
+    else proof := proof.push d
+  return (statement.reverse, proof.reverse)
+
+/-- As Lean does in `elabAsync`: a proof is elaborated on a branch of its own. A constant that Lean
+    makes on demand for it is not on the main branch, so the next proof makes it again, and that
+    takes a number of the name generator. -/
+private def addAll (ds : Array Declaration) (main : Name) (cached : Array Name) : CoreM Unit := do
+  let addOne (d : Declaration) :=
+    withExporting (isExporting := !d.getNames.all isPrivateName) do Loeb.Runtime.addAccepted d
+  let (statement, proof) := splitStatement ds
+  for d in statement do
+    addOne d
+    if let .thmDecl t := d then
+      if cached.contains t.name then Loeb.Runtime.cacheLemma t.name t.levelParams t.type
+  if proof.isEmpty then return
+  let exported := !isPrivateName main || (← ResolveName.backward.privateInPublic.getM)
+  let async ← (← getEnv).addConstAsync main .thm (exportedKind? := guard exported *> some .axiom)
+  setEnv async.asyncEnv
+  proof.forM addOne
+  async.commitConst (← getEnv)
+  async.commitCheckEnv (← getEnv)
+  setEnv async.mainEnv
+
 /-- Add axioms and theorems that the native kernel accepted, with the modifiers of the command.
-    `main` is the last of them, after its auxiliary theorems. -/
-def add (s : Session) (pos : Nat) (ds : Array Declaration) (main : Name) (isProtected : Nat)
+    `main` is the last of them, after its auxiliary theorems. Later commands may reuse `cached`. -/
+def add (s : Session) (pos : Nat) (ds : Array Declaration) (main : Name) (cached : Array Name) (isProtected : Nat)
     (attrs : Syntax) : IO Session :=
   runAt s pos <| Command.liftTermElabM do
-    for d in ds do
-      withExporting (isExporting := !d.getNames.all isPrivateName) do addDecl d
+    addAll ds main cached
     if isProtected == 1 then modifyEnv (addProtected · main)
     withExporting (isExporting := !isPrivateName main) do
         let attrs ← if attrs.isMissing then pure #[] else elabDeclAttrs attrs
@@ -92,12 +124,31 @@ def findDecl (s : Session) (n : Name) : Option Found := do
 
 def containsName (s : Session) (n : Name) : Bool := (s.cmd.env.find? n).isSome
 
-def hasExactly (old new : Session) (expected : Array Name) : Bool := Id.run do
+/-- What Lean compiles for a syntax command. The native side has its own form of these. -/
+private def isSyntaxCode (c : ConstantInfo) : Bool :=
+  c matches .defnInfo _ && [``ParserDescr, ``TrailingParserDescr, ``Macro,
+    ``PrettyPrinter.Unexpander].any c.type.isConstOf
+
+/-- Lean makes these on demand, some more than the one asked for, and resolves their names before
+    they exist. So it does not matter when they come. -/
+private def isOnDemand (env : Environment) : Name → Bool
+  | .anonymous => false
+  | .str p s => isReservedName env (.str p s) || isOnDemand env p
+  | .num p i => isReservedName env (.num p i) || isOnDemand env p
+
+/-- A constant in which the change differs from `expected`, apart from the theorems that Lean makes
+    on demand. With `kind` 1 the code of a syntax command may be new too, with 2 anything. -/
+def difference (old new : Session) (expected : Array Name) (kind : Nat) : Option Name := Id.run do
   let before := old.cmd.env.toKernelEnv
   let after := new.cmd.env.toKernelEnv
-  let names : Array Name := after.constants.foldStage2 (s := #[]) fun xs n _ =>
-    if (before.find? n).isNone then xs.push n else xs
-  return names.size == expected.size && expected.all names.contains
+  let env := new.cmd.env
+  for n in expected do
+    if after.find? n |>.isNone then return n
+    if (before.find? n).isSome && !isOnDemand env n then return n
+  return after.constants.foldStage2 (s := none) fun found n c =>
+    if found.isSome || (before.find? n).isSome || expected.contains n || isOnDemand env n ||
+      kind == 2 || (kind == 1 && isSyntaxCode c) then found
+    else some n
 
 def makeDecl (n : Name) (us : List Name) (ty : Expr) (kind : Nat) (value : Option Expr)
     (height hint : Nat) : Option Declaration := do
