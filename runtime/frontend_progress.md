@@ -47,3 +47,25 @@ To reproduce, compile runtime/convert_tactic_adapter.lean as TacticAdapter.olean
     blood run --release loeb.convert_tactic_check.main -- "ADAPTER_DIRECTORY:LEAN_PREFIX/lib/lean" grind
 
 run_lean_tactic_io requires a VM environment for the current command. The probe's two sources import only Init and have no prior declarations. The ordinary file driver does not yet publish a synchronized environment at each source position, so these results do not imply that all library occurrences of grind are solved. Nonempty open declarations and custom options are not transported yet.
+
+## Fixed-import grind replay
+
+Lean 4.35.0 recorded 105 executions of the registered `evalGrind` handler in the six sources. Of these, 49 have same-file constants in an entry goal, a local declaration, or a hole type. The other 56 were attempted using only the ordered header imports in the interpreted environment. No current-file environment or simp database is restored. Tactic syntax can still refer to a same-file lemma: the missing `dropLast_eq_nil_iff` was an actual rejection in this restricted environment. All eligible events in this capture had a single entry goal.
+
+| Source | Recorded | Excluded | Solved | Unsupported | Timed out | Rejected | Setup (s) | Calls (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Init.Prelude | 0 | 0 | 0 | 0 | 0 | 0 | — | — |
+| Init.Core | 0 | 0 | 0 | 0 | 0 | 0 | — | — |
+| Mathlib.Basic.Logic.Basic | 15 | 8 | 7 | 0 | 0 | 0 | 89.164 | 5.512 |
+| Mathlib.Logic.Function.Basic | 13 | 10 | 2 | 1 | 0 | 0 | 83.401 | 7.092 |
+| Mathlib.Data.List.Basic | 47 | 4 | 9 | 31 | 2 | 1 | 126.446 | 50.611 |
+| Mathlib.Logic.Relation | 30 | 27 | 3 | 0 | 0 | 0 | 86.154 | 8.608 |
+
+This baseline uses VM 7485def with the version queries, before exact-division support. The first missing externs were expression ordering (19), exact integer division (10), and addition of a generated declaration (3). A solved event returned a proof checked by the native kernel, then assigned the original native goal. Each file with eligible calls used one VM and bridge; each call had a fresh Lean metacontext, a 50-million dispatch budget, a five-million native fuel budget and rollback of native assignments. Wall times on the shared host include contention.
+
+Per-event seconds, steps, positions, exclusions and diagnostics are in [compiled_grind_baseline.jsonl](../bench/elab/compiled_grind_baseline.jsonl). To reproduce:
+
+1. Compile the declarations from bench/elab/DumpEnv.lean (up to its main) as DumpEnv.olean in a scratch directory, and add that directory plus the built Mathlib library roots to LEAN_PATH. Use Lean 4.35.0.
+2. For each file run `lean --run bench/elab/tactic_capture.lean SOURCE MODULE OUT/MODULE grind-imports > OUT/MODULE/events.jsonl`, with LOEB_CAPTURE_MATHLIB_OPTIONS=1 for Mathlib and 0 for Init. Create the output directories first.
+3. Run `python3 bench/elab/compiled_grind.py prepare OUT`. Build `blood build --release loeb.grind_batch.main -o OUT/replay`, then run `OUT/replay OUT/MODULE MODULE ROOTS > OUT/MODULE/results.jsonl` for each module. ROOTS is a colon-separated list containing runtime/compiled, Mathlib and dependency roots, and Lean's lib/lean.
+4. Run `python3 bench/elab/compiled_grind.py summarize OUT`. An absent event result is reported as unmeasured, including when initialization fails.

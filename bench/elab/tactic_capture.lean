@@ -146,6 +146,7 @@ private def dispatch? (env : Environment) (t : TacticInfo) : Option String := Id
 
 inductive Selection where
   | legacy
+  | grindImports
   | census
   | events (ids : Std.HashSet Nat)
 
@@ -195,6 +196,9 @@ private unsafe def record (selection : Selection) (out : IO.FS.Stream) (dir : Sy
   let id := cache.count
   let mut tac := ""
   match selection with
+  | .grindImports =>
+    unless k == ``Parser.Tactic.grind && t.elaborator == ``Tactic.evalGrind do return
+    tac := "grind"
   | .legacy =>
     let some n := dispatch? ci.env t | return
     tac := n
@@ -208,6 +212,27 @@ private unsafe def record (selection : Selection) (out : IO.FS.Stream) (dir : Sy
       return
     if let .events ids := selection then unless ids.contains id do return
     tac := k.toString
+  if let .grindImports := selection then
+    let before := {ci with mctx := t.mctxBefore : ContextInfo}
+    let gs ← before.runMetaM {} (t.goalsBefore.mapM goal)
+    let stack := (simpExtension.ext.getState (asyncMode := .local) ci.env).stateStack
+    let scopes := stack.head?.map (·.activeScopes.toList.toArray) |>.getD #[]
+    let mut opts := #[]
+    for (n,v) in ci.options do opts := opts.push (n,toString v)
+    let pkt : Packet := ⟨syntaxTree t.stx, gs.toArray, ci.currNamespace, ci.openDecls, scopes, opts, ci.parentDecl?.getD .anonymous,#[],#[]⟩
+    let _ ← CompactedRegion.save (dir / s!"call{id}.bin") `ReplayCall pkt #[] none
+    let mut localConsts := #[]
+    for g in gs do
+      let exprs := #[g.target] ++ g.locals.flatMap (fun l => #[l.type] ++ l.value.toArray) ++ g.holes.map (·.type)
+      for e in exprs do
+        for n in e.getUsedConstants do
+          if !(n matches .str _ "_tacticReplayMVar") && ci.env.getModuleIdxFor? n == none && !localConsts.contains n then
+            localConsts := localConsts.push n
+    out.putStrLn <| (Json.mkObj [("id",toJson id),("start",toJson (t.stx.getPos? true |>.map (·.byteIdx))),
+      ("end",toJson (t.stx.getTailPos? true |>.map (·.byteIdx))),("goals",toJson gs.length),
+      ("local_constants",toJson localConsts),("parent",toJson ci.parentDecl?)]).compress
+    ref.set {cache with count := id+1}
+    return
   let envId := cache.envs.findIdx? (ptrEq · ci.env) |>.getD cache.envs.size
   if envId == cache.envs.size then
     let data ← mkModuleData ci.env
@@ -248,6 +273,7 @@ unsafe def main (args : List String) : IO Unit := do
   let file :: mod :: dest :: rest := args | throw <| IO.userError "usage: FILE MODULE DIRECTORY [census|ID_FILE]"
   let selection ← match rest with
     | [] => pure TacticCapture.Selection.legacy
+    | ["grind-imports"] => pure .grindImports
     | ["census"] => pure .census
     | [ids] => do
       let ns ← ((← IO.FS.readFile ids).splitOn "\n").filter (!·.isEmpty) |>.mapM fun line =>
@@ -264,6 +290,9 @@ unsafe def main (args : List String) : IO Unit := do
     opts := (opts.setBool `autoImplicit false).set `maxSynthPendingDepth (3 : Nat)
   let (header, ps, msgs) ← Parser.parseHeader input
   let (env, msgs) ← processHeader header opts msgs input (mainModule := mod.toName)
+  if let .grindImports := selection then
+    let tree ← mkModuleData env
+    IO.FS.writeFile (dir / "imports.json") <| (toJson tree.imports).compress
   let state ← IO.withStdout (← IO.getStderr) <| IO.processCommands input ps (Command.mkState env msgs opts)
   if state.commandState.messages.hasErrors then
     for msg in state.commandState.messages.toList do
