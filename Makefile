@@ -16,7 +16,7 @@ MATHLIB_PROOFS := reference/mathlib/Mathlib.Tactic.GCongr.imp_mono.proof \
                   reference/mathlib/BAll.imp_left.proof reference/mathlib/BAll.imp_right.proof
 
 .PHONY: build test verify verify-audit verify-export verify-mathlib check-fixtures benchmark differential differential-lean \
-        corpus benchmark-export differential-export hostile
+        corpus benchmark-export differential-export hostile verify-elab
 
 build:
 	mkdir -p .build
@@ -67,7 +67,16 @@ verify-export: build
 verify-audit: build
 	python3 reference/audit/verify.py
 
-verify: test verify-audit verify-export
+# What `loeb check` and the replay of `.olean` files say about axioms, unchecked imports and
+# modules with parts of two builds, and Lean's compiled tactics inside files.
+verify-elab: build
+	$(BLOOD) build loeb.elab.main --release -o .build/loeb-elab
+	$(BLOOD) build loeb.replay.main --release -o .build/loeb-replay-olean
+	python3 bench/elab/axioms_tests.py .build/loeb .build/loeb-replay-olean $(LEAN)
+	LEAN_PATH="$$($(LEAN) --print-libdir)" python3 runtime/live/check.py .build/loeb-elab
+	LEAN_PATH="$$($(LEAN) --print-libdir)" python3 runtime/live/check.py .build/loeb-elab failed
+
+verify: test verify-audit verify-export verify-elab
 	python3 bench/mathlib/benchmark.py --self-test
 	$(LEAN) reference/Kernel.lean
 	$(LEAN) examples/Term.lean

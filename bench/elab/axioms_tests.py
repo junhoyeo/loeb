@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """What `loeb check` says about files that rest on axioms and unchecked proofs of their imports.
 
-usage: python3 bench/elab/axioms_tests.py LOEB [LEAN], where LEAN is the executable of Lean 4.35.0
+usage: python3 bench/elab/axioms_tests.py LOEB LOEB_REPLAY_OLEAN [LEAN], where LEAN is Lean 4.35.0
 Lean 4.35.0 compiles the imports to a temporary folder. No other test has compiled files of its own.
 """
+import json
 import os
 from pathlib import Path
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 
-LEAN = sys.argv[2:] or ["elan", "run", "leanprover/lean4:v4.35.0", "lean"]
+LEAN = sys.argv[3:] or ["elan", "run", "leanprover/lean4:v4.35.0", "lean"]
 IMPORTS = {
     "PubSorry": "module\npublic theorem PubSorry.bad : False := sorry\n",
     "PubAx": "module\npublic axiom PubAx.bad : False\n",
@@ -20,6 +23,17 @@ IMPORTS = {
     "AxMid": "module\npublic import AxProv\npublic theorem AxMid.t : 1 = 2 := AxProv.bad\n",
     # The import of the axiom is private, so a file that imports this one does not see it.
     "AxHid": "module\nimport AxProv\npublic theorem AxHid.t : 1 = 2 := AxProv.bad\n",
+    "Opq": "module\npublic opaque Opq.n : Nat := 3\npublic theorem Opq.t : Opq.n = Opq.n := rfl\n",
+    # Lean's kernel does not see these two, and only a check of the private part finds them.
+    "Unchecked": """module
+public meta import Lean
+public import Init
+open Lean Elab Command
+set_option debug.skipKernelTC true
+run_cmd liftCoreM do
+  addDecl (.opaqueDecl { name := `Unchecked.n, levelParams := [], type := mkConst ``Nat, value := mkConst ``True.intro, isUnsafe := false, all := [`Unchecked.n] })
+  addDecl (.thmDecl { name := `Unchecked.t, levelParams := [], type := mkConst ``False, value := mkConst ``True.intro, all := [`Unchecked.t] })
+""",
     "FakePropext": "prelude\nset_option autoImplicit true\naxiom propext : (p : Prop) → p\n",
 }
 # name: source, exit status, texts that the output has, texts that it does not have
@@ -30,8 +44,11 @@ FILES = {
     "OwnSorry": ("theorem t : False := sorry\n", (1, 3), ["orry"], ["checked:"]),
     "UsePubAx": ("module\nimport PubAx\ntheorem t : False := PubAx.bad\n", 0, ["axioms: PubAx.bad", "PubAx.bad is used by: t"], []),
     "UseOldAx": ("import OldAx\ntheorem t : False := OldAx.bad\n", 0, ["axioms: OldAx.bad", "OldAx.bad is used by: t"], []),
-    "AxTop": ("module\nimport AxMid\ntheorem top : 1 = 2 := AxMid.t\n", 0, ["AxProv.bad is used by: top", "that were not checked again"], []),
+    "AxTop": ("module\nimport AxMid\ntheorem top : 1 = 2 := AxMid.t\n", 0, ["AxProv.bad is used by: top", "not checked again: 1 theorem ("], []),
     "AxTopHid": ("module\nimport AxHid\ntheorem top : 1 = 2 := AxHid.t\n", 0, ["AxProv.bad is used by: top"], []),
+    "UseOpq": ("module\nimport Opq\ntheorem t : Opq.n = Opq.n := Opq.t\n", 0, ["not checked again: 1 theorem, 1 opaque constant ("], []),
+    "UseUncheckedTheorem": ("module\nimport Unchecked\ntheorem t : False := Unchecked.t\n", (0, 1), ["not checked again: 1 theorem ("], []),
+    "UseUncheckedOpaque": ("module\nimport Unchecked\ntheorem t : Unchecked.n = Unchecked.n := rfl\n", (0, 1), ["not checked again: 1 opaque constant ("], []),
     "UseFake": ("prelude\nimport FakePropext\naxiom F : Prop\ntheorem t : F := propext F\n", 0, ["propext (not known to be Lean's) is used by: t"], []),
     "OwnAxiom": ("axiom own : False\ntheorem t : False := own\ntheorem u : True := trivial\n", 0, ["own is used by: t\n"], []),
     "Standard": ("theorem t (p q : Prop) (h : p ↔ q) : p = q := propext h\n", 0, [], ["axioms:", "not checked again"]),
@@ -48,30 +65,112 @@ FILES = {
 }
 
 
+# The private part of the module P comes from another module, where `P.t` is something else.
+MIXED = {
+    "inductive": "inductive P.t : Prop\n",
+    "constructor": "inductive P : Prop | t\n",
+    "definition": "inductive E : Type | a\ndef P.t : E := E.a\n",
+    "theorem": "inductive E : Prop | a\ntheorem P.t : E := E.a\n",
+    "opaque": "inductive E : Type | a\nopaque P.t : E := E.a\n",
+    "axiom": "inductive E : Prop | a\naxiom P.t : E\n",
+    # Everything is the same but the order of the universe parameters of `P.two`.
+    "universes": "inductive False : Prop\naxiom P.f : False\ntheorem P.t : False := P.f\n"
+                 "theorem P.two.{v, u} (A : Sort u) (B : Sort v) (h : False) : False := h\n",
+    "nothing": "inductive E : Prop | a\n",
+}
+PARTS = [".olean", ".olean.server", ".olean.private"]
+
+
+def lean(folder, name, text):
+    Path(folder, f"{name}.lean").write_text(text)
+    subprocess.run([*LEAN, "-o", f"{name}.olean", f"{name}.lean"], check=True, cwd=folder,
+                   env={**os.environ, "LEAN_PATH": str(folder)}, capture_output=True)
+
+
+def run(command, folder):
+    env = {k: v for k, v in os.environ.items() if k != "LEAN_PATH"}
+    p = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=folder, env=env)
+    return p.returncode, p.stdout
+
+
+def end(path):
+    """The address after a part, which a later part must not go below."""
+    data = path.read_bytes()
+    return struct.unpack_from("<Q", data, 80)[0] + len(data)
+
+
+def mixed(folder, loeb, replay, lib):
+    """A module whose parts are of two builds is refused, whatever the other one says about a name."""
+    failed = []
+    base = "module\nprelude\npublic inductive False : Prop\n"
+    use = "prelude\nimport P\nimport B\ntheorem x : False := P.t\n"
+    for kind, text in MIXED.items():
+        d = Path(folder, kind)
+        d.mkdir()
+        lean(d, "B", base)
+        lean(d, "P", "module\nprelude\npublic import B\npublic axiom P.f : False\npublic theorem P.t : False := P.f\n"
+                     "public theorem P.two.{u, v} (A : Sort u) (B : Sort v) (h : False) : False := h\n")
+        lean(d, "U", "module\n" + use)
+        Path(d, "Old.lean").write_text(use)
+        good = run([loeb, "check", "U.lean", "--search", "."], d)
+        # Lean chooses the address of a module by its name, and the parts have to be in order.
+        for i in range(200):
+            lean(d, f"Q{i}", "prelude\n" + text)
+            data = (d / f"Q{i}.olean").read_bytes()
+            if struct.unpack_from("<Q", data, 80)[0] >= end(d / "P.olean.server"):
+                break
+        shutil.copy(d / f"Q{i}.olean", d / "P.olean.private")
+        runs = [run([loeb, "check", file, "--search", ".", *deep], d) for file in ("U.lean", "Old.lean") for deep in ([], ["--deep"])]
+        runs += [run([replay, "U", "--search", ".", "--search", lib, *view], d) for view in ([], ["--public"])]
+        what = f"do not belong together: {'P.two' if kind == 'universes' else 'P.t'}"
+        bad = [(status, out) for status, out in runs if status not in (1, 2) or what not in out]
+        if good[0] != 0 or "P.f is used by: x" not in good[1] or bad:
+            failed.append(f"mixed {kind}")
+            print(f"mixed {kind}: {good} {bad}")
+    return failed
+
+
+def public_view(folder, replay, lib):
+    """`--public` takes each import below a module as it is, and says which ones."""
+    failed = []
+    for module, trusted in {"UseUncheckedTheorem": ["Unchecked.t"], "AxTop": ["AxMid.t"]}.items():
+        lean(folder, module, FILES[module][0])
+        status, out = run([replay, module, "--search", ".", "--search", lib, "--public"], folder)
+        rows = [json.loads(line) for line in out.splitlines()]
+        found = [r["trusted_imports"] for r in rows if "trusted_imports" in r]
+        if status != 0 or found != [trusted] or rows[-1]["totals"]["imports"]["trusted"] != len(trusted):
+            failed.append(f"--public {module}")
+            print(f"--public {module}: exit {status}\n{out}")
+    return failed
+
+
 def main():
-    loeb = str(Path(sys.argv[1]).resolve())
+    loeb, replay = str(Path(sys.argv[1]).resolve()), str(Path(sys.argv[2]).resolve())
     lib = subprocess.run([*LEAN, "--print-libdir"], check=True, capture_output=True, text=True).stdout.strip()
     failed = []
     with tempfile.TemporaryDirectory() as folder:
         for name, text in IMPORTS.items():
-            Path(folder, f"{name}.lean").write_text(text)
-            subprocess.run([*LEAN, "-o", f"{name}.olean", f"{name}.lean"], check=True, cwd=folder,
-                           env={**os.environ, "LEAN_PATH": folder},
-                           capture_output=True)
+            lean(folder, name, text)
         for name, (text, status, present, absent) in FILES.items():
-            path = Path(folder, f"{name}.lean")
-            path.write_text(text)
+            Path(folder, f"{name}.lean").write_text(text)
             for deep in [[], ["--deep"]]:
-                p = subprocess.run([loeb, "check", str(path), "--search", folder, "--search", lib, *deep],
-                                   text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                gone = absent + (["not checked again"] if deep else [])
-                want = [x for x in present if x not in gone and not (deep and x == "that were not checked again")]
-                if p.returncode not in (status if isinstance(status, tuple) else (status,)) or any(x not in p.stdout for x in want) or any(x in p.stdout for x in gone):
+                code, out = run([loeb, "check", f"{name}.lean", "--search", ".", "--search", lib, *deep], folder)
+                expected = status if isinstance(status, tuple) else (status,)
+                want, gone = present, absent
+                if name.startswith("UseUnchecked"):
+                    expected = (1,) if deep else (0,)
+                if deep:
+                    want = [x for x in present if "not checked again" not in x]
+                    gone = absent + ["not checked again"]
+                    if name.startswith("UseUnchecked"):
+                        want = ["rejected by the kernel: Unchecked."]
+                if code not in expected or any(x not in out for x in want) or any(x in out for x in gone):
                     failed.append(name)
-                    print(f"{name} {deep}: exit {p.returncode}\n{p.stdout}")
+                    print(f"{name} {deep}: exit {code}\n{out}")
+        failed += public_view(folder, replay, lib) + mixed(folder, loeb, replay, lib)
     if failed:
         sys.exit(f"failed: {failed}")
-    print(f"ok: {len(FILES)} files, each with and without --deep")
+    print(f"ok: {len(FILES)} files, each with and without --deep, {len(MIXED)} mixed modules and the public view")
 
 
 if __name__ == "__main__":
