@@ -137,3 +137,17 @@ The real kernel answers:
 Of the 160 bundles only this one changes its verdict between the two hints. The
 proof format does not carry the hint, so `cases.json` records the verdict for
 `abbrev`.
+
+## Primitive-name cases
+
+The `real_names` cases preserve the names of the bundle's declarations in the Lean oracle.
+The definitions of `eagerReduce`, `outParam`, `semiOutParam`, and `optParam` were emitted by
+`reference/Bundle.lean` from Lean 4.35.0. The comparison case records a rejected equation.
+
+To replay these cases with the real kernel, from the repository root:
+
+```sh
+python3 -c 'import json, pathlib; d = pathlib.Path("bench/differential/cases"); print(*(d / c["file"] for c in json.loads((d / "cases.json").read_text()) if c.get("real_names")), sep="\n")' > /tmp/loeb-real-names.txt
+LOEB_REAL_NAMES=1 LOEB_MANIFEST=/tmp/loeb-real-names.txt \
+  elan run leanprover/lean4:v4.35.0 lean --run bench/differential/Replay.lean
+```
