@@ -20,7 +20,7 @@ from pathlib import Path
 import compare
 
 HERE = Path(__file__).resolve().parent
-SEED, COUNT, SAMPLE = 20270101, 300, 350
+SEED, COUNT, SAMPLE = 20270101, 300, 370
 USE = re.compile(rb"^(?!\s*--)[^\n`]*?\b(conv(?:_lhs|_rhs)?)\b(?: at [^\n]+?)?(?: in [^\n]*?)? *=>", re.M)
 QUIET = None
 
