@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from compare import HERE, LEAN, absolute, frontend, lines, report, split_stream
+from compare import RENAMED, HERE, LEAN, absolute, frontend, lines, report, split_stream
 
 ROOT = HERE / "features"
 
@@ -39,7 +39,8 @@ def exercise(file, exe, mathlib, out):
     if exe:
         if accepted:
             r = report(file, exe, mathlib)
-            row["loeb"] = "exact" if r["all_same"] else "incomplete"
+            row["loeb"] = (("same up to binder names" if r["counts"][RENAMED] else "exact")
+                           if r["all_same"] else "incomplete")
             row["counts"] = r["counts"]
         else:
             p = subprocess.run(frontend(exe, file, mathlib),

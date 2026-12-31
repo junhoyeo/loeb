@@ -15,8 +15,9 @@ HERE = Path(__file__).resolve().parent
 LEAN = ["elan", "run", "leanprover/lean4:v4.35.0", "lean"]
 DUMP = [*LEAN, "--run", str(HERE / "DumpEnv.lean")]
 EXACT = "same term"
+RENAMED = "same term, other binder names"
 CHECKED = "same type and the kernel accepts the value"
-CLASSES = [EXACT, CHECKED, "different type", "unsupported", "error", "not reached"]
+CLASSES = [EXACT, RENAMED, CHECKED, "different type", "unsupported", "error", "not reached"]
 
 
 def lines(data):
@@ -72,7 +73,7 @@ ARITY = {"zero": 1, "param": 2, "succ": 2, "max": 3, "imax": 3, "sort": 2, "bvar
          "const": 3, "app": 3, "lam": 5, "pi": 5, "let": 6, "proj": 4, "str": 2, "nat": 2}
 
 
-def roots(record, intern):
+def roots(record, intern, *, ignore_binder_names=False):
     ids = []
 
     def ref(i):
@@ -85,6 +86,12 @@ def roots(record, intern):
         k = row[0]
         if len(row) != ARITY[k]:
             raise ValueError("invalid node arity")
+        if k in ("lam", "pi", "let"):
+            if not isinstance(row[1], list) or not all(isinstance(x, str) or
+                    (type(x) is int and x >= 0) for x in row[1]):
+                raise ValueError("invalid binder name")
+            if ignore_binder_names:
+                row[1] = []
         for i in SLOTS.get(k, ()):
             row[i] = ref(row[i])
         if k == "const":
@@ -147,12 +154,20 @@ def compare(reference, commands, verify):
                         raise ValueError("name components differ")
                     pool = {}
                     a, b = roots(r, pool), roots(rec, pool)
+                    if a == b:
+                        out[n] = (EXACT, "")
+                        continue
+                    # Binding is represented by de Bruijn indices. Erase only the
+                    # display names, including names under recursor rule roots.
+                    pool = {}
+                    a = roots(r, pool, ignore_binder_names=True)
+                    b = roots(rec, pool, ignore_binder_names=True)
                     if a[:2] != b[:2]:
                         out[n] = ("different type", "")
                     elif a[2] != b[2]:
                         out[n] = ("error", "declaration metadata differs")
                     elif a[3] == b[3]:
-                        out[n] = (EXACT, "")
+                        out[n] = (RENAMED, "")
                     elif a[3] is None or b[3] is None:
                         out[n] = ("error", "missing or unexpected value")
                     else:
@@ -236,14 +251,14 @@ def report(file, exe, mathlib=None, evidence=None, trust_olean=False):
     counts = Counter(r["result"] for r in rows)
     blockers = Counter(c["status"].partition(":")[2].strip() or c.get("reason") or c.get("what") or "unspecified"
                        for c in cmds if c["status"] == "unsupported" or c["status"].startswith("unsupported:"))
-    return {"command_evidence_id": evidence_id(cmds), "verified": [r for r in rows if r["result"] in (EXACT, CHECKED)][:20],
+    return {"command_evidence_id": evidence_id(cmds), "verified": [r for r in rows if r["result"] in (EXACT, RENAMED, CHECKED)][:20],
             "module": mod, "file": str(file), "import_ms": header["import_ms"] if header else None, "total": len(rows),
             "counts": {k: counts[k] for k in CLASSES},
             "unsupported_commands": blockers.most_common(20),
             "unsupported": Counter(r["reason"] for r in rows if r["result"] == "unsupported").most_common(20),
-            "first_differences": [r for r in rows if r["result"] != EXACT][:10],
+            "first_differences": [r for r in rows if r["result"] not in (EXACT, RENAMED)][:10],
             "driver_error": issue, "unmatched_commands": extra, "declarations": rows,
-            "all_same": bool(rows) and not issue and not extra and counts[EXACT] == len(rows)}
+            "all_same": bool(rows) and not issue and not extra and counts[EXACT] + counts[RENAMED] == len(rows)}
 
 
 def absolute(s):

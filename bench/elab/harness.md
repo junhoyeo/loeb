@@ -5,7 +5,7 @@ pass `--loeb-elab /path/to/binary`. Set LEAN_PATH for external imports; pass
 `--mathlib /absolute/path/to/mathlib` for a Mathlib source. The driver is invoked
 as `loeb-elab FILE.lean --search SOURCE_ROOT --search LEAN_LIB [--mathlib DIR]`. Use `--details` for per-constant
 results or `--evidence saved.jsonl` to replay stdout from a previous run.
-The exit status is zero only for a nonempty exact match with no unmatched rows
+The exit status is zero only for a nonempty match up to binder names with no unmatched rows
 or driver errors. The alphabetically first differences are included by default.
 
 Generate reference JSONL with Lean 4.35.0:
@@ -20,7 +20,7 @@ array of string or natural limbs). Each declaration has `params`, `meta`
 (kind and kernel data), `nodes` (a child-first DAG), and integer `type` and
 nullable `value` roots. For an example, dump a one-line file. Node and metadata
 layouts are in DumpEnv.lean. Kernel-irrelevant expression metadata is removed;
-binder names and annotations are retained. DAG numbering and sharing may differ.
+binder names and annotations are retained. A second comparison ignores only the names on lambda, forall and let nodes: matching terms receive the separate `same term, other binder names` verdict, which counts toward full coverage. Binder annotations, bound-variable indices, constants and universe parameter names must still match. DAG numbering and sharing may differ.
 
 The first JSONL row is `{"file": "...", "import_ms": 0.0}`. Following
 rows carry `name`, `names` (all constants introduced), `status`, byte
