@@ -455,8 +455,8 @@ Other limits:
 - `loeb check` trusts imported `.olean` files as Lean does: it checks the
   header of each file, and the bounds, tag, size, backward pointers and text
   of each object when it reads it, but not the objects that it never reads,
-  nor that a pointer leads to the start of an object, while `--deep` checks
-  every object of every file first.
+  nor that a pointer leads to the start of an object. `--deep` checks every
+  object of every imported file.
 - Lean's kernel keeps a universe level as it is when an instantiation puts the
   same object back into it. Löb has no such object identity and always
   simplifies. A proof whose verdict depends on this can differ.
