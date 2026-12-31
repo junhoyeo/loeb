@@ -18,8 +18,8 @@ kernel. The name honors Martin Löb. The executable is `loeb`.
 
 ## Try it
 
-For `audit`, build from source. The v0.1.0 release predates this command.
-Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
+`audit` needs version 0.1.1 or later. To build from source, use
+[Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
 as pinned in [package.blood](package.blood). With the Blood launcher, run
 `blood toolchain install 0.0.28` first. No other packages are required.
 
@@ -122,9 +122,10 @@ Choose your platform on the [releases page](https://github.com/junhoyeo/loeb/rel
 and compare the archive with `SHA256SUMS.txt`. For example, on Apple Silicon:
 
 ```sh
-tar xzf loeb-0.1.0-macos-arm64.tar.gz
-cd loeb-0.1.0-macos-arm64
+tar xzf loeb-0.1.1-macos-arm64.tar.gz
+cd loeb-0.1.1-macos-arm64
 ./loeb check examples/Tactic.lean
+./loeb audit examples/via.ndjson --decl AuditDemo.via
 ```
 
 Use `./loeb` from the extracted directory or put the binary on your `PATH`.
@@ -291,7 +292,8 @@ bundle through Lean's kernel API, without the elaborator. The test fails when
 one verdict is different, in either direction. It has three parts:
 
 1. **Universe levels.** [levels.py](bench/differential/levels.py) generates
-   proofs that use levels in every place where the kernel looks at them.
+   proofs that use levels in every place where the kernel looks at them, and
+   typed terms whose `let` variables must unfold.
 2. **Primitives.** [Primitives.lean](bench/differential/Primitives.lean) has
    173 definitions and theorems that use all 37 primitives.
 3. **Mathlib.** The 181 theorems of the Mathlib benchmark.
@@ -305,7 +307,7 @@ Results for seeds 1 to 3, with 20 mutants for each proof:
 
 | Proofs | Accepted by both | Rejected by both | Different verdict | Crashes |
 | --- | --- | --- | --- | --- |
-| Generated uses of universe levels | 10,013 | 4,987 | 0 | 0 |
+| Generated uses of universe levels | 10,021 | 4,979 | 0 | 0 |
 | Declarations about the primitives | 173 | 0 | 0 | 0 |
 | Mutants of them | 1,246 | 8,750 | 0 | 0 |
 | Mathlib theorems | 181 | 0 | 0 | 0 |
