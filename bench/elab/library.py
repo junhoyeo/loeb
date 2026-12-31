@@ -30,6 +30,8 @@ SEED = 270031
 GROUPS = ("Init", "Std", "Lean", "Mathlib")
 LIMIT = 120
 MIN_MB = 2048  # Lean alone needs about this much for a Mathlib file
+COMPILED_MB = 700  # a driver that reached this much has started the runtime for compiled tactics
+RUNTIME_MB = 6144
 ACTIVE = set()
 LOCK = threading.Lock()
 CANCELLED = threading.Event()
@@ -120,6 +122,11 @@ class Budget:
                 self.used -= need
                 self.running -= 1
                 self.ready.notify_all()
+
+
+def reservation(peak):
+    """MB to keep free for a file. A new base can reach more compiled tactics than the recorded peak shows."""
+    return max(MIN_MB, peak, RUNTIME_MB if peak >= COMPILED_MB else 0)
 
 
 def worker(task, stage):
@@ -355,7 +362,7 @@ def main():
     begin=time.monotonic()
     try:
         # Long files first, so that none of them runs alone at the end.
-        futures={t["module"]:pool.submit(run_one,t,directory,budget,max(MIN_MB,costs.get(t["module"],[MIN_MB])[0]))
+        futures={t["module"]:pool.submit(run_one,t,directory,budget,reservation(costs.get(t["module"],[RUNTIME_MB])[0]))
                  for t in sorted(tasks,key=lambda t:-costs.get(t["module"],[0,0])[1])}
         results=[futures[m].result() for m in mods]
     except KeyboardInterrupt:
