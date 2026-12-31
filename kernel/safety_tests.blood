@@ -1,0 +1,361 @@
+namespace loeb
+
+// bench/safety/Safety.lean asks Lean's kernel the same questions.
+
+/// `unsafe axiom any : ∀ p : Prop, p`.
+priv fn add_any(mut k: Kernel) -> u64 fails { Error } {
+    let ty = bpi(mut k, [bs(mut k, 0)], bv(mut k, 0))
+    k.constant(k.add_axiom("any", 0, ty, .Unsafe)?, [])?
+}
+
+/// `unsafe def bad : False := any False`.
+priv fn add_bad(mut k: Kernel) -> u64 fails { Error } {
+    let any = add_any(mut k)?
+    let falsity = k.builtin("False", [])?
+    let value = bapp(mut k, any, [falsity])
+    k.constant(k.add_definition("bad", 0, falsity, value, .Opaque, .Unsafe)?, [])?
+}
+
+/// `def name : Type := Prop` with this safety.
+priv fn add_prop(mut k: Kernel, name: str, safety: Safety) -> u64 fails { Error } {
+    let ty = type0(mut k)
+    let prop = bs(mut k, 0)
+    k.constant(k.add_definition(name, 0, ty, prop, .Opaque, safety)?, [])?
+}
+
+test "an unsafe proof of False proves nothing safe" {
+    let k = Kernel.new(100000)
+    let bad = add_bad(mut k)?
+    let falsity = k.builtin("False", [])?
+    let before = mark(k)
+    assert (try k.add_theorem("t", 0, falsity, bad)) is .Err(.UnsafeConstant)
+    assert (try k.add_definition("d", 0, falsity, bad, .Abbrev)) is .Err(.UnsafeConstant)
+    assert (try k.add_opaque("o", 0, falsity, bad)) is .Err(.UnsafeConstant)
+    assert (try k.declare(0, falsity, bad, false)) is .Err(.UnsafeConstant)
+    assert (try k.define(falsity, bad, true)) is .Err(.UnsafeConstant)
+    // Lean checks the value of an unsafe opaque declaration like that of a safe one.
+    assert (try k.add_opaque("o", 0, falsity, bad, .Unsafe)) is .Err(.UnsafeConstant)
+    assert (try k.add_definition("d", 0, falsity, bad, .Abbrev, .Partial)) is .Err(.UnsafeConstant)
+    assert k.env.len() == before.env && k.nodes.len() == before.nodes
+    let _ = k.add_definition("d", 0, falsity, bad, .Abbrev, .Unsafe)?
+}
+
+test "an unsafe constant is found wherever a safe declaration hides it" {
+    let k = Kernel.new(100000)
+    let bad = add_bad(mut k)?
+    let falsity = k.builtin("False", [])?
+    let truth = k.builtin("True", [])?
+    let intro = k.builtin("True.intro", [])?
+    let unused = mk(mut k, .Let { ty: falsity, value: bad, body: intro })
+    assert (try k.add_theorem("t", 0, truth, unused)) is .Err(.UnsafeConstant)
+    let ignored = mk(mut k, .App { fun: mk(mut k, .Lam { domain: falsity, body: intro }), arg: bad })
+    assert (try k.add_theorem("t", 0, truth, ignored)) is .Err(.UnsafeConstant)
+    let u = add_prop(mut k, "u", .Unsafe)?
+    let statement = bpi(mut k, [u], truth)
+    let proof = mk(mut k, .Lam { domain: u, body: intro })
+    assert (try k.add_theorem("t", 0, statement, proof)) is .Err(.UnsafeConstant)
+    assert (try k.add_axiom("a", 0, u)) is .Err(.UnsafeConstant)
+    let _ = k.add_axiom("a", 0, u, .Unsafe)?
+    // As the type of a field.
+    let types = k.begin_inductive(0, 0, [TypeSpec { name: "I", ty: type0(mut k) }])?
+    let family = k.constant(types[0], [])?
+    let ctor = CtorSpec { name: "I.mk", ty: bpi(mut k, [u], family) }
+    assert (try k.finish_inductive([[move ctor]], 0)) is .Err(.UnsafeConstant)
+}
+
+test "only an unsafe definition uses a partial one that stands alone" {
+    let k = Kernel.new(100000)
+    let part = add_prop(mut k, "part", .Partial)?
+    let ty = type0(mut k)
+    assert (try k.add_definition("d", 0, ty, part, .Abbrev)) is .Err(.UnsafeConstant)
+    // Lean's `add_definition` checks a partial definition like a safe one.
+    assert (try k.add_definition("d", 0, ty, part, .Abbrev, .Partial)) is .Err(.UnsafeConstant)
+    let _ = k.add_definition("d", 0, ty, part, .Abbrev, .Unsafe)?
+    assert (try k.add_axiom("a", 0, ty, .Partial)) is .Err(.BadDeclaration)
+}
+
+test "a query is safe, also after an unsafe declaration that failed" {
+    let k = Kernel.new(100000)
+    let bad = add_bad(mut k)?
+    let truth = k.builtin("True", [])?
+    assert (try k.add_definition("d", 0, truth, bad, .Abbrev, .Unsafe)) is .Err(.TypeMismatch)
+    assert k.safety is .Safe && (try k.infer(bad)) is .Err(.UnsafeConstant)
+}
+
+test "an unsafe copy of a declaration that the kernel knows is not that declaration" {
+    // outParam.{u} (α : Sort u) : Sort u := α
+    for safety in [Safety.Safe, .Partial, .Unsafe] {
+        let k = Kernel.new(100000)
+        let sort = bs(mut k, k.parameter(0))
+        let id = mk(mut k, .Lam { domain: sort, body: bv(mut k, 0) })
+        let decl = k.add_definition("outParam", 1, bpi(mut k, [sort], sort), id, .Abbrev, safety)?
+        assert is_registered(k, "outParam") == (safety is .Safe)
+        assert first_impostor(k, 0) == if safety is .Safe { Option.None } else { Option.Some(decl) }
+    }
+}
+
+/// `fun n => f n` for `f : Nat → Nat`.
+priv fn call(mut k: Kernel, f: u64) -> u64 fails { Error } {
+    let nat = k.builtin("Nat", [])?
+    let body = mk(mut k, .App { fun: f, arg: bv(mut k, 0) })
+    mk(mut k, .Lam { domain: nat, body })
+}
+
+/// The headers `f : Nat → Nat` and `g : Nat → Nat`.
+priv fn two_headers(mut k: Kernel, f: Safety, g: Safety) -> Vec<DefinitionSpec> fails { Error } {
+    let nat = k.builtin("Nat", [])?
+    let ty = bpi(mut k, [nat], nat)
+    [DefinitionSpec { name: "f", ty, hint: .Opaque, safety: f }, DefinitionSpec { name: "g", ty, hint: .Opaque, safety: g }]
+}
+
+/// `f` and `g`, where each calls the other.
+priv fn add_two(mut k: Kernel, safety: Safety) -> Vec<u64> fails { Error } {
+    let ids = begin_definitions(mut k, 0, two_headers(mut k, safety, safety)?)?
+    let f = k.constant(ids[0], [])?
+    let g = k.constant(ids[1], [])?
+    finish_definitions(mut k, [call(mut k, g)?, call(mut k, f)?])?
+    [f, g]
+}
+
+/// `def name : ty := name`.
+priv fn add_loop(mut k: Kernel, name: str, ty: u64, safety: Safety) -> u64 fails { Error } {
+    let ids = begin_definitions(mut k, 0, [DefinitionSpec { name: name.clone(), ty, hint: .Opaque, safety }])?
+    let own = k.constant(ids[0], [])?
+    finish_definitions(mut k, [own])?
+    own
+}
+
+test "an unsafe definition proves False from itself, and nothing safe uses it" {
+    let k = Kernel.new(100000)
+    let falsity = k.builtin("False", [])?
+    for safety in [Safety.Unsafe, .Partial] {
+        let own = add_loop(mut k, "loop", falsity, safety)?
+        assert (try k.add_theorem("t", 0, falsity, own)) is .Err(.UnsafeConstant)
+        k = Kernel.new(100000)
+        falsity = k.builtin("False", [])?
+    }
+}
+
+test "a safe definition cannot use itself" {
+    let k = Kernel.new(100000)
+    let falsity = k.builtin("False", [])?
+    assert (try add_loop(mut k, "loop", falsity, .Safe)) is .Err(.BadDeclaration)
+    // A term for a later declaration does not exist.
+    assert (try k.constant(k.env.len(), [])) is .Err(.UnknownConstant)
+}
+
+test "a block has one safety, which is not safe" {
+    let k = Kernel.new(100000)
+    let _ = two_headers(mut k, .Safe, .Safe)?
+    let start = mark(k)
+    assert (try begin_definitions(mut k, 0, [])) is .Err(.BadDeclaration)
+    for pair in [(Safety.Safe, Safety.Safe), (.Partial, .Unsafe), (.Unsafe, .Partial), (.Partial, .Safe)] {
+        assert (try begin_definitions(mut k, 0, two_headers(mut k, pair.0, pair.1)?)) is .Err(.BadDeclaration)
+        assert k.env.len() == start.env && k.pending.is_none() && k.safety is .Safe
+    }
+    let fs = add_two(mut k, .Partial)?
+    let ty = k.infer(call(mut k, k.builtin("Nat.succ", [])?)?)?
+    assert (try k.add_definition("d", 0, ty, fs[0], .Abbrev)) is .Err(.UnsafeConstant)
+    // Lean checks a block of one partial definition as partial, and a single one as safe.
+    assert (try k.add_definition("d", 0, ty, fs[0], .Abbrev, .Partial)) is .Err(.UnsafeConstant)
+    let ids = begin_definitions(mut k, 0, [DefinitionSpec { name: "d", ty, hint: .Opaque, safety: .Partial }])?
+    finish_definitions(mut k, [fs[0]])?
+    assert lookup(k, "d") == .Some(ids[0])
+}
+
+test "a partial block cannot use an unsafe definition" {
+    let k = Kernel.new(100000)
+    let bad = add_bad(mut k)?
+    let falsity = k.builtin("False", [])?
+    let _ = begin_definitions(mut k, 0, [DefinitionSpec { name: "d", ty: falsity, hint: .Opaque, safety: .Partial }])?
+    assert (try finish_definitions(mut k, [bad])) is .Err(.UnsafeConstant)
+    let _ = begin_definitions(mut k, 0, [DefinitionSpec { name: "d", ty: falsity, hint: .Opaque, safety: .Unsafe }])?
+    finish_definitions(mut k, [bad])?
+}
+
+test "the definitions of a block unfold in its values" {
+    let k = Kernel.new(100000)
+    let truth = k.builtin("True", [])?
+    let nat = k.builtin("Nat", [])?
+    let ty = type0(mut k)
+    let prop = bs(mut k, 0)
+    // T : Type := first; x : Type := let z : T := True; Prop
+    for first in [prop, nat] {
+        let ids = begin_definitions(mut k, 0, [
+            DefinitionSpec { name: "T", ty, hint: .Opaque, safety: .Partial }, DefinitionSpec { name: "x", ty, hint: .Opaque, safety: .Partial },
+        ])?
+        let t = k.constant(ids[0], [])?
+        let value = mk(mut k, .Let { ty: t, value: truth, body: prop })
+        let result = try finish_definitions(mut k, [first, value])
+        assert if first == prop { result is .Ok(_) } else { result is .Err(.TypeMismatch) }
+        k = Kernel.new(100000)
+        truth = k.builtin("True", [])?
+        nat = k.builtin("Nat", [])?
+        ty = type0(mut k)
+        prop = bs(mut k, 0)
+    }
+}
+
+test "a block that fails leaves nothing behind" {
+    let k = Kernel.new(100000)
+    let falsity = k.builtin("False", [])?
+    let _ = two_headers(mut k, .Partial, .Partial)?
+    let before = mark(k)
+    let ids = begin_definitions(mut k, 0, two_headers(mut k, .Partial, .Partial)?)?
+    let g = k.constant(ids[1], [])?
+    // The value of f is right, and the one of g is not.
+    let first = call(mut k, g)?
+    assert (try finish_definitions(mut k, [first, falsity])) is .Err(.TypeMismatch)
+    assert k.env.len() == before.env && lookup(k, "f").is_none() && k.pending.is_none() && k.safety is .Safe
+    // Too few values, no block, and the other kind of block.
+    let _ = begin_definitions(mut k, 0, two_headers(mut k, .Partial, .Partial)?)?
+    assert (try finish_definitions(mut k, [])) is .Err(.BadDeclaration)
+    assert (try finish_definitions(mut k, [])) is .Err(.BadDeclaration)
+    let _ = begin_definitions(mut k, 0, two_headers(mut k, .Partial, .Partial)?)?
+    assert (try k.finish_inductive([[]], 0)) is .Err(.BadInductive)
+    let _ = k.begin_inductive(0, 0, [TypeSpec { name: "I", ty: type0(mut k) }])?
+    assert (try finish_definitions(mut k, [falsity])) is .Err(.BadDeclaration)
+    assert k.env.len() == before.env
+    let twice = two_headers(mut k, .Partial, .Partial)?
+    twice[1].name = "f"
+    assert (try begin_definitions(mut k, 0, twice)) is .Err(.BadDeclaration)
+}
+
+test "a definition that unfolds itself without end stops at the step limit" {
+    let k = Kernel.new(20000)
+    let truth = k.builtin("True", [])?
+    let ty = type0(mut k)
+    let endless = add_loop(mut k, "endless", ty, .Unsafe)?
+    assert (try k.add_definition("x", 0, endless, truth, .Abbrev, .Unsafe)) is .Err(.OutOfFuel)
+    // grow : Type → Type := fun x => grow (grow x)
+    let arrow = bpi(mut k, [ty], ty)
+    let ids = begin_definitions(mut k, 0, [DefinitionSpec { name: "grow", ty: arrow, hint: .Opaque, safety: .Unsafe }])?
+    let grow = k.constant(ids[0], [])?
+    let inner = mk(mut k, .App { fun: grow, arg: bv(mut k, 0) })
+    let body = mk(mut k, .App { fun: grow, arg: inner })
+    finish_definitions(mut k, [mk(mut k, .Lam { domain: ty, body })])?
+    let grown = mk(mut k, .App { fun: grow, arg: bs(mut k, 0) })
+    assert (try k.add_definition("x", 0, grown, truth, .Abbrev, .Unsafe)) is .Err(.OutOfFuel)
+    // The kernel is as good as before.
+    let _ = k.add_theorem("t", 0, truth, k.builtin("True.intro", [])?)?
+}
+
+test "a block cannot take the place of a declaration that the kernel knows" {
+    let k = Kernel.new(100000)
+    let nat = k.builtin("Nat", [])?
+    let ty = bpi(mut k, [nat, nat], nat)
+    let own = add_loop(mut k, "Nat.add", ty, .Unsafe)?
+    assert known(k, .NatAdd).is_none() && first_impostor(k, 0).is_some()
+    let one = k.nat_literal("1")?
+    let sum = mk_app(mut k, own, [one, one])
+    assert nat_reduce(mut k, sum)?.is_none()
+}
+
+/// `inductive name : Type | mk : (name → result) → name`.
+priv fn add_negative(mut k: Kernel, name: str, result: u64, safety: Safety) -> InductiveResult fails { Error } {
+    let ids = k.begin_inductive(0, 0, [TypeSpec { name: name.clone(), ty: type0(mut k) }], safety)?
+    let own = k.constant(ids[0], [])?
+    let field = bpi(mut k, [own], result)
+    k.finish_inductive([[CtorSpec { name: "$name.mk", ty: bpi(mut k, [field], own) }]], 0)?
+}
+
+/// `inductive Box (α : Type) : Type | mk : field → Box α`, where `field` sees `α` as variable 0.
+priv fn add_box(mut k: Kernel, field: u64, safety: Safety) -> u64 fails { Error } {
+    let ty = type0(mut k)
+    let ids = k.begin_inductive(0, 1, [TypeSpec { name: "Box", ty: bpi(mut k, [ty], ty) }], safety)?
+    let own = k.constant(ids[0], [])?
+    let result = mk(mut k, .App { fun: own, arg: bv(mut k, 1) })
+    let _ = k.finish_inductive([[CtorSpec { name: "Box.mk", ty: bpi(mut k, [ty, field], result) }]], 0)?
+    own
+}
+
+/// `inductive T : Type | mk : Box T → T`.
+priv fn add_nested(mut k: Kernel, box: u64, safety: Safety) -> InductiveResult fails { Error } {
+    let ids = k.begin_inductive(0, 0, [TypeSpec { name: "T", ty: type0(mut k) }], safety)?
+    let own = k.constant(ids[0], [])?
+    let field = mk(mut k, .App { fun: box, arg: own })
+    k.finish_inductive([[CtorSpec { name: "T.mk", ty: bpi(mut k, [field], own) }]], 0)?
+}
+
+test "only an unsafe inductive type can be negative, and nothing safe uses it" {
+    let k = Kernel.new(100000)
+    let falsity = k.builtin("False", [])?
+    let truth = k.builtin("True", [])?
+    let intro = k.builtin("True.intro", [])?
+    assert (try add_negative(mut k, "D", falsity, .Safe)) is .Err(.NonPositive)
+    assert (try add_negative(mut k, "D", falsity, .Partial)) is .Err(.BadDeclaration)
+    let r = add_negative(mut k, "D", falsity, .Unsafe)?
+    assert k.safety is .Safe && k.arity.is_none()
+    for id in [r.types[0], r.ctors[0][0], r.recursors[0]] {
+        assert k.env[id].safety is .Unsafe
+        let own = k.constant(id, [k.successor(0)?][0..k.env[id].arity].to_vec())?
+        assert (try k.infer(own)) is .Err(.UnsafeConstant)
+        let ty = k.env[id].ty
+        if k.env[id].arity == 0 {
+            // let x : ty := own; True.intro
+            let unused = mk(mut k, .Let { ty, value: own, body: intro })
+            assert (try k.add_theorem("t", 0, truth, unused)) is .Err(.UnsafeConstant)
+            assert (try k.add_definition("d", 0, ty, own, .Abbrev)) is .Err(.UnsafeConstant)
+            assert (try k.add_definition("d", 0, ty, own, .Abbrev, .Partial)) is .Err(.UnsafeConstant)
+        }
+    }
+}
+
+test "an unsafe inductive type obeys every other rule" {
+    let k = Kernel.new(100000)
+    let falsity = k.builtin("False", [])?
+    let ty = type0(mut k)
+    // A field in a larger universe, and a constructor of another type.
+    let ids = k.begin_inductive(0, 0, [TypeSpec { name: "I", ty }], .Unsafe)?
+    let own = k.constant(ids[0], [])?
+    assert (try k.finish_inductive([[CtorSpec { name: "I.mk", ty: bpi(mut k, [ty], own) }]], 0)) is .Err(.UniverseTooSmall)
+    let _ = k.begin_inductive(0, 0, [TypeSpec { name: "I", ty }], .Unsafe)?
+    assert (try k.finish_inductive([[CtorSpec { name: "I.mk", ty: falsity }]], 0)) is .Err(.BadInductive)
+    assert lookup(k, "I").is_none() && k.safety is .Safe && k.arity.is_none()
+}
+
+test "the safety of a nested declaration" {
+    for negative in [false, true] {
+        let k = Kernel.new(100000)
+        let falsity = k.builtin("False", [])?
+        let field = if negative { bpi(mut k, [bv(mut k, 0)], falsity) } else { bv(mut k, 0) }
+        let box = add_box(mut k, field, .Unsafe)?
+        assert (try add_nested(mut k, box, .Safe)) is .Err(e) && e == if negative { Error.NonPositive } else { .UnsafeConstant }
+        let r = add_nested(mut k, box, .Unsafe)?
+        assert r.recursors.len() == 2
+        for id in [r.types[0], r.ctors[0][0], r.recursors[0], r.recursors[1]] { assert k.env[id].safety is .Unsafe }
+    }
+}
+
+test "a negative type that computes without end stops at the step limit" {
+    let k = Kernel.new(100000)
+    let truth = k.builtin("True", [])?
+    let intro = k.builtin("True.intro", [])?
+    let prop = bs(mut k, 0)
+    let r = add_negative(mut k, "D", prop, .Unsafe)?
+    let own = k.constant(r.types[0], [])?
+    let ctor = k.constant(r.ctors[0][0], [])?
+    let arrow = bpi(mut k, [own], prop)
+    let rec_fn = k.constant(r.recursors[0], [k.successor(0)?])?
+    // w := fun d : D => D.rec (motive := fun _ => D → Prop) (fun f => f) d d, and w (D.mk w)
+    let motive = mk(mut k, .Lam { domain: own, body: arrow })
+    let minor = mk(mut k, .Lam { domain: arrow, body: bv(mut k, 0) })
+    let applied = bapp(mut k, rec_fn, [motive, minor, bv(mut k, 0), bv(mut k, 0)])
+    let w = mk(mut k, .Lam { domain: own, body: applied })
+    let endless = bapp(mut k, w, [bapp(mut k, ctor, [w])])
+    assert (try k.add_definition("x", 0, endless, intro, .Abbrev, .Unsafe)) is .Err(.OutOfFuel)
+    let _ = k.add_theorem("t", 0, truth, intro)?
+}
+
+test "an unsafe copy of an inductive type that the kernel knows is not that type" {
+    // inductive Nat : Type | zero : Nat | succ : Nat → Nat
+    for safety in [Safety.Safe, .Unsafe] {
+        let k = Kernel.new(100000)
+        let ids = k.begin_inductive(0, 0, [TypeSpec { name: "Nat", ty: type0(mut k) }], safety)?
+        let nat = k.constant(ids[0], [])?
+        let ctors: Vec<CtorSpec> = [CtorSpec { name: "Nat.zero", ty: nat }, CtorSpec { name: "Nat.succ", ty: bpi(mut k, [nat], nat) }]
+        let _ = k.finish_inductive([ctors], 0)?
+        assert known(k, .Nat).is_some() == (safety is .Safe)
+        assert first_impostor(k, 0).is_none() == (safety is .Safe)
+    }
+}
