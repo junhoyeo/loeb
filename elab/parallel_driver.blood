@@ -3,7 +3,8 @@ namespace loeb.elab
 /// A command whose report waits for the ones before it: the text that it printed, or a theorem whose
 /// proof a worker finishes. `own` are the constants that its statement and its attributes made.
 priv enum ParallelItem {
-    Printed { text: str },
+    /// `ids` are constants that only a kernel with open proofs has checked.
+    Printed { text: str, ids: Vec<u64> = [], cmd: u64 = 0, parse_ns: u64 = 0 },
     Proof { worker: u64, main: u64, own: Vec<u64>, cmd: u64, parse_ns: u64 },
 }
 
@@ -12,9 +13,32 @@ priv struct ParallelRun {
     /// The rows that are printed, and the auxiliaries of finished proofs. Those are on a branch of
     /// their own in Lean, so no later command sees them.
     printed: u64 = 0, hidden: Map<u64,u64> = Map.new(), reported: Set<u64> = Set.new(),
-    /// The kernel as it was after the last command that waited for all proofs. A worker starts from
-    /// it: which of the later proofs are finished already depends on the time.
+    /// The kernel for commands that run while earlier proofs are open. It has them as axioms.
     settled: Bridge,
+    /// In a process that took over: it prints nothing until it is where the main process stopped,
+    /// and then sends its rows to that process.
+    mute: bool = false, above: Option<i32> = .None,
+}
+
+/// The main process continues in one of its workers.
+@derive(Copy)
+priv struct ParallelMoved { code: u8 }
+
+/// Rows and notes go up to the first process, which alone prints.
+priv fn parallel_send(run: ParallelRun, note: bool, text: str) needs { std.sys.Stdio,ForkSys } fails { std.sys.IoError } {
+    let .Some(fd) = run.above else {
+        if note { std.sys.Stdio.eprintln(text) } else { std.sys.Stdio.write_out(text)? }
+        return
+    }
+    let out: Vec<u8> = [if note { 1u8 } else { 0u8 }]
+    for i in 0..8 { out.push(((text.len() >> (8*i)) & 255).to_u8()) }
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    if ForkSys.send(fd,out) != 0 { ForkSys.exit(9) }
+}
+
+priv fn parallel_print(mut run: ParallelRun, text: str) needs { std.sys.Stdio,ForkSys } fails { std.sys.IoError } {
+    if !run.mute { parallel_send(run,false,text)? }
+    run.printed += 1
 }
 
 /// The state of a worker does not depend on which proofs are finished.
@@ -23,12 +47,16 @@ priv fn parallel_forget_finished(mut s: State) {
     s.env.open_trusted = true
 }
 
-/// After all proofs are joined, their auxiliaries are visible as in the sequential run.
-priv fn parallel_reveal(mut s: State, mut run: ParallelRun) {
-    let hidden = std.mem.replace(mut run.hidden,Map.new())
-    for i in 0..hidden.len() {
-        let n = hidden.keys_view()[i]
-        if !s.env.by_name.contains(n) { s.env.by_name.insert(n,hidden.values_view()[i]) }
+
+/// Hide again what `parallel_reveal` showed, unless a definition of the command in between uses it.
+priv fn parallel_hide(mut s: State, mut run: ParallelRun, shown: Vec<u64>, first: u64) {
+    let used: Set<u64> = Set.new()
+    for id in parallel_new_constants(s,first) {
+        if s.env.consts[id].kind is .Theorem { .. } { continue }
+        for n in module_dependencies(s.terms,s.env.consts[id]).items_view() { let _ = used.insert(n) }
+    }
+    for n in shown {
+        if used.contains(n) { let _ = run.hidden.remove(n) } else { let _ = s.env.by_name.remove(n) }
     }
 }
 
@@ -53,6 +81,34 @@ priv fn parallel_is_scope(s: State, cmd: u64) -> bool {
         "Lean.Parser.Command.namespace" | "Lean.Parser.Command.section" | "Lean.Parser.Command.end" | "Lean.Parser.Command.universe" |
         "Lean.Parser.Command.open" | "Lean.Parser.Command.include" | "Lean.Parser.Command.omit" | "Lean.Parser.Command.variable" |
         "Lean.Parser.Command.set_option" | "Lean.Parser.Command.moduleDoc" => true,
+        _ => false,
+    }
+}
+
+/// Whether an attribute makes declarations from others, as `to_additive` does. It can read proofs.
+priv fn parallel_generates(s: State, cmd: u64, inside: bool = false) -> bool {
+    match s.stx[cmd].node {
+        .Node { kind,args } => {
+            let here = inside || kind != 0 && s.names.show(kind) == "Lean.Parser.Term.attrInstance"
+            for a in args { if parallel_generates(s,a,here) { return true } }
+            false
+        },
+        .Atom { text } => inside && command_generating_attr(text),
+        .Ident { name,.. } => inside && command_generating_attr(s.names.show(name)),
+        .Missing => false,
+    }
+}
+
+/// Commands that see a theorem only through its statement.
+priv fn parallel_can_go_on(s: State, cmd: u64) -> bool {
+    let c = parallel_inner(s,cmd)
+    match term_kind(s,c) {
+        "Lean.Parser.Command.declaration" => match term_kind(s,s.stx_arg(c,1)) {
+            "Lean.Parser.Command.definition" | "Lean.Parser.Command.abbrev" | "Lean.Parser.Command.instance" |
+            "Lean.Parser.Command.inductive" | "Lean.Parser.Command.structure" => !parallel_generates(s,cmd),
+            _ => false,
+        },
+        "Lean.Parser.Command.attribute" | "Batteries.Tactic.Alias.alias" | "Batteries.Tactic.Alias.aliasLR" => !parallel_generates(s,cmd),
         _ => false,
     }
 }
@@ -97,29 +153,41 @@ priv fn parallel_work(mut s: State, mut b: Bridge, mut rt: FileRuntime, cmd: u64
     out
 }
 
+/// What an attempt has to put back.
+priv struct ParallelMark { mark: CommandMark, terms: TermElabState, fuel: u64, contexts: u64 }
+
+priv fn parallel_mark(mut s: State) -> ParallelMark {
+    let mark = command_mark(mut s)
+    ParallelMark { mark: move mark,terms: s.terms_elab.clone(),fuel: s.fuel,contexts: s.parser.registry.used_contexts.len() }
+}
+
+priv fn parallel_rewind(mut s: State, move m: ParallelMark) fails { ElabError } {
+    parallel_clear(mut s)
+    let ParallelMark { mark,terms,fuel,contexts } = move m
+    command_undo(mut s,mark)?
+    s.terms_elab = move terms
+    s.fuel = fuel
+    s.parser.registry.scope = 1
+    command_set_cut(mut s.parser.registry.used_contexts,contexts)
+}
+
 /// In the main process: everything of a theorem but its proof. `None` when the command needs its
 /// proof for more than its value; then nothing is left of it here.
 priv fn parallel_statement_only(mut s: State, cmd: u64) -> Option<(u64,Vec<u64>)> fails { ElabError } {
-    let mark = command_mark(mut s)
-    let terms = s.terms_elab.clone()
-    let fuel = s.fuel
-    let scope = s.parser.registry.scope
-    let contexts = s.parser.registry.used_contexts.len()
+    let mark = parallel_mark(mut s)
     let first = s.env.consts.len()
-    let open = s.env.open_proofs.len()
+    let open = s.env.open_proofs.clone()
     parallel_clear(mut s)
     s.scope.proof_later = true
     let result = try elab_command(mut s,cmd)
     s.scope.proof_later = false
-    s.terms_elab = move terms
-    if result is .Ok(_) && s.env.open_proofs.len() == open+1 && s.scope.generators.is_empty() && s.scope.missing_generated.is_empty() && s.scope.incomplete_aux.is_none() {
-        return .Some((s.env.open_proofs.items_view()[open],parallel_new_constants(s,first)))
+    if result is .Ok(_) && s.env.open_proofs.len() == open.len()+1 && s.scope.generators.is_empty() && s.scope.missing_generated.is_empty() && s.scope.incomplete_aux.is_none() {
+        s.terms_elab = mark.terms.clone()
+        return .Some((s.env.open_proofs.items_view()[open.len()],parallel_new_constants(s,first)))
     }
-    parallel_clear(mut s)
-    command_undo(mut s,mark)?
-    s.fuel = fuel
-    s.parser.registry.scope = scope
-    command_set_cut(mut s.parser.registry.used_contexts,contexts)
+    for id in s.env.open_proofs.items_view() { if !open.contains(id) { let _ = s.env.open_values.remove(id) } }
+    s.env.open_proofs = move open
+    parallel_rewind(mut s,move mark)?
     .None
 }
 
@@ -131,25 +199,73 @@ priv fn parallel_same(a: ConstInfo, b: ConstInfo) -> bool {
     }
 }
 
-/// Put a finished proof in its place, let the kernel check it, and report the command.
-priv fn parallel_finish(mut s: State, mut b: Bridge, mut run: ParallelRun, item: ParallelItem)
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } fails { ElabError,std.sys.IoError } {
-    let (at,main,own,cmd,parse_ns) = match item {
-        .Printed { text } => { std.sys.Stdio.write_out(text)?; run.printed += 1; return },
-        .Proof { worker,main,own,cmd,parse_ns } => (worker,main,own.clone(),cmd,parse_ns),
-    }
-    if run.workers[at].code != .Some(0) { fail parallel_give_up("a worker stopped") }
-    let bytes = std.mem.replace(mut run.workers[at].bytes,[])
-    let split = PackReader { bytes: move bytes }
-    if unpack_num(mut split)? == 0 { fail parallel_give_up("the proof of ${s.names.show(s.env.consts[main].name)}: ${unpack_text(mut split)?}") }
-    let elab_ns = unpack_num(mut split)?
-    let made = unpack_constants(mut s,split.bytes.slice(split.at,split.bytes.len()))?
-    // The proof can use what earlier proofs made. Those names are visible for the kernel only.
+/// A proof can use what earlier proofs made. Those names are visible for the kernel only: the result
+/// has the ones to hide again.
+priv fn parallel_show(mut s: State, run: ParallelRun) -> Vec<u64> {
     let shown: Vec<u64> = []
     for i in 0..run.hidden.len() {
         let n = run.hidden.keys_view()[i]
         if !s.env.by_name.contains(n) { s.env.by_name.insert(n,run.hidden.values_view()[i]); shown.push(n) }
     }
+    shown
+}
+
+priv fn parallel_row(mut run: ParallelRun, s: State, cmd: u64, parse_ns: u64, elab_ns: u64, kernel_ns: u64, evidence: Vec<str>, names: Vec<str>)
+    needs { std.sys.Stdio,ForkSys } fails { ElabError,std.sys.IoError } {
+    let text = provide { std.sys.Stdio.Capture } {
+        command_report_missing("","ok",s.stx[cmd].start,s.stx[cmd].end,parse_ns,elab_ns,kernel_ns,evidence,names,[])?
+        std.sys.Stdio.Capture.stdout_text() ?? ""
+    }
+    if text.is_empty() { fail parallel_give_up("a row that is no text") }
+    parallel_print(mut run,text)?
+}
+
+/// The turn of a command that ran ahead. An earlier proof can have made some of its constants too, as
+/// the equations of a definition: the sequential run reports them there.
+priv fn parallel_finish_ahead(mut s: State, mut b: Bridge, mut run: ParallelRun, text: str, ids: Vec<u64>, cmd: u64, parse_ns: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio,ForkSys } fails { ElabError,std.sys.IoError } {
+    let rest: Vec<u64> = []
+    for id in ids {
+        let n = s.env.consts[id].name
+        if run.hidden.get_cloned(n) is .Some(old) {
+            if !parallel_same(s.env.consts[old],s.env.consts[id]) { fail parallel_give_up("two versions of ${s.names.show(n)}") }
+            // From here on it is visible, as the constant that the kernel has.
+            s.env.by_name.insert(n,old)
+            let _ = run.hidden.remove(n)
+        } else if run.reported.insert(id) { rest.push(id) }
+    }
+    let shown = parallel_show(mut s,run)
+    let start = std.sys.Clock.now()
+    for id in rest {
+        if s.env.consts[id].safety != .Safe { continue }
+        let visiting: Set<u64> = Set.new()
+        module_prepare_admission(mut s,id)?
+        command_admit_tree(mut b,mut s,id,mut visiting)?
+    }
+    for n in shown { let _ = s.env.by_name.remove(n) }
+    if rest.len() == ids.len() { parallel_print(mut run,text)?; return }
+    if rest.is_empty() || command_is_inductive(s,cmd) || text.contains("missing_generated") { fail parallel_give_up("a command shares its constants with a proof") }
+    let evidence: Vec<str> = []
+    let names: Vec<str> = []
+    for id in rest { evidence.push(command_evidence(s,s.env.consts[id])?); names.push(s.names.show(s.env.consts[id].name)) }
+    parallel_row(mut run,s,cmd,parse_ns,0,std.sys.Clock.now()-start,evidence,names)?
+}
+
+/// Put a finished proof in its place, let the kernel check it, and report the command.
+priv fn parallel_finish(mut s: State, mut b: Bridge, mut run: ParallelRun, item: ParallelItem)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio,ForkSys } fails { ElabError,std.sys.IoError } {
+    let (at,main,own,cmd,parse_ns) = match item {
+        .Printed { text,ids,cmd,parse_ns } => { parallel_finish_ahead(mut s,mut b,mut run,text,ids,cmd,parse_ns)?; return },
+        .Proof { worker,main,own,cmd,parse_ns } => (worker,main,own.clone(),cmd,parse_ns),
+    }
+    if run.workers[at].code != .Some(0) { fail parallel_give_up("a worker stopped") }
+    // The bytes stay, for a process that takes over.
+    let bytes = run.workers[at].bytes.clone()
+    let split = PackReader { bytes: move bytes }
+    if unpack_num(mut split)? != 1 { fail pack_bad() }
+    let elab_ns = unpack_num(mut split)?
+    let made = unpack_constants(mut s,split.bytes.slice(split.at,split.bytes.len()))?
+    let shown = parallel_show(mut s,run)
     let ids: Vec<u64> = []
     let closed = false
     for c in made {
@@ -184,27 +300,76 @@ priv fn parallel_finish(mut s: State, mut b: Bridge, mut run: ParallelRun, item:
     }
     // A failure on the way here abandons the whole run, so nothing has to be hidden again then.
     for n in shown { let _ = s.env.by_name.remove(n) }
-    command_report_missing("","ok",s.stx[cmd].start,s.stx[cmd].end,parse_ns,elab_ns,std.sys.Clock.now()-start,evidence,names,[])?
-    run.printed += 1
+    parallel_row(mut run,s,cmd,parse_ns,elab_ns,std.sys.Clock.now()-start,evidence,names)?
 }
 
-/// Report everything that is ready, in source order. With `all`, wait until nothing is left.
+/// Report everything that is ready, in source order. With `all`, wait until nothing is left. A proof
+/// that failed ends this process: its worker has the state before the command, so it takes over.
 priv fn parallel_join(mut s: State, mut b: Bridge, mut run: ParallelRun, all: bool)
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio,ForkSys } fails { ElabError,std.sys.IoError } {
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio,ForkSys } fails { ElabError,std.sys.IoError,ParallelMoved } {
+    while fork_drain(mut run.workers,false)? {}
+    // What is behind a failed proof saw a theorem that is not there.
+    let wait = all || run.workers.any({ w => w.waits() })
     while run.done < run.items.len() {
         let item = run.items[run.done].clone()
         if item is .Proof { worker,.. } {
-            if !all && run.workers[worker].code.is_none() { return }
-            while run.workers[worker].code.is_none() { fork_drain(mut run.workers)? }
+            if !wait && run.workers[worker].code.is_none() { return }
+            while run.workers[worker].code.is_none() && !run.workers[worker].waits() { let _ = fork_drain(mut run.workers)? }
+            if run.workers[worker].waits() { parallel_hand_over(mut run,worker)? }
         }
         parallel_finish(mut s,mut b,mut run,item)?
         run.done += 1
     }
 }
 
-priv fn parallel_running(run: ParallelRun) -> u64 { run.workers.count { w => w.code.is_none() } }
+/// Send a worker the results of all proofs before its own and wait for its end.
+priv fn parallel_hand_over(mut run: ParallelRun, at: u64) needs { std.sys.Stdio,ForkSys } fails { ElabError,std.sys.IoError,ParallelMoved } {
+    let answer: Vec<u8> = []
+    for i in 0..run.done {
+        if run.items[i] is .Proof { worker,.. } { pack_num(mut answer,run.workers[worker].bytes.len()); answer.append_copy(run.workers[worker].bytes) }
+        else { pack_num(mut answer,0) }
+    }
+    let size = Vec.zeroed_u8(8)
+    for i in 0..8 { size[i] = ((answer.len() >> (8*i)) & 255).to_u8() }
+    let next = run.workers.remove(at) ?? (fail parallel_give_up("lost a worker"))
+    fork_stop(mut run.workers)
+    if ForkSys.send(next.fd,size) != 0 || ForkSys.send(next.fd,answer) != 0 { fail parallel_give_up("a worker did not take over") }
+    loop {
+        let .Ok(head) = (try fork_receive(next.fd,9)) else { break }
+        let .Ok(bytes) = (try fork_receive(next.fd,std.bytes.load_u64_le(head,1))) else { break }
+        let text = std.text.from_utf8(bytes) ?? (fail pack_bad())
+        if head[0] == 1 { parallel_send(run,true,text)? } else { parallel_print(mut run,text)? }
+    }
+    let code = ForkSys.reap(next.pid,next.fd,false)
+    if code != 0 && code != 1 { fail parallel_give_up("a worker that took over stopped") }
+    fail ParallelMoved { code: code.to_u8() }
+}
 
-priv fn parallel_theorem(mut s: State, mut rt: FileRuntime, mut run: ParallelRun, cmd: u64, parse_ns: u64) -> bool
+/// In a worker whose proof failed: wait until all proofs before it are finished, and go on from there.
+priv fn parallel_take_over(mut s: State, mut b: Bridge, mut run: ParallelRun, fd: i32)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio,ForkSys } fails { ElabError,std.sys.IoError,ParallelMoved } {
+    if ForkSys.send(fd,[0u8]) != 0 { fail parallel_give_up("the main process stopped") }
+    let size = std.bytes.load_u64_le(fork_receive(fd,8)?,0)
+    let r = PackReader { bytes: fork_receive(fd,size)? }
+    // The other workers belong to the process above.
+    for i in 0..run.workers.len() { run.workers[i].code = .Some(0) }
+    for i in 0..run.items.len() {
+        let len = unpack_num(mut r)?
+        if len > r.bytes.len()-r.at { fail pack_bad() }
+        if run.items[i] is .Proof { worker,.. } { run.workers[worker].bytes = r.bytes.slice(r.at,r.at+len) }
+        r.at += len
+    }
+    if r.at != r.bytes.len() { fail pack_bad() }
+    run.mute = true
+    parallel_join(mut s,mut b,mut run,true)?
+    run.mute = false
+    run.above = .Some(fd)
+}
+
+priv fn parallel_running(run: ParallelRun) -> u64 { run.workers.count { w => w.code.is_none() && !w.waits() } }
+
+/// Whether the theorem is in hand. If not, nothing is left of it, and it has to wait for all proofs.
+priv fn parallel_theorem(mut s: State, mut b: Bridge, mut rt: FileRuntime, mut run: ParallelRun, cmd: u64, parse_ns: u64) -> bool
     needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId,ForkSys } fails { ElabError,std.sys.IoError } {
     // Every worker would start the machine for itself, so it starts here, with all earlier commands.
     if rt.blocked.is_none() && (rt.session.is_some() || parallel_names_tactic(s,cmd)) {
@@ -212,16 +377,40 @@ priv fn parallel_theorem(mut s: State, mut rt: FileRuntime, mut run: ParallelRun
         file_runtime_prepare(mut rt,s)?
         rt.vm.undo_keep() ?? (fail parallel_give_up("undo log"))
     }
-    while parallel_running(run) >= run.jobs { fork_drain(mut run.workers)? }
+    while parallel_running(run) >= run.jobs { let _ = fork_drain(mut run.workers)? }
     match fork_worker()? {
         .Child { fd } => {
-            // The first number says whether the proof or the reason of a failure follows.
-            let message: Vec<u8> = []
+            // Without this a waiting worker would not see that the main process is gone.
+            for w in run.workers { if w.code.is_none() { ForkSys.close(w.fd) } }
+            let mark = parallel_mark(mut s)
+            let open = s.env.open_proofs.clone()
+            let blocked = rt.blocked.is_some()
+            let message: Vec<u8> = [1]
             match (try parallel_work(mut s,mut run.settled,mut rt,cmd)) {
-                .Ok(bytes) => { pack_num(mut message,1); message.append_move(bytes.clone()) },
-                .Err(e) => { pack_num(mut message,0); pack_text(mut message,command_status(e)) },
+                .Ok(bytes) => {
+                    message.append_copy(bytes)
+                    ForkSys.exit(if ForkSys.send(fd,message) == 0 { 0 } else { 1 })
+                },
+                .Err(e) => {
+                    let why = command_status(e)
+                    file_runtime_discard(mut rt)
+                    if rt.blocked.is_some() != blocked { ForkSys.exit(1) }
+                    s.env.open_proofs = move open
+                    s.env.open_trusted = false
+                    parallel_rewind(mut s,mark)?
+                    // The attempt can have given it constants that are gone.
+                    run.settled = Bridge.new(KERNEL_BUDGET)
+                    // Not the code of a file with errors: the main process has to notice this.
+                    try { parallel_take_over(mut s,mut b,mut run,fd)? } catch {
+                        ElabError.Unsupported { .. } | ElabError.Message { .. } | ElabError.Kernel { .. } => ForkSys.exit(9),
+                        ElabError.Timeout | ElabError.Depth | ElabError.Postpone => ForkSys.exit(9),
+                        std.sys.IoError { .. } | ParallelMoved { .. } => ForkSys.exit(9),
+                    }
+                    parallel_send(run,true,"parallel: again without open proofs: ${s.names.show(command_decl_name(mut s,cmd))}: $why")?
+                    s.start_command()
+                },
             }
-            ForkSys.exit(if ForkSys.send(fd,message) == 0 { 0 } else { 1 })
+            return false
         },
         .Parent { worker } => run.workers.push(move worker),
     }
@@ -236,8 +425,28 @@ priv fn parallel_theorem(mut s: State, mut rt: FileRuntime, mut run: ParallelRun
     false
 }
 
+/// Run a command while earlier proofs are open. Its report and the check by the real kernel come
+/// after them. The result is false when it failed: nothing is left of it then, and it has to wait.
+priv fn parallel_ahead(mut s: State, mut rt: FileRuntime, mut run: ParallelRun, cmd: u64, parse_ns: u64) -> bool
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError,std.sys.IoError } {
+    let open = s.env.open_proofs.clone()
+    let first = s.env.consts.len()
+    parallel_forget_finished(mut s)
+    let text = provide { std.sys.Stdio.Capture } {
+        let ok = command_run_at(mut s,mut run.settled,mut rt,[0],cmd,parse_ns,false)?
+        if ok { std.sys.Stdio.Capture.stdout_text() ?? "" } else { "" }
+    }
+    s.env.open_proofs = move open
+    s.env.open_trusted = false
+    if text.is_empty() { return false }
+    if text.contains("sorryAx") { fail parallel_give_up("a command read an open proof") }
+    let ids = parallel_new_constants(s,first)
+    run.items.push(.Printed { text: move text,ids: move ids,cmd,parse_ns })
+    true
+}
+
 priv fn parallel_commands(source: str, search: Vec<str>, module_name: str, file: str, options: Vec<(str,str)>, mut run: ParallelRun) -> u8
-    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId,ForkSys } fails { ElabError,std.sys.IoError } {
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId,ForkSys } fails { ElabError,std.sys.IoError,ParallelMoved } {
     let s = State.new()
     s.scope.main_module = s.name(module_name)
     for option in options { s.scope.options.insert(s.name(option.0),option.1.clone()) }
@@ -262,7 +471,7 @@ priv fn parallel_commands(source: str, search: Vec<str>, module_name: str, file:
         let parse_ns = std.sys.Clock.now()-begin
         if s.stx_kind(cmd) == s.name("Lean.Parser.Command.eoi") { break }
         if next <= offset || next > source.len() { fail parallel_give_up("invalid command boundary") }
-        if parallel_is_theorem(s,cmd) && parallel_theorem(mut s,mut rt,mut run,cmd,parse_ns)? {
+        if parallel_is_theorem(s,cmd) && parallel_theorem(mut s,mut b,mut rt,mut run,cmd,parse_ns)? {
             parallel_join(mut s,mut b,mut run,false)?
             continue(next)
         }
@@ -275,11 +484,27 @@ priv fn parallel_commands(source: str, search: Vec<str>, module_name: str, file:
             if text.is_empty() || !parallel_new_constants(s,first).is_empty() { fail parallel_give_up("a scope command") }
             run.items.push(.Printed { text: move text })
         } else {
+            let failed = false
+            // Also when nothing is open: what a command sees must not depend on the time.
+            if parallel_can_go_on(s,cmd) {
+                if parallel_ahead(mut s,mut rt,mut run,cmd,parse_ns)? { parallel_join(mut s,mut b,mut run,false)?; continue(next) }
+                s.start_command()
+                failed = true
+            }
             parallel_join(mut s,mut b,mut run,true)?
-            parallel_reveal(mut s,mut run)
-            if !command_run_at(mut s,mut b,mut rt,[0],cmd,parse_ns,false)? { code = 1 }
-            run.settled = b.clone()
-            run.printed += 1
+            let shown = parallel_show(mut s,run)
+            let first = s.env.consts.len()
+            let (ok,text) = provide { std.sys.Stdio.Capture } {
+                let ok = command_run_at(mut s,mut b,mut rt,[0],cmd,parse_ns,false)?
+                (ok,std.sys.Stdio.Capture.stdout_text() ?? "")
+            }
+            // The first attempt left the names of a failure.
+            if ok && failed { fail parallel_give_up("a command failed only while proofs were open") }
+            // The mirror does not have what earlier proofs made.
+            if !ok && !shown.is_empty() && rt.session.is_some() && parallel_names_tactic(s,cmd) { fail parallel_give_up("a failure that can come from the mirror") }
+            parallel_hide(mut s,mut run,shown,first)
+            parallel_print(mut run,text)?
+            if !ok { code = 1 }
         }
         continue(next)
     }
@@ -297,17 +522,24 @@ pub fn parallel_elab_file(file: str, search: Vec<str>, options: Vec<(str,str)>, 
     let done = try { Option.Some(parallel_commands(source,search,module_name,file,options,mut run)?) } catch {
         ElabError.Unsupported { what } => { why = what.clone(); Option.None<u8> },
         ElabError.Message { text,.. } => { why = text.clone(); Option.None<u8> },
-        _ => { why = "limit or kernel"; Option.None<u8> },
+        ParallelMoved { code } => Option.Some(code),
+        ElabError.Timeout | ElabError.Depth | ElabError.Postpone => { why = "a limit"; Option.None<u8> },
+        ElabError.Kernel { name,.. } => { why = "kernel rejected $name"; Option.None<u8> },
+        std.sys.IoError { .. } => { why = "input or output"; Option.None<u8> },
     }
     fork_stop(mut run.workers)
-    if done is .Some(code) { return code }
-    std.sys.Stdio.eprintln("parallel: sequential run after ${run.printed} rows: $why")
+    if done is .Some(code) {
+        if run.above.is_some() { ForkSys.exit(code.to_i32()) }
+        return code
+    }
+    parallel_send(run,true,"parallel: sequential run after ${run.printed} rows: $why")?
     let (code,text) = provide { std.sys.Stdio.Capture } {
         let code = run_elab_file(source,search,module_name,file,false,.None,.None,options)?
         (code,std.sys.Stdio.Capture.stdout_text() ?? "")
     }
     let rows = text.split("\n")
-    for i in run.printed..rows.len() { if !rows[i].is_empty() { std.sys.Stdio.write_out("${rows[i]}\n")? } }
+    for i in run.printed..rows.len() { if !rows[i].is_empty() { parallel_print(mut run,"${rows[i]}\n")? } }
+    if run.above.is_some() { ForkSys.exit(code.to_i32()) }
     code
 }
 
