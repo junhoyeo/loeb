@@ -24,7 +24,12 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     if instance && command_present(s, s.stx_arg(s.stx_arg(d, 0), 0)) {
         fail .Unsupported("instance priority or scope")
     }
-    if command_present(s, s.stx_arg(mods, 5)) || command_present(s, s.stx_arg(mods, 6)) { fail .Unsupported("unsafe, partial or nonrec declaration") }
+    let is_unsafe = command_present(s,s.stx_arg(mods,5))
+    let rec_mode = command_atom(s,s.stx_arg(s.stx_arg(s.stx_arg(mods,6),0),0))
+    let partial = rec_mode == "partial"
+    let nonrec = rec_mode == "nonrec"
+    if is_unsafe && theorem { fail command_fail(s,d,"theorems cannot be unsafe") }
+    if partial && kind != "definition" { fail .Unsupported("partial non-definition") }
     let mode = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 4), 0), 0))
     if mode == "meta" { fail .Unsupported("meta declaration") }
     let vis = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 2), 0), 0))
@@ -49,6 +54,9 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
         }
         command_add_universes(mut s, s.stx_arg(s.stx_arg(decl_id, 1), 1))?
     }
+    let root = s.name("_root_")
+    let original_id = if !example && !generated { command_ident(s,s.stx_arg(decl_id,0))? } else { 0u64 }
+    let public_name = command_replace_prefix(mut s.names,original_id,root,0) ?? s.names.append(namespace_id,original_id)
     let old_levels = s.terms_elab.level_names.clone()
     let old_auto = s.terms_elab.auto_bound_levels
     defer s.terms_elab.level_names = old_levels
@@ -114,12 +122,16 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
             termination = command_termination(mut s,s.stx_arg(eqns,1),xs,expected)?
             body = s.stx_node(s.name("Lean.Parser.Term.fun"), [0, s.stx_arg(eqns, 0)], s.stx[rhs].start, s.stx[rhs].end)
         } else { fail .Unsupported("declaration body syntax") }
-        if term_kind(s,rhs) == "Lean.Parser.Command.declValEqns" || termination.is_some() {
-            if kind == "definition" && expected is .Some(t) {
+        if !nonrec && (term_kind(s,rhs) == "Lean.Parser.Command.declValEqns" || termination.is_some() || partial || is_unsafe) {
+            if (kind == "definition" || theorem) && expected is .Some(t) {
                 let rec_ty = mk_pi(mut s,xs,t)?
                 let short = s.names.str(0,s.names.last(name))
+                if protected_decl && s.scope.curr_namespace != 0 {
+                    let prefix = s.names.str(0,s.names.last(s.scope.curr_namespace))
+                    short = s.names.append(prefix,short)
+                }
                 rec_fun = .Some(s.push_local(LocalDecl { name:short,info:.Default,ty:rec_ty }))
-                if rec_fun is .Some(f) { s.terms_elab.rec_name = .Some((name,f)) }
+                if rec_fun is .Some(f) { s.terms_elab.rec_name = .Some((public_name,f)) }
             } else if termination.is_some() { fail .Unsupported("well-founded declaration without explicit definition type") }
         }
         value = .Some(elab_term_and_synthesize(mut s, body, expected)?)
@@ -129,12 +141,15 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     if value is .Some(v) { value = .Some(mk_lambda(mut s, xs, v)?) }
     term_restore_locals(mut s, clean)
     ty = mk_pi(mut s, xs, ty)?
+    let raw_rec = false
+    if (partial || is_unsafe) && rec_fun is .Some(f) && value is .Some(v) { raw_rec = s.terms.abstract_over(v,[f]) != v }
+    if raw_rec && termination.is_some() { fail command_fail(s,d,"unexpected termination hint on unsafe or partial definition") }
     if termination is .Some(hint) && rec_fun is .Some(f) && value is .Some(v) {
         if s.terms.abstract_over(v,[f]) != v {
             s.ctx = outer
             value = .Some(match_wf_fix(mut s,name,f,ty,v,hint.measure,hint.decreasing)?)
         }
-    } else if rec_fun is .Some(f) && value is .Some(v) && s.terms.facts[v].fvar {
+    } else if !raw_rec && rec_fun is .Some(f) && value is .Some(v) && s.terms.facts[v].fvar {
         let defs = compile_recursion(mut s, [name], [f], [ty], [v])?
         value = .Some(defs[0])
     }
@@ -145,18 +160,33 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     ty = command_generalize(mut s, ty)?
     if value is .Some(v) { value = .Some(instantiate_mvars(mut s, v)?) }
     let params = command_params(s, scope_count, ty, value)?
+    let partial_impl: Option<ConstInfo> = .None
+    if raw_rec && rec_fun is .Some(f) && value is .Some(v) {
+        let impl = if partial { s.names.str(name,"_unsafe_rec") } else { name }
+        let us = s.terms.list([s.terms.level(.Param(n)) for n in params])
+        let c = s.terms.mk(.Const { name:impl,levels:us })
+        let body = s.terms.instantiate(s.terms.abstract_over(v,[f]),[c])
+        if partial {
+            if find_const(mut s,impl)?.is_some() { fail command_fail(s,d,"partial implementation name already declared") }
+            partial_impl = .Some(ConstInfo { name:impl,params:params.clone(),ty,safety:.Partial,opaque_hint:true,
+                kind:.Definition {value:body,height:0,abbreviation:false} })
+            value = .Some(command_partial_witness(mut s,ty)?)
+        } else { value = .Some(body) }
+    }
+    let prop_instance = instance && term_type_level(mut s,ty)? == 0
     let info: ConstKind = if value is .Some(v) {
-        if theorem { .Theorem(v) } else if kind == "opaque" { .Opaque(v) }
-        else { .Definition { value: v, abbreviation: kind == "abbrev", height: if kind == "abbrev" { 0 } else { command_height(mut s, v)? } } }
+        if theorem || prop_instance { .Theorem(v) } else if kind == "opaque" || partial_impl.is_some() { .Opaque(v) }
+        else { .Definition { value: v, abbreviation: kind == "abbrev", height: if kind == "abbrev" || (raw_rec && is_unsafe) { 0 } else { command_height(mut s, v)? } } }
     } else { .Axiom }
-    let id = s.add_const(ConstInfo { name, params: move params, ty, kind: move info })
+    let id = s.add_const(ConstInfo { name, params: move params, ty, kind: move info, safety: if is_unsafe { .Unsafe } else { .Safe }, opaque_hint: raw_rec && is_unsafe })
+    if partial_impl is .Some(ci) { let _ = s.add_const(ci.clone()) }
     if example { let _ = s.env.by_name.remove(name); return }
     errdefer command_forget(mut s, id)
     if instance {
         let prio = s.stx_arg(s.stx_arg(d, 2), 0)
         let p = if prio == 0 { 1000u64 } else { command_priority(s, s.stx_arg(prio, 3))? }
         add_instance(mut s, name, p)?
-        s.env.reducibility.insert(name, .Instances)
+        if !prop_instance { s.env.reducibility.insert(name, .Instances) }
     }
     if s.matching.private_aux && command_project(s.names,name) != s.name("_private") { let _ = s.scope.unexposed.insert(name) }
     command_apply_attrs(mut s, name, attrs)?
