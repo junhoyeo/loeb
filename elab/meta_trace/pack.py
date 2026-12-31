@@ -32,22 +32,27 @@ def pack(r):
         return xs
     why=r.get('unsupported','')
     cfg=r.get('config',0);mode=r.get('mode')
+    # These bits are restored in MetaState. Older traces lack the selected
+    # zeta-delta locals; only allow those calls if there are no let locals.
+    supported = 7 | 8 | 16 | 64 | 128 | 256 | 512 | 1024 | 65536
+    if 'zetaSet' in r or not any(x[4] is not None for c in [r.get('locals',[])]+[m[7] for m in r.get('m',[])] for x in c):
+        supported |= 32768
     if not why:
         if r['ok']=='exception':why='Lean exception (not a negative answer)'
         elif r['custom'] or r['pending'] or r['cap'] is not None:why='custom context or preexisting constraint'
-        elif mode not in ('default','all','reducible','instances'):why='transparency '+mode
-        elif cfg & ~(7|8|16|64) != 7469825 & ~(7|8|16|64):why='nondefault meta configuration'
+        elif mode not in ('default','all','reducible','instances','implicit'):why='transparency '+mode
+        elif (cfg ^ 7469825) & ~supported:why='nondefault meta configuration'
         elif r['md']:why='expression metadata'
     us=[None]*len(r.get('u',[]));ms=[None]*len(r.get('m',[]));local=ctx(r.get('locals',[]))
     for n,fresh,idx,d,v in r.get('u',[]):
         us[slot(uids,n)]=[int(fresh),idx,d,0 if v is None else v+1]
     for n,fresh,idx,user,dep,k,t,c,inst,v,delay,num,it in r.get('m',[]):
-        if delay is not None or num or it:why=why or 'delayed, scope-argument or instance-typed metavariable'
-        ms[slot(mids,n)]=dict(fresh=fresh,idx=idx,user=name(user),d=dep,k=['natural','synthetic','syntheticOpaque'].index(k.split('.')[-1]),t=t,ctx=ctx(c),v=0 if v is None else v+1)
+        if delay is not None or num:why=why or 'delayed or scope-argument metavariable'
+        ms[slot(mids,n)]=dict(fresh=fresh,idx=idx,instance_typed=it,user=name(user),d=dep,k=['natural','synthetic','syntheticOpaque'].index(k.split('.')[-1]),t=t,ctx=ctx(c),inst=[slot(fids,f) for f in inst],v=0 if v is None else v+1)
     if len(fs)!=len(fids) or any(x is None for x in us+ms):why=why or 'missing input declaration'
     inst=[slot(fids,f) for f in r.get('localInst',[])]
     if r.get('de'):why=why or 'delayed assignment'
-    return dict(op=r['op'],id=r['id'],ns=r.get('ns',0),reason=why,mode={'default':2,'reducible':0,'instances':1,'all':3}.get(mode,2),config=cfg,d=r.get('d',0),ld=r.get('ld',0),names=names,nodes=nodes,lits=lits,fs=[fs.get(i,[]) for i in range(len(fids))],ms=ms,us=us,ctx=local,inst=inst,args=r.get('args',[]),has=r.get('ok') is True,out=0 if r.get('out') is None else r['out']+1,me=[[slot(mids,n),v] for n,v in r.get('me',[])],ue=[[slot(uids,n),v] for n,v in r.get('ue',[])])
+    return dict(scoped='moduleInst' in r,available=[name(n) for n in r.get('moduleInst',[])],op=r['op'],id=r['id'],ns=r.get('ns',0),reason=why,mode={'default':2,'reducible':0,'instances':1,'all':3,'implicit':4}.get(mode,2),config=cfg,d=r.get('d',0),ld=r.get('ld',0),names=names,nodes=nodes,lits=lits,fs=[fs.get(i,[]) for i in range(len(fids))],ms=ms,us=us,ctx=local,inst=inst,args=r.get('args',[]),has=r.get('ok') is True,stuck=r.get('ok')=='stuck',active=r.get('univApproxActive',False),zeta=[slot(fids,f) for f in r.get('zetaSet',[]) if tuple(f) in fids],out=0 if r.get('out') is None else r['out']+1,me=[[slot(mids,n),v] for n,v in r.get('me',[])],ue=[[slot(uids,n),v] for n,v in r.get('ue',[])])
 if __name__=='__main__':
     f=P(sys.argv[1])
     for l in gzip.open(f,'rt') if f.suffix=='.gz' else f.open():
