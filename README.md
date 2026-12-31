@@ -439,10 +439,9 @@ source found. `make verify` checks them. Löb gives Lean's verdict on all 160.
 
 Other limits:
 
-- Each declaration of an export has a budget of 6,000,000: one for each step
-  of the type checker and one for each new term. A query of a `check` or a
-  `.proof` import has 1,000,000. `OutOfFuel` means the check is not
-  complete. It does not mean the proof is wrong.
+- Each declaration has a budget of 6,000,000, whatever command checks it: one
+  for each step of the type checker and one for each new term. `OutOfFuel`
+  means the check is not complete. It does not mean the proof is wrong.
 - A file from anyone must end with an answer and not with a crash
   ([#15](https://github.com/junhoyeo/loeb/issues/15)). The reader refuses a
   name longer than 4,096 bytes, a universe level with more than 4,096 nodes,

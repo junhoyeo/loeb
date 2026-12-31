@@ -1,8 +1,13 @@
 # Löb's elaborator
 
 `elab/` turns Lean 4 source into terms that the kernel checks, without Lean. It is in development
-([#13](https://github.com/junhoyeo/loeb/issues/13)) and `loeb check` does not use it yet.
-`frontend/` is the older reader for one theorem per file. The elaborator will replace it.
+([#13](https://github.com/junhoyeo/loeb/issues/13)). `loeb check FILE.lean` uses it. `frontend/` is the
+older reader for one theorem per file, which no command uses any more.
+
+`loeb check` names every axiom below the file that is not `propext`, `Classical.choice` or
+`Quot.sound`, with the declarations that use it, and `sorryAx` is an error. The proofs behind a
+`module` import are read for this, but not checked: the output counts them, and `--deep` checks them.
+Exit status: 0 checked, 1 refused, 3 not supported yet.
 
 The reference is Lean 4.35.0: the same source must give the same declarations. Nothing here is
 trusted. The code is in the namespace `loeb.elab`, so it can use only the public API of the kernel,

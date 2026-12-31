@@ -10,7 +10,7 @@ priv fn check_position(src: str, pos: u64) -> (u64,u64) {
     (line,col)
 }
 
-priv fn check_strict(file: str, source: str, search: Vec<str>, module_name: str, mut pos: u64, mut axioms: Vec<str>)
+priv fn check_strict(file: str, source: str, search: Vec<str>, module_name: str, mut pos: u64, mut axioms: Vec<str>, deep: bool = false) -> AxiomReport
     needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError } {
     let s = State.new()
     s.scope.strict_check = true
@@ -27,7 +27,7 @@ priv fn check_strict(file: str, source: str, search: Vec<str>, module_name: str,
     prepare_known_names(mut s)?
     command_import_noncomputable(mut s)?
     let rt = file_runtime_new(s,source,file,search,imports)
-    check_commands_io(mut rt,mut s,source,at,mut pos,mut axioms)?
+    check_commands_io(mut rt,mut s,source,at,mut pos,mut axioms,deep)?
 }
 
 priv fn check_commands(mut s: State, source: str, at: u64, mut pos: u64, mut axioms: Vec<str>) fails { ElabError } {
@@ -48,18 +48,23 @@ priv fn check_commands_at(mut rt: FileRuntime,mut s: State,source: str,at: u64,m
     }
 }
 
-priv fn check_commands_io(mut rt: FileRuntime,mut s: State,source: str,at: u64,mut pos: u64,mut axioms: Vec<str>)
+priv fn check_commands_io(mut rt: FileRuntime,mut s: State,source: str,at: u64,mut pos: u64,mut axioms: Vec<str>,deep: bool) -> AxiomReport
     needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError } {
     let b = Bridge.new(loeb.DECLARATION_BUDGET)
     let offset = at
+    // The bridge can start again in the middle of a file, so it does not know all of these at the end.
+    let ids: Vec<u64> = []
     while check_next_command(mut s,source,offset,mut pos)? is .Some((cmd,next)) {
         let first = s.env.consts.len()
         let saved = s.terms_elab.clone()
         command_replay_tactics(mut s,mut b,mut rt,cmd)?
         s.terms_elab = move saved
         check_admit_command(mut rt,mut s,mut b,cmd,first,mut axioms)?
+        for i in first..s.env.consts.len() { if b.admitted.contains(i) && !bridge_imported(s,i) { ids.push(i) } }
         offset = next
     }
+    if deep { b = bridge_deep(mut s,ids)? }
+    axiom_report(mut s,b,ids)?
 }
 
 priv fn check_next_command(mut s: State,source: str,offset: u64,mut pos: u64) -> Option<(u64,u64)> fails { ElabError } {
@@ -90,17 +95,19 @@ priv fn check_admit_command(mut rt: FileRuntime,mut s: State,mut b: Bridge,cmd: 
     for m in s.scope.missing_generated {
         fail .Unsupported("missing ${m.name ?? m.attribute} for ${m.declaration}: ${m.status}")
     }
-    if s.env.by_name.get_cloned(s.name("sorryAx")) is .Some(id) && b.admitted.contains(id) { fail .Unsupported("proof depends on sorryAx") }
+    if s.env.by_name.get_cloned(s.name("sorryAx")) is .Some(id) && b.admitted.contains(id) { fail .Message { text:"proof depends on sorryAx",pos:0 } }
     if rt.blocked.is_none() { ids.append_move(move generated); file_runtime_accept(mut rt,s,cmd,ids) }
 }
 
 pub fn check_file_command(args: Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError, std.Malformed } {
-    if args.len() < 2 || !args[1].ends_with(".lean") { std.sys.Stdio.eprintln("usage: loeb check FILE.lean [--search DIR]..."); return 2 }
+    if args.len() < 2 || !args[1].ends_with(".lean") { std.sys.Stdio.eprintln("usage: loeb check FILE.lean [--deep] [--search DIR]..."); return 2 }
     let roots: Vec<str> = []
     let file = args[1]
+    let deep = false
     let i = 2u64
     while i < args.len() {
-        if args[i] != "--search" || i+1 >= args.len() || args[i+1].is_empty() { std.sys.Stdio.eprintln("expected --search DIR"); return 2 }
+        if args[i] == "--deep" { deep = true; i += 1; continue }
+        if args[i] != "--search" || i+1 >= args.len() || args[i+1].is_empty() { std.sys.Stdio.eprintln("expected --deep or --search DIR"); return 2 }
         roots.push(args[i+1].clone())
         i += 2
     }
@@ -113,24 +120,44 @@ pub fn check_file_command(args: Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Rando
         _ => ?,
     }
     let mod = if project.is_empty() { module_of_file(absolute,roots)? } else { module_of_file(absolute,[project])? }
-    let result = try check_strict(absolute,source,roots,mod,mut pos,mut axioms)
-    if !axioms.is_empty() { std.sys.Stdio.eprintln("axioms: ${std.text.join(axioms,", ")}") }
+    let result = try check_strict(absolute,source,roots,mod,mut pos,mut axioms,deep)
     if result is .Err(reason) {
-        let why = match reason {
-            .Message { text,pos:offset } => {
-                let (l,c) = check_position(source,if offset == 0 { pos } else { offset })
-                std.sys.Stdio.eprintln("$file:$l:$c: $text")
-                return 1
-            },
-            .Unsupported(what) => what.clone(),
-            .Postpone => "postponed elaboration",
-            .Timeout => "heartbeat limit",
-            .Kernel { error,name } => "kernel rejected the elaborated term for $name: $error",
-        }
-        let (l,c) = check_position(source,pos)
-        std.sys.Stdio.eprintln("not supported yet: $why at $l:$c")
-        return 3
+        let (code,why,at) = check_failure(reason,pos)
+        let (l,c) = check_position(source,at)
+        std.sys.Stdio.eprintln(if code == 1 { "$file:$l:$c: $why" } else { "not supported yet: $why at $l:$c" })
+        return code
     }
+    let .Ok(report) = result else { return 1 }
+    check_print_axioms(file,report)?
+}
+
+/// The exit status, the reason and the position of a failure in the command at `pos`.
+priv fn check_failure(e: ElabError,pos: u64) -> (u8,str,u64) {
+    match e {
+        .Message { text,pos:offset } => (1,text.clone(),if offset == 0 { pos } else { offset }),
+        // With these errors the kernel did not come to a verdict.
+        .Kernel { error: .OutOfFuel | .BadTerm | .UnknownConstant,name } => (3,"kernel check of $name",pos),
+        .Kernel { error,name } => (1,"rejected by the kernel: $name: $error",pos),
+        .Unsupported(what) => (3,what.clone(),pos),
+        .Postpone => (3,"postponed elaboration",pos),
+        .Timeout => (3,"heartbeat limit",pos),
+    }
+}
+
+/// The exit status: a file with `sorryAx` anywhere below it is not checked.
+priv fn check_print_axioms(file: str,report: AxiomReport) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !report.axioms.is_empty() { std.sys.Stdio.write_out("axioms: ${std.text.join([a.0.clone() for a in report.axioms],", ")}\n")? }
+    let sorry = false
+    for (axiom,users) in report.axioms {
+        if axiom == "sorryAx" {
+            sorry = true
+            std.sys.Stdio.eprintln("$file:1:1: depends on sorryAx: ${std.text.join(users,", ")}")
+        } else if !users.is_empty() { std.sys.Stdio.write_out("$axiom is used by: ${std.text.join(users,", ")}\n")? }
+    }
+    if report.theorems + report.others > 0 {
+        std.sys.Stdio.write_out("rests on ${report.theorems} imported theorems and ${report.others} other imported declarations that were not checked again (--deep checks them)\n")?
+    }
+    if sorry { return 1 }
     std.sys.Stdio.write_out("checked: $file\n")?
     0
 }
