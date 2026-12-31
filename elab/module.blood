@@ -1,16 +1,132 @@
 namespace loeb.elab
 
-/// Loaded modules and the lazy index of their constants. Owner: olean.
-pub struct ModuleState {}
-
-/// Make the module `name` and all it imports available: constants, instances, attributes,
-/// notations and the other extension entries. `search` are the roots of `.olean` files.
-pub fn import_module(mut s: State, search: Vec<str>, name: u64) needs { std.sys.Fs } fails { ElabError } {
-    fail .Unsupported("import_module")
+pub struct ModuleState {
+    import_mode: Option<bool> = .None,
+    failed: bool = false,
+    extensions: ModuleExtensions = ModuleExtensions {},
+    images: Vec<ModuleImage> = [],
+    loaded: Set<u64> = Set.new(),
+    constants: Map<u64, (u64, u64)> = Map.new(),
 }
 
-/// The constant `name` as an index of `s.env.consts`. A constant of an imported module is
-/// decoded the first time.
+priv fn module_error(text: str) -> ElabError { .Message { text: text.clone(), pos: 0 } }
+
+priv fn module_root(img: ModuleImage) -> ModuleObj fails { ElabError } {
+    if img.parts.is_empty() { fail module_bad(0) }
+    let o = module_obj(img, img.parts[img.parts.len()-1].root)?
+    module_shape(o, 0, 5)?
+    o
+}
+
+priv fn module_file(ns: Names, search: Vec<str>, name: u64) -> str needs { std.sys.Fs } fails { ElabError } {
+    let limbs: Vec<str> = []
+    let n = name
+    while n != 0 {
+        if !(ns.node(n) is .Str { .. }) { fail module_error("invalid module name") }
+        let limb = ns.last(n)
+        if limb == "" || limb == "." || limb == ".." || limb.contains("/") || limb.contains("\\") || limb.contains("\0") {
+            fail module_error("invalid module path component")
+        }
+        limbs.push(move limb)
+        n = ns.parent(n)
+    }
+    if limbs.is_empty() { fail module_error("empty module name") }
+    limbs.reverse()
+    let rel = std.text.join(limbs, "/")
+    for dir in search {
+        let file = "$dir/$rel.olean"
+        let exists = try { std.sys.Fs.exists(file)? } catch { _ => fail module_error("cannot access $file") }
+        if exists { return file }
+    }
+    fail module_error("module $rel not found on search path")
+}
+
+priv fn module_load_part(mut img: ModuleImage, path: str) needs { std.sys.Fs } fails { ElabError } {
+    let b = try { std.sys.Fs.read(path)? } catch { _ => fail module_error("cannot read $path") }
+    img.add_part(move b)?
+}
+
+priv fn module_index(mut s: State, mut img: ModuleImage) fails { ElabError } {
+    let r = module_root(img)?
+    let names = module_array(img, module_child(img, r, 1)?)?
+    let cis = module_array(img, module_child(img, r, 2)?)?
+    if module_count(img, names) != module_count(img, cis) { fail module_bad(r.at) }
+    let entries: Vec<(u64,u64)> = []
+    let seen: Set<u64> = Set.new()
+    for i in 0..module_count(img, names) {
+        let np = module_item(img, names, i)?
+        let name = module_name(mut img, mut s.names, np)?
+        if !seen.insert(name) { fail module_bad(names.at) }
+        let addr = module_item(img,cis,i)?
+        if s.modules.constants.get_cloned(name) is .Some(prev) {
+            if !module_subsumes(mut s,mut img,name,addr,prev)? { continue }
+        }
+        entries.push((name,addr))
+    }
+    let id = s.modules.images.len()
+    for e in entries {
+        let _ = s.env.by_name.remove(e.0)
+        s.modules.constants.insert(e.0, (id,e.1))
+    }
+}
+
+priv fn module_visit(mut s: State, search: Vec<str>, name: u64, mut visiting: Set<u64>, private_parts: bool) needs { std.sys.Fs } fails { ElabError } {
+    if s.modules.loaded.contains(name) { return }
+    if !visiting.insert(name) { fail module_error("cyclic module import") }
+    if visiting.len() > 512 { fail .Unsupported("deep .olean import chain") }
+    let file = module_file(s.names, search, name)?
+    let img = ModuleImage {}
+    module_load_part(mut img, file)?
+    let public_root = module_root(img)?
+    let is_module = module_byte(img,public_root,0)?
+    if is_module > 1 { fail module_bad(public_root.at) }
+    if private_parts && is_module == 1 {
+        module_load_part(mut img,"$file.server")?
+        module_load_part(mut img,"$file.private")?
+    } else if !private_parts && is_module == 0 {
+        fail module_error("cannot import a non-module from a module")
+    }
+    let r = module_root(img)?
+    let imports = module_array(img, module_child(img, r, 0)?)?
+    for i in 0..module_count(img, imports) {
+        let o = module_obj(img, module_item(img, imports, i)?)?
+        module_shape(o, 0, 1)?
+        if !private_parts && module_byte(img, o, 1)? == 0 { continue }
+        let p = module_child(img, o, 0)?
+        let dep = module_name(mut img, mut s.names, p)?
+        module_visit(mut s, search, dep, mut visiting, private_parts)?
+    }
+    module_index(mut s, mut img)?
+    module_extensions(mut s, mut img)?
+    s.modules.images.push(move img)
+    let _ = visiting.remove(name)
+    let _ = s.modules.loaded.insert(name)
+}
+
+priv fn module_import_mode(mut s: State, search: Vec<str>, name: u64, private_parts: bool) needs { std.sys.Fs } fails { ElabError } {
+    if s.modules.failed { fail module_error("previous module import failed") }
+    if s.modules.import_mode is .Some(mode) && mode != private_parts { fail .Unsupported("mixed public and private import views") }
+    s.modules.import_mode = .Some(private_parts)
+    errdefer { s.modules.failed = true }
+    let visiting: Set<u64> = Set.new()
+    module_visit(mut s,search,name,mut visiting,private_parts)?
+}
+
+/// Ordinary, module-system import. The private and server parts do not shadow exported axioms.
+pub fn import_module(mut s: State, search: Vec<str>, name: u64) needs { std.sys.Fs } fails { ElabError } {
+    module_import_mode(mut s,search,name,false)?
+}
+
+/// Read the complete environment used by non-module Lean files, including private proof bodies.
+/// Select a single import mode for a State.
+pub fn import_private_module(mut s: State, search: Vec<str>, name: u64) needs { std.sys.Fs } fails { ElabError } {
+    module_import_mode(mut s,search,name,true)?
+}
+
 pub fn find_const(mut s: State, name: u64) -> Option<u64> fails { ElabError } {
-    s.env.by_name.get_cloned(name)
+    if s.modules.failed { fail module_error("previous module import failed") }
+    if s.env.by_name.get_cloned(name) is .Some(id) { return .Some(id) }
+    let .Some(loc) = s.modules.constants.get_cloned(name) else { return .None }
+    let info = module_constant(mut s.modules.images[loc.0], mut s.names, mut s.terms, loc.1, name)?
+    .Some(s.add_const(move info))
 }
