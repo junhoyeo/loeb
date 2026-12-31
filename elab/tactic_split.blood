@@ -1,44 +1,240 @@
 namespace loeb.elab
 
+@derive(Copy, Eq)
+priv enum TacticSplitKind { Conditional, Both }
+
+/// evalSplit
 priv fn tactic_split(mut s: State, mut f: TacticFrame, g: u64, d: MVarDecl, stx: u64) fails { ElabError } {
-    if tactic_arity(s,s.stx_arg(stx,1)) != 0 || tactic_arity(s,s.stx_arg(stx,2)) != 0 { fail .Unsupported("split location or explicit expression") }
-    let t = instantiate_mvars(mut s,d.ty)?
-    let .Const { name,levels } = s.terms.at(s.terms.head(t)) else { return tactic_split_match(mut s,mut f,g,d,t,stx)? }
-    if name != s.name("ite") && name != s.name("dite") { return tactic_split_match(mut s,mut f,g,d,t,stx)? }
-    let a = s.terms.args(t)
-    if a.len() != 5 { fail .Unsupported("split partially applied conditional") }
-    let us = s.terms.list_at(levels)
-    let n = term_fresh_binder_name(mut s,"h")
-    let not_p = tactic_constant_app(mut s,"Not",[],[a[1]])?
-    let goals: Vec<u64> = []
-    let branches: Vec<u64> = []
-    let u = term_type_level(mut s,t)?
-    for pos in [true,false] {
-        let dom = if pos { a[1] } else { not_p }
-        let tag = s.names.str(d.user,if pos { "isTrue" } else { "isFalse" })
-        let branch_ty = s.terms.mk(.Pi { name: n,info: .Default,ty: dom,body: t })
-        let branch = mk_mvar(mut s,branch_ty,.SyntheticOpaque,tag)?
-        let old = s.ctx
-        defer s.ctx = old
-        let x = s.push_local(LocalDecl { name: n,info: .Default,ty: dom })
-        let selected = a[if pos {3u64} else {4u64}]
-        let dependent = name == s.name("dite")
-        let new_ty = if dependent { meta_beta_apps(mut s.terms,selected,[x]) } else { selected }
-        if !(s.terms.at(new_ty) is .FVar | .Const) { fail .Unsupported("split nested conditional simplification") }
-        let sub = mk_mvar(mut s,new_ty,.SyntheticOpaque,tag)?
-        let lemma = if dependent { if pos { "dite_eq_left" } else { "dite_eq_right" } }
-            else { if pos { "ite_eq_left" } else { "ite_eq_right" } }
-        let eq = tactic_constant_app(mut s,lemma,us,[a[1],a[2],x,a[0],a[3],a[4]])?
-        let eq_ty = infer_type(mut s,eq)?
-        let hint = tactic_constant_app(mut s,"id",[0],[eq_ty,eq])?
-        let val = tactic_constant_app(mut s,"Eq.mpr",[u],[t,new_ty,hint,sub])?
-        let aux = mk_mvar(mut s,t,.SyntheticOpaque,tag)?
-        tactic_assign(mut s,aux,val,stx)?
-        f.binders.push(TacticBinder { goal: branch,body: aux,locals: [x] })
-        branches.push(branch)
-        goals.push(sub)
+    if tactic_arity(s,s.stx_arg(stx,1)) != 0 { fail tactic_err(s,stx,"split takes no term") }
+    let loc = s.stx_arg(s.stx_arg(stx,2),0)
+    if loc == 0 {
+        let .Some(gs) = tactic_split_target(mut s,mut f,g,stx)? else { fail tactic_err(s,stx,"no match or conditional to split") }
+        return tactic_replace(mut f,move gs)
     }
-    let result = tactic_constant_app(mut s,"dite",[u],[t,a[1],a[2],branches[0],branches[1]])?
-    tactic_assign(mut s,g,result,stx)?
-    tactic_replace(mut f,move goals)
+    let ids: Vec<u64> = []
+    let target = false
+    if term_kind(s,s.stx_arg(loc,1)) == "Lean.Parser.Tactic.locationWildcard" { ids = tactic_nondep_props(mut s,d)?; target = true }
+    else {
+        let (found,goal) = tactic_simp_location(mut s,g,loc)?
+        if found.len() > 1 || (goal && !found.is_empty()) { fail tactic_err(s,stx,"split takes one location") }
+        ids = move found
+        target = goal
+    }
+    for id in ids { if tactic_split_local(mut s,mut f,g,id,stx)? is .Some(gs) { return tactic_replace(mut f,move gs) } }
+    if target && tactic_split_target(mut s,mut f,g,stx)? is .Some(gs) { return tactic_replace(mut f,move gs) }
+    fail tactic_err(s,stx,"no match or conditional to split")
+}
+
+priv fn tactic_is_conditional(mut s: State, e: u64) -> bool {
+    s.terms.at(s.terms.head(e)) is .Const { name, .. } && (name == s.name("ite") || name == s.name("dite"))
+}
+
+/// splitTarget?: a match that cannot be split gives way to the next candidate.
+priv fn tactic_split_target(mut s: State, mut f: TacticFrame, g: u64, stx: u64) -> Option<Vec<u64>> fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let ty = instantiate_mvars(mut s,d.ty)?
+    let bad: Set<u64> = Set.new()
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    while tactic_find_split(mut s,ty,.Both,bad)? is .Some(e) {
+        if tactic_is_conditional(mut s,e) { return tactic_split_conditional(mut s,mut f,g,ty,.None,stx)? }
+        let point = save(mut s)?
+        let frame = f.clone()
+        let outcome = try tactic_split_match(mut s,mut f,g,e,stx)
+        match move outcome {
+            .Ok(gs) => return .Some(gs),
+            .Err(err) => {
+                if !(err is .Message { .. }) { fail move err }
+                restore(mut s,point)?
+                f = move frame
+                let _ = bad.insert(e)
+            },
+        }
+    }
+    .None
+}
+
+/// splitLocalDecl?
+priv fn tactic_split_local(mut s: State, mut f: TacticFrame, g: u64, id: u64, stx: u64) -> Option<Vec<u64>> fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let ty = instantiate_mvars(mut s,s.fvars[id].ty)?
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    let .Some(e) = tactic_find_split(mut s,ty,.Both,Set.new())? else { return .None }
+    if tactic_is_conditional(mut s,e) { return tactic_split_conditional(mut s,mut f,g,ty,.Some(id),stx)? }
+    let (start,count) = tactic_revert(mut s,g,id,stx)?
+    let out: Vec<u64> = []
+    for sub in tactic_split_match(mut s,mut f,start,e,stx)? { out.push(tactic_intro_n(mut s,mut f,sub,count)?) }
+    .Some(move out)
+}
+
+priv fn tactic_revert(mut s: State, g: u64, id: u64, stx: u64) -> (u64,u64) fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    let xs: Vec<u64> = [s.terms.mk(.FVar { id })]
+    let source = tactic_clear_dependent_aux(mut s,d,xs)?
+    s.ctx = 0
+    for v in s.locals(source) {
+        let l = s.fvars[v]
+        if v == id { continue }
+        if tactic_depends(mut s,l.ty,xs)? || (l.value is .Some(z) && tactic_depends(mut s,z,xs)?) {
+            if l.value.is_some() { fail .Unsupported("reverting a dependent let") }
+            xs.push(s.terms.mk(.FVar { id: v }))
+        } else { s.contexts.push(Context { parent: s.ctx,fvar: v }); s.ctx = s.contexts.len()-1 }
+    }
+    if s.fvars[id].value.is_some() { fail .Unsupported("reverting a let") }
+    let ctx = s.ctx
+    s.ctx = d.ctx
+    let ty = mk_pi(mut s,xs,d.ty)?
+    s.ctx = ctx
+    let sub = mk_mvar(mut s,ty,.SyntheticOpaque,d.user)?
+    s.ctx = d.ctx
+    tactic_assign(mut s,g,s.terms.apps(sub,xs),stx)?
+    (sub,xs.len())
+}
+
+/// introNP
+priv fn tactic_intro_n(mut s: State, mut f: TacticFrame, g: u64, count: u64) -> u64 fails { ElabError } {
+    if count == 0 { return g }
+    let d = s.mvars[tactic_id(s,g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    let ty = d.ty
+    let xs: Vec<u64> = []
+    for _ in 0..count {
+        if !(s.terms.at(ty) is .Pi) { ty = whnf(mut s,ty,.SemiReducible)? }
+        let .Pi { name,info,ty: dom,body } = s.terms.at(ty) else { fail .Unsupported("introducing reverted hypotheses") }
+        let x = s.push_local(LocalDecl { name,info,ty: dom })
+        xs.push(x)
+        ty = s.terms.instantiate(body,[x])
+    }
+    let sub = mk_mvar(mut s,ty,.SyntheticOpaque,d.user)?
+    f.binders.push(TacticBinder { goal: g,body: sub,locals: move xs })
+    sub
+}
+
+/// findSplit?: the outermost candidate, or a conditional inside its condition.
+priv fn tactic_find_split(mut s: State, e: u64, kind: TacticSplitKind, bad: Set<u64>) -> Option<u64> fails { ElabError } {
+    let seen: Set<u64> = Set.new()
+    let .Some(found) = tactic_split_visit(mut s,e,kind,bad,mut seen)? else { return .None }
+    if !tactic_is_conditional(mut s,found) { return .Some(found) }
+    let inner = tactic_find_split(mut s,s.terms.args(found)[1],kind,bad)?
+    .Some(inner ?? found)
+}
+
+priv fn tactic_split_visit(mut s: State, e: u64, kind: TacticSplitKind, bad: Set<u64>, mut seen: Set<u64>) -> Option<u64> fails { ElabError } {
+    s.tick()?
+    if !seen.insert(e) { return .None }
+    let head = s.terms.head(e)
+    let args = s.terms.args(e)
+    if tactic_is_conditional(mut s,e) && args.len() >= 5 && s.terms.facts[args[1]].loose == 0 {
+        let c = s.terms.apps(head,args.slice(0,5))
+        if !bad.contains(c) { return .Some(c) }
+    } else if kind == .Both && s.terms.at(head) is .Const { name, .. } && tactic_match_shape(s,name) is .Some(shape) {
+        let n = shape.0+1+shape.1+shape.2.len()
+        if args.len() >= n && !(args.slice(shape.0+1,shape.0+1+shape.1).any({ x => s.terms.facts[x].loose != 0 })) {
+            let c = s.terms.apps(head,args.slice(0,n))
+            if !bad.contains(c) { return .Some(c) }
+        }
+    }
+    if s.terms.facts[e].loose == 0 && meta_is_proof(mut s,e)? { return .None }
+    match s.terms.at(e) {
+        .Lam { body, .. } => tactic_split_visit(mut s,body,kind,bad,mut seen)?,
+        .Proj { value, .. } => tactic_split_visit(mut s,value,kind,bad,mut seen)?,
+        .Pi { ty,body, .. } => {
+            if tactic_split_visit(mut s,ty,kind,bad,mut seen)? is .Some(r) { return .Some(r) }
+            tactic_split_visit(mut s,body,kind,bad,mut seen)?
+        },
+        .Let { value,body, .. } => {
+            if tactic_split_visit(mut s,value,kind,bad,mut seen)? is .Some(r) { return .Some(r) }
+            tactic_split_visit(mut s,body,kind,bad,mut seen)?
+        },
+        .App { .. } => {
+            let infos: Vec<TacticParam> = if s.terms.facts[head].loose != 0 { [] } else { tactic_fun_info(mut s,head,.None)? }
+            for i in 0..args.len() {
+                if i < infos.len() && (infos[i].prop || infos[i].info != .Default) { continue }
+                if tactic_split_visit(mut s,args[i],kind,bad,mut seen)? is .Some(r) { return .Some(r) }
+            }
+            tactic_split_visit(mut s,head,kind,bad,mut seen)?
+        },
+        _ => .None,
+    }
+}
+
+/// Simp.neutralConfig with the theorems for conditionals or one equation of a matcher.
+priv fn tactic_split_set(mut s: State) -> TacticSimpSet fails { ElabError } {
+    tactic_simp_index(mut s)?
+    TacticSimpSet {
+        split: true,
+        config: TacticSimpConfig { zeta: false,beta: false,iota: false,proj: false,dsimp: false,zeta_unused: false },
+    }
+}
+
+/// splitIfTarget? and splitIfLocalDecl?
+priv fn tactic_split_conditional(mut s: State, mut f: TacticFrame, g: u64, ty: u64, local: Option<u64>, stx: u64) -> Option<Vec<u64>> fails { ElabError } {
+    if s.scope.options.get_cloned(s.name("backward.split")) == .Some("false") { fail .Unsupported("option backward.split") }
+    let .Some(e) = tactic_find_split(mut s,ty,.Conditional,Set.new())? else { return .None }
+    let args = s.terms.args(e)
+    let (cond,inst) = (args[1],args[2])
+    let d = s.mvars[tactic_id(s,g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    let target = instantiate_mvars(mut s,d.ty)?
+    let n = term_fresh_binder_name(mut s,"h")
+    let neg = tactic_constant_app(mut s,"Not",[],[cond])?
+    let branches: Vec<u64> = []
+    let goals: Vec<u64> = []
+    let progress = false
+    for pos in [true,false] {
+        s.ctx = d.ctx
+        let dom = if pos { cond } else { neg }
+        let tag = s.names.str(d.user,if pos { "isTrue" } else { "isFalse" })
+        let branch = mk_mvar(mut s,s.terms.mk(.Pi { name: n,info: .Default,ty: dom,body: target }),.SyntheticOpaque,tag)?
+        let x = s.push_local(LocalDecl { name: n,info: .Default,ty: dom })
+        let sub = mk_mvar(mut s,target,.SyntheticOpaque,tag)?
+        f.binders.push(TacticBinder { goal: branch,body: sub,locals: [x] })
+        branches.push(branch)
+        let set = tactic_split_set(mut s)?
+        for lemma in ["ite_eq_left","ite_eq_right","dite_eq_left","dite_eq_right"] {
+            tactic_simp_add_const(mut s,s.name(lemma),false,true,1000,mut set)?
+        }
+        let next = if local is .Some(id) {
+            let .Some((v,t)) = tactic_simp_proof(mut s,sub,s.terms.mk(.FVar { id }),ty,mut set,stx)? else { fail .Unsupported("split closed the goal") }
+            if t == ty { sub } else { tactic_assert_all(mut s,mut f,sub,[s.fvars[id].name],[t],[v],[id],stx)?.0 }
+        } else {
+            let r = tactic_simp_run(mut s,target,mut set)?
+            tactic_simp_retarget(mut s,sub,target,r,stx)?
+        }
+        progress = progress || next != sub
+        goals.push(next)
+    }
+    if !progress { return .None }
+    s.ctx = d.ctx
+    let v = tactic_constant_app(mut s,"dite",[term_type_level(mut s,target)?],[target,cond,inst,branches[0],branches[1]])?
+    tactic_assign(mut s,g,v,stx)?
+    .Some(move goals)
+}
+
+/// SplitIf.discharge?: a hypothesis of the goal, or `¬¬p` from `p`.
+priv fn tactic_split_discharge(mut s: State, ty: u64, set: TacticSimpSet) -> Option<u64> fails { ElabError } {
+    let prop = instantiate_mvars(mut s,ty)?
+    let inner = Option.None<u64>
+    if tactic_app_of(mut s,prop,"Not",1) is .Some(a) && tactic_app_of(mut s,a[0],"Not",1) is .Some(b) { inner = .Some(b[0]) }
+    let ctx = s.ctx
+    while ctx != 0 {
+        let c = s.contexts[ctx]
+        ctx = c.parent
+        if !meta_ctx_has(s,set.base_ctx,c.fvar) || tactic_is_aux(s,c.fvar) { continue }
+        let h = s.terms.mk(.FVar { id: c.fvar })
+        if is_def_eq(mut s,prop,s.fvars[c.fvar].ty,.Reducible)? { return .Some(h) }
+        if inner is .Some(p) && is_def_eq(mut s,p,s.fvars[c.fvar].ty,.Reducible)? {
+            return .Some(tactic_constant_app(mut s,"not_not_intro",[],[p,h])?)
+        }
+    }
+    .None
 }
