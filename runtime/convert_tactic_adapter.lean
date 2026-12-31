@@ -78,6 +78,21 @@ structure Answer where
   aux : Array AuxTheorem
   auxIdx : Nat
 
+/-- Add a declaration that the native kernel accepted. Lean makes a reserved one, as `f.hcongr_2` or
+    `f.eq_1`, on demand and registers data with it, so it has to come from Lean's own action. -/
+def addAccepted (d : Declaration) : CoreM Unit := do
+  if let [n] := d.getNames then
+    if isReservedName (← getEnv) n then
+      if (← getEnv).containsOnBranch n then return
+      executeReservedNameAction n
+      if (← getEnv).containsOnBranch n then return
+  addDecl d
+
+/-- `mkAuxLemma` may reuse this theorem for the same statement. -/
+def cacheLemma (n : Name) (levelParams : List Name) (type : Expr) : CoreM Unit := do
+  let isPrivate := !(← getEnv).header.isModule || isPrivateName n
+  modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert {type, isPrivate, defeq := false} (n, levelParams)⟩)
+
 private def optionsOf (scope : DispatchScope) : IO Options := do
   let decls ← getOptionDecls
   let mut opts : Options := Elab.async.set {} true
@@ -98,10 +113,8 @@ private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM 
   ctx.runMetaM <| withCurrHeartbeats do
     for ns in scope.activeScopes do activateScoped ns
     for d in scope.aux do
-      addDecl <| .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
-      if d.cached == 1 then
-        let key := {type := d.type, isPrivate := !env.header.isModule || isPrivateName d.name, defeq := false}
-        modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert key (d.name, d.levelParams)⟩)
+      addAccepted <| .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
+      if d.cached == 1 then cacheLemma d.name d.levelParams d.type
     withTheReader Core.Context (fun c => { c with quotContext := scope.quotation, currMacroScope := scope.nextScope }) do
       modifyThe Core.State fun st => { st with
         nextMacroScope := scope.nextScope+1
@@ -113,6 +126,24 @@ private def auxOrder (n : Name) : Nat :=
   match n with
   | .str _ s => ((s.splitOn "_").getLast?.bind String.toNat?).getD 0
   | _ => 0
+
+/-- Move each theorem behind the ones that it uses. A reserved theorem has no number of the generator. -/
+private def dependencyOrder (ds : Array AuxTheorem) : Array AuxTheorem := Id.run do
+  let mut out := #[]
+  let mut done : NameSet := {}
+  let mut stack := ds.toList.map (·, false)
+  while !stack.isEmpty do
+    let (d, ready) :: rest := stack | break
+    stack := rest
+    if done.contains d.name then continue
+    if ready then
+      out := out.push d
+      done := done.insert d.name
+    else
+      let used := d.type.getUsedConstants ++ d.value.getUsedConstants
+      let deps := ds.filter fun e => e.name != d.name && used.contains e.name && !done.contains e.name
+      stack := deps.toList.map (·, false) ++ (d, true) :: rest
+  return out
 
 /-- The theorems of `ext` that `env` lacks, or none when it also has another new constant. -/
 private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := Id.run do
@@ -126,7 +157,7 @@ private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := I
       | some (m,_) => m == n
       | none => false
     out := out.push ⟨n, t.levelParams, t.type, t.value, if known true || known false then 1 else 0⟩
-  return some (out.qsort fun a b => auxOrder a.name < auxOrder b.name)
+  return some (dependencyOrder (out.qsort fun a b => auxOrder a.name < auxOrder b.name))
 
 /-- A residual goal in the original local context becomes a typed argument of
     the closed proof. Its binder name carries Lean's goal tag. -/
