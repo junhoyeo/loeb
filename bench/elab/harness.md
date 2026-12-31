@@ -78,3 +78,34 @@ reverse references in the reference DAGs. Rankings overlap and describe
 potential impact rather than a predicted increase in coverage. The JSON
 contains every positively ranked command, its seed names, direct and transitive
 totals, reached and unreached counts, and example dependents.
+
+## Library discovery and integration checks
+
+The [strict library survey](library.md) uses a fixed discovery manifest, separate
+from the six tuning targets. Run `library.py --mathlib /absolute/mathlib
+--loeb-elab /absolute/driver --out /path/to/checkpoints --jobs 1
+--report bench/elab/library.md` with the Mathlib dependency LEAN_PATH.
+An interrupted run resumes using the same source, binary, oracle and manifest.
+The cap is two concurrent files; count other active benchmarks against it.
+The 120-second file deadline covers real Lean, strict Löb and verification.
+Do not use a second discovery seed. At final validation only, a private
+seed file, disjoint manifest, checkpoint directory and report all stay outside
+the checkout. Do not publish the seed, manifest or final module names.
+
+For each announced integration base, build the driver from that revision. Record paired
+coverage for all six files with `merge_six.py --base REV --loeb-elab /absolute/driver
+--mathlib /absolute/mathlib`. Capture the full performance/profile report with
+`measure.py` on the latest revision, then pass its directory to `merge_six.py
+--measurements DIR`. The checked-in [history](six-history.json) stores separate
+strict and recovery verdict totals for each file at each revision. Never reuse
+a driver from another revision.
+
+
+The primary library measure runs only on an announced integration base. Do not
+schedule polling or reruns. Every source-oracle run returns both term DAGs and
+per-command local declarations from the same Lean elaboration. `roots.py`
+supplies strict failed-command ancestry; `library_roots.py` assigns unique
+declaration weights, including a separately labeled terminal unvisited suffix.
+The JSON checkpoints keep individual events; `library.md` groups them across
+the sample and identifies the first observed root of each module. A failure of
+Lean itself does not authorize substituting compiled terms for source evidence.

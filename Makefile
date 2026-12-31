@@ -1,11 +1,22 @@
 BLOOD ?= blood
-LEAN ?= elan run leanprover/lean4:v4.35.0 lean
+TOOLCHAIN := elan run leanprover/lean4:v4.35.0
+LEAN ?= $(TOOLCHAIN) lean
+# bench/export/setup.sh builds it from the tag v4.35.0 of lean4export.
+LEAN4EXPORT := .build/lean4export/.lake/build/bin/lean4export
+# Declarations of Lean core whose lean4export closures are the fixtures in reference/export.
+EXPORTS := Nat.add_succ Eq.symm Prod.fst propext Quot.sound funext Acc.rec WellFounded.fix Decidable.decide
+# The constants that the kernel knows by name. kernel/pins_table.blood has the digests of
+# Lean's own declarations of them.
+PINS := Nat Nat.zero Nat.succ Nat.add Nat.sub Nat.mul Nat.pow Nat.gcd Nat.mod Nat.div Nat.beq Nat.ble \
+        Nat.land Nat.lor Nat.xor Nat.shiftLeft Nat.shiftRight Bool Bool.true Bool.false String String.ofList \
+        Char Char.ofNat List List.nil List.cons eagerReduce outParam semiOutParam optParam autoParam
 
 MATHLIB_REV := 56a005855ea17e0b0958f73ec801ae140b0a1679
 MATHLIB_PROOFS := reference/mathlib/Mathlib.Tactic.GCongr.imp_mono.proof \
                   reference/mathlib/BAll.imp_left.proof reference/mathlib/BAll.imp_right.proof
 
-.PHONY: build test verify verify-audit verify-mathlib check-fixtures benchmark differential differential-lean
+.PHONY: build test verify verify-audit verify-export verify-mathlib check-fixtures benchmark differential differential-lean \
+        corpus benchmark-export differential-export hostile
 
 build:
 	mkdir -p .build
@@ -31,11 +42,32 @@ check-fixtures: build
 	.build/loeb import reference/mathlib/Mathlib.Tactic.GCongr.imp_mono.proof
 	.build/loeb import reference/mathlib/BAll.imp_left.proof
 	.build/loeb import reference/mathlib/BAll.imp_right.proof
+	for name in $(EXPORTS); do .build/loeb import reference/export/$$name.ndjson || exit 1; done
+
+# Lean writes the fixtures and the pinned digests again byte for byte, and Lean's kernel and
+# Löb agree on hand-written files, on generated inductive declarations and on the literal rules.
+verify-export: build
+	mkdir -p .build/export .build/pins
+	for name in $(EXPORTS); do \
+		$(TOOLCHAIN) leanexport Init -- $$name > .build/export/$$name.ndjson && \
+		cmp reference/export/$$name.ndjson .build/export/$$name.ndjson || exit 1; \
+	done
+	$(TOOLCHAIN) leanexport Init -- $(PINS) > .build/pins/lean435.ndjson
+	elan run leanprover/lean4:v4.37.1 leanexport Init -- $(PINS) > .build/pins/lean437.ndjson
+	$(BLOOD) run loeb.pins.main -- .build/pins/lean435.ndjson .build/pins/lean437.ndjson > .build/pins/pins_table.blood
+	cmp kernel/pins_table.blood .build/pins/pins_table.blood
+	sh bench/export/setup.sh
+	python3 bench/export/benchmark.py --self-test --loeb .build/loeb
+	python3 bench/literals/replay.py $(LEAN4EXPORT) .build/loeb
+	python3 bench/inductive/oracle.py --out .build/inductive_oracle_tests.blood
+	cmp kernel/inductive_oracle_tests.blood .build/inductive_oracle_tests.blood
+	python3 bench/inductive/geq_oracle.py --out .build/level_order_tests.blood
+	cmp kernel/level_order_tests.blood .build/level_order_tests.blood
 
 verify-audit: build
 	python3 reference/audit/verify.py
 
-verify: test verify-audit
+verify: test verify-audit verify-export
 	python3 bench/mathlib/benchmark.py --self-test
 	$(LEAN) reference/Kernel.lean
 	$(LEAN) examples/Term.lean
@@ -83,3 +115,29 @@ differential-lean: build
 differential: differential-lean benchmark
 	python3 bench/differential/fuzz.py --loeb .build/loeb --corpus .build/report.bundles \
 		--out .build/differential --seed 1 --mutants-per-bundle 20
+
+# Deep, huge and malformed exports must end with an answer: exit status 0 or 1, within
+# 60 s and 2 GB.
+hostile: build
+	python3 bench/hostile/hostile.py --loeb .build/loeb
+
+# The dependency closure of each selected Mathlib theorem and of 189 declarations of Lean
+# core, one lean4export file for each.
+corpus: build
+	test -n "$(MATHLIB)"
+	test "$$(git -C "$(MATHLIB)" rev-parse HEAD)" = "$(MATHLIB_REV)"
+	python3 bench/export/closures.py build
+	python3 bench/export/closures.py mathlib --out .build/corpus/mathlib --mathlib "$(MATHLIB)"
+	python3 bench/export/closures.py core --out .build/corpus/core
+
+benchmark-export: corpus
+	python3 bench/export/benchmark.py --corpus .build/corpus/mathlib --loeb .build/loeb \
+		--output .build/export-report-mathlib.json
+	python3 bench/export/benchmark.py --corpus .build/corpus/core --loeb .build/loeb \
+		--output .build/export-report-core.json
+
+differential-export: corpus
+	python3 bench/export/fuzz.py --corpus .build/corpus/mathlib --loeb .build/loeb \
+		--out .build/fuzz-mathlib --seed 1 --mutants-per-file 20
+	python3 bench/export/fuzz.py --corpus .build/corpus/core --loeb .build/loeb \
+		--out .build/fuzz-core --seed 1 --mutants-per-file 20
