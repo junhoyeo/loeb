@@ -3,7 +3,7 @@
 Run `python3 bench/elab/compare.py FILE.lean` with `loeb-elab` on PATH or
 pass `--loeb-elab /path/to/binary`. Set LEAN_PATH for external imports; pass
 `--mathlib /absolute/path/to/mathlib` for a Mathlib source. The driver is invoked
-as `loeb-elab FILE.lean [--mathlib DIR]`. Use `--details` for per-constant
+as `loeb-elab FILE.lean --search SOURCE_ROOT --search LEAN_LIB [--mathlib DIR]`. Use `--details` for per-constant
 results or `--evidence saved.jsonl` to replay stdout from a previous run.
 The exit status is zero only for a nonempty exact match with no unmatched rows
 or driver errors. The alphabetically first differences are included by default.
@@ -22,7 +22,11 @@ nullable `value` roots. For an example, dump a one-line file. Node and metadata
 layouts are in DumpEnv.lean. Kernel-irrelevant expression metadata is removed;
 binder names and annotations are retained. DAG numbering and sharing may differ.
 
-The frontend's per-command JSONL can add a `declarations` array of objects in
+The first JSONL row is `{"file": "...", "import_ms": 0.0}`. Following
+rows carry `name`, `names` (all constants introduced), `status`, byte
+offsets `start` and `end`, and `parse_ms`, `elab_ms`, `kernel_ms`.
+Earlier driver builds omit the header and `names`; their import time is
+unavailable. A command can add a `declarations` array of objects in
 this format. It may contain any number of generated constants. A successful
 named row without evidence is an error, even if it claims kernel acceptance.
 Unsupported or failed rows should include a name and reason; a failure that
@@ -35,3 +39,15 @@ conservatively disallow self-reference, sorryAx, and new local dependencies.
 No schema field can request or override a passing verdict.
 
     nice python3 bench/elab/compare_tests.py
+
+With `--trust-olean`, failed commands remain failed for every name even if the
+driver recovered their terms from the installed module. Benchmarks use the
+default without recovery. A recovered declaration is never term evidence.
+
+Run the 100-file suite with `nice python3 bench/elab/features.py`, optionally
+filtering by substring (e.g. `meta/`) or passing `--loeb-elab /path/to/driver`.
+Lean must reject negative examples with an error diagnostic; a missing executable,
+crash or unsupported response is not a passing negative test. With `--replay`,
+fixtures are built in a temporary project and the installed `loeb-replay`
+second-checks the exact named positive theorems. Exit 2 means incomplete export
+coverage. These replay verdicts are separate from source elaborator results.
