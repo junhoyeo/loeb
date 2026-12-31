@@ -4,8 +4,10 @@ pub struct ModuleRecovery {
     module: Option<u64> = .None,
     image: ModuleImage = ModuleImage {},
     constants: Map<u64,u64> = Map.new(),
+    sorted_lines: Vec<u64> = [],
     lines: Map<u64,Vec<u64>> = Map.new(),
     extension_entries: Map<u64,Vec<(u64,ModuleExt,u64)>> = Map.new(),
+    tokens: Map<(u64,str),u64> = Map.new(),
     restored: Set<u64> = Set.new(),
 }
 
@@ -125,6 +127,10 @@ priv fn module_prepare_recovery(mut s: State, module: u64) needs { std.sys.Fs } 
         let es = module_array(img,module_child(img,pair,1)?)?
         for j in 0..module_count(img,es) {
             let p = module_item(img,es,j)?
+            if k is .Parser {
+                let (scope,o) = module_scoped(mut img,mut s.names,p)?
+                if o.tag == 0 { recovery.tokens.insert((scope,module_string(img,module_child(img,o,0)?)?),p); continue }
+            }
             let .Some(owner) = module_extension_owner(mut img,mut s.names,k,p)? else { continue }
             let entries = recovery.extension_entries.remove(owner) ?? []
             entries.push((sequence,k,p))
@@ -132,6 +138,8 @@ priv fn module_prepare_recovery(mut s: State, module: u64) needs { std.sys.Fs } 
             recovery.extension_entries.insert(owner,move entries)
         }
     }
+    recovery.sorted_lines = recovery.lines.keys()
+    recovery.sorted_lines.sort()
     recovery.image = move img
     recovery.module = .Some(module)
     s.modules.recovery = move recovery
@@ -165,46 +173,88 @@ priv fn module_dependencies(ts: Terms, c: ConstInfo) -> Set<u64> {
     uses
 }
 
+/// Recursor rules are installed together for the inductive block (RecursorVal.all).
+/// Declaration.mutualDefnDecl likewise permits recursion among unsafe or partial
+/// DefinitionVals with the same membership. Safe definitions do not get this exception.
+priv fn module_mutual_group(mut img: ModuleImage, mut ns: Names, c: ConstInfo, p: u64) -> Option<(u8,Vec<u64>)> fails { ElabError } {
+    if c.kind is .Recursor { all, .. } {
+        if all.is_empty() { fail module_bad(p) }
+        return .Some((7u8,all.clone()))
+    }
+    if c.kind is .Definition { .. } {
+        let ci = module_obj(img,p)?
+        let val = module_obj(img,module_child(img,ci,0)?)?
+        let safety = module_byte(img,val,0)?
+        if safety == 0 || safety == 2 {
+            let ap = module_child(img,val,3)?
+            let all = module_names(mut img,mut ns,ap)?
+            if all.len() > 1 && all.contains(c.name) { return .Some((safety,move all)) }
+        }
+    }
+    .None
+}
+
 priv fn module_recover_core(mut s: State, mut recovery: ModuleRecovery, first: u64, last: u64) -> Vec<u64> fails { ElabError } {
     let names: Vec<u64> = []
-    let chosen: Set<u64> = Set.new()
-    for line in recovery.lines.keys_view() {
-        if line < first || line > last { continue }
+    let lo: u64 = 0
+    let hi = recovery.sorted_lines.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if recovery.sorted_lines[mid] < first { lo = mid+1 } else { hi = mid }
+    }
+    for ix in lo..recovery.sorted_lines.len() {
+        let line = recovery.sorted_lines[ix]
+        if line > last { break }
         let .Some(group) = recovery.lines.get_view(line) else { continue }
         for n in group {
             if recovery.restored.contains(n) { continue }
             names.push(n)
-            let _ = chosen.insert(n)
         }
     }
     let infos: Map<u64,ConstInfo> = Map.new()
-    let counts: Map<u64,u64> = Map.new()
-    let dependents: Map<u64,Vec<u64>> = Map.new()
-    let ready: Vec<u64> = []
+    let groups: Map<(u8,Vec<u64>),u64> = Map.new()
+    let members: Vec<Vec<u64>> = []
+    let group_of: Map<u64,u64> = Map.new()
     for n in names {
         let .Some(p) = recovery.constants.get_cloned(n) else { fail module_bad(n) }
         let c = module_constant(mut recovery.image,mut s.names,mut s.terms,p,n)?
-        let count: u64 = 0
-        for dep in module_dependencies(s.terms,c).items_view() {
-            if dep == n || s.env.by_name.contains(dep) { continue }
-            if chosen.contains(dep) { count += 1; module_recovery_group(mut dependents,dep,n) }
+        let mut_group = module_mutual_group(mut recovery.image,mut s.names,c,p)?
+        let g = members.len()
+        if mut_group is .Some(key) {
+            if groups.get_cloned(key) is .Some(id) { g = id }
+            else { groups.insert(key,g) }
         }
-        counts.insert(n,count)
-        if count == 0 { ready.push(n) }
+        if g == members.len() { members.push([]) }
+        members[g].push(n)
+        group_of.insert(n,g)
         infos.insert(n,move c)
+    }
+    let counts = Vec.filled<u64>(members.len(),0)
+    let dependents: Map<u64,Vec<u64>> = Map.new()
+    let ready: Vec<u64> = []
+    for g in 0..members.len() {
+        let deps: Set<u64> = Set.new()
+        for n in members[g] {
+            let .Some(c) = infos.get_view(n) else { fail module_bad(n) }
+            for dep in module_dependencies(s.terms,c).items_view() {
+                if s.env.by_name.contains(dep) { continue }
+                if group_of.get_cloned(dep) is .Some(h) && h != g { let _ = deps.insert(h) }
+            }
+        }
+        counts[g] = deps.len()
+        for h in deps.items_view() { module_recovery_group(mut dependents,h,g) }
+        if deps.is_empty() { ready.push(g) }
     }
     let order: Vec<u64> = []
     let i: u64 = 0
     while i < ready.len() {
-        let n = ready[i]
+        let g = ready[i]
         i += 1
-        order.push(n)
-        if dependents.get_view(n) is .Some(ds) {
+        for n in members[g] { order.push(n) }
+        if dependents.get_view(g) is .Some(ds) {
             for d in ds {
-                let prev = counts.get_cloned(d) ?? 0
-                if prev == 0 { fail module_bad(d) }
-                counts.insert(d,prev-1)
-                if prev == 1 { ready.push(d) }
+                counts[d] -= 1
+                if counts[d] == 0 { ready.push(d) }
             }
         }
     }
@@ -225,7 +275,28 @@ priv fn module_recover_core(mut s: State, mut recovery: ModuleRecovery, first: u
         }
     }
     exts.sort_by { a,b => a.0.cmp(b.0) }
-    for e in exts { module_extension(mut s,mut recovery.image,e.1,e.2)? }
+    for e in exts {
+        if e.1 is .Parser {
+            let (scope,o) = module_scoped(mut recovery.image,mut s.names,e.2)?
+            if o.tag == 3 {
+                let decl = module_named(mut recovery.image,mut s.names,o,1)?
+                let .Some(id) = s.env.by_name.get_cloned(decl) else { fail module_bad(o.at) }
+                if s.env.consts[id].kind is .Definition { value, .. } {
+                    // Derive ownership of token entries from this descriptor's symbols.
+                    // Adjacent token entries need not belong to this notation.
+                    let result = try module_descr_term(mut s,value,0)
+                    if result is .Ok(root) {
+                        for token in module_descr_tokens(s.modules.extensions,root) {
+                            if recovery.tokens.remove((scope,token.clone())) is .Some(ptr) {
+                                module_extension(mut s,mut recovery.image,.Parser,ptr)?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        module_extension(mut s,mut recovery.image,e.1,e.2)?
+    }
     for n in order { let _ = recovery.restored.insert(n) }
     ids
 }

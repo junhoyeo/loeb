@@ -20,8 +20,8 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     let theorem = kind == "theorem"
     let sig_idx: u64 = if instance { 4 } else if example { 1 } else { 2 }
     let decl_id = if instance { s.stx_arg(s.stx_arg(d, 3), 0) } else { s.stx_arg(d, 1) }
-    if instance && decl_id == 0 { fail .Unsupported("generated instance name") }
-    if instance && (command_present(s, s.stx_arg(d, 2)) || command_present(s, s.stx_arg(s.stx_arg(d, 0), 0))) {
+    let generated = instance && decl_id == 0
+    if instance && command_present(s, s.stx_arg(s.stx_arg(d, 0), 0)) {
         fail .Unsupported("instance priority or scope")
     }
     if command_present(s, s.stx_arg(mods, 5)) || command_present(s, s.stx_arg(mods, 6)) { fail .Unsupported("unsafe, partial or nonrec declaration") }
@@ -37,7 +37,7 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     defer s.scope.curr_namespace = namespace_id
     defer s.scope.universes.truncate(scope_count)
     let name: u64 = 0
-    if !example {
+    if !example && !generated {
         let ident = command_ident(s, s.stx_arg(decl_id, 0))?
         let root = s.name("_root_")
         name = command_replace_prefix(mut s.names, ident, root, 0) ?? s.names.append(namespace_id, ident)
@@ -59,8 +59,17 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     let binders = command_args(s, s.stx_arg(sig, 0))
     let spec = s.stx_arg(sig, 1)
     if s.names.show(s.stx_kind(sig)) == "Lean.Parser.Command.optDeclSig" { spec = s.stx_arg(spec, 0) }
-    let (xs, expected) = command_header(mut s, binders, spec, name)?
+    let (xs, expected) = elab_term_header(mut s, binders, s.stx_arg(spec, 1), s.terms_elab.auto_bound_levels)?
+    if generated {
+        let .Some(t) = expected else { fail command_fail(s, sig, "instance type expected") }
+        name = command_instance_name(mut s, mk_pi(mut s, xs, t)?)?
+        if vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public") { name = command_private_name(mut s, name) }
+    }
     s.terms_elab.auto_bound_levels = false
+    let old_match_owner = s.matching.decl_name
+    defer s.matching.decl_name = old_match_owner
+    s.matching.decl_name = name
+    let rec_fun: Option<u64> = .None
     let value: Option<u64> = .None
     let selected: Vec<u64> = []
     if theorem && expected is .Some(t) {
@@ -71,18 +80,39 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     if kind != "axiom" {
         let rhs = s.stx_arg(d, sig_idx + 1)
         if kind == "opaque" { rhs = s.stx_arg(rhs, 0) }
-        if s.names.show(s.stx_kind(rhs)) != "Lean.Parser.Command.declValSimple" { fail .Unsupported("declaration body without :=") }
-        if command_present(s, s.stx_arg(d, sig_idx + 2)) || command_present(s, s.stx_arg(rhs, 3)) { fail .Unsupported("deriving or where declarations") }
-        for hint in command_args(s, s.stx_arg(rhs, 2)) { if command_present(s, hint) { fail .Unsupported("termination hint") } }
-        value = .Some(elab_term_and_synthesize(mut s, s.stx_arg(rhs, 1), expected)?)
+        if command_present(s, s.stx_arg(d, sig_idx + 2)) { fail .Unsupported("deriving clause") }
+        let body = s.stx_arg(rhs, 1)
+        if term_kind(s, rhs) == "Lean.Parser.Command.whereStructInst" {
+            if command_present(s, s.stx_arg(rhs, 2)) { fail .Unsupported("local where declarations") }
+            body = s.stx_node(s.name("Lean.Parser.Term.structInst"), [0, 0, body, 0, 0, 0], s.stx[rhs].start, s.stx[rhs].end)
+        } else if term_kind(s, rhs) == "Lean.Parser.Command.declValSimple" {
+            if command_present(s, s.stx_arg(rhs, 3)) { fail .Unsupported("local where declarations") }
+            for hint in command_args(s, s.stx_arg(rhs, 2)) { if command_present(s, hint) { fail .Unsupported("termination hint") } }
+        } else if term_kind(s, rhs) == "Lean.Parser.Command.declValEqns" {
+            let eqns = s.stx_arg(rhs, 0)
+            if command_present(s, s.stx_arg(eqns, 2)) { fail .Unsupported("equation where declarations") }
+            for hint in command_args(s, s.stx_arg(eqns, 1)) { if command_present(s, hint) { fail .Unsupported("equation termination hint") } }
+            body = s.stx_node(s.name("Lean.Parser.Term.fun"), [0, s.stx_arg(eqns, 0)], s.stx[rhs].start, s.stx[rhs].end)
+            if kind == "definition" && expected is .Some(t) {
+                let rec_ty = mk_pi(mut s, xs, t)?
+                let short = s.names.str(0, s.names.last(name))
+                rec_fun = .Some(s.push_local(LocalDecl { name: short, info: .Default, ty: rec_ty }))
+            }
+        } else { fail .Unsupported("declaration body syntax") }
+        value = .Some(elab_term_and_synthesize(mut s, body, expected)?)
     }
     let ty = if expected is .Some(t) { instantiate_mvars(mut s, t)? }
         else if value is .Some(v) { infer_type(mut s, v)? } else { fail command_fail(s, d, "missing declaration type") }
     ty = mk_pi(mut s, xs, ty)?
     if value is .Some(v) { value = .Some(mk_lambda(mut s, xs, v)?) }
+    if rec_fun is .Some(f) && value is .Some(v) && s.terms.facts[v].fvar {
+        let defs = compile_recursion(mut s, [name], [f], [ty], [v])?
+        value = .Some(defs[0])
+    }
     if !theorem { selected = command_section_vars(mut s, outer, ty, value, false)? }
     ty = mk_pi(mut s, selected, ty)?
     if value is .Some(v) { value = .Some(mk_lambda(mut s, selected, v)?) }
+    if !meta_process_postponed(mut s, true)? { fail .Unsupported("unresolved declaration constraints") }
     ty = command_generalize(mut s, ty)?
     if value is .Some(v) { value = .Some(instantiate_mvars(mut s, v)?) }
     let params = command_params(s, scope_count, ty, value)?
@@ -93,7 +123,12 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     let id = s.add_const(ConstInfo { name, params: move params, ty, kind: move info })
     if example { let _ = s.env.by_name.remove(name); return }
     errdefer command_forget(mut s, id)
-    if instance { add_instance(mut s, name, 1000)? }
+    if instance {
+        let prio = s.stx_arg(s.stx_arg(d, 2), 0)
+        let p = if prio == 0 { 1000u64 } else { command_priority(s, s.stx_arg(prio, 3))? }
+        add_instance(mut s, name, p)?
+        s.env.reducibility.insert(name, .Instances)
+    }
     command_apply_attrs(mut s, name, attrs)?
     if protected_decl { let _ = s.env.protected.insert(name) }
     if kind == "abbrev" { s.env.reducibility.insert(name, .Reducible) }
