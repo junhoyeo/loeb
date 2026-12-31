@@ -145,7 +145,7 @@ private def isSyntaxCode (c : ConstantInfo) : Bool :=
     they exist. So it does not matter when they come. -/
 private def isOnDemand (env : Environment) : Name → Bool
   | .anonymous => false
-  | .str p s => isReservedName env (.str p s) || isOnDemand env p
+  | .str p s => s == "_arg_pusher" || isReservedName env (.str p s) || isOnDemand env p
   | .num p i => isReservedName env (.num p i) || isOnDemand env p
 
 /-- A constant in which the change differs from `expected`, apart from the theorems that Lean makes

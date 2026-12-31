@@ -2,12 +2,19 @@ namespace loeb.elab
 
 /// Saved addresses are local to a module's chain of parts. Different modules can have
 /// overlapping addresses; no saved address is ever dereferenced as a machine pointer.
+///
+/// `starts` has a bit for each object of a part that was checked as a whole. It is empty for a part
+/// whose objects are checked when they are read.
 pub struct ModulePart {
     data: ModuleData, starts: Vec<u8>, base: u64, root: u64, gmp: bool,
 }
 
 pub struct ModuleImage {
     parts: Vec<ModulePart> = [],
+    /// Check the objects of the next parts when they are read, not all of them at once.
+    on_read: bool = false,
+    /// The path of the module, for errors.
+    file: str = "",
     /// The mappings of parts that are still read from a copy.
     cold: Vec<(u64,ModuleData)> = [],
     /// The extensions of the module with the addresses of their entries, in the order of the file,
@@ -31,7 +38,23 @@ priv fn module_slot(img: ModuleImage, o: ModuleObj, i: u64) -> u64 {
     if i < o.held.to_u64() { o.w[i] } else { img.parts[o.part].data.word(o.at+8+8*i) }
 }
 
-priv fn module_bad(at: u64) -> ElabError { .Message { text: "malformed compacted Lean object", pos: at } }
+priv const MALFORMED: str = "malformed compacted Lean object"
+
+priv fn module_bad(at: u64) -> ElabError { .Message { text: MALFORMED.clone(), pos: at } }
+
+/// Say which file is damaged. The offset in that file is not a position in the source.
+priv fn module_blame(file: str, e: ElabError) -> ElabError {
+    if e is .Message { text, pos: at } && text == MALFORMED && file != "" { return .Message { text: "$MALFORMED at byte $at of $file", pos: 0 } }
+    e.clone()
+}
+
+/// The same for the first bytes of a file, which also say what wrote it.
+priv fn module_blame_head(file: str, e: ElabError) -> ElabError {
+    if e is .Unsupported { what } { return .Unsupported("$what: $file") }
+    module_blame(file,e)
+}
+
+priv fn module_damaged(img: ModuleImage, at: u64) -> ElabError { module_blame(img.file,module_bad(at)) }
 
 priv fn module_span(at: u64, size: u64, end: u64) fails { ElabError } {
     if at > end || size > end - at { fail module_bad(at) }
@@ -80,7 +103,13 @@ priv fn module_push_part(mut img: ModuleImage, move data: ModuleData, move head:
 }
 
 priv fn module_check_part(img: ModuleImage, bytes: [u8]) -> PartHead fails { ElabError } {
-    let end = bytes.len()
+    let head = module_check_head(img,bytes,bytes.len())?
+    head.starts = module_object_starts(img,bytes,head.base,head.gmp)?
+    head
+}
+
+/// Check the first 96 bytes of a part with `end` bytes.
+priv fn module_check_head(img: ModuleImage, bytes: [u8], end: u64) -> PartHead fails { ElabError } {
     if end < 96 || end % 8 != 0 { fail module_bad(0) }
     for i in 0..5 { if bytes[i] != "olean".byte(i) { fail module_bad(i) } }
     if bytes[5] != 2 { fail .Unsupported("compacted region format other than .olean v2") }
@@ -100,25 +129,56 @@ priv fn module_check_part(img: ModuleImage, bytes: [u8]) -> PartHead fails { Ela
         let prev = img.parts.len()-1
         if base < img.parts[prev].base + img.parts[prev].data.len() || gmp != img.parts[prev].gmp { fail module_bad(80) }
     }
-    let starts = module_object_starts(img,bytes,base,gmp)?
-    PartHead { starts: move starts, base, root, gmp }
+    PartHead { starts: [], base, root, gmp }
 }
 
 priv fn module_obj(img: ModuleImage, addr: u64) -> ModuleObj fails { ElabError } {
-    if addr % 8 != 0 { fail module_bad(addr) }
+    if addr % 8 != 0 { fail module_damaged(img,addr) }
     for i in 0..img.parts.len() {
         let part = img.parts[i]
         if addr < part.base { break }
         let at = addr-part.base
         if at >= part.data.len() { continue }
-        if part.starts[at/64] & (1u8 << ((at/8)%8).to_u8()) == 0 { fail module_bad(at) }
+        let on_read = part.starts.is_empty()
+        if on_read { if at < 96 { fail module_damaged(img,at) } }
+        else if part.starts[at/64] & (1u8 << ((at/8)%8).to_u8()) == 0 { fail module_damaged(img,at) }
         let r = module_words(part.data,at)
         let head = r.head
         let tag = (head >> 56).to_u8()
+        if on_read && !module_object_fits(part.data,at,head) { fail module_damaged(img,at) }
         let size = if tag == 246 { if r.held != 0 { r.w[0] } else { part.data.word(at+8) } } else { (head >> 32) & 0xffff }
         return ModuleObj { part: i, at, addr, tag, slots: (head >> 48) & 0xff, size, held: r.held, w: r.w }
     }
-    fail module_bad(addr)
+    fail module_damaged(img,addr)
+}
+
+/// The checks of `module_object_starts` for one object, apart from its pointers and the text of a
+/// string. `module_child`, `module_item` and `module_string` check those when they read them. Bytes
+/// inside of another object pass when they look like an object.
+@inline
+priv fn module_object_fits(d: ModuleData, at: u64, head: u64) -> bool {
+    let size = (head >> 32) & 0xffff
+    if head >> 56 > 243 { return module_sized_fits(d,at,head) }
+    head & 0xffffffff == 0 && size <= d.len()-at && size >= 8+8*((head >> 48) & 0xff)
+}
+
+priv fn module_sized_fits(d: ModuleData, at: u64, head: u64) -> bool {
+    let tag = head >> 56
+    let size = (head >> 32) & 0xffff
+    let room = d.len()-at
+    if head & 0xffffffff != 0 { return false }
+    if tag == 246 || tag == 248 || tag == 249 {
+        let h = if tag == 249 { 32u64 } else { 24u64 }
+        if size != 1 || room < h { return false }
+        let count = d.word(at+8)
+        let width = if tag == 246 { 8u64 } else if tag == 249 { 1u64 } else { (head >> 48) & 0xff }
+        if width == 0 || count > (room-h)/width || d.word(at+16) != count { return false }
+        return tag != 249 || count != 0 && d.byte(at+h+count-1) == 0
+    }
+    // `module_nat_text` checks the limbs of a large number.
+    if tag == 250 { return size >= 24 && size <= room }
+    if tag == 244 || tag == 253 { return size == 16 && size <= room }
+    (tag == 251 || tag == 252) && size == 24 && size <= room && d.word(at+16) == 0
 }
 
 /// An object of an earlier part starts at `addr`. This needs only the results of its check.
@@ -129,7 +189,8 @@ priv fn module_check_start(img: ModuleImage, addr: u64) fails { ElabError } {
         if addr < part.base { break }
         let at = addr-part.base
         if at >= part.data.len() { continue }
-        if part.starts[at/64] & (1u8 << ((at/8)%8).to_u8()) == 0 { fail module_bad(at) }
+        // The full check of a part needs a full check of the parts before it.
+        if part.starts.is_empty() || part.starts[at/64] & (1u8 << ((at/8)%8).to_u8()) == 0 { fail module_bad(at) }
         return
     }
     fail module_bad(addr)
@@ -200,15 +261,15 @@ priv fn module_shape(o: ModuleObj, tag: u8, slots: u64) fails { ElabError } {
 }
 
 priv fn module_child(img: ModuleImage, o: ModuleObj, i: u64) -> u64 fails { ElabError } {
-    if o.tag > 243 || i >= o.slots { fail module_bad(o.at) }
+    if o.tag > 243 || i >= o.slots { fail module_damaged(img,o.at) }
     let p = module_slot(img,o,i)
-    if p % 2 == 0 && p >= o.addr { fail module_bad(o.at) }
+    if p % 2 == 0 && p >= o.addr { fail module_damaged(img,o.at) }
     p
 }
 
 priv fn module_byte(img: ModuleImage, o: ModuleObj, i: u64) -> u8 fails { ElabError } {
     let off = 8 + 8*o.slots + i
-    if off >= o.size { fail module_bad(o.at) }
+    if off >= o.size { fail module_damaged(img,o.at) }
     (module_slot(img,o,off/8-1) >> (8*(off%8))).to_u8()
 }
 
@@ -221,9 +282,9 @@ priv fn module_array(img: ModuleImage, addr: u64) -> ModuleObj fails { ElabError
 priv fn module_count(img: ModuleImage, a: ModuleObj) -> u64 { a.size }
 
 priv fn module_item(img: ModuleImage, a: ModuleObj, i: u64) -> u64 fails { ElabError } {
-    if i >= module_count(img, a) { fail module_bad(a.at) }
+    if i >= module_count(img, a) { fail module_damaged(img,a.at) }
     let p = module_slot(img,a,2+i)
-    if p % 2 == 0 && p >= a.addr { fail module_bad(a.at) }
+    if p % 2 == 0 && p >= a.addr { fail module_damaged(img,a.at) }
     p
 }
 
@@ -232,7 +293,13 @@ priv fn module_string(img: ModuleImage, addr: u64) -> str fails { ElabError } {
     module_shape(o, 249, 0)?
     let b = img.parts[o.part].data
     let len = module_slot(img,o,0)-1
-    try { b.text(o.at+32, o.at+32+len)? } catch { _ => fail module_bad(o.at) }
+    let text = try { b.text(o.at+32, o.at+32+len)? } catch { _ => fail module_damaged(img,o.at) }
+    if img.parts[o.part].starts.is_empty() {
+        let chars: u64 = 0
+        for i in 0..len { if text.byte(i) & 192 != 128 { chars += 1 } }
+        if chars != b.word(o.at+24) { fail module_damaged(img,o.at) }
+    }
+    text
 }
 
 priv fn module_small(p: u64) -> u64 fails { ElabError } {
