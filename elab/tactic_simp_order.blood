@@ -1,0 +1,122 @@
+namespace loeb.elab
+
+priv fn tactic_ac_weight(t: Term) -> u64 {
+    match t {
+        .BVar { .. } => 0, .FVar { .. } => 1, .MVar { .. } => 2, .Sort { .. } => 3, .Const { .. } => 4,
+        .NatLit { .. } | .StrLit { .. } => 5, .Proj { .. } => 7, .App { .. } => 8,
+        .Lam { .. } => 9, .Pi { .. } => 10, .Let { .. } => 11,
+    }
+}
+
+priv fn tactic_ac_children(mut s: State, e: u64) -> Vec<u64> fails { ElabError } {
+    match s.terms.at(e) {
+        .Proj { value, .. } => [value],
+        .Pi { ty,body, .. } | .Lam { ty,body, .. } => [ty,body],
+        .Let { value,body, .. } => [value,body],
+        .App { .. } => {
+            let head = s.terms.head(e)
+            let args = s.terms.args(e)
+            if s.terms.facts[head].loose != 0 { return args }
+            let ty = infer_type(mut s,head)?
+            let out: Vec<u64> = []
+            for arg in args {
+                let w = whnf(mut s,ty,.Reducible)?
+                let .Pi { info,body, .. } = s.terms.at(w) else { fail .Unsupported("ordered simp application telescope") }
+                if info != .InstImplicit { out.push(arg) }
+                ty = s.terms.instantiate(body,[arg])
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn tactic_ac_reduce(mut s: State, e: u64) -> u64 fails { ElabError } {
+    if s.terms.facts[e].loose != 0 { return e }
+    // The ordering disables iota and projection. Do not let regular whnf reduce
+    // them unrestrictedly, which could reverse the orientation of a rule.
+    let t = instance_eta(s.terms,e)
+    let head = s.terms.at(s.terms.head(t))
+    if head is .Proj | .Let | .Lam { fail .Unsupported("ordered simp reduction") }
+    if head is .Const { name, .. } && find_const(mut s,name)? is .Some(id) {
+        if s.env.consts[id].kind is .Recursor || s.env.projections.contains(name) ||
+            s.modules.extensions.matchers.contains(name) { fail .Unsupported("ordered simp recursor or projection") }
+        if s.env.consts[id].kind is .Definition { .. } && whnf(mut s,t,.Reducible)? != t { fail .Unsupported("ordered simp reducible head") }
+    } else if head is .FVar { id } && s.fvars[id].value.is_some() { fail .Unsupported("ordered simp local definition") }
+    t
+}
+
+priv fn tactic_ac_lt(mut s: State, a: u64, b: u64, mut memo: Map<(u64,u64),bool>) -> bool fails { ElabError } {
+    if a == b { return false }
+    if memo.get_cloned((a,b)) is .Some(r) { return r }
+    s.tick()?
+    let x = tactic_ac_reduce(mut s,a)?
+    let y = tactic_ac_reduce(mut s,b)?
+    let lhs = s.terms.at(x)
+    let rhs = s.terms.at(y)
+    let bs = tactic_ac_children(mut s,y)?
+    for child in bs {
+        if !tactic_ac_lt(mut s,child,x,mut memo)? { memo.insert((a,b),true); return true }
+    }
+    let wx = tactic_ac_weight(lhs)
+    let wy = tactic_ac_weight(rhs)
+    if wx > wy { return false }
+    let as = tactic_ac_children(mut s,x)?
+    for child in as { if !tactic_ac_lt(mut s,child,y,mut memo)? { return false } }
+    let r = if wx != wy { wx < wy } else {
+        match (lhs,rhs) {
+            (.BVar(i),.BVar(j)) => i < j,
+            (.FVar(i),.FVar(j)) => {
+                let found = false
+                for id in s.locals(s.ctx) { if id == i { found = true; break }; if id == j { break } }
+                found
+            },
+            (.Const { name: i, .. },.Const { name: j, .. }) => meta_name_order(s.names,i,j) is .Less,
+            (.Sort(i),.Sort(j)) => meta_level_order(s.names,s.terms,i,j) is .Less,
+            (.StrLit(i),.StrLit(j)) => s.terms.strs.keys_view()[i] < s.terms.strs.keys_view()[j],
+            (.NatLit(i),.NatLit(j)) => {
+                let p = s.terms.nats.keys_view()[i]
+                let q = s.terms.nats.keys_view()[j]
+                if p.len() == q.len() { p < q } else { p.len() < q.len() }
+            },
+            (.NatLit(_),.StrLit(_)) => true,
+            (.StrLit(_),.NatLit(_)) => false,
+            (.MVar(_),.MVar(_)) => fail .Unsupported("ordered simp open metavariables"),
+            _ => {
+                if lhs is .App {
+                    let f = s.terms.head(x)
+                    let g = s.terms.head(y)
+                    if tactic_ac_lt(mut s,f,g,mut memo)? { return true }
+                    if tactic_ac_lt(mut s,g,f,mut memo)? { return false }
+                    let n = s.terms.args(x).len()
+                    let m = s.terms.args(y).len()
+                    if n != m { return n < m }
+                }
+                if lhs is .Proj { index: i, .. } && rhs is .Proj { index: j, .. } && i != j { return i < j }
+                if as.len() != bs.len() { fail .Unsupported("ordered simp differing function metadata") }
+                let result = false
+                for i in 0..as.len() {
+                    if tactic_ac_lt(mut s,as[i],bs[i],mut memo)? { result = true; break }
+                    if tactic_ac_lt(mut s,bs[i],as[i],mut memo)? { break }
+                }
+                result
+            },
+        }
+    }
+    memo.insert((a,b),r)
+    r
+}
+
+priv fn tactic_perm_pattern(s: State, a: u64, b: u64, first: u64, mut lr: Map<u64,u64>, mut rl: Map<u64,u64>) -> bool {
+    match (s.terms.at(a),s.terms.at(b)) {
+        (.App { fun: f,arg: x },.App { fun: g,arg: y }) => tactic_perm_pattern(s,f,g,first,mut lr,mut rl) && tactic_perm_pattern(s,x,y,first,mut lr,mut rl),
+        (.MVar(i),.MVar(j)) if i >= first && j >= first => {
+            if lr.get_cloned(i) is .Some(v) { return v == j }
+            if rl.contains(j) || s.mvars[i].ty != s.mvars[j].ty { return false }
+            lr.insert(i,j)
+            rl.insert(j,i)
+            true
+        },
+        _ => a == b,
+    }
+}
