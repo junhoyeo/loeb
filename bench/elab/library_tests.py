@@ -52,6 +52,9 @@ class Survey(unittest.TestCase):
                 result = library.run_one(dict(module="Example", built_count=3), out, library.Budget(1), 1)
             self.assertEqual((result["status"], log.read_text(), list(out.iterdir())), ("killed", "xx", []))
 
+    def test_files_with_compiled_tactics_reserve_the_runtime(self):
+        self.assertEqual([library.reservation(n) for n in (60, 740, 6415)], [2048, 6144, 6415])
+
     def test_budget_bounds_the_running_files(self):
         budget, lock, now, peak = library.Budget(6), threading.Lock(), [0], [0]
         def job(need):
