@@ -108,7 +108,7 @@ def main():
         repo = work / "repo"
         shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns(".git", ".build", "site", "bench"))
         (repo / "compare_loop.blood").write_text(LOOP)
-        for entry, name in [("loeb.cli.main", "loeb"), ("loeb.compare_loop.main", "loop")]:
+        for entry, name in [("loeb.main", "loeb"), ("loeb.compare_loop.main", "loop")]:
             subprocess.run(["blood", "build", entry, "--release", "-o", str(work / name)], cwd=repo, check=True)
         loeb, loop = str(work / "loeb"), str(work / "loop")
 

@@ -44,6 +44,28 @@ declaration. A rejected file prints the kernel error and exits with 1.
 | `make verify-mathlib MATHLIB=DIR` | Lean regenerates the three [Mathlib fixtures](reference/Mathlib.md) from a built checkout. | A built Mathlib v4.35.0 checkout |
 | `make benchmark MATHLIB=DIR` | The [Mathlib benchmark](#mathlib-benchmark) | A built Mathlib v4.35.0 checkout |
 
+## Project layout
+
+Löb is one Blood package. `blood run -- check FILE.lean` runs the default
+entry, and `make build` writes a standalone binary to `.build/loeb`.
+
+| Path | Responsibility |
+| --- | --- |
+| `main.blood` | Command line, files and exit status |
+| `kernel/` | Terms, universe levels, substitution, type checking and conversion |
+| `kernel/builtin/` | Types and reduction rules of the Lean primitives |
+| `frontend/` | `.lean` theorem commands, the term elaborator and tactics |
+| `interchange/` | Proofs that Lean exported: single terms and dependency bundles |
+| `examples/` | Lean files that both Lean and Löb check, and a Blood demo |
+| `reference/` | Lean exporters, proof fixtures and comparisons with Lean |
+| `bench/` | The Mathlib benchmark |
+
+The layout follows [Blood's style guide](https://github.com/anomalyco/blood/blob/v0.0.28/docs/style.md)
+and its first-party apps: the manifest and `main.blood` are in the package
+root, folders group one concern and share `namespace loeb`, and tests are in
+`*_tests.blood` files next to the code. Only the kernel is trusted. The
+manifest limits the program to its arguments, files and the terminal.
+
 ## Kernel
 
 The kernel is the trusted part. Parsers, tactics and importers build terms,
@@ -62,16 +84,16 @@ and the kernel checks the final term in every case.
    `Kernel.defeq` checks types first, compares under binders and handles
    function η and proof irrelevance. `Eq.rec` also reduces when both endpoints
    are definitionally equal, and `True.rec` reduces for any proof, as in Lean.
-4. **Primitives.** [builtin.blood](builtin.blood) lists the 37 Lean constants
-   that the kernel knows. The kernel generates their types and reduction
-   rules. A proof file cannot supply or replace them. `Or.rec` and
+4. **Primitives.** [kernel/builtin.blood](kernel/builtin.blood) lists the 37
+   Lean constants that the kernel knows. The kernel generates their types and
+   reduction rules. A proof file cannot supply or replace them. `Or.rec` and
    `Exists.rec` eliminate only into `Prop`. The other recursors eliminate into
    any sort.
 5. **First-order inductives.** `Kernel.inductive` registers a new family in
    `Type` with its constructors and a dependent recursor. Fields are a closed
    earlier type or the family itself. See the
-   [Nat and tree tests](inductive_tests.blood). This API does not read Lean
-   `inductive` declarations.
+   [Nat and tree tests](kernel/inductive_tests.blood). This API does not read
+   Lean `inductive` declarations.
 
 ## Lean source
 
@@ -83,12 +105,12 @@ theorem forward : forall (P Q : Prop), (P -> Q) -> P -> Q := by
   intro P; intro Q; intro f; intro p; apply f; assumption
 ```
 
-The [parser](parser.blood) reads `Prop`, `Type`, `Sort`, `forall`/`∀`,
-`fun`/`λ`, arrows, application and typed lets. Binders are `(x : T)` or
-implicit `{x : T}`. The [elaborator](elaborate.blood) inserts an argument for
-each implicit binder and solves it by first-order unification from the types
-of the other arguments. `@f` passes every argument explicitly and `_` asks
-for an inferred argument:
+The [parser](frontend/parser.blood) reads `Prop`, `Type`, `Sort`,
+`forall`/`∀`, `fun`/`λ`, arrows, application and typed lets. Binders are
+`(x : T)` or implicit `{x : T}`. The [elaborator](frontend/elaborate.blood)
+inserts an argument for each implicit binder and solves it by first-order
+unification from the types of the other arguments. `@f` passes every argument
+explicitly and `_` asks for an inferred argument:
 
 ```lean
 theorem inferredIdentity :
@@ -98,8 +120,9 @@ theorem inferredIdentity :
 
 An argument that unification cannot determine is an error. Binders need
 their types, and source terms cannot name constants yet.
-[Scripts](tactics.blood) use `intro`, `exact`, `apply` and `assumption`,
-separated by semicolons. Tactics do not insert implicit arguments.
+[Scripts](frontend/tactics.blood) use `intro`, `exact`, `apply` and
+`assumption`, separated by semicolons. Tactics do not insert implicit
+arguments.
 
 Lean checks every `.lean` file in [examples](examples) as part of `make verify`.
 

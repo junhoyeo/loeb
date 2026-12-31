@@ -38,7 +38,7 @@ The v1 instructions below are available, plus `const NAME K`. Push the K
 universe levels **before** this instruction, in declaration order, last one on
 top. The importer consumes them and pushes a term. Term arguments are separate
 `app` instructions. The name must be an earlier declaration or a recognized
-[kernel primitive](../builtin.blood) and the arity must match exactly.
+[kernel primitive](../kernel/builtin.blood) and the arity must match exactly.
 There is no opcode to add axioms or arbitrary computation rules.
 
 The kernel checks each declaration at symbolic levels. When a reference uses
