@@ -1,0 +1,194 @@
+namespace loeb
+
+// V2 resolves each reference once, against the prefix of the environment
+// available when its block started. No name can be rebound or call itself.
+priv enum Instruction {
+    Core { op: Opcode },
+    Use { slot: u64 },
+    Primitive { name: str, arity: u64 },
+}
+
+priv struct Template {
+    name: str,
+    arity: u64,
+    theorem: bool,
+    code: Vec<Instruction>,
+}
+
+priv struct Instance {
+    slot: u64,
+    levels: Vec<u64>,
+    term: u64,
+}
+
+priv fn lookup_slot(k: Kernel, name: str) -> Option<u64> {
+    for i in 0..k.library.len() {
+        if k.library[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn read_instruction(k: Kernel, line: str, arity: u64) -> Instruction fails { Error } {
+    if !line.starts_with("const ") {
+        let op = parse_opcode(line)?
+        if op is .Param(n) && n >= arity { fail .BadLevel }
+        return .Core(op)
+    }
+    let words = line.split(" ")
+    if words.len() != 3 { fail .BadTerm }
+    let n = parse_operand(words[2])?
+    if builtin_spec(words[1]) is .Some(spec) {
+        if n != spec.1 { fail .BadLevel }
+        return .Primitive { name: words[1].clone(), arity: n }
+    }
+    let .Some(slot) = lookup_slot(k, words[1]) else { fail .UnknownConstant }
+    if k.library[slot].arity != n { fail .BadLevel }
+    .Use(slot)
+}
+
+// A size bound alone still allows a long chain of applications, binders
+// or successors. Bound input depth before invoking any recursive checker.
+priv fn track_height(k: Kernel, instruction: Instruction, mut heights: Vec<u64>) fails { Error } {
+    let operands = match instruction {
+        .Use(slot) => k.library[slot].arity,
+        .Primitive { arity, .. } => arity,
+        .Core(op) => match op {
+            .Zero | .Param(_) | .Var(_) => 0,
+            .Succ | .Sort => 1,
+            .Max | .IMax | .App | .Lam | .Pi => 2,
+            .Let => 3,
+        },
+    }
+    if heights.len() < operands { fail .BadTerm }
+    let depth: u64 = 0
+    for _ in 0..operands { depth = std.num.max(depth, heights.pop() ?? 0) }
+    if depth >= 512 { fail .BadTerm }
+    heights.push(depth + 1)
+}
+
+priv fn level_arguments(mut stack: Vec<Entry>, arity: u64) -> Vec<u64> fails { Error } {
+    let out = Vec.filled<u64>(arity, 0)
+    let i = arity
+    while i > 0 {
+        i -= 1
+        out[i] = pop_level(mut stack)?
+    }
+    out
+}
+
+// Replaying a checked template substitutes parameters *simultaneously*,
+// including parameters inside max/imax and on nested constant references.
+// Recheck each new specialization rather than trusting a substituted type.
+priv fn specialize(mut k: Kernel, slot: u64, us: Vec<u64>, mut work: u64, depth: u64) -> u64 fails { Error } {
+    if k.library[slot].arity != us.len() { fail .BadLevel }
+    for inst in k.instances {
+        if inst.slot == slot && same_levels(k, inst.levels, us) { return inst.term }
+    }
+    let n = k.library[slot].code.len()
+    // One bundle holds 256 declarations, so a chain in which every reference
+    // needs a new instance of the previous declaration can nest that deep.
+    if depth >= 256 || n > work { fail .OutOfFuel }
+    work -= n
+    let stack: Vec<Entry> = []
+    for i in 0..n {
+        let instruction = k.library[slot].code[i].clone()
+        match move instruction {
+            .Core(op) => {
+                if op is .Param(index) { stack.push(.Level(us[index])) }
+                else { step(mut k, mut stack, op)? }
+            },
+            .Use(dep) => {
+                let args = level_arguments(mut stack, k.library[dep].arity)?
+                stack.push(.Term(specialize(mut k, dep, args, mut work, depth + 1)?))
+            },
+            .Primitive { name, arity } => {
+                let args = level_arguments(mut stack, arity)?
+                stack.push(.Term(k.builtin(name, args)?))
+            },
+        }
+    }
+    if stack.len() != 2 { fail .BadTerm }
+    let value = pop_term(mut stack)?
+    let ty = pop_term(mut stack)?
+    let theorem = k.library[slot].theorem
+    if theorem {
+        let prop = k.term(.Sort(0))?
+        k.check(ty, prop)?
+    }
+    let t = k.define(ty, value, theorem)?
+    k.instances.push(Instance { slot, levels: us.clone(), term: t })
+    t
+}
+
+/// Resolve a checked declaration or a primitive at explicit Lean universe arguments.
+pub fn Kernel.resolve(mut k: Kernel, name: str, us: Vec<u64>) -> u64 fails { Error } {
+    for u in us { if u >= k.levels.len() { fail .BadLevel } }
+    let .Some(slot) = lookup_slot(k, name) else { return k.builtin(name, us)? }
+    let work = k.budget
+    specialize(mut k, slot, us, mut work, 0)?
+}
+
+@derive(Copy)
+priv struct Mark {
+    nodes: u64, levels: u64, env: u64, builtins: u64, library: u64, instances: u64,
+}
+
+priv fn rollback_bundle(mut k: Kernel, mark: Mark) {
+    k.nodes.truncate(mark.nodes)
+    k.levels.truncate(mark.levels)
+    k.env.truncate(mark.env)
+    k.builtins.truncate(mark.builtins)
+    k.library.truncate(mark.library)
+    k.instances.truncate(mark.instances)
+}
+
+priv fn bundle_name(name: str) fails { Error } {
+    if name.is_empty() { fail .BadTerm }
+    for c in name.chars() {
+        if c < 33 || c == 127 || std.text.is_whitespace(c) { fail .BadTerm }
+    }
+}
+
+priv fn import_bundle(mut k: Kernel, source: str) -> u64 fails { Error } {
+    if source.len() > 2097152 { fail .BadTerm }
+    let lines = source.lines()
+    if lines.len() < 3 || lines.len() > 65536 + 513 { fail .BadTerm }
+    let mark = Mark {
+        nodes: k.nodes.len(), levels: k.levels.len(), env: k.env.len(),
+        builtins: k.builtins.len(), library: k.library.len(), instances: k.instances.len(),
+    }
+    errdefer rollback_bundle(mut k, mark)
+    let i: u64 = 1
+    let total: u64 = 0
+    let root: u64 = 0
+    while i < lines.len() {
+        let header = lines[i].split(" ")
+        i += 1
+        if header.len() != 3 || (header[0] != "def" && header[0] != "theorem") { fail .BadTerm }
+        bundle_name(header[1])?
+        if builtin_spec(header[1]).is_some() || lookup_slot(k, header[1]).is_some() { fail .BadTerm }
+        if k.library.len() - mark.library >= 256 { fail .BadTerm }
+        let arity = parse_operand(header[2])?
+        if arity > 32 { fail .BadLevel }
+        let code: Vec<Instruction> = []
+        let heights: Vec<u64> = []
+        while i < lines.len() && lines[i] != "end" {
+            if code.len() >= 4096 || total >= 65536 { fail .BadTerm }
+            let instruction = read_instruction(k, lines[i], arity)?
+            track_height(k, instruction, mut heights)?
+            code.push(move instruction)
+            total += 1
+            i += 1
+        }
+        if i == lines.len() { fail .BadTerm }
+        i += 1
+        k.library.push(Template {
+            name: header[1].clone(), arity, theorem: header[0] == "theorem", code: move code,
+        })
+        // Check even unused declarations for *all* symbolic parameter values.
+        let us: Vec<u64> = []
+        for p in 0..arity { us.push(k.parameter(p)) }
+        root = k.resolve(header[1], us)?
+    }
+    root
+}

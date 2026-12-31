@@ -28,4 +28,7 @@ example : True := by
 
 example (A : Sort u) (B : A → Sort v) : Sort (imax u v) := ∀ a, B a
 example (A : Sort u) : Sort (max u u) := A
+
+example (motive : True → Type) (h : motive True.intro) (t : True) : @True.rec motive h t = h := rfl
+example (A : Type) (a : A) (motive : (b : A) → a = b → Type) (h : motive a rfl) (p : a = a) : @Eq.rec A a motive h a p = h := rfl
 end LoebReference
