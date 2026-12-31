@@ -1,0 +1,91 @@
+namespace loeb.elab
+
+// A parser that a library defines as a Lean value: the elaborated form of `leading_parser` and
+// of the combinators becomes the descriptor that `syntax` would give. Any other function is refused.
+
+priv fn parser_function_push(mut s: State, move d: ModuleDescr) -> u64 {
+    s.modules.extensions.descriptors.push(move d)
+    s.modules.extensions.descriptors.len()-1
+}
+
+/// The second operand of `>>` and `<|>`, which is `fun _ : Unit => p`.
+priv fn parser_function_thunk(s: State, t: u64) -> u64 fails { ElabError } {
+    if s.terms.at(t) is .Lam { body, .. } && s.terms.facts[body].loose == 0 { return body }
+    fail .Unsupported("computed parser operand")
+}
+
+priv fn parser_function_prec(mut s: State, t: u64) -> u64 fails { ElabError } {
+    if s.terms.at(t) is .Const { name, .. } {
+        match s.names.show(name) { "Lean.Parser.maxPrec" => return 1024, "Lean.Parser.argPrec" => return 1023, "Lean.Parser.leadPrec" => return 1022, _ => {} }
+    }
+    module_descr_nat(mut s,t)?
+}
+
+/// withAntiquot (mkAntiquot label kind true false) (leadingNode kind maxPrec p)
+priv fn parser_function_node(mut s: State, anti: u64, node: u64, depth: u64) -> u64 needs { std.sys.Fs } fails { ElabError } {
+    let a = s.terms.args(anti); let b = s.terms.args(node)
+    if s.names.show(module_descr_head(s,anti)?) != "Lean.Parser.mkAntiquot" || a.len() != 4 ||
+        s.names.show(module_descr_head(s,node)?) != "Lean.Parser.leadingNode" || b.len() != 3 { fail .Unsupported("antiquotation of a parser function") }
+    let kind = module_descr_name(mut s,b[0],0)?
+    if module_descr_name(mut s,a[1],0)? != kind || !module_descr_bool(mut s,a[2])? || module_descr_bool(mut s,a[3])? || parser_function_prec(mut s,b[1])? != 1024 {
+        fail .Unsupported("options of a leading_parser")
+    }
+    let label = module_descr_string(s.terms,a[0])?
+    let body = parser_function_descr(mut s,b[2],depth+1)?
+    parser_function_push(mut s,.Antiquot {label,kind,body})
+}
+
+priv fn parser_function_descr(mut s: State, t: u64, depth: u64) -> u64 needs { std.sys.Fs } fails { ElabError } {
+    if depth > 160 { fail .Unsupported("deep parser function") }
+    let head = module_descr_head(s,t)?
+    let name = s.names.show(head)
+    let a = s.terms.args(t)
+    match (name,a.len()) {
+        ("Lean.Parser.withCache",2) => return parser_function_descr(mut s,a[1],depth+1)?,
+        ("Lean.Parser.withAntiquot",2) => return parser_function_node(mut s,a[0],a[1],depth)?,
+        ("HAndThen.hAndThen",6) | ("HOrElse.hOrElse",6) => {
+            let and = name == "HAndThen.hAndThen"
+            let inst = s.terms.args(a[3])
+            if inst.len() != 2 || s.names.show(module_descr_head(s,inst[1])?) != (if and { "Lean.Parser.instAndThenParser" } else { "Lean.Parser.instOrElseParser" }) {
+                fail .Unsupported("overloaded parser operator")
+            }
+            let left = parser_function_descr(mut s,a[4],depth+1)?
+            let right = parser_function_descr(mut s,parser_function_thunk(s,a[5])?,depth+1)?
+            return parser_function_push(mut s,.Binary {name:s.name(if and { "andthen" } else { "orelse" }),left,right})
+        },
+        ("Lean.Parser.symbol",1) => return parser_function_push(mut s,.Symbol {text:module_descr_string(s.terms,a[0])?}),
+        ("Lean.Parser.nonReservedSymbol",2) => return parser_function_push(mut s,.NonReserved {text:module_descr_string(s.terms,a[0])?,ident:module_descr_bool(mut s,a[1])?}),
+        ("Lean.Parser.unicodeSymbol",3) => return parser_function_push(mut s,.Unicode {text:module_descr_string(s.terms,a[0])?,ascii:module_descr_string(s.terms,a[1])?,preserve:module_descr_bool(mut s,a[2])?}),
+        ("Lean.Parser.categoryParser",2) => return parser_function_push(mut s,.Category {name:module_descr_name(mut s,a[0],0)?,prec:parser_function_prec(mut s,a[1])?}),
+        ("Lean.Parser.termParser",1) => return parser_function_push(mut s,.Category {name:s.name("term"),prec:parser_function_prec(mut s,a[0])?}),
+        ("Lean.Parser.Term.matchAlt",1) | ("Lean.Parser.Term.matchAlts",1) => {
+            if s.names.show(module_descr_head(s,a[0])?) != "Lean.Parser.termParser" || parser_function_prec(mut s,(s.terms.args(a[0]))[0])? != 0 { fail .Unsupported("right-hand side of a match parser") }
+            return parser_function_push(mut s,.Parser {decl:head})
+        },
+        ("Lean.Parser.Command.declModifiers",1) => {
+            let inline = module_descr_bool(mut s,a[0])?
+            return parser_function_push(mut s,.Const {name:s.name(if inline { "nestedDeclModifiers" } else { "declModifiers" })})
+        },
+        ("Lean.Parser.checkColGt",1) => return parser_function_push(mut s,.Const {name:s.name("colGt")}),
+        ("Lean.Parser.checkWsBefore",1) => return parser_function_push(mut s,.Const {name:s.name("ws")}),
+        ("Lean.Parser.checkNoWsBefore",1) => return parser_function_push(mut s,.Const {name:s.name("noWs")}),
+        // The position of a hygieneInfo depends on the stack of the function that calls it.
+        ("Lean.Parser.hygieneInfo",_) => fail .Unsupported("hygieneInfo in a parser function"),
+        _ => {},
+    }
+    if a.len() == 1 && s.names.show(s.names.parent(head)) == "Lean.Parser" {
+        let alias = s.names.str(0,s.names.last(head))
+        let _ = parser_descr_alias(mut s,alias,1)?
+        let arg = parser_function_descr(mut s,a[0],depth+1)?
+        return parser_function_push(mut s,.Unary {name:alias,arg})
+    }
+    if !a.is_empty() { fail .Unsupported("parser combinator $name") }
+    if parser_builtin_ref(s,head).is_some() { return parser_function_push(mut s,.Parser {decl:head}) }
+    if s.names.show(s.names.parent(head)) == "Lean.Parser" {
+        let alias = s.names.str(0,s.names.last(head))
+        let _ = parser_descr_alias(mut s,alias,0)?
+        return parser_function_push(mut s,.Const {name:alias})
+    }
+    let _ = parser_load_descr(mut s,head)?
+    parser_function_push(mut s,.Parser {decl:head})
+}
