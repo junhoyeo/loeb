@@ -1,33 +1,125 @@
 # Löb — Lean in Blood
 
-**Our goal is 100% compatibility with Lean 4.**
+Löb is a Lean 4 proof checker written in [Anomaly Blood](https://github.com/anomalyco/blood).
+It can also inspect a theorem’s statement, show which instances give its terms
+their meaning, and compare it with a specification you trust. Once you have a
+proof export, all three checks run locally without loading the author’s project.
 
-Löb (ASCII: Loeb) is named after Martin Löb. It is an implementation of Lean 4
-written in [Anomaly Blood](https://github.com/anomalyco/blood). It reads `.lean`
-source. It is not a separate language.
+**Our goal is 100% compatibility with Lean 4.** This is a research prototype.
+It supports a [subset of Lean](#status) and is not a replacement for Lean’s
+kernel. The name honors Martin Löb. The executable is `loeb`.
 
-The goal is not reached yet. The table separates what is verified today from
-what is missing. Each verified entry has a command below that reproduces it.
+| Command | Input | Question |
+| --- | --- | --- |
+| `loeb audit FILE --decl NAME` | `leanexport` NDJSON | What does this theorem say? Can Löb replay its proof? |
+| `loeb audit FILE --decl NAME --against SPEC` | Two independent exports | Did the statement or a definition it uses change? |
+| `loeb check FILE` | A single `.lean` theorem | Does this supported source file elaborate and check? |
+| `loeb import FILE` | A Löb `.proof` file | Does the kernel check each declaration in the bundle? |
+
+## Try it
+
+For `audit`, build from source. The v0.1.0 release predates this command.
+Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
+as pinned in [package.blood](package.blood). With the Blood launcher, run
+`blood toolchain install 0.0.28` first. No other packages are required.
+
+```sh
+make build
+.build/loeb audit reference/audit/via.ndjson --decl AuditDemo.via
+.build/loeb check examples/Tactic.lean
+.build/loeb import reference/dependencies.proof
+```
+
+The first command after the build replays a theorem and its dependency. Both
+check in a fresh Blood kernel. Now try a theorem that deserves a closer look:
+
+```sh
+.build/loeb audit reference/audit/numeral.ndjson --decl AuditDemo.numeral
+```
+
+In [the example](reference/audit/Samples.lean), `7` is a natural-number
+literal, but a local instance supplies zero as its value. The theorem reads
+`(7 : Nat) = 0`. The audit returns **exit 1** and reports, in part:
+
+```text
+Nat equality after reduction: 0 = 0
+Axioms: none
+Blood replay: unsupported — OfNat: inductive family not implemented by the kernel
+Statement comparison: not requested
+Meaning: 1 different, 0 unresolved, 1 matched
+
+type.arg[1] · OfNat.ofNat · different
+  expected: 7
+  actual: 0
+  instance: AuditDemo.shifted
+  → Nat literal: OfNat.ofNat at index 7 should denote 7
+  → unfold OfNat.ofNat
+  → unfold AuditDemo.shifted
+  → project OfNat[0]
+  → Selected application reduces to 0
+```
+
+These are separate results. Löb can follow the instance and evaluate the
+operands even though its proof kernel cannot yet check the `OfNat` structure.
+**Unsupported means unchecked**, not rejected. The audit never submits a new
+proof of `0 = 0` in place of the original proof.
+
+## Audit a Lean export
+
+Use a trusted build to produce an export. In a built Lake project with Lean
+4.35.0 or 4.37.1, replace the module and declaration names below:
+
+```sh
+lake env leanexport MyModule -- MyProject.result > submission.ndjson
+loeb audit submission.ndjson --decl MyProject.result --json
+```
+
+To compare a solution with a challenge or a new proof with an approved
+revision, **export the reference independently**. The target name defaults
+to the same name in both files. Use `--against-decl` if the names differ.
+
+```sh
+loeb audit submission.ndjson --decl MyProject.result \
+  --against challenge.ndjson --against-decl Problem.statement
+```
+
+The comparison follows definitions, not just theorem names. A change inside
+a referenced definition can change the statement even if its printed text is
+identical. A proof-only change is reported separately. Structural agreement
+does not establish that a formal statement captures the intended mathematics.
+
+The audit inspects concrete `Nat` literals, arithmetic, ordering and explicit
+coercions to `Nat`. It reports the selected instance, expected and computed
+values, and steps that led to a discrepancy. It also lists reachable axioms,
+including indirect ones. The default policy permits none.
+
+| Audit exit | Interpretation |
+| --- | --- |
+| `0` | Blood accepted the proof. No reachable axioms or flagged occurrences. Any requested reference matched. A statement may have no applicable rules. |
+| `1` | A concrete difference, reference mismatch, reachable axiom or rejected proof. This takes precedence over incomplete checks. |
+| `2` | An unsupported or inconclusive check, without a definite failure. |
+| `3` | Bad arguments, unreadable or invalid export, or missing or non-theorem target. |
+
+See [the audit guide](reference/Audit.md) for the exact rules, JSON fields,
+limits, and a worked example with two exports. Use controlled inputs: a
+supplied export is not proof of what a particular checkout produced. Do not
+build or import an unfamiliar Lean project on a trusted machine.
 
 ## Status
 
-| Area | Verified today | Missing |
+| Component | Supported | Limits |
 | --- | --- | --- |
-| Proof kernel | Dependent types, universe levels with `max` and `imax`, β, δ, ζ and ι reduction, function η, proof irrelevance, the K rule for `Eq` | Lazy unfolding, unfolding of theorems and fast `Nat` arithmetic ([#14](https://github.com/junhoyeo/loeb/issues/14)). Structure η ([#11](https://github.com/junhoyeo/loeb/issues/11)). |
-| Lean primitives | 37 constants of `Eq`, `And`, `Or`, `Iff`, `Exists`, `True`, `False`, `Nat`, `Bool` and `List`. Lean 4.35.0 supplies each type and the kernel checks that its own type is the same. | Arbitrary `inductive` declarations, structures and classes ([#11](https://github.com/junhoyeo/loeb/issues/11)). Quotients and the axioms `propext`, `Classical.choice` and `Quot.sound` ([#12](https://github.com/junhoyeo/loeb/issues/12)). |
-| Proofs exported by Lean | A declaration with all its dependencies, at any universe levels | `.olean` files and the `lean4export` format ([#16](https://github.com/junhoyeo/loeb/issues/16)) |
-| Mathlib v4.35.0 | 181 of the 1,139 public theorems in 12 modules. The kernel accepted every theorem that Lean could export. | The other 958 need a missing feature and are not exported. See [Mathlib benchmark](#mathlib-benchmark). |
-| Agreement with Lean's kernel | The same verdict as the kernel of Lean 4.35.0 on 181 Mathlib proofs, 173 declarations about the primitives, 20,856 mutated proofs and 15,000 generated uses of universe levels. See [Differential test](#differential-test). | Lean unfolds a theorem when a recursor needs it ([#14](https://github.com/junhoyeo/loeb/issues/14)) |
-| `.lean` source | One `theorem` per file: typed and implicit binders, `@`, `_` arguments, four tactics | Imports, definitions, constants, notation, type classes, pattern matching, the tactic framework ([#13](https://github.com/junhoyeo/loeb/issues/13)) |
+| Standard exports | Read `lean4export` 3.1.0 NDJSON from Lean 4.35.0 and 4.37.1. Inspect definitions, constructors, recursors, projections, literals and axioms. | No direct `.olean` input. Reading a declaration is not kernel acceptance ([#16](https://github.com/junhoyeo/loeb/issues/16)). |
+| Kernel | Dependent types, universes with `max` and `imax`, β, δ, ζ and ι reduction, function η, proof irrelevance and the K rule for `Eq`. | No lazy or theorem unfolding, fast `Nat` arithmetic ([#14](https://github.com/junhoyeo/loeb/issues/14)) or structure η ([#11](https://github.com/junhoyeo/loeb/issues/11)). |
+| Primitives | 37 constants for `Eq`, `And`, `Or`, `Iff`, `Exists`, `True`, `False`, `Nat`, `Bool` and `List`, with types compared against Lean. | No general Lean inductive declarations or structures ([#11](https://github.com/junhoyeo/loeb/issues/11)), quotients or standard axioms ([#12](https://github.com/junhoyeo/loeb/issues/12)). |
+| Source | One theorem with typed and implicit binders, `@`, `_` arguments and four tactics. | No imports, definitions, constants, notation, type classes or general tactic framework ([#13](https://github.com/junhoyeo/loeb/issues/13)). |
+| Mathlib v4.35.0 | The custom `.proof` exporter and kernel checked 181 of 1,139 theorems in 12 modules. | The other 958 were not exported. These are **not** statistics for the NDJSON reader. |
+| Kernel agreement | The same verdict as the kernel of Lean 4.35.0 on 181 Mathlib proofs, 173 declarations about the primitives, 20,856 mutated proofs and 15,000 generated uses of universe levels. See [the differential test](#differential-test). | Lean unfolds a theorem when a recursor needs it ([#14](https://github.com/junhoyeo/loeb/issues/14)). |
 
-Löb is a research prototype. Do not use it as a trusted proof checker.
+## Install a release
 
-## Install
-
-Download a binary from the
-[releases page](https://github.com/junhoyeo/loeb/releases). Each release lists
-the platforms that it has a binary for. Check the file against
-`SHA256SUMS.txt`, unpack it and run `loeb`:
+Choose your platform on the [releases page](https://github.com/junhoyeo/loeb/releases)
+and compare the archive with `SHA256SUMS.txt`. For example, on Apple Silicon:
 
 ```sh
 tar xzf loeb-0.1.0-macos-arm64.tar.gz
@@ -35,28 +127,17 @@ cd loeb-0.1.0-macos-arm64
 ./loeb check examples/Tactic.lean
 ```
 
-For another platform, build from source.
+Use `./loeb` from the extracted directory or put the binary on your `PATH`.
+The `check` and `import` commands print `checked: FILE` and exit with 0 when
+the kernel accepts every declaration. Rejection exits with 1.
 
-## Build from source
-
-Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28),
-pinned in `package.blood`. If you use the Blood launcher, run
-`blood toolchain install 0.0.28` first. The package has no dependencies.
-
-```sh
-make build
-.build/loeb check examples/Tactic.lean
-.build/loeb import reference/dependencies.proof
-```
-
-`check` reads Lean source. `import` reads a proof that Lean exported. Both
-print `checked: FILE` and exit with 0 only when the kernel accepted every
-declaration. A rejected file prints the kernel error and exits with 1.
+## Verification
 
 | Command | What it verifies | Needs |
 | --- | --- | --- |
 | `make test` | Blood type checker and linter, the test suite on the VM and native engines, the demo, the source examples and the committed proof fixtures | Blood |
-| `make verify` | `make test`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. The verdicts on 160 recorded proofs and 3,200 questions about universe levels equal those of Lean's kernel. | Lean 4.35.0 through `elan`, Python 3 |
+| `make verify-audit` | Export real Lean examples, check the fixtures, exercise the audit CLI and test a corrupted proof. | Lean 4.35.0 through `elan`, Python 3 |
+| `make verify` | `make test` and `make verify-audit`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. The verdicts on 160 recorded proofs and 3,200 questions about universe levels equal those of Lean's kernel. | Lean 4.35.0 through `elan`, Python 3 |
 | `make verify-mathlib MATHLIB=DIR` | Lean regenerates the three [Mathlib fixtures](reference/Mathlib.md) from a built checkout. | A built Mathlib v4.35.0 checkout |
 | `make benchmark MATHLIB=DIR` | The [Mathlib benchmark](#mathlib-benchmark) | A built Mathlib v4.35.0 checkout |
 | `make differential-lean` | The parts of the [differential test](#differential-test) that need no Mathlib | Lean 4.35.0 through `elan`, Python 3 |
@@ -73,21 +154,23 @@ entry, and `make build` writes a standalone binary to `.build/loeb`.
 | `kernel/` | Terms, universe levels, substitution, type checking and conversion |
 | `kernel/builtin/` | Types and reduction rules of the Lean primitives |
 | `frontend/` | `.lean` theorem commands, the term elaborator and tactics |
+| `audit/` | Standard Lean exports, interpretation checks, structural comparison, kernel replay and reports |
 | `interchange/` | Proofs that Lean exported: single terms and dependency bundles |
 | `examples/` | Lean files that both Lean and Löb check, and a Blood demo |
 | `reference/` | Lean exporters, proof fixtures and comparisons with Lean |
-| `bench/` | The Mathlib benchmark, the differential test and a timing comparison with Lean |
+| `bench/` | The Mathlib benchmark, the differential test and a [comparison with Lean](bench/lean/compare.py) of checking time and proof size |
+| `site/`, `tools/site/` | The website, and scripts that write its benchmark section, draw its share image and test it |
 
 The layout follows [Blood's style guide](https://github.com/anomalyco/blood/blob/v0.0.28/docs/style.md)
 and its first-party apps: the manifest and `main.blood` are in the package
 root, folders group one concern and share `namespace loeb`, and tests are in
-`*_tests.blood` files next to the code. Only the kernel is trusted. The
+`*_tests.blood` files next to the code. The kernel decides proof acceptance. The
 manifest limits the program to its arguments, files and the terminal.
 
 ## Kernel
 
-The kernel is the trusted part. Parsers, tactics and importers build terms,
-and the kernel checks the final term in every case.
+Parsers, tactics and importers build terms. Only a kernel check of the actual
+proof can report an accepted replay. Semantic findings have a separate path.
 
 1. **Terms and universes.** `Expr` has sorts, de Bruijn variables, constants,
    applications, lambdas, dependent products and typed lets. Index zero is the
@@ -148,7 +231,7 @@ arguments.
 
 Lean checks every `.lean` file in [examples](examples) as part of `make verify`.
 
-## Proofs exported by Lean
+## Löb proof bundles
 
 Append `#loeb_bundle Name` to a Lean file that contains the
 [exporter](reference/Bundle.lean). Lean prints the declaration after all the
@@ -173,7 +256,7 @@ terms without constants.
 ## Mathlib benchmark
 
 `make benchmark MATHLIB=DIR` scans the public theorems of 12 built modules of
-Mathlib v4.35.0. Lean exports each theorem from the compiled library with its
+Mathlib v4.35.0. The custom exporter reads the compiled library and writes each supported theorem with its
 dependencies, and the kernel checks the export. Nothing is stated again by
 hand. The list of modules is in [benchmark.py](bench/mathlib/benchmark.py).
 

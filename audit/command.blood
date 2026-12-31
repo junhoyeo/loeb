@@ -1,0 +1,105 @@
+namespace loeb
+
+priv const AUDIT_USAGE: str = "loeb audit FILE.ndjson --decl NAME [--against FILE.ndjson [--against-decl NAME]] [--json]"
+
+priv struct AuditOptions {
+    file: str,
+    target: str = "",
+    against: str = "",
+    reference_target: str = "",
+    json: bool = false,
+}
+
+priv fn audit_options(args: Vec<str>) -> Option<AuditOptions> {
+    if args.len() < 4 { return .None }
+    let opts = AuditOptions { file: args[1].clone() }
+    let i: u64 = 2
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--json" && !opts.json {
+            opts.json = true
+            continue
+        }
+        if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") { return .None }
+        if flag == "--decl" && opts.target.is_empty() { opts.target = args[i].clone() }
+        else if flag == "--against" && opts.against.is_empty() { opts.against = args[i].clone() }
+        else if flag == "--against-decl" && opts.reference_target.is_empty() { opts.reference_target = args[i].clone() }
+        else { return .None }
+        i += 1
+    }
+    if opts.target.is_empty() || (opts.against.is_empty() && !opts.reference_target.is_empty()) { return .None }
+    if opts.reference_target.is_empty() { opts.reference_target = opts.target.clone() }
+    .Some(move opts)
+}
+
+priv struct AuditInput {
+    doc: LeanExport,
+    slot: u64,
+    artifact: AuditArtifact,
+}
+
+priv enum AuditFailure { Message { reason: str } }
+
+priv fn read_audit_input(path: str, target: str) -> AuditInput needs { std.sys.Fs } fails { AuditFailure } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, AUDIT_MAX_BYTES) catch {
+        _ => fail .Message("cannot read regular file within 32 MiB"),
+    }
+    let source = bytes.to_str() catch { _ => fail .Message("not UTF-8") }
+    let doc = read_lean_export(source) catch { reason => fail .Message("$reason") }
+    let .Some(slot) = doc.lookup.lookup(target) else { fail .Message("theorem not found") }
+    if doc.decls[slot].kind != .Theorem { fail .Message("target is not a theorem") }
+    let artifact = AuditArtifact {
+        target: target.clone(), sha256: std.enc.hex_str(std.crypto.sha256(bytes.view_of())),
+        lean: doc.version.clone(), revision: doc.revision.clone(),
+    }
+    AuditInput { doc: move doc, slot, artifact: move artifact }
+}
+
+priv fn build_audit(opts: AuditOptions) -> AuditReport needs { std.sys.Fs } fails { AuditFailure } {
+    let input = read_audit_input(opts.file, opts.target) catch {
+        AuditFailure.Message(msg) => fail .Message("submission: $msg"),
+    }
+    let reference: Option<AuditArtifact> = .None
+    let comparison = if opts.against.is_empty() {
+        AuditResult { status: .NotRequested, detail: "" }
+    } else {
+        let prior = read_audit_input(opts.against, opts.reference_target) catch {
+            AuditFailure.Message(msg) => fail .Message("reference: $msg"),
+        }
+        reference = .Some(move prior.artifact)
+        compare_exports(input.doc, input.slot, prior.doc, prior.slot)
+    }
+    let deps = audit_closure(input.doc, input.slot, false) catch { reason => fail .Message("dependency graph: $reason") }
+    let axioms: Vec<str> = []
+    for i in deps {
+        let d = input.doc.decls[i]
+        if d.kind == .Axiom { axioms.push(input.doc.names[d.name].clone()) }
+    }
+    axioms.sort()
+    let findings = audit_meaning(input.doc, input.slot)
+    let coverage = audit_coverage(findings)
+    let replay = replay_export(input.doc, input.slot)
+    AuditReport {
+        artifact: move input.artifact, reference: move reference, declarations: deps.len(),
+        reduced_equation: reduced_equation(input.doc, input.slot),
+        axioms: move axioms, coverage, findings: move findings, comparison: move comparison, replay: move replay,
+    }
+}
+
+priv fn audit_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(opts) = audit_options(args) else {
+        std.sys.Stdio.eprintln("usage: $AUDIT_USAGE")
+        return 3
+    }
+    let report = build_audit(opts) catch {
+        AuditFailure.Message(msg) => {
+            if opts.json { std.sys.Stdio.write_out("{\"error\":${std.json.encode(msg)}}\n")? }
+            else { std.sys.Stdio.eprintln("audit: $msg") }
+            return 3
+        },
+    }
+    if opts.json { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? }
+    else { std.sys.Stdio.write_out(audit_text(report))? }
+    audit_exit(report)
+}
