@@ -33,9 +33,12 @@ class Speed(unittest.TestCase):
         self.assertEqual(sorted(m for ms in GROUPS.values() for m in ms), sorted(MODULES))
 
     def test_gate(self):
-        budget = {"instructions": 1000, "finished": 10}
+        budget = {"instructions": 1000, "spread": 1.02, "finished": 10}
+        noisy = {**budget, "spread": 1.021}
         self.assertEqual(judge(budget, {"instructions": 1050, "finished": 10}), "ok")
         self.assertIn("over", judge(budget, {"instructions": 1051, "finished": 10}))
+        self.assertEqual(judge(noisy, {"instructions": 1080, "finished": 10}), "ok")
+        self.assertIn("over", judge(noisy, {"instructions": 1081, "finished": 10}))
         self.assertIn("less", judge(budget, {"instructions": 500, "finished": 9}))
 
 
