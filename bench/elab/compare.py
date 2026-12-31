@@ -72,8 +72,14 @@ def evidence_id(commands):
     return h.hexdigest()
 
 
+class Killed(RuntimeError):
+    """Something outside ended the process; this says nothing about the file."""
+
+
 def lean(args):
     p = subprocess.run([*DUMP, *map(str, args)], text=True, capture_output=True)
+    if p.returncode in (-9, 137):
+        raise Killed("Lean oracle")
     if p.returncode:
         raise ValueError("Lean oracle failed: " + (p.stderr + p.stdout)[-2400:])
     return list(lines(p.stdout))
