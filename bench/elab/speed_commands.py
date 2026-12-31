@@ -6,7 +6,8 @@
 
 `find` runs every file of library-sample.json and speed-sample.json and the six target files once, in
 parallel, and keeps the commands whose declarations are all Lean's own terms. `time` repeats the
-files of the commands that lost most, alone, and prints the list. Lean's times come from its profiler,
+files of the commands that lost most, alone, and prints the list. Both keep one result per file, so
+an interrupted run continues. Lean's times come from its profiler,
 without parsing, compilation and linters; Loeb's are elaboration and kernel, without parsing. The
 least time of the runs counts, because other load only adds time.
 """
@@ -104,8 +105,15 @@ def main():
     slower = sum(lost(c) > 0 for c in commands)
     # Loaded runs give a rough order only, so more candidates than places are timed again.
     candidates = sorted(commands, key=lost, reverse=True)[:args.count * 5 // 4]
+    timed = args.out / "timed"
+    timed.mkdir(exist_ok=True)
     for module in sorted({c["module"] for c in candidates}):
-        runs = [bench.times(module) for _ in range(args.repeats)]
+        saved = timed / f"{module}.json"
+        if not saved.exists():
+            runs = [bench.times(module) for _ in range(args.repeats)]
+            saved.write_text(json.dumps(runs) + "\n")
+            print(f"timed {module}", flush=True)
+        runs = [{int(k): v for k, v in run.items()} for run in json.loads(saved.read_text())]
         for c in candidates:
             if c["module"] == module:
                 for k in ("loeb_ms", "kernel_ms", "lean_ms", "lean_extra_ms"):

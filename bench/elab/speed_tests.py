@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """python3 bench/elab/speed_tests.py"""
 import json
+import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from speed import lean_commands, offsets, verdict
+from speed import environment, lean_commands, offsets, own_ratio, verdict
 from measure import MODULES
 from speed_gate import GROUPS, judge
+from speed_report import mean
 
 
 class Speed(unittest.TestCase):
@@ -28,6 +33,26 @@ class Speed(unittest.TestCase):
         rows = lean_commands(output, b"def a\n\ndef b\n", [0, 7])
         self.assertEqual(rows[0], {"ms": 2.0, "extra": 0.5})
         self.assertEqual(rows[7], {"ms": 1.0, "extra": 0.25})
+
+    def test_own_part_is_without_the_imports(self):
+        m = {k: {"cpu_s": v} for k, v in
+             {"loeb_elab": 1.5, "loeb_header": 1.0, "lean": 3.0, "lean_header": 2.0}.items()}
+        self.assertEqual(own_ratio(m, "lean", "cpu_s"), .5)
+        m["lean_header"]["cpu_s"] = 2.99
+        self.assertIsNone(own_ratio(m, "lean", "cpu_s"))
+
+    def test_mean_of_a_ratio_and_its_inverse(self):
+        self.assertAlmostEqual(mean([4, .25]), 1)
+
+    def test_packages_inside_or_beside_mathlib(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            built = [Path(tmp, *p, ".lake/build/lib/lean") for p in (("m",), ("m", ".lake/packages/q"), ("b",))]
+            for p in built:
+                p.mkdir(parents=True)
+            with patch.dict(os.environ, {"LEAN_PATH": ""}):
+                self.assertEqual(environment(Path(tmp, "m"))["LEAN_PATH"], ":".join(map(str, built)))
+            with patch.dict(os.environ, {"LEAN_PATH": "/given"}):
+                self.assertEqual(environment(Path(tmp, "m"))["LEAN_PATH"], "/given")
 
     def test_groups_split_the_six_files(self):
         self.assertEqual(sorted(m for ms in GROUPS.values() for m in ms), sorted(MODULES))
