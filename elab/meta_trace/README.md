@@ -25,8 +25,10 @@ reachable metavariables, assignment changes, transparency, option bits and
 elapsed time. Local and constant names retain their components. The replay
 compares raw assignments and result terms, not just their types. Capture
 exceptions, unsupported options and missing context are not negative answers.
-The worker loads the final public module environment; call-site private
-declarations, environment changes and warm Lean caches are not reconstructed.
+The worker loads the final public module environment and restricts instance
+lookup to the local instances and source-module instances active at the call.
+Private declarations, other environment extensions, and warm Lean caches are
+not reconstructed.
 Differences are leads to reproduce, not proofs of a defect. Per-call timing
 excludes decoding and import; the two engines do not have identical cache state.
 
@@ -70,3 +72,28 @@ reported root by byte position in each frozen survey file. Acceptance means
 that the source command produced a kernel-checked declaration. It does not
 establish structural parity: in particular, the accepted `Matrix.proj_diagonal`
 selects a different `SMulCommClass` instance in its type than Lean does.
+
+## Replay coverage on the merged frontend
+
+The recaptured samples use the same call IDs and quotas. Before adding the
+instance visibility data, we compared all original fields except timing and the
+refined exception tag: all 45,000 input/output records matched. The probe now
+distinguishes Lean's internal stuck exception from other exceptions. A stuck
+outcome counts as equal only if Löb also postpones and the assignments match.
+Scope-argument/delayed metavariables and erased expression metadata still
+prevent exact reconstruction. An unavailable constant is not a negative answer.
+
+At `941600f`, the equality-only sample has 18,130 matches, 45 different
+decisions (all accepted by Lean), 43 assignment differences and 1,782 unsupported
+calls. In the mixed sample, 9,288 reductions match, none differ and 712 are
+unsupported; 4,843 instance searches match, 46 differ and 111 are unsupported.
+Of the matching instance searches, 1,426 are matching stuck outcomes. The
+per-cause counts before and after are in `coverage.json`; labels are exclusive
+and an input may move to a later check after an earlier restriction is removed.
+
+For the 101 originally flagged equality calls, replayed in order per module in
+four passes per process, all outcomes remained equal. Eight first-pass times
+exceeded ten times the original Lean time; no median of the three warm passes
+did. Module initialization, lazy declaration decoding, CPU contention and the
+original Lean cache state affect this comparison. This is not a throughput
+speedup claim.
