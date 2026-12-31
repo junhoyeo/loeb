@@ -3,12 +3,12 @@
 Base 8e29d78, Lean 4.35.0, Mathlib v4.35.0, Blood 0.0.28 (`--release`). MacBook Pro with M1 Pro
 (10 cores, 32 GB), macOS 26.6.2.
 
-**Löb is not faster than Lean in general.** On 38 library files that it completes without
-compiled tactics, it needs 0.89 of Lean's wall time, 0.77 of its CPU time and 1.02
-of its instructions (geometric means, Lean as users run it), and 3.11 times its memory. With the
-switches that take work away from Lean, the wall time is 0.95. A plain file of a user without
-the `module` header takes 1.37 times as long as in Lean. On the small files with `omega` or
-`grind`, Löb is 17 to 26 times slower.
+**Löb is not faster than Lean in general.** On the 40 library files that it completes without
+compiled tactics, it needs 0.89 of Lean's wall time, 0.76 of its CPU time and 1.02
+of its instructions (geometric means, Lean as users run it), and 3.13 times its memory. With the
+switches that take work away from Lean, the wall time is 0.94. A plain file of a user without
+the `module` header takes 1.37 times as long as in Lean. As soon as a file needs `omega`,
+`grind` or `nlinarith`, Löb is 17 to 26 times slower.
 
 ## Which files allow a claim
 
@@ -16,10 +16,10 @@ the `module` header takes 1.37 times as long as in Lean. On the small files with
 and Mathlib (50), drawn with the seed 270127 and frozen in `speed-sample.json`. A file qualifies when
 `loeb-elab` finishes every command and every declaration has Lean's own term. That holds for 41 files:
 40 without the machine for compiled tactics, and `Mathlib.FieldTheory.IntermediateField.Algebraic`
-with it. The files are short, because Löb does not finish the long ones yet: the result
+with it. The files that qualify are short, because Löb does not finish the long ones yet: the result
 says nothing about long files.
 
-`loeb check`, the command for users, is stricter: it accepts only 12 of the 38 files in the table. The others
+`loeb check`, the command for users, is stricter: it accepts only 13 of these 40 files. The others
 stop with "not supported yet", most often at the check that a definition is computable. It rejects
 `Lean.Namespace` at 20:1 ("type class instance expected"), which Lean accepts: a wrong verdict.
 
@@ -88,6 +88,8 @@ Wall, CPU, Instr. and Own instr. are Löb divided by Lean reduced: below 1, Löb
 | Mathlib.Lean.Elab.Tactic.Basic | 0.323 s, 0.319 s | 0.390 s, 0.415 s | 0.386 s, 0.391 s | 3.33 / 3.27 / 3.04 G | 392 / 135 MB | 0.83 | 0.82 | 1.09 | 2.01 | unfinished |
 | Mathlib.Lean.Meta.RefinedDiscrTree | 0.332 s, 0.327 s | 0.381 s, 0.432 s | 0.357 s, 0.363 s | 3.38 / 3.41 / 2.80 G | 399 / 135 MB | 0.93 | 0.90 | 1.21 | 3.79 | unfinished |
 | Mathlib.Probability.Kernel.SetIntegral | 1.401 s, 1.394 s | 1.394 s, 1.421 s | 1.372 s, 1.369 s | 13.44 / 10.61 / 10.31 G | 1647 / 352 MB | 1.02 | 1.02 | 1.30 |  | accepted |
+| Mathlib.RingTheory.Ideal.Lattice | 0.726 s, 0.722 s | 0.939 s, 1.333 s | 0.908 s, 0.993 s | 6.74 / 8.67 / 7.20 G | 1029 / 226 MB | 0.80 | 0.73 | 0.94 | 3.00 | accepted |
+| Mathlib.Util.Tactic | 0.301 s, 0.293 s | 0.382 s, 0.477 s | 0.362 s, 0.369 s | 2.88 / 3.05 / 2.62 G | 380 / 134 MB | 0.83 | 0.79 | 1.10 | 4.82 | unfinished |
 | Std.Async.ContextAsync | 0.245 s, 0.240 s | 0.297 s, 0.369 s | 0.234 s, 0.259 s | 2.46 / 2.76 / 1.86 G | 312 / 82 MB | 1.04 | 0.93 | 1.32 | 1.39 | unfinished |
 | Std.Async.UDP | 0.093 s, 0.090 s | 0.151 s, 0.172 s | 0.132 s, 0.142 s | 0.87 / 1.28 / 1.05 G | 110 / 52 MB | 0.71 | 0.63 | 0.83 | 0.72 | unfinished |
 | Std.Data.DTreeMap.Iterator | 0.148 s, 0.144 s | 0.107 s, 0.112 s | 0.108 s, 0.110 s | 1.40 / 0.82 / 0.80 G | 155 / 43 MB | 1.37 | 1.31 | 1.75 | 6.45 | unfinished |
@@ -97,30 +99,28 @@ Wall, CPU, Instr. and Own instr. are Löb divided by Lean reduced: below 1, Löb
 | Std.Sync.Basic | 0.052 s, 0.049 s | 0.067 s, 0.064 s | 0.066 s, 0.063 s | 0.48 / 0.54 / 0.54 G | 68 / 29 MB | 0.79 | 0.77 | 0.88 |  | accepted |
 | Std.Sync.StreamMap | 0.155 s, 0.150 s | 0.179 s, 0.212 s | 0.174 s, 0.186 s | 1.46 / 1.50 / 1.28 G | 227 / 62 MB | 0.89 | 0.81 | 1.14 | 0.68 | unfinished |
 
-Löb / lean, geometric mean: wall_s 0.93 (0.38 to 1.66, 25 of 42 below 1); cpu_s 0.82 (0.29 to 1.61, 27 of 42 below 1); instructions 1.08 (0.38 to 2.12, 21 of 42 below 1); footprint 3.28 (1.07 to 5.60, 0 of 42 below 1).
+Löb / lean, geometric mean: wall_s 0.92 (0.38 to 1.66, 27 of 44 below 1); cpu_s 0.80 (0.29 to 1.61, 29 of 44 below 1); instructions 1.07 (0.38 to 2.12, 23 of 44 below 1); footprint 3.30 (1.07 to 5.60, 0 of 44 below 1).
 
-Löb / lean_reduced, geometric mean: wall_s 0.98 (0.39 to 1.78, 23 of 42 below 1); cpu_s 0.92 (0.32 to 1.70, 26 of 42 below 1); instructions 1.21 (0.40 to 2.32, 14 of 42 below 1); footprint 3.34 (1.10 to 5.60, 0 of 42 below 1).
+Löb / lean_reduced, geometric mean: wall_s 0.97 (0.39 to 1.78, 25 of 44 below 1); cpu_s 0.91 (0.32 to 1.70, 28 of 44 below 1); instructions 1.20 (0.40 to 2.32, 15 of 44 below 1); footprint 3.35 (1.10 to 5.60, 0 of 44 below 1).
 
 ## Files with `omega`, `grind`, `simp`, `decide`
 
-Four small files of five theorems each. Löb runs `simp` and `decide` itself; `omega` and `grind` start the machine.
+Four small files of five theorems each, and the one Mathlib file that qualifies, whose only heavy proof is
+one `nlinarith`. Löb runs `simp` and `decide` itself; the other tactics start the machine.
 
 | File | Löb wall, CPU | Lean wall, CPU | Lean reduced wall, CPU | Instructions Löb / Lean / reduced | Memory Löb / Lean | Wall | CPU | Instr. | Own instr. | `loeb check` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Mathlib.FieldTheory.IntermediateField.Algebraic | 35.733 s, 35.719 s | 2.040 s, 3.712 s | 2.012 s, 3.529 s | 414.86 / 29.71 / 28.10 G | 6289 / 337 MB | 17.76 | 10.12 | 14.76 | 21.33 | not run |
 | Decide.lean | 0.265 s, 0.259 s | 0.184 s, 0.187 s | 0.186 s, 0.189 s | 2.61 / 1.39 / 1.39 G | 441 / 80 MB | 1.43 | 1.38 | 1.88 | 2.00 | accepted |
 | Grind.lean | 3.268 s, 3.263 s | 0.194 s, 0.200 s | 0.180 s, 0.185 s | 40.24 / 1.37 / 1.35 G | 1625 / 81 MB | 18.10 | 17.65 | 29.73 | 696.40 | accepted |
 | Omega.lean | 5.538 s, 5.531 s | 0.212 s, 0.229 s | 0.203 s, 0.217 s | 63.52 / 1.80 / 1.61 G | 1684 / 83 MB | 27.34 | 25.45 | 39.38 | 195.36 | accepted |
 | Simp.lean | 0.260 s, 0.259 s | 0.182 s, 0.185 s | 0.182 s, 0.184 s | 2.59 / 1.36 / 1.36 G | 444 / 80 MB | 1.43 | 1.41 | 1.91 | 2.92 | accepted |
 
-Löb / lean, geometric mean: wall_s 5.48 (1.43 to 26.08, 0 of 4 below 1); cpu_s 5.26 (1.38 to 24.16, 0 of 4 below 1); instructions 7.80 (1.88 to 35.25, 0 of 4 below 1); footprint 10.58 (5.49 to 20.38, 0 of 4 below 1).
+Löb / lean, geometric mean: wall_s 6.92 (1.43 to 26.08, 0 of 5 below 1); cpu_s 5.93 (1.38 to 24.16, 0 of 5 below 1); instructions 8.76 (1.88 to 35.25, 0 of 5 below 1); footprint 11.85 (5.49 to 20.38, 0 of 5 below 1).
 
-Löb / lean_reduced, geometric mean: wall_s 5.64 (1.43 to 27.34, 0 of 4 below 1); cpu_s 5.43 (1.38 to 25.45, 0 of 4 below 1); instructions 8.05 (1.88 to 39.38, 0 of 4 below 1); footprint 10.62 (5.50 to 20.45, 0 of 4 below 1).
+Löb / lean_reduced, geometric mean: wall_s 7.10 (1.43 to 27.34, 0 of 5 below 1); cpu_s 6.15 (1.38 to 25.45, 0 of 5 below 1); instructions 9.09 (1.88 to 39.38, 0 of 5 below 1); footprint 11.90 (5.50 to 20.45, 0 of 5 below 1).
 
 No ratio for speed/CompiledTactics.lean: {'loeb_elab': ['rejected'], 'loeb': ['rejected', 10], 'lean': ['rejected', 10], 'lean_reduced': ['rejected', 10], 'loeb_header': ['accepted'], 'lean_header': ['accepted']}
-
-Not measured yet: `Mathlib.RingTheory.Ideal.Lattice` and `Mathlib.Util.Tactic`, whose runs went on after the
-quiet period, `Mathlib.FieldTheory.IntermediateField.Algebraic` (about 40 s in Löb, 2.3 s in Lean, single loaded runs),
-and the list of the slowest declarations.
 
 ## The ten largest costs
 
@@ -130,7 +130,7 @@ files without the machine (4.3 s). *Algebraic* is the Mathlib file above (35 s),
 
 | | Cost | Where | Measured |
 | --- | --- | --- | --- |
-| 1 | Lean's elaborator repeats every definition and instance inside the machine | `fr_commit` with `fr_direct` = 0 (`runtime/file_runtime.blood`) | Algebraic: 34 s of 50 s on a loaded machine; one `instance` up to 9.2 s. A theorem goes in directly, in 0.2 to 0.3 s |
+| 1 | Lean's elaborator repeats every definition and instance inside the machine | `fr_commit` with `fr_direct` = 0 (`runtime/file_runtime.blood`) | Algebraic: 34 s of 50 s (traced once on a loaded machine, 36 s when quiet); one `instance` up to 9.2 s. A theorem goes in directly, in 0.2 to 0.3 s |
 | 2 | The start of the machine | `fr_start`: `beginFile` imports the header again in Lean's code, then `rt_import` and `Vm.initialize` | omega: 2.9 s (header 1.0, initialization 1.4, IR 0.5). Algebraic: 10.8 s (8.3, 1.8, 0.7). Lean needs 0.2 s for the whole of `Omega.lean` |
 | 3 | A new kernel for every `addDecl` in the machine | `add_value` (`runtime/lean_add_decl.blood`): `State.new()`, `kernel_load_names`, then `command_admit_tree` over all dependencies | omega: 33% of the run. That is 1.6 s for five proofs, each checked twice this way before the real check. Lean checks one in 4 to 5 ms |
 | 4 | Buffers of the interpreter | `std.rt.buf_grow_val`, `buf_free_bytes`, `buf_resize_aligned`. Each call reads a thread-local counter (`_tlv_get_addr`). A `Frame` owns three containers, and `put` extends `vars` one value at a time | Algebraic: `_tlv_get_addr` alone 10.7%, with the buffer functions 17% |

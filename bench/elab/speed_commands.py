@@ -88,7 +88,7 @@ def main():
     ap.add_argument("--loeb-elab", required=True, type=lambda s: str(Path(s).resolve()))
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--jobs", type=int, default=3)
-    ap.add_argument("--repeats", type=int, default=5)
+    ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--count", type=int, default=20)
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -101,8 +101,9 @@ def main():
             list(pool.map(bench.find, modules))
         return
     commands = list(bench.all())
+    slower = sum(lost(c) > 0 for c in commands)
     # Loaded runs give a rough order only, so more candidates than places are timed again.
-    candidates = sorted(commands, key=lost, reverse=True)[:2 * args.count]
+    candidates = sorted(commands, key=lost, reverse=True)[:args.count * 5 // 4]
     for module in sorted({c["module"] for c in candidates}):
         runs = [bench.times(module) for _ in range(args.repeats)]
         for c in candidates:
@@ -111,7 +112,7 @@ def main():
                     c[k] = round(min(r[c["start"]][k] for r in runs), 2)
     slowest = sorted(candidates, key=lost, reverse=True)[:args.count]
     summary = {"load": os.getloadavg(), "commands": len(commands), "files": len({c["module"] for c in commands}),
-               "loeb_slower": sum(lost(c) > 0 for c in commands),
+               "loeb_slower": slower,
                "total_ms": {k: round(sum(c[k] for c in commands)) for k in ("loeb_ms", "lean_ms", "lean_extra_ms")},
                "slowest": slowest}
     (args.out / "slowest.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1) + "\n")
