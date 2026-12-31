@@ -9,6 +9,8 @@ The default seed is 270435. The catalog pins 92 declaration bodies by source mod
 
 The runner copies the written declaration without its attributes, renames it to a fresh name, and supplies a recorded import and lexical context. This isolates each source mutation from unrelated earlier errors. Lean must accept every unmodified parent. A parent that Löb reports as unsupported is printed as lost, its mutations stay in the corpus, and the run exits with status 2; any other baseline difference stops the run. Ten operators generate edits; the runner removes duplicate source files, shuffles within each operator, then samples operators in round-robin order. Some edits preserve typing. An unsupported result is recorded separately from a rejection. A timeout, unrecognized exit, or false accept fails the run and saves the source. The output directory also retains both diagnostics for every case, the binary digest and the corpus digest.
 
+`reject_files.txt` holds whole files that Löb once accepted and Lean refuses. The runner checks them before the mutations; `--files` checks only them.
+
 This tests the verdict on these sources, not completeness of the elaborator or a proof of soundness. In particular it does not test arbitrary command attributes, module visibility, or every combination of compiler options. The standalone CLI also has regression cases for missing generated declarations and computability.
 
 Result on `12cbd7b`: 1,000 mutations, no false accept, no timeout. All 92 parents are accepted.
