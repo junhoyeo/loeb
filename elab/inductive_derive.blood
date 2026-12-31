@@ -11,7 +11,6 @@ priv fn induct_derivations(mut s: State, opt: u64) -> Vec<u64> fails { ElabError
         let names = resolve_global(mut s, n)?
         if names.len() != 1 || names[0].1 != 0 { fail .Unsupported("unresolved deriving class") }
         let k = names[0].0
-        if !induct_has_handler(mut s,k) { fail .Unsupported("deriving ${s.names.show(k)}") }
         out.push(k)
         i += 2
     }
@@ -40,8 +39,8 @@ priv fn induct_derive_witness(mut s: State, ctor: u64, ps: Vec<u64>, ty: u64, us
         let d = instantiate_mvars(mut s,infer_type(mut s,x)?)?
         let y = instantiate_mvars(mut s,x)?
         if y == x {
-            let dv: Option<u64> = if strukt != 0 && label == "Inhabited" { induct_default_at(mut s,strukt,names[i],us,ps,values)? } else { .None }
-            if dv is .Some(v) { y = v } else {
+            let default_value: Option<(Set<u64>,u64)> = if strukt != 0 && label == "Inhabited" { induct_default_value(mut s,strukt,names[i],us,ps,values)? } else { .None }
+            if default_value is .Some((_,v)) { y = v } else {
                 let level = term_type_level(mut s,d)?
                 let want = induct_builtin_app(mut s,label,[level],[d])?
                 let .Some(inst) = synth_instance(mut s,want)? else { return .None }
@@ -56,7 +55,9 @@ priv fn induct_derive_witness(mut s: State, ctor: u64, ps: Vec<u64>, ty: u64, us
 
 priv fn induct_derive(mut s: State, ind: ConstInfo, requested: Vec<u64>, public_name: u64, mut added: Set<u64>) fails { ElabError } {
     if requested.is_empty() { return }
-    if ind.name != public_name { fail .Unsupported("private deriving") }
+    let public_scope = s.scope.public_scope
+    defer s.scope.public_scope = public_scope
+    if ind.name != public_name || command_project(s.names,ind.name) == s.name("_private") { s.scope.public_scope = false }
     let .Inductive { ctors,nparams,.. } = ind.kind else { fail .Unsupported("deriving non-inductive") }
     let outer = s.ctx
     defer s.ctx = outer
@@ -75,6 +76,7 @@ priv fn induct_derive(mut s: State, ind: ConstInfo, requested: Vec<u64>, public_
     let struct_name = if s.env.structures.contains(ind.name) { ind.name } else { 0 }
     for class_name in requested {
         s.ctx = base_ctx
+        if !induct_has_handler(mut s,class_name) { fail .Unsupported("deriving ${s.names.show(class_name)}") }
         let label = s.names.last(class_name)
         if class_name == s.name("Lean.FromJson") || class_name == s.name("Lean.ToJson") {
             induct_derive_match(mut s,ind,s.names.show(class_name),mut added)?; continue
@@ -92,7 +94,7 @@ priv fn induct_derive(mut s: State, ind: ConstInfo, requested: Vec<u64>, public_
             continue
         }
         let class_ty = induct_builtin_app(mut s,label,[u],[ty])?
-        let inst = command_instance_name(mut s,mk_pi(mut s,vs,class_ty)?)?
+        let inst = induct_instance_name(mut s,ind.name,mk_pi(mut s,vs,class_ty)?)?
         for x in vs { if s.terms.at(x) is .FVar(id) { s.fvars[id].info = .Implicit } }
         let hyps: Vec<(u64,u64)> = []
         let witness: Option<u64> = .None
@@ -133,7 +135,8 @@ priv fn induct_derive(mut s: State, ind: ConstInfo, requested: Vec<u64>, public_
         let aux_binders = vs.clone()
         aux_binders.append_copy(used)
         if label == "Inhabited" {
-            let aux = s.names.str(inst,"default")
+            let prefix = command_private_name(mut s,0)
+            let aux = s.names.str(module_user_name(mut s.names,inst,prefix),"default")
             let av = mk_lambda(mut s,aux_binders,value)?
             induct_add(mut s,ConstInfo { name:aux, params:ind.params.clone(), ty:mk_pi(mut s,aux_binders,ty)?,
                 kind:.Definition { value:av,height:command_height(mut s,av)?,abbreviation:false } })?
@@ -170,4 +173,41 @@ pub fn induct_derive_existing(mut s: State, target: u64, classes: Vec<u64>) fail
 priv fn induct_has_handler(mut s: State,n: u64) -> bool {
     for label in ["Inhabited","Nonempty","BEq","DecidableEq","Repr","Ord","Hashable","Lean.ToJson","Lean.FromJson"] { if n == s.name(label) { return true } }
     false
+}
+
+priv fn induct_instance_name(mut s: State,owner: u64,ty: u64) -> u64 fails { ElabError } {
+    let n = command_instance_name(mut s,ty)?
+    if command_project(s.names,owner) == s.name("_private") { command_private_name(mut s,n) } else { n }
+}
+
+priv fn induct_private_aux(mut s: State,n: u64) -> u64 {
+    if command_project(s.names,n) == s.name("_private") { n } else { command_private_name(mut s,n) }
+}
+
+/// A generator may be unsupported even when the type and its recursors are
+/// complete. Isolate each handler and keep only closed, completed handlers.
+priv fn induct_derive_clauses(mut s: State,ind: ConstInfo,classes: Vec<u64>,user: u64,mut added: Set<u64>) fails { ElabError } {
+    for c in classes {
+        let cp = induct_checkpoint(s)
+        let generated: Set<u64> = Set.new()
+        let result = try induct_derive(mut s,ind,[c],user,mut generated)
+        if result is .Err(e) {
+            let discard: Set<u64> = Set.new()
+            for i in cp.first..s.env.consts.len() {
+                if !s.modules.constants.contains(s.env.consts[i].name) { let _ = discard.insert(s.env.consts[i].name) }
+            }
+            induct_restore_env(mut s,cp.first,discard)
+            restore(mut s,cp.meta)?
+            truncate_instances(mut s,cp.instances)
+            s.modules.extensions.simp.truncate(cp.simp)
+            s.terms_elab.pending.truncate(cp.pending)
+            s.terms_elab.named_holes.truncate(cp.holes)
+            s.ctx = cp.ctx
+            let reason = command_status(e)
+            s.scope.missing_generated.push(CommandMissing { declaration:s.names.show(ind.name),attribute:"deriving ${s.names.show(c)}",name:.None,status:reason.clone() })
+            s.scope.incomplete_aux = .Some("deriving ${s.names.show(c)}: $reason")
+        } else {
+            for n in generated.items_view() { let _ = added.insert(n) }
+        }
+    }
 }

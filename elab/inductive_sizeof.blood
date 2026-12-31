@@ -22,7 +22,8 @@ priv fn induct_size_insts(mut s: State, ps: Vec<u64>) -> Vec<u64> fails { ElabEr
 }
 
 priv fn induct_size_get(mut s: State,x: u64) -> u64 fails { ElabError } {
-    let ty = infer_type(mut s,x)?
+    // Unification with the parameter of `sizeOf` drops a `let` that the type does not use.
+    let ty = meta_consume_let(s.terms,infer_type(mut s,x)?)
     let l = induct_field_level(mut s,ty)?
     let goal = induct_builtin_app(mut s,"SizeOf",[l],[ty])?
     let .Some(inst) = synth_instance(mut s,goal)? else { fail .Unsupported("missing SizeOf instance") }
@@ -40,145 +41,167 @@ priv fn induct_size_ignore(mut s: State,ty: u64) -> bool fails { ElabError } {
     false
 }
 
-/// Lean.Meta.mkSizeOfFn, mkSizeOfInstances, and non-nested sizeOf_spec.
-/// Use the recursor with Nat motives, including its induction hypotheses,
-/// rather than introducing a recursive definition.
-priv fn induct_sizeof(mut s: State, ind: ConstInfo, rec: ConstInfo, mut added: Set<u64>) fails { ElabError } {
-    let .Inductive { nparams,.. } = ind.kind else { return }
-    let .Recursor { nmotives,nminors,nindices,.. } = rec.kind else { return }
-    if nmotives != 1 || rec.params.len() != ind.params.len()+1 || s.terms.at(induct_pi_end(s.terms,ind.ty)) is .Sort(0) { return }
-    if (s.scope.options.get_cloned(s.name("genSizeOf")) ?? "true") == "false" || (find_const(mut s,s.name("SizeOf"))?).is_none() { return }
+/// `1` and `+` on Nat as mkNumeral and mkAdd write them.
+@derive(Copy)
+priv struct InductSizeOps { nat: u64, one: u64, add: u64 }
+
+/// SizeOfSpecNested.Context, and what the declarations of a block share.
+priv struct InductSizes { ops: InductSizeOps, us: u64, np: u64, fns: Vec<u64> = [], recs: Vec<u64> = [], params: Vec<u64> = [], insts: Vec<u64> = [] }
+
+priv fn induct_size_ops(mut s: State) -> InductSizeOps fails { ElabError } {
+    let nat = term_builtin(mut s,"Nat",[])?
+    let lit = s.terms.nat("1")
+    let .Some(num) = synth_instance(mut s,induct_builtin_app(mut s,"OfNat",[0],[nat,lit])?)? else { fail .Unsupported("SizeOf numeral instance") }
+    let one = induct_builtin_app(mut s,"OfNat.ofNat",[0],[nat,lit,num])?
+    let .Some(inst) = synth_instance(mut s,induct_builtin_app(mut s,"HAdd",[0,0,0],[nat,nat,nat])?)? else { fail .Unsupported("SizeOf addition instance") }
+    InductSizeOps { nat,one,add:induct_builtin_app(mut s,"HAdd.hAdd",[0,0,0],[nat,nat,nat,inst])? }
+}
+
+/// Lean.Meta.mkSizeOfInstances for a block: `recs` has the recursors of the types and then those
+/// of the nested occurrences.
+priv fn induct_sizeof(mut s: State,inds: Vec<ConstInfo>,recs: Vec<ConstInfo>,mut added: Set<u64>) fails { ElabError } {
     let ctx = s.ctx
     defer s.ctx = ctx
-    let nat = term_builtin(mut s,"Nat",[])?
-    let one = s.terms.level(.Succ(0))
-    let lit = s.terms.nat("1")
-    let num = induct_builtin_app(mut s,"OfNat",[0],[nat,lit])?
-    let .Some(num_inst) = synth_instance(mut s,num)? else { fail .Unsupported("SizeOf numeral instance") }
-    let unit = induct_builtin_app(mut s,"OfNat.ofNat",[0],[nat,lit,num_inst])?
-    let add_goal = induct_builtin_app(mut s,"HAdd",[0,0,0],[nat,nat,nat])?
-    let .Some(add_inst) = synth_instance(mut s,add_goal)? else { fail .Unsupported("SizeOf addition instance") }
-    let add = induct_builtin_app(mut s,"HAdd.hAdd",[0,0,0],[nat,nat,nat,add_inst])?
-    let us = induct_levels(mut s.terms,ind.params)
-    let ls: Vec<u64> = [one]
-    ls.append_copy(s.terms.list_at(us))
+    let .Inductive { nparams:np,nested,.. } = inds[0].kind else { fail .Unsupported("SizeOf of a constant that is not a type") }
+    let z = InductSizes { ops:induct_size_ops(mut s)?,us:induct_levels(mut s.terms,inds[0].params),np }
+    for j in 0..recs.len() {
+        s.ctx = ctx
+        let n = s.names.str(inds[0].name,"_sizeOf_${j+1}")
+        induct_size_fn(mut s,z.ops,inds[0].params,recs[j],n)?
+        let _ = added.insert(n)
+        z.fns.push(n)
+        z.recs.push(recs[j].name)
+    }
+    for i in 0..inds.len() {
+        s.ctx = ctx
+        let n = s.names.str(inds[i].name,"_sizeOf_inst")
+        induct_size_inst(mut s,inds[i],np,z.us,z.fns[i],n)?
+        add_instance(mut s,n,1000)?
+        let _ = added.insert(n)
+        s.env.reducibility.insert(n,.Instances)
+    }
+    if (s.scope.options.get_cloned(s.name("genSizeOfSpec")) ?? "true") == "false" { return }
+    for ind in inds {
+        let .Inductive { ctors,.. } = ind.kind else { continue }
+        for ctor in ctors {
+            s.ctx = ctx
+            let cp = induct_checkpoint(s)
+            let res = try induct_size_spec(mut s,ind,ctor,nested,mut z,mut added)
+            induct_finish_aux(mut s,cp,ind.name,"sizeOf_spec",[s.names.str(ctor,"sizeOf_spec")],res,mut added)?
+        }
+    }
+}
+
+/// Lean.Meta.mkSizeOfFn: the recursor with Nat motives, including its induction hypotheses.
+priv fn induct_size_fn(mut s: State,ops: InductSizeOps,univs: Vec<u64>,rec: ConstInfo,name: u64) fails { ElabError } {
+    let .Recursor { nparams,nmotives,nminors,.. } = rec.kind else { fail .Unsupported("SizeOf recursor") }
+    let ls: Vec<u64> = [s.terms.level(.Succ(0))]
+    ls.append_copy(s.terms.list_at(induct_levels(mut s.terms,univs)))
     let r = s.terms.mk(.Const { name:rec.name,levels:s.terms.list(move ls) })
     let xs: Vec<u64> = []
     let _ = induct_open(mut s,rec.ty,mut xs,std.u64.MAX)
     let params = xs.slice(0,nparams)
-    let motive = xs[nparams]
-    let major_args = xs.slice(nparams+1+nminors,xs.len())
+    let motives = xs.slice(nparams,nparams+nmotives)
+    let start = nparams+nmotives
+    let major_args = xs.slice(start+nminors,xs.len())
     let insts = induct_size_insts(mut s,params)?
-    let ms: Vec<u64> = []
-    let _ = induct_open(mut s,induct_decl(s,motive)?.ty,mut ms,std.u64.MAX)
-    let f = s.terms.apps(s.terms.apps(r,params),[mk_lambda(mut s,ms,nat)?])
+    let f = s.terms.apps(r,params)
+    for motive in motives {
+        let ms: Vec<u64> = []
+        let _ = induct_open(mut s,induct_decl(s,motive)?.ty,mut ms,std.u64.MAX)
+        f = s.terms.apps(f,[mk_lambda(mut s,ms,ops.nat)?])
+    }
     let minor_ty = infer_type(mut s,f)?
     for i in 0..nminors {
         let .Pi { ty:alt,body,.. } = s.terms.at(minor_ty) else { fail .Unsupported("SizeOf minor type") }
-        let old: Vec<u64> = []
-        let args: Vec<u64> = []
-        let _ = induct_open(mut s,induct_decl(s,xs[nparams+1+i])?.ty,mut old,std.u64.MAX)
-        let _ = induct_open(mut s,alt,mut args,old.len())
-        let ihs: Map<u64,u64> = Map.new()
-        let end = args.len()
-        for j in 0..old.len() {
-            let arg_type = induct_decl(s,old[j])?.ty
-            let tail = induct_pi_end(s.terms,arg_type)
-            if s.terms.head(tail) == motive {
-                let as_ = s.terms.args(tail)
-                let major = s.terms.head(as_[as_.len()-1])
-                if s.terms.at(major) is .FVar(_) { ihs.insert(major,args[j]) }
-                end = std.num.min(end,j)
-            }
-        }
-        let acc = unit
-        for j in 0..end {
-            if induct_size_ignore(mut s,induct_decl(s,old[j])?.ty)? { continue }
-            let val = if ihs.get_cloned(old[j]) is .Some(ih) {
-                let v = ih
-                let ty = infer_type(mut s,v)?
-                while s.terms.at(ty) is .Pi { body,.. } {
-                    let star = term_builtin(mut s,"Unit.unit",[])?
-                    v = s.terms.apps(v,[star])
-                    ty = s.terms.instantiate(body,[star])
-                }
-                v
-            } else { induct_size_get(mut s,args[j])? }
-            acc = s.terms.apps(add,[acc,val])
-        }
-        let lam = mk_lambda(mut s,args,acc)?
+        let lam = induct_size_minor(mut s,ops,motives,induct_decl(s,xs[start+i])?.ty,alt)?
         f = s.terms.apps(f,[lam])
         minor_ty = s.terms.instantiate(body,[lam])
     }
-    f = s.terms.apps(f,major_args)
-    let fname = s.names.str(ind.name,"_sizeOf_1")
     let bs = params.clone()
     bs.append_copy(insts)
     bs.append_copy(major_args)
     for p in params { if s.terms.at(p) is .FVar(id) && s.fvars[id].info == .InstImplicit { s.fvars[id].info = .Implicit } }
-    let ty = mk_pi(mut s,bs,nat)?
-    let val = mk_lambda(mut s,bs,f)?
-    induct_add(mut s,ConstInfo { name:fname,params:ind.params.clone(),ty,
-        kind:.Definition { value:val,height:0,abbreviation:true } })?
-    let _ = added.insert(fname)
-    s.ctx = ctx
+    induct_add(mut s,ConstInfo { name,params:univs.clone(),ty:mk_pi(mut s,bs,ops.nat)?,
+        kind:.Definition { value:mk_lambda(mut s,bs,s.terms.apps(f,major_args))?,height:0,abbreviation:true } })?
+}
+
+/// One minor premise: `1 + ..` over its fields. Functions do not count.
+priv fn induct_size_minor(mut s: State,ops: InductSizeOps,motives: Vec<u64>,general: u64,alt: u64) -> u64 fails { ElabError } {
+    let old: Vec<u64> = []
+    let args: Vec<u64> = []
+    let _ = induct_open(mut s,general,mut old,std.u64.MAX)
+    let _ = induct_open(mut s,alt,mut args,old.len())
+    let ihs: Map<u64,u64> = Map.new()
+    let end = args.len()
+    for j in 0..old.len() {
+        let tail = induct_pi_end(s.terms,induct_decl(s,old[j])?.ty)
+        if !motives.contains(s.terms.head(tail)) { continue }
+        let targets = s.terms.args(tail)
+        let major = s.terms.head(targets[targets.len()-1])
+        if s.terms.at(major) is .FVar(_) { ihs.insert(major,args[j]) }
+        end = std.num.min(end,j)
+    }
+    let acc = ops.one
+    for j in 0..end {
+        if induct_size_ignore(mut s,induct_decl(s,old[j])?.ty)? { continue }
+        let val = if ihs.get_cloned(old[j]) is .Some(ih) {
+            let v = ih
+            let ty = infer_type(mut s,v)?
+            while s.terms.at(ty) is .Pi { body,.. } {
+                let star = term_builtin(mut s,"Unit.unit",[])?
+                v = s.terms.apps(v,[star])
+                ty = s.terms.instantiate(body,[star])
+            }
+            v
+        } else { induct_size_get(mut s,args[j])? }
+        acc = s.terms.apps(ops.add,[acc,val])
+    }
+    mk_lambda(mut s,args,acc)?
+}
+
+priv fn induct_size_inst(mut s: State,ind: ConstInfo,np: u64,us: u64,fn_name: u64,name: u64) fails { ElabError } {
     let shared: Vec<u64> = []
-    let _ = induct_open(mut s,ind.ty,mut shared,nparams+nindices)
-    let ps = shared.slice(0,nparams)
+    let _ = induct_open(mut s,ind.ty,mut shared,std.u64.MAX)
+    let ps = shared.slice(0,np)
     for p in ps { if s.terms.at(p) is .FVar(id) && s.fvars[id].info == .InstImplicit { s.fvars[id].info = .Implicit } }
-    let local_insts = induct_size_insts(mut s,ps)?
-    let head = s.terms.mk(.Const { name:ind.name,levels:us })
-    let dom = s.terms.apps(head,shared)
+    let insts = induct_size_insts(mut s,ps)?
+    let dom = s.terms.apps(s.terms.mk(.Const { name:ind.name,levels:us }),shared)
     let sort = induct_field_level(mut s,dom)?
     let m = induct_local(mut s,s.name("m"),dom,.Default)
     let args = ps.clone()
-    args.append_copy(local_insts)
-    args.append_copy(shared.slice(nparams,shared.len()))
+    args.append_copy(insts)
+    args.append_copy(shared.slice(np,shared.len()))
     args.push(m)
-    let valfn = s.terms.mk(.Const { name:fname,levels:us })
-    let applied = mk_lambda(mut s,[m],s.terms.apps(valfn,args))?
-    let inst_val = induct_builtin_app(mut s,"SizeOf.mk",[sort],[dom,applied])?
-    let inst_ty = induct_builtin_app(mut s,"SizeOf",[sort],[dom])?
-    shared.append_copy(local_insts)
-    let n = s.names.str(ind.name,"_sizeOf_inst")
-    induct_add(mut s,ConstInfo { name:n,params:ind.params.clone(),ty:mk_pi(mut s,shared,inst_ty)?,
-        kind:.Definition { value:mk_lambda(mut s,shared,inst_val)?,height:0,abbreviation:true } })?
-    add_instance(mut s,n,1000)?
-    let _ = added.insert(n)
-    s.env.reducibility.insert(n,.Instances)
-    if (s.scope.options.get_cloned(s.name("genSizeOfSpec")) ?? "true") == "false" { return }
-    let .Inductive { ctors,.. } = ind.kind else { return }
-    for ctor in ctors {
-        s.ctx = ctx
-        let cp = induct_checkpoint(s)
-        let res = try induct_size_spec(mut s,ind,ctor,n,nparams,us,unit,add,sort,one,nat,mut added)
-        induct_finish_aux(mut s,cp,ind.name,"sizeOf_spec",[s.names.str(ctor,"sizeOf_spec")],res,mut added)?
-    }
+    let body = mk_lambda(mut s,[m],s.terms.apps(s.terms.mk(.Const { name:fn_name,levels:us }),args))?
+    shared.append_copy(insts)
+    induct_add(mut s,ConstInfo { name,params:ind.params.clone(),ty:mk_pi(mut s,shared,induct_builtin_app(mut s,"SizeOf",[sort],[dom])?)?,
+        kind:.Definition { value:mk_lambda(mut s,shared,induct_builtin_app(mut s,"SizeOf.mk",[sort],[dom,body])?)?,height:0,abbreviation:true } })?
 }
 
-priv fn induct_size_spec(mut s: State,ind: ConstInfo,ctor: u64,n: u64,nparams: u64,us: u64,unit: u64,
-                         add: u64,sort: u64,one: u64,nat: u64,mut added: Set<u64>) fails { ElabError } {
-        let con = s.terms.mk(.Const { name:ctor,levels:us })
-        let ys: Vec<u64> = []
-        let ret = induct_open(mut s,infer_type(mut s,con)?,mut ys,std.u64.MAX)
-        let ps1 = ys.slice(0,nparams)
-        let ls1 = induct_size_insts(mut s,ps1)?
-        let rhs = unit
-        for j in nparams..ys.len() {
-            if !induct_size_ignore(mut s,induct_decl(s,ys[j])?.ty)? { rhs = s.terms.apps(add,[rhs,induct_size_get(mut s,ys[j])?]) }
-        }
-        let idxs = s.terms.args(ret)
-        idxs.append_copy(ls1)
-        let ifn = s.terms.mk(.Const { name:n,levels:us })
-        let lhs = induct_builtin_app(mut s,"SizeOf.sizeOf",[sort],[ret,s.terms.apps(ifn,idxs),s.terms.apps(con,ys)])?
-        let target = induct_builtin_app(mut s,"Eq",[one],[nat,lhs,rhs])?
-        let body = induct_builtin_app(mut s,"Eq.refl",[one],[nat,rhs])?
-        let zs = ps1.clone()
-        zs.append_copy(ls1)
-        zs.append_copy(ys.slice(nparams,ys.len()))
-        let spec_name = s.names.str(ctor,"sizeOf_spec")
-        induct_add(mut s,ConstInfo { name:spec_name,params:ind.params.clone(),ty:mk_pi(mut s,zs,target)?,
-            kind:.Theorem(mk_lambda(mut s,zs,body)?) })?
-        command_simp(mut s,spec_name)?
-        let _ = added.insert(spec_name)
+/// mkSizeOfSpecTheorem.
+priv fn induct_size_spec(mut s: State,ind: ConstInfo,ctor: u64,nested: bool,mut z: InductSizes,mut added: Set<u64>) fails { ElabError } {
+    let con = s.terms.mk(.Const { name:ctor,levels:z.us })
+    let ys: Vec<u64> = []
+    let ret = induct_open(mut s,infer_type(mut s,con)?,mut ys,std.u64.MAX)
+    z.params = ys.slice(0,z.np)
+    z.insts = induct_size_insts(mut s,z.params)?
+    let rhs = z.ops.one
+    for j in z.np..ys.len() {
+        if !induct_size_ignore(mut s,induct_decl(s,ys[j])?.ty)? { rhs = s.terms.apps(z.ops.add,[rhs,induct_size_get(mut s,ys[j])?]) }
+    }
+    let idxs = s.terms.args(ret)
+    idxs.append_copy(z.insts)
+    let inst = s.terms.apps(s.terms.mk(.Const { name:s.names.str(ind.name,"_sizeOf_inst"),levels:z.us }),idxs)
+    let lhs = induct_builtin_app(mut s,"SizeOf.sizeOf",[induct_field_level(mut s,ret)?],[ret,inst,s.terms.apps(con,ys)])?
+    let one = s.terms.level(.Succ(0))
+    let target = induct_builtin_app(mut s,"Eq",[one],[z.ops.nat,lhs,rhs])?
+    let body = if nested { induct_size_nested(mut s,z,lhs,rhs,mut added)? } else { induct_builtin_app(mut s,"Eq.refl",[one],[z.ops.nat,rhs])? }
+    let zs = z.params.clone()
+    zs.append_copy(z.insts)
+    zs.append_copy(ys.slice(z.np,ys.len()))
+    let name = s.names.str(ctor,"sizeOf_spec")
+    induct_add(mut s,ConstInfo { name,params:ind.params.clone(),ty:mk_pi(mut s,zs,target)?,kind:.Theorem(mk_lambda(mut s,zs,body)?) })?
+    command_simp(mut s,name)?
+    let _ = added.insert(name)
 }
