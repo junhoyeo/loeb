@@ -53,6 +53,8 @@ structure Packet where
   parent : Name
   localEntries : Array (Name × Nat)
   erasedInstances : Array Name
+  universeHoles : Array (Name × Nat)
+  depth : Nat
 
 structure SimpDb where
   rules : Array SimpEntry
@@ -83,6 +85,9 @@ private def database (s : SimpTheorems) (p : Simp.Simprocs) (c : SimpCongrTheore
 -- Preserve live expression metavariables even in dependent sibling goals. The marker
 -- is decoded into a real metavariable before execution and never enters the environment.
 private def markHoles (e : Expr) : Expr :=
+  let e := e.replaceLevel fun l => match l with
+    | .mvar m => some (.param (m.name.str "_tacticReplayLevel"))
+    | _ => none
   e.replace fun t => if t.isMVar then some (mkConst (.str t.mvarId!.name "_tacticReplayMVar")) else none
 
 private partial def collectHoles (e : Expr) (acc : Array Hole) : MetaM (Array Hole) := do
@@ -238,7 +243,22 @@ private unsafe def record (selection : Selection) (out : IO.FS.Stream) (dir : Sy
         unless insts.erased.contains n do active := active.push (n,i.priority)
   let mut erased := #[]
   for n in insts.erased do erased := erased.push n
-  let pkt : Packet := ⟨syntaxTree t.stx, gs.toArray, ci.currNamespace, ci.openDecls, scopes, opts, ci.parentDecl?.getD .anonymous,active,erased⟩
+  let (univs,depth) ← before.runMetaM {} do
+    let mut found : Std.HashSet LMVarId := {}
+    for g in t.goalsBefore do
+      let d ← g.getDecl
+      for l in d.lctx do
+        for e in #[l.type] ++ (l.value? true).toArray do
+          for m in (collectLevelMVars {} (← instantiateMVars e)).result do found := found.insert m
+      for m in (collectLevelMVars {} (← instantiateMVars d.type)).result do found := found.insert m
+    let ctx ← getMCtx
+    -- The closure of expression-hole types may introduce other level holes.
+    for g in gs do
+      for h in g.holes do
+        let d ← (⟨h.id⟩ : MVarId).getDecl
+        for m in (collectLevelMVars {} (← instantiateMVars d.type)).result do found := found.insert m
+    return (found.toArray.map (fun m => (m.name.str "_tacticReplayLevel",ctx.getLevelDepth m)),ctx.depth)
+  let pkt : Packet := ⟨syntaxTree t.stx, gs.toArray, ci.currNamespace, ci.openDecls, scopes, opts, ci.parentDecl?.getD .anonymous,active,erased,univs,depth⟩
   let _ ← CompactedRegion.save (dir / s!"call{cache.count}.bin") `ReplayCall pkt #[] none
   out.putStrLn <| (Json.mkObj [("id", toJson cache.count), ("tactic", toJson tac), ("env", toJson envId),
     ("db",toJson dbId), ("start",toJson (t.stx.getPos? true |>.map (·.byteIdx))),
