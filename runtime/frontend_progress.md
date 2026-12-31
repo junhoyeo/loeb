@@ -10,7 +10,8 @@ The target is to run Lean 4.35.0's frontend on `theorem Tiny.answer : 1 = 1 := r
 | Frontend initialization | lean_array_propagate_mark | 35065a0: array marks propagate without marking aliases. Native Lean and Blood agreed on 128 histories. The VM owner then observed 2,444 initializers, 1,237 of 2,375 modules, and 24,299,125 dispatches. |
 | Frontend initialization | lean_string_contains | 49f4260: consumes the string and compares Unicode scalars. Matched 128 Lean cases; the Tiny theorem probe then completed 4,934 initializers, 2,305 of 2,375 modules, and 27,703,099 dispatches. |
 | Frontend initialization | lean_io_basemutex_new | Observed with rt/lib 5383cd9 + rt/vm 4873e6f. After synchronization support, the VM owner reported **all 5,006 initializers and all 2,375 modules complete**. |
-| Frontend execution | lean_uint64_to_float | First reported after initialization, at 27,815,903 dispatches. The theorem has not yet been verified. |
+| Frontend execution | lean_uint64_to_float | First reported after initialization at 27,815,903 dispatches. a488cca matches Lean on 128 UInt64 conversions plus rounding boundaries. |
+| Frontend execution | lean_io_as_task | Direct replay with a488cca and rt/vm 933e086: all 5,006 initializers and 2,375 modules complete, 28,261,161 dispatches. Reported to the IO/task owner. No Tiny declaration returned. |
 
 The VM owner maintains the effectful execution entry, including initialization, and the native local/metavariable context adapter. The pure runtime lane maintains conversions between native term/name/level arenas and owned Lean objects. Neither frontend declaration equivalence nor a native-goal proof from compiled omega/grind has been established here.
 
