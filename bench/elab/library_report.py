@@ -262,6 +262,7 @@ def render(results, manifest, sig):
         "73a531f": ("430cb8c", 714, 92, 4684),
         "64b6ec8": ("73a531f", 793, 114, 4487),
         "90d6d05": ("64b6ec8", 2105, 60, 3446),
+        "926c454": ("90d6d05", 2313, 88, 3271),
     }.get(sig.get("base", "")[:7])
     if previous and manifest["modules"] == discovery_modules():
         rev, matched, wrong, unreached = previous
@@ -273,7 +274,7 @@ def render(results, manifest, sig):
     parts.extend(root_sections(results))
     exceptions = [r for r in results if r["status"] != "ok"]
     parts += ["## Crashes, timeouts and measurement failures",
-              f"{statuses['crash']} crashes; {statuses['timeout']} timeouts (120 s per file, including the reference check); "
+              f"{statuses['crash']} crashes; {statuses['timeout']} timeouts ({sig['limit_s']} s per file, including the reference check); "
               f"{statuses['protocol error']} protocol errors; {statuses['harness error']} oracle/harness errors. "
               "Crashed files can retain credit only for previously emitted, independently compared terms. Files without a finished comparison "
               "contribute no matches; their built private-module constant counts stay in the denominator."]
