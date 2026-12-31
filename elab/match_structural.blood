@@ -112,9 +112,12 @@ priv fn match_matcher_app(mut s: State, name: u64, levels: u64, nargs: u64) -> O
     .Some((nparams, nindices + 1, move arity, if s.env.consts[id].params.len() == s.terms.list_at(levels).len() { .None } else { .Some(0) }))
 }
 
-/// MatcherApp.addArg? on the dictionary, followed by the alternatives. None if Lean goes on with the
-/// matcher as an ordinary application.
-priv fn match_rec_refine(mut s: State, src: u64, mut r: MatchBelow, dict: u64, shape: (u64, u64, Vec<u64>, Option<u64>)) -> Option<u64> fails { ElabError } {
+/// A matcher application whose alternatives take one more argument: `app` ends before them, and
+/// `vars` has the variables of each, the new one last.
+priv struct MatchAdded { app: u64, vars: Vec<Vec<u64>>, bodies: Vec<u64>, rest: Vec<u64> }
+
+/// MatcherApp.addArg?. None if Lean goes on with the matcher as an ordinary application.
+priv fn match_add_arg(mut s: State, src: u64, dict: u64, shape: (u64, u64, Vec<u64>, Option<u64>)) -> Option<MatchAdded> fails { ElabError } {
     let ctx = s.ctx
     defer s.ctx = ctx
     let (np, nd, arity, uelim) = shape
@@ -176,15 +179,28 @@ priv fn match_rec_refine(mut s: State, src: u64, mut r: MatchBelow, dict: u64, s
         s.ctx = ctx
     }
     if !progress { return .None }
-    for i in 0..bodies.len() {
-        for x in vars[i] { if s.terms.at(x) is .FVar { id } { s.contexts.push(Context { parent: s.ctx, fvar: id }); s.ctx = s.contexts.len() - 1 } }
+    let rest: Vec<u64> = [dict]
+    rest.append_copy(args.slice(np + 1 + nd + arity.len(), args.len()))
+    .Some(MatchAdded { app, vars: move vars, bodies: move bodies, rest: move rest })
+}
+
+priv fn match_push_vars(mut s: State, xs: Vec<u64>) {
+    for x in xs { if s.terms.at(x) is .FVar { id } { s.contexts.push(Context { parent: s.ctx, fvar: id }); s.ctx = s.contexts.len() - 1 } }
+}
+
+priv fn match_rec_refine(mut s: State, src: u64, mut r: MatchBelow, dict: u64, shape: (u64, u64, Vec<u64>, Option<u64>)) -> Option<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let .Some(m) = match_add_arg(mut s, src, dict, shape)? else { return .None }
+    let app = m.app
+    for i in 0..m.bodies.len() {
+        match_push_vars(mut s, m.vars[i])
         let cache: Map<u64, u64> = Map.new()
-        let v = match_rec_rewrite(mut s, bodies[i], mut r, vars[i][vars[i].len() - 1], mut cache)?
-        app = s.terms.apps(app, [mk_lambda(mut s, vars[i], v)?])
+        let v = match_rec_rewrite(mut s, m.bodies[i], mut r, m.vars[i][m.vars[i].len() - 1], mut cache)?
+        app = s.terms.apps(app, [mk_lambda(mut s, m.vars[i], v)?])
         s.ctx = ctx
     }
-    app = s.terms.apps(app, [dict])
-    .Some(s.terms.apps(app, args.slice(np + 1 + nd + arity.len(), args.len())))
+    .Some(s.terms.apps(app, m.rest))
 }
 
 /// replaceRecApps.
@@ -482,24 +498,11 @@ priv fn match_rec_try(mut s: State, g: MatchRecGroup, recs: Vec<MatchRecArg>, in
 }
 
 /// Structural.structuralRecursion.
-priv fn match_structural(mut s: State, names: Vec<u64>, fs: Vec<u64>, types: Vec<u64>, values: Vec<u64>) -> Vec<u64> fails { ElabError } {
+priv fn match_structural(mut s: State, names: Vec<u64>, fs: Vec<u64>, types: Vec<u64>, values: Vec<u64>, hints: Vec<MatchHint> = []) -> Vec<u64> fails { ElabError } {
     let ctx = s.ctx
     defer s.ctx = ctx
-    let open = for k in 0..fs.len() {
-        if s.terms.facts[types[k]].fvar || match_open_beyond(mut s, values[k], fs) { break true }
-    } else { false }
-    if open {
-        // Command finalization abstracts section variables after compiling recursion.
-        // Treat the used section telescope as fixed arguments of the recursive constant
-        // so its helpers and smart-unfolding data are already closed.
-        if fs.len() != 1 { fail .Unsupported("open mutual recursion") }
-        let captures = command_section_vars(mut s, ctx, types[0], .Some(s.terms.abstract_over(values[0], fs)), false)?
-        if captures.is_empty() { fail .Unsupported("open structural recursion") }
-        let ty = mk_pi(mut s, captures, types[0])?
-        let lifted = match_local(mut s, names[0], ty)
-        let call = s.terms.apps(lifted, captures)
-        let value = mk_lambda(mut s, captures, match_replace_vars(mut s, values[0], fs, [call]))?
-        let out = match_structural(mut s, names, [lifted], [ty], [value])?
+    if match_rec_close(mut s, names, fs, types, values)? is .Some((captures, lifted, ty, value)) {
+        let out = match_structural(mut s, names, [lifted], [ty], [value], hints)?
         return [meta_beta_apps(mut s.terms, out[0], captures)]
     }
     let headers: Vec<u64> = []
@@ -559,6 +562,12 @@ priv fn match_structural(mut s: State, names: Vec<u64>, fs: Vec<u64>, types: Vec
         bodies[k] = t
     }
     let candidates = match_rec_candidates(mut s, argss, varying)?
+    if !hints.is_empty() {
+        // `termination_by structural` names the argument.
+        let majors: Vec<u64> = []
+        for k in 0..fs.len() { majors.push(match_structural_arg(mut s, names[k], headers[k], argss[k].len(), hints[k])?) }
+        candidates.retain { recs => !(for k in 0..majors.len() { if recs[k].pos != majors[k] { break true } } else { false }) }
+    }
     let g = MatchRecGroup { names: names.clone(), fs: fs.clone(), args: move argss, bodies, results, params: params.clone(), levels }
     // preprocess, getFixedParamPerms and findRecArgCandidates each add the functions as axioms.
     match_aux_skip(mut s, 3 * fs.len())
@@ -577,6 +586,22 @@ priv fn match_structural(mut s: State, names: Vec<u64>, fs: Vec<u64>, types: Vec
     fail .Unsupported("recursion that is not structural: $why")
 }
 
+/// Command finalization abstracts section variables after compiling recursion. The used section
+/// telescope becomes fixed arguments of the recursive constant, so its helpers are already closed.
+priv fn match_rec_close(mut s: State, names: Vec<u64>, fs: Vec<u64>, types: Vec<u64>, values: Vec<u64>) -> Option<(Vec<u64>, u64, u64, u64)> fails { ElabError } {
+    let open = for k in 0..fs.len() {
+        if s.terms.facts[types[k]].fvar || match_open_beyond(mut s, values[k], fs) { break true }
+    } else { false }
+    if !open { return .None }
+    if fs.len() != 1 { fail .Unsupported("open mutual recursion") }
+    let captures = command_section_vars(mut s, s.ctx, types[0], .Some(s.terms.abstract_over(values[0], fs)), false)?
+    if captures.is_empty() { fail .Unsupported("open recursive definition") }
+    let ty = mk_pi(mut s, captures, types[0])?
+    let lifted = match_local(mut s, names[0], ty)
+    let call = s.terms.apps(lifted, captures)
+    .Some((captures, lifted, ty, mk_lambda(mut s, captures, match_replace_vars(mut s, values[0], fs, [call]))?))
+}
+
 priv fn match_open_beyond(mut s: State, t: u64, fs: Vec<u64>) -> bool {
     s.terms.facts[s.terms.abstract_over(t, fs)].fvar
 }
@@ -584,19 +609,21 @@ priv fn match_open_beyond(mut s: State, t: u64, fs: Vec<u64>) -> bool {
 /// What structuralRecursion does with the values of the functions: nested proofs and `_sunfold`.
 priv fn match_rec_finish(mut s: State, g: MatchRecGroup, types: Vec<u64>, sources: Vec<u64>, majors: Vec<u64>, compiled: Vec<u64>) -> Vec<u64> fails { ElabError } {
     let out: Vec<u64> = []
-    for k in 0..g.fs.len() { out.push(match_rec_proofs(mut s, g, types, k, compiled[k])?) }
+    for k in 0..g.fs.len() { out.push(match_rec_proofs(mut s, g, types, k, compiled[k], .None)?.0) }
     for k in 0..g.fs.len() {
         if match_sort_level(mut s, types[k])? == 0 { continue }
         let c = [match_const(mut s, n, g.levels) for n in g.names]
-        let src = match_rec_proofs(mut s, g, types, k, match_replace_vars(mut s, sources[k], g.fs, c))?
-        match_save_smart(mut s, g.names[k], g.params, g.levels, majors[k], types[k], src, out[k])?
+        let (src, clean) = match_rec_proofs(mut s, g, types, k, match_replace_vars(mut s, sources[k], g.fs, c), .Some(majors[k]))?
+        match_save_smart(mut s, g.names[k], g.params, g.levels, majors[k], types[k], src, clean, g.names, out)?
     }
     out
 }
 
-/// abstractNestedProofs on a value of function k that can mention the functions as constants.
-priv fn match_rec_proofs(mut s: State, g: MatchRecGroup, types: Vec<u64>, k: u64, value: u64) -> u64 fails { ElabError } {
-    if match_sort_level(mut s, types[k])? == 0 { return value }
+/// abstractNestedProofs on a value of function k that can mention the functions as constants. With
+/// the position of the major argument the second result is the value of `_sunfold`: letToHave infers
+/// types, and so needs the functions too.
+priv fn match_rec_proofs(mut s: State, g: MatchRecGroup, types: Vec<u64>, k: u64, value: u64, major: Option<u64>) -> (u64, u64) fails { ElabError } {
+    if match_sort_level(mut s, types[k])? == 0 { return (value, value) }
     let start = s.env.consts.len()
     let owner = s.scope.proof_owner
     let index = s.scope.proof_index
@@ -613,6 +640,15 @@ priv fn match_rec_proofs(mut s: State, g: MatchRecGroup, types: Vec<u64>, k: u64
     let private_owner = if s.matching.private_aux && command_project(s.names, name) != s.name("_private") { command_private_name(mut s, name) } else { name }
     let memo: Map<u64, u64> = Map.new()
     let v = try command_proof_visit(mut s, private_owner, value, mut memo)
+    let clean = v.clone()
+    if major is .Some(m) && v is .Ok(e) {
+        let c = match_const(mut s, name, g.levels)
+        let memo: Map<u64, (u64, bool)> = Map.new()
+        clean = match (try match_mark_smart(mut s, e, c, m, false, mut memo)) {
+            .Ok(r) => try command_cleanup_lets(mut s, r.0),
+            .Err(e) => .Err(e.clone()),
+        }
+    }
     induct_restore_env(mut s, start, added)
-    v?
+    (v?, clean?)
 }

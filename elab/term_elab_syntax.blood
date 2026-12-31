@@ -6,25 +6,56 @@ namespace loeb.elab
 @derive(Copy)
 priv struct SyntaxDescrCtx { cat: u64, lhs: bool = false }
 
-/// Declare what the installed command `cmd` defines. A definition that Löb cannot elaborate stays
-/// undeclared: the syntax itself is in use already.
+/// Declare what the installed command `cmd` defines, and refuse it as Lean does. A definition that Löb
+/// cannot elaborate is reported as missing: the syntax itself works without it.
 priv fn syntax_declare(mut s: State, cmd: u64) fails { ElabError } {
-    if !find_const(mut s, s.name("Lean.Macro"))?.is_some() || !find_const(mut s, s.name("Lean.TrailingParserDescr"))?.is_some() { return }
+    if !find_const(mut s, s.name("Lean.Macro"))?.is_some() || !find_const(mut s, s.name("Lean.TrailingParserDescr"))?.is_some() {
+        if s.scope.strict_check { fail .Unsupported("syntax without Lean.Macro") }
+        return
+    }
+    let made = try syntax_declare_all(mut s, cmd)
+    if made is .Err(e) { syntax_keep(mut s, "syntax", e)? }
+}
+
+/// What Löb cannot elaborate is missing. An error refuses the command, unless an earlier command of the
+/// file failed: then it can be a consequence of that failure.
+priv fn syntax_keep(mut s: State, owner: str, e: ElabError) fails { ElabError } {
+    let what = match e {
+        .Unsupported { what: w } => "unsupported: $w",
+        .Message { text, .. } if !s.scope.failed_source.is_empty() => "error: $text",
+        _ => fail e.clone(),
+    }
+    s.scope.missing_generated.push(CommandMissing { declaration: owner.clone(), attribute: "syntax", name: .None, status: move what })
+}
+
+priv fn syntax_declare_all(mut s: State, cmd: u64) fails { ElabError } {
     let kind = term_kind(s, cmd)
     let args = term_children(s, cmd)
     if kind == "Mathlib.Tactic.scopedNS" {
         let ns = s.scope.curr_namespace
         defer s.scope.curr_namespace = ns
         s.scope.curr_namespace = parser_ident_id(s, args[4])?
-        return syntax_declare(mut s, args[6])?
+        return syntax_declare_all(mut s, args[6])?
     }
     if kind == "Lean.Parser.Command.macro_rules" { return syntax_rules(mut s, cmd)? }
+    if kind == "Lean.Parser.Command.syntaxAbbrev" { return syntax_abbreviation(mut s, args)? }
+    if kind == "Lean.Parser.Command.syntaxCat" { return syntax_category(mut s, parser_ident_id(s, args[2])?)? }
     let mixfix = kind == "Lean.Parser.Command.mixfix"
     let notation = kind == "Lean.Parser.Command.notation"
-    if !mixfix && !notation && kind != "Lean.Parser.Command.syntax" { return }
+    let mac = kind == "Lean.Parser.Command.macro"
+    let extended = kind == "Mathlib.Notation3.notation3"
+    if !mixfix && !notation && !mac && !extended && kind != "Lean.Parser.Command.syntax" && kind != "Lean.Parser.Command.elab" { return }
     let rule = s.parser.registry.rules[s.parser.registry.rules.len()-1].clone()
     let local = parser_text(s, args[2]) == "local"
-    let _ = syntax_attempt(mut s, syntax_descr_def(mut s, rule, local)?)?
+    syntax_attempt(mut s, syntax_descr_def(mut s, rule, local)?)?
+    if mac { return syntax_macro(mut s, rule, args, local)? }
+    if extended {
+        let clauses = s.parser.registry.clauses.get_view(rule.kind) ?? return
+        let last = clauses[clauses.len()-1]
+        let alt = derive_match_alt(mut s, [quote_wrap(mut s, last.pattern)], quote_wrap(mut s, last.rhs))
+        syntax_attempt(mut s, syntax_rules_def(mut s, rule.kind, [alt], local))?
+        return
+    }
     if !mixfix && !notation { return }
     // antiquote: the variables of the left side become antiquotations.
     let vars: Vec<u64> = []
@@ -45,13 +76,155 @@ priv fn syntax_declare(mut s: State, cmd: u64) fails { ElabError } {
         derive_app(mut s, rule.rhs, [syntax_antiquot(mut s, s.name("term.pseudo"), derive_ident(mut s, v), "") for v in vars])
     }
     let pat = s.stx_node(rule.kind, move pats, 0, 0)
-    let alt = derive_match_alt(mut s, [quote_wrap(mut s, pat)], quote_wrap(mut s, rhs))
-    let _ = syntax_attempt(mut s, syntax_rules_def(mut s, rule.kind, [alt], local))?
-    if syntax_unexpander(mut s, pat, rhs, local)? is .Some(def) { let _ = syntax_attempt(mut s, def)? }
+    let checked = derive_node(mut s, "Lean.Parser.Term.precheckedQuot", [derive_atom(mut s, "`"), quote_wrap(mut s, rhs)])
+    let alt = derive_match_alt(mut s, [quote_wrap(mut s, pat)], checked)
+    // Section variables are allowed in local notation.
+    let options = s.scope.options.clone()
+    defer s.scope.options = options
+    if local { s.scope.options.insert(s.name("quotPrecheck.allowSectionVars"), "true") }
+    syntax_attempt(mut s, syntax_rules_def(mut s, rule.kind, [alt], local), true)?
+    if syntax_unexpander(mut s, pat, rhs, local)? is .Some(def) { syntax_attempt(mut s, def)? }
 }
 
-/// Elaborate one definition, or leave no trace of it.
-priv fn syntax_attempt(mut s: State, cmd: u64) -> bool fails { ElabError } {
+/// elabMacro after its `syntax` command.
+priv fn syntax_macro(mut s: State, rule: ParserSyntaxRule, args: Vec<u64>, local: bool) fails { ElabError } {
+    let pats: Vec<u64> = []
+    for arg in term_children(s, args[7]) {
+        let id = s.stx_arg(s.stx_arg(arg, 0), 0)
+        if id == 0 { id = derive_ident(mut s, derive_fresh(mut s, "x")) }
+        pats.push(syntax_macro_pat(mut s, parser_stx_expand(mut s, s.stx_arg(arg, 1))?, id)?)
+    }
+    let rhs = s.stx_arg(args[8], 3)
+    let body = if term_children(s, rhs).len() == 1 {
+        let cat = s.name("term")
+        if s.stx[s.stx_arg(args[8], 1)].node is .Ident { name, .. } { cat = name }
+        derive_call(mut s, "Functor.map", [derive_paren(mut s, quote_at(mut s, "Lean.TSyntax.raw", [derive_quote_name(mut s, cat)])), s.stx_arg(rhs, 0)])
+    } else { quote_wrap(mut s, s.stx_arg(rhs, 1)) }
+    let alt = derive_match_alt(mut s, [quote_wrap(mut s, s.stx_node(rule.kind, move pats, 0, 0))], body)
+    syntax_attempt(mut s, syntax_rules_def(mut s, rule.kind, [alt], local))?
+}
+
+/// The pattern of expandMacroArg.
+priv fn syntax_macro_pat(mut s: State, stx: u64, id: u64) -> u64 fails { ElabError } {
+    let kind = term_kind(s, stx)
+    if kind == "Lean.Parser.Syntax.atom" || kind == "str" || kind == "Lean.Parser.Syntax.nonReserved" {
+        let text = syntax_string(s, if kind == "Lean.Parser.Syntax.nonReserved" { s.stx_arg(stx, 1) } else { stx })?
+        return derive_node(mut s, "token_antiquot", [derive_atom(mut s, move text), derive_atom(mut s, "%"), derive_atom(mut s, "$"), id])
+    }
+    let sep = kind == "Lean.Parser.Syntax.sepBy" || kind == "Lean.Parser.Syntax.sepBy1"
+    let inner = s.stx_arg(stx, if sep { 1 } else { 2 })
+    if (sep || kind == "Lean.Parser.Syntax.unary") && term_children(s, inner).len() == 1 {
+        let item = parser_stx_expand(mut s, s.stx_arg(inner, 0))?
+        let f = if sep { "sepBy" } else { parser_text(s, s.stx_arg(stx, 0)) }
+        if f == "withPosition" { return syntax_macro_pat(mut s, item, id)? }
+        if f == "interpolatedStr" && parser_text(s, s.stx_arg(item, 0)) == "term" { return syntax_antiquot(mut s, s.name("interpolatedStrKind"), id, "") }
+        let (splice, suffix) = match f {
+            "optional" => ("optional", "?"), "many" | "many1" => ("many", "*"),
+            "sepBy" => ("sepBy", "${syntax_string(s, s.stx_arg(stx, 3))?}*"), _ => ("", ""),
+        }
+        if !splice.is_empty() {
+            let one = syntax_macro_anti(mut s, item, id)?
+            return derive_null(mut s, [derive_node(mut s, "$splice.antiquot_suffix_splice", [one, derive_atom(mut s, move suffix)])])
+        }
+    }
+    syntax_macro_anti(mut s, stx, id)?
+}
+
+/// mkAntiquotNode of expandMacroArg: the kind of a parser, or the pseudo kind of a category.
+priv fn syntax_macro_anti(mut s: State, stx: u64, id: u64) -> u64 fails { ElabError } {
+    let kind = term_kind(s, stx)
+    if kind == "Lean.Parser.Syntax.cat" {
+        let name = parser_ident_id(s, s.stx_arg(stx, 0))?
+        if s.parser.registry.cats.contains(name) { return syntax_antiquot(mut s, s.names.str(name, "pseudo"), id, "") }
+        if parser_named_decl(mut s, name)? is .Some(decl) {
+            let k = match s.names.show(decl) { "Lean.Parser.ident" | "Lean.Parser.Term.ident" => s.name("ident"), "Lean.Parser.strLit" => s.name("str"), _ => decl }
+            return syntax_antiquot(mut s, k, id, "")
+        }
+        let (_, k) = syntax_alias_info(s.names.show(name))
+        if k.is_empty() { fail .Unsupported("kind of the parser alias ${s.names.show(name)}") }
+        return syntax_antiquot(mut s, s.name(k), id, "")
+    }
+    if kind == "Lean.Parser.Syntax.paren" {
+        let some: Vec<u64> = []
+        for x in term_children(s, s.stx_arg(stx, 1)) {
+            let item = parser_stx_expand(mut s, x)?
+            let k = term_kind(s, item)
+            let empty = (k == "Lean.Parser.Syntax.cat" || k == "Lean.Parser.Syntax.unary") && parser_stx_alias_size(parser_text(s, s.stx_arg(item, 0))) == .Some(0)
+            if !empty { some.push(item) }
+        }
+        if some.len() == 1 { return syntax_macro_anti(mut s, some[0], id)? }
+    }
+    syntax_antiquot(mut s, s.name("pseudo"), id, "")
+}
+
+/// The declaration and the node kind of a parser alias (register_parser_alias). `notFollowedBy` has no kind.
+priv fn syntax_alias_info(name: str) -> (str, str) {
+    let p = "Lean.Parser."
+    match name {
+        "num" | "str" | "char" | "name" | "scientific" => ("$p${name}Lit", name.clone()),
+        "ident" | "hygieneInfo" | "hexnum" => ("$p$name", name.clone()),
+        "rawIdent" => ("${p}rawIdent", "ident"),
+        "interpolatedStr" => ("${p}interpolatedStr", "interpolatedStrKind"),
+        "declModifiers" => ("${p}Command.declModifiersF", "${p}Command.declModifiers"),
+        "nestedDeclModifiers" => ("${p}Command.declModifiersT", "${p}Command.declModifiers"),
+        "declId" | "declSig" | "declVal" | "optDeclSig" | "openDecl" | "docComment" | "plainDocComment" | "visibility" | "optionValue" =>
+            ("${p}Command.$name", "${p}Command.$name"),
+        "tacticSeq" | "tacticSeqIndentGt" => ("${p}Tactic.$name", "${p}Tactic.$name"),
+        "matchRhsTacticSeq" => ("${p}Tactic.matchRhs", "${p}Tactic.matchRhs"),
+        "doSeq" | "termBeforeDo" | "letDecl" | "letConfig" | "sufficesDecl" | "letRecDecls" | "hole" | "syntheticHole" | "matchDiscr" |
+        "bracketedBinder" | "attrKind" | "optSemicolon" | "structInstFields" | "optConfig" => ("${p}Term.$name", "${p}Term.$name"),
+        "sepByIndentSemicolon" | "sepBy1IndentSemicolon" => ("${p}Tactic.$name", "${p}Tactic.$name"),
+        "ws" => ("${p}checkWsBefore", "${p}checkWsBefore"),
+        "noWs" => ("${p}checkNoWsBefore", "${p}checkNoWsBefore"),
+        "linebreak" => ("${p}checkLinebreakBefore", "${p}checkLinebreakBefore"),
+        "colGt" => ("${p}checkColGt", "${p}checkColGt"),
+        "colGe" => ("${p}checkColGe", "${p}checkColGe"),
+        "colEq" => ("${p}checkColEq", "${p}checkColEq"),
+        "lineEq" => ("${p}checkLineEq", "${p}checkLineEq"),
+        "withoutVersoSyntax" => ("Lean.Doc.Parser.withoutVersoSyntax", "Lean.Doc.Parser.withoutVersoSyntax"),
+        "lookahead" | "atomic" | "many" | "many1" | "manyIndent" | "many1Indent" | "optional" | "withPosition" | "withoutPosition" |
+        "withoutForbidden" | "orelse" | "andthen" | "recover" | "patternIgnore" | "group" | "ppHardSpace" | "ppSpace" | "ppLine" | "ppGroup" |
+        "ppRealGroup" | "ppRealFill" | "ppIndent" | "ppDedent" | "ppDedentIfGrouped" | "ppAllowUngrouped" | "ppHardLineUnlessUngrouped" =>
+            ("$p$name", "$p$name"),
+        _ => ("", ""),
+    }
+}
+
+/// elabSyntaxAbbrev
+priv fn syntax_abbreviation(mut s: State, args: Vec<u64>) fails { ElabError } {
+    let short = parser_ident_id(s, args[3])?
+    let ctx = SyntaxDescrCtx { cat: 0 }
+    let body = syntax_seq(mut s, term_children(s, args[5]), mut ctx, true)?.0
+    let value = derive_call(mut s, "Lean.ParserDescr.nodeWithAntiquot", [derive_str(mut s, s.names.show(short)), derive_quote_name(mut s, s.names.append(s.scope.curr_namespace, short)), body])
+    syntax_attempt(mut s, syntax_def(mut s, short, "Lean.ParserDescr", value, command_atom(s, s.stx_arg(s.stx_arg(args[1], 0), 0))))?
+}
+
+/// elabDeclareSyntaxCat
+priv fn syntax_category(mut s: State, cat: u64) fails { ElabError } {
+    if s.names.node(cat) is .Str { .. } {
+        let text = "`(${s.names.last(cat)}| "
+        let name = s.names.str(cat, "quot")
+        let end = derive_call(mut s, "Lean.ParserDescr.binary", [syntax_name(mut s, "andthen"),
+            derive_call(mut s, "Lean.ParserDescr.cat", [derive_quote_name(mut s, cat), derive_num(mut s, 0)]), derive_call(mut s, "Lean.ParserDescr.symbol", [derive_str(mut s, ")")])])
+        let body = derive_call(mut s, "Lean.ParserDescr.binary", [syntax_name(mut s, "andthen"), derive_call(mut s, "Lean.ParserDescr.symbol", [derive_str(mut s, text)]), end])
+        let inner = derive_call(mut s, "Lean.ParserDescr.node", [derive_quote_name(mut s, name), derive_num(mut s, 1024), body])
+        let value = derive_call(mut s, "Lean.ParserDescr.node", [syntax_name(mut s, "Lean.Parser.Term.quot"), derive_num(mut s, 1024), inner])
+        syntax_attempt(mut s, syntax_def(mut s, name, "Lean.ParserDescr", value, "public"))?
+    }
+    let full = s.names.append(s.name("_root_.Lean.Parser.Category"), cat)
+    syntax_attempt(mut s, syntax_def(mut s, full, "Lean.Parser.Category", derive_struct(mut s, []), "public"))?
+}
+
+priv fn syntax_drop(mut s: State, cmd: u64, ctx: u64, point: MatchPoint, e: ElabError, accept: bool) fails { ElabError } {
+    s.ctx = ctx
+    match_rewind(mut s, point)?
+    if accept && e is .Unsupported { what } && what.starts_with("section variable in a quotation") { return }
+    syntax_keep(mut s, s.names.show(command_decl_name(mut s, cmd)), e)?
+}
+
+/// Elaborate one definition. What Löb cannot elaborate leaves no trace, except in the report.
+/// `quoted`: the body is one checked quotation, so nothing but its precheck, which has run, can refuse it.
+priv fn syntax_attempt(mut s: State, cmd: u64, quoted: bool = false) fails { ElabError } {
     let point = match_point(mut s)?
     let ctx = s.ctx
     // The strict check refuses `meta` in the source; here it only marks a generated definition.
@@ -59,10 +232,14 @@ priv fn syntax_attempt(mut s: State, cmd: u64) -> bool fails { ElabError } {
     defer s.scope.strict_check = strict
     s.scope.strict_check = false
     try { elab_command(mut s, cmd)? } catch {
-        ElabError.Message { .. } | ElabError.Unsupported(_) => { s.ctx = ctx; match_rewind(mut s, point)?; return false },
+        ElabError.Message { text, pos } => { syntax_drop(mut s, cmd, ctx, point, ElabError.Message { text: text.clone(), pos }, false)? },
+        ElabError.Unsupported(what) => {
+            // The command goes on without this definition, and so without a compiled call that it asked for.
+            s.tactics.compiled.pending = .None
+            syntax_drop(mut s, cmd, ctx, point, ElabError.Unsupported(what.clone()), strict && quoted)?
+        },
         _ => ?,
     }
-    true
 }
 
 priv fn syntax_string(s: State, stx: u64) -> str fails { ElabError } { term_unquote(parser_text(s, stx), false)? }
@@ -85,14 +262,17 @@ priv fn syntax_antiquote(mut s: State, vars: Vec<u64>, stx: u64) -> u64 {
     }
 }
 
-/// `public meta def name : ty := value`, private for local syntax.
-priv fn syntax_def(mut s: State, name: u64, ty: str, value: u64, local: bool) -> u64 {
-    let vis = derive_node(mut s, if local { "Lean.Parser.Command.private" } else { "Lean.Parser.Command.public" }, [derive_atom(mut s, if local { "private" } else { "public" })])
+/// `vis meta def name : ty := value`
+priv fn syntax_def(mut s: State, name: u64, ty: str, value: u64, vis: str) -> u64 {
+    let mode: Vec<u64> = if vis.is_empty() { [] } else { [derive_node(mut s, "Lean.Parser.Command.$vis", [derive_atom(mut s, vis.clone())])] }
     let meta = derive_node(mut s, "Lean.Parser.Command.meta", [derive_atom(mut s, "meta")])
     let mods = derive_node(mut s, "Lean.Parser.Command.declModifiers", [derive_null(mut s, []), derive_null(mut s, []),
-        derive_null(mut s, [vis]), derive_null(mut s, []), derive_null(mut s, [meta]), derive_null(mut s, []), derive_null(mut s, [])])
+        derive_null(mut s, move mode), derive_null(mut s, []), derive_null(mut s, [meta]), derive_null(mut s, []), derive_null(mut s, [])])
     derive_definition(mut s, mods, name, [], derive_global(mut s, ty), value)
 }
+
+/// visibility.ofAttrKind
+priv fn syntax_vis(local: bool) -> str { if local { "private" } else { "public" } }
 
 /// `aux_def base id : ty := value`
 priv fn syntax_aux_def(mut s: State, base: str, id: u64, ty: str, value: u64, local: bool) -> u64 {
@@ -110,7 +290,7 @@ priv fn syntax_aux_def(mut s: State, base: str, id: u64, ty: str, value: u64, lo
         if !s.env.by_name.contains(full) && !s.modules.constants.contains(full) && !s.env.by_name.contains(hidden) && !s.modules.constants.contains(hidden) { break }
         n += 1
     }
-    syntax_def(mut s, short, ty, value, local)
+    syntax_def(mut s, short, ty, value, syntax_vis(local))
 }
 
 /// The components of a name, without escapes, with `_` between them.
@@ -137,7 +317,7 @@ priv fn syntax_rules(mut s: State, cmd: u64) fails { ElabError } {
             if k == kind || k == s.names.str(kind, "antiquot") { here.push(alt) } else { later.push(alt) }
         }
         if here.is_empty() { return }
-        let _ = syntax_attempt(mut s, syntax_rules_def(mut s, kind, here, local))?
+        syntax_attempt(mut s, syntax_rules_def(mut s, kind, here, local))?
         rest = move later
     }
 }
@@ -216,7 +396,7 @@ priv fn syntax_descr_def(mut s: State, rule: ParserSyntaxRule, local: bool) -> u
     let value = derive_call(mut s, if ctx.lhs { "Lean.ParserDescr.trailingNode" } else { "Lean.ParserDescr.node" }, move args)
     let ns = s.scope.curr_namespace
     let short = command_replace_prefix(mut s.names, rule.kind, if local { command_private_name(mut s, ns) } else { ns }, 0) ?? rule.kind
-    syntax_def(mut s, short, if ctx.lhs { "Lean.TrailingParserDescr" } else { "Lean.ParserDescr" }, value, local)
+    syntax_def(mut s, short, if ctx.lhs { "Lean.TrailingParserDescr" } else { "Lean.ParserDescr" }, value, syntax_vis(local))
 }
 
 /// toParserDescr for a sequence: the term and the number of nodes that it adds to the stack.
@@ -274,6 +454,8 @@ priv fn syntax_parser(mut s: State, stx: u64, mut ctx: SyntaxDescrCtx) -> (u64, 
     if s.parser.registry.cats.contains(name) {
         return (derive_call(mut s, "Lean.ParserDescr.cat", [derive_quote_name(mut s, name), derive_num(mut s, parser_precedence(mut s, s.stx_arg(stx, 1), 0)?)]), 1)
     }
+    // The alias of a declaration has more data than the declaration.
+    if parser_named_decl(mut s, name)? is .Some(d) && syntax_alias_info(s.names.show(name)).0 == s.names.show(d) { return syntax_alias(mut s, name, [], mut ctx)? }
     let .Some(decl) = parser_named_decl(mut s, name)? else { return syntax_alias(mut s, name, [], mut ctx)? }
     let .Some(id) = find_const(mut s, decl)? else { fail .Unsupported("parser declaration without a constant") }
     let ty = s.terms.at(s.env.consts[id].ty)
