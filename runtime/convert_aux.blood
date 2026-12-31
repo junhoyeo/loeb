@@ -14,13 +14,17 @@ priv fn compiled_new_const(s:State,name:u64) -> Option<u64> {
     if id >= s.tactics.compiled.first && !s.modules.constants.contains(name) { .Some(id) } else { .None }
 }
 
-/// The theorems that this command made and that Lean can check without any other new constant.
+/// The theorems and splitters that this command made and that Lean can check without any other new constant.
 priv fn compiled_aux_theorems(mut s:State) -> Vec<(u64,bool)> fails {ElabError} {
     let sent:Vec<(u64,bool)> = []
     for id in s.tactics.compiled.first..s.env.consts.len() {
         let c = s.env.consts[id]
         if compiled_new_const(s,c.name) != .Some(id) { continue }
-        let .Theorem(value) = c.kind else { continue }
+        let value = match c.kind {
+            .Theorem(v) => v,
+            .Definition { value: v, .. } if s.tactics.compiled.made.contains((id,false)) => v,
+            _ => continue,
+        }
         if !compiled_only_uses(s,[c.ty,value],sent)? { continue }
         let reuse = s.scope.proof_cache.values_view().any { n => n == c.name } || s.tactics.compiled.made.contains((id,true))
         sent.push((id,reuse))
@@ -45,9 +49,13 @@ priv fn compiled_aux_vm(mut vm:loeb.rt.Vm,s:State,aux:Vec<(u64,bool)>) -> loeb.r
     let rows:Vec<loeb.rt.Value> = []
     for pair in aux {
         let c = s.env.consts[pair.0]
-        let .Theorem(value) = c.kind else { fail .Panic }
+        let (value,cached) = match c.kind {
+            .Theorem(v) => (v,if pair.1 {1u64} else {0u64}),
+            .Definition { value: v, .. } => (v,2u64),
+            _ => fail .Panic,
+        }
         rows.push(vm.ctor(0,[vm.lean_name(s.names,c.name)?,dispatch_list_names(mut vm,s,c.params)?,
-            loeb.rt.expr_to_vm(mut vm,s,c.ty)?,loeb.rt.expr_to_vm(mut vm,s,value)?,.Tagged(if pair.1 {1u64} else {0u64})],0)?)
+            loeb.rt.expr_to_vm(mut vm,s,c.ty)?,loeb.rt.expr_to_vm(mut vm,s,value)?,.Tagged(cached)],0)?)
     }
     vm.alloc(.Array {items:move rows})
 }
@@ -67,10 +75,22 @@ priv fn compiled_read_aux(mut s:State,vm:loeb.rt.Vm,rows:loeb.rt.Value) -> Vec<(
             let name = loeb.rt.name_from_vm(vm,mut s.names,vm.field(row,0)?)?
             let ty = loeb.rt.expr_from_vm_for_kernel(vm,mut s,vm.field(row,2)?)?
             let value = loeb.rt.expr_from_vm_for_kernel(vm,mut s,vm.field(row,3)?)?
-            out.push((ConstInfo {name,params:move params,ty,kind:.Theorem(value)},vm.field(row,4)? == loeb.rt.Value.Tagged(1)))
+            let cached = vm.field(row,4)?
+            let kind = if cached == loeb.rt.Value.Tagged(2) { ConstKind.Definition { value,height:0,abbreviation:true } } else { ConstKind.Theorem(value) }
+            out.push((ConstInfo {name,params:move params,ty,kind:move kind},cached == loeb.rt.Value.Tagged(1)))
         }
     } catch { _ => fail .Unsupported("invalid compiled auxiliary theorem") }
     out
+}
+
+/// False for a constant that Lean makes on demand and that the native side has made already.
+priv fn compiled_add_aux(mut s:State,info:ConstInfo) -> bool fails {ElabError} {
+    if find_const(mut s,info.name)? is .Some(id) {
+        if s.env.consts[id].ty != info.ty { fail .Unsupported("compiled auxiliary differs from the native one: ${s.names.show(info.name)}") }
+        return false
+    }
+    induct_add(mut s,info.clone())?
+    true
 }
 
 /// Add the theorems of the answer to the environment, as Lean did when it ran the tactic.
@@ -80,7 +100,7 @@ priv fn compiled_publish_aux(mut s:State,cursor:u64,index:u64) fails {ElabError}
         let (info,reuse) = pair
         let name = info.name
         let ty = info.ty
-        induct_add(mut s,info.clone())?
+        if !compiled_add_aux(mut s,info)? { continue }
         s.tactics.compiled.made.push((s.env.consts.len()-1,reuse))
         // The proof of a theorem runs in its own branch, whose cache Lean drops.
         if reuse && s.matching.parent_indices.is_empty() {
@@ -109,8 +129,7 @@ priv fn compiled_check_aux(mut s:State,mut bridge:Bridge,vm:loeb.rt.Vm,rows:loeb
     let names:Vec<u64> = []
     let result = try {
         for pair in compiled_read_aux(mut s,vm,rows)? {
-            induct_add(mut s,pair.0.clone())?
-            names.push(pair.0.name)
+            if compiled_add_aux(mut s,pair.0)? { names.push(pair.0.name) }
         }
         compiled_kernel_check(mut s,mut bridge,ty,value)?
     }
