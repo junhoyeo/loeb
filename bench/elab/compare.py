@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Compare frontend JSONL with declarations produced from the same source by Lean."""
+import argparse
+from functools import lru_cache
+from collections import Counter
+import json
+import hashlib
+import math
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+LEAN = ["elan", "run", "leanprover/lean4:v4.35.0", "lean"]
+DUMP = [*LEAN, "--run", str(HERE / "DumpEnv.lean")]
+EXACT = "same term"
+CHECKED = "same type and the kernel accepts the value"
+CLASSES = [EXACT, CHECKED, "different type", "unsupported", "error", "not reached"]
+
+
+def lines(data):
+    for line in data.splitlines():
+        if line.strip():
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("expected a JSON object")
+            yield row
+
+
+def split_stream(rows, file):
+    # Early command-driver builds predate the import header.
+    header = None
+    if rows and "file" in rows[0]:
+        header, rows = rows[0], rows[1:]
+        ms = header.get("import_ms")
+        if Path(header["file"]).resolve() != file.resolve():
+            raise ValueError("import header names a different source file")
+        if type(ms) not in (int, float) or not math.isfinite(ms) or ms < 0:
+            raise ValueError("invalid import_ms")
+    if any(not isinstance(c.get("name"), str) or not isinstance(c.get("status"), str) for c in rows):
+        raise ValueError("command rows require string name and status")
+    return header, rows
+
+
+def evidence_id(commands):
+    # Ignore timing noise; any change in the commands or terms invalidates the
+    # pre-timing verification of a fully equivalent run.
+    h = hashlib.sha256()
+    for cmd in commands:
+        record = {k: v for k, v in cmd.items() if k not in {"parse_ms", "elab_ms", "kernel_ms"}}
+        h.update((json_key(record) + "\n").encode())
+    return h.hexdigest()
+
+
+def lean(args):
+    p = subprocess.run([*DUMP, *map(str, args)], text=True, capture_output=True)
+    if p.returncode:
+        raise ValueError("Lean oracle failed: " + (p.stderr + p.stdout)[-2400:])
+    return list(lines(p.stdout))
+
+
+def json_key(x):
+    return json.dumps(x, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+# Node ids are local to a single declaration. Put both DAGs in a common interner
+# before comparing roots; this also handles different topological order and sharing.
+SLOTS = {"succ": (1,), "max": (1, 2), "imax": (1, 2), "sort": (1,), "app": (1, 2),
+         "lam": (3, 4), "pi": (3, 4), "let": (2, 3, 4), "proj": (3,)}
+ARITY = {"zero": 1, "param": 2, "succ": 2, "max": 3, "imax": 3, "sort": 2, "bvar": 2,
+         "const": 3, "app": 3, "lam": 5, "pi": 5, "let": 6, "proj": 4, "str": 2, "nat": 2}
+
+
+def roots(record, intern):
+    ids = []
+
+    def ref(i):
+        if type(i) is not int or not 0 <= i < len(ids):
+            raise ValueError("invalid DAG reference")
+        return ids[i]
+
+    for node in record["nodes"]:
+        row = list(node)
+        k = row[0]
+        if len(row) != ARITY[k]:
+            raise ValueError("invalid node arity")
+        for i in SLOTS.get(k, ()):
+            row[i] = ref(row[i])
+        if k == "const":
+            row[2] = [ref(i) for i in row[2]]
+        key = json_key(row)
+        ids.append(intern.setdefault(key, len(intern)))
+    info = list(record["meta"])
+    if info[0] == "rec":
+        info[-1] = [[ctor, fields, ref(rhs)] for ctor, fields, rhs in info[-1]]
+    val = record["value"]
+    return (json_key(record["params"]), ref(record["type"]), json_key(info),
+            None if val is None else ref(val))
+
+
+def compare(reference, commands, verify):
+    out, extra, pending = {}, [], {}
+    indexed = {}
+    by_id = {}
+    for r in reference:
+        if r["name"] in indexed:
+            raise ValueError("ambiguous reference name: " + r["name"])
+        indexed[r["name"]] = r
+        by_id[json_key(r["id"])] = r["name"]
+    for cmd in commands:
+        name, status = cmd["name"], cmd["status"]
+        records = cmd.get("declarations", [])
+        if not isinstance(records, list):
+            raise ValueError("declarations must be an array")
+        if "names" in cmd:
+            names = cmd["names"]
+            if not isinstance(names, list) or any(not isinstance(n, str) for n in names):
+                raise ValueError("names must be an array of constant names")
+            present = {r["name"] for r in records}
+            records = [*records, *({"name": n} for n in names if n not in present)]
+            if any(n not in names for n in present) or len(set(names)) != len(names):
+                extra.append({"name": name, "status": "inconsistent declaration list"})
+        if not records:
+            if name in indexed:
+                records = [{"name": name}]
+            elif status not in ("ok", "success", "accepted") or (name and not {"names", "declarations"}.intersection(cmd)):
+                extra.append({"name": name, "status": status, "reason": cmd.get("reason", "")})
+        for rec in records:
+            n = by_id.get(json_key(rec.get("id")), rec["name"])
+            if n not in indexed:
+                extra.append({"name": n, "status": "unexpected declaration"})
+                continue
+            if n in out:
+                out[n] = ("error", "duplicate declaration")
+                pending.pop(n, None)
+                continue
+            if status == "unsupported" or status.startswith("unsupported:"):
+                out[n] = ("unsupported", cmd.get("reason") or cmd.get("what") or status.partition(":")[2].strip() or "unspecified")
+            elif status not in ("ok", "success", "accepted"):
+                out[n] = ("error", cmd.get("reason") or status)
+            else:
+                try:
+                    r = indexed[n]
+                    if (json_key(r["id"]) != json_key(rec["id"]) or rec["name"] not in
+                            (r["name"], ".".join(map(str, r["id"])))):
+                        raise ValueError("name components differ")
+                    pool = {}
+                    a, b = roots(r, pool), roots(rec, pool)
+                    if a[:2] != b[:2]:
+                        out[n] = ("different type", "")
+                    elif a[2] != b[2]:
+                        out[n] = ("error", "declaration metadata differs")
+                    elif a[3] == b[3]:
+                        out[n] = (EXACT, "")
+                    elif a[3] is None or b[3] is None:
+                        out[n] = ("error", "missing or unexpected value")
+                    else:
+                        out[n] = ("error", "awaiting independent kernel check")
+                        pending[n] = rec
+                except (KeyError, ValueError, TypeError, IndexError) as exc:
+                    out[n] = ("error", "missing or malformed declaration evidence: " + str(exc))
+    if pending:
+        lookup = {json_key(r['id']): n for n, r in pending.items()}
+        for result in verify(list(pending.values())):
+            key = json_key(result["id"])
+            if key not in lookup:
+                raise ValueError("unexpected kernel verdict")
+            n = lookup.pop(key)
+            out[n] = (CHECKED, "") if result["accepted"] is True else ("error", result["reason"])
+    rows = [dict(name=n, result=c, reason=why) for n in indexed
+            for c, why in [out.get(n, ("not reached", ""))]]
+    return rows, extra
+
+
+def module_name(file, mathlib):
+    for ancestor in file.parents:
+        if (ancestor == mathlib or (ancestor.name == "lean" and ancestor.parent.name == "src")
+                or ancestor == Path.cwd()):
+            return ".".join(file.relative_to(ancestor).with_suffix("").parts)
+    return file.stem
+
+
+@lru_cache(maxsize=1)
+def lean_lib():
+    return subprocess.check_output([*LEAN, "--print-libdir"], text=True).strip()
+
+
+def frontend(exe, file, mathlib=None):
+    mod = module_name(file, mathlib)
+    root = file.parents[mod.count(".")]
+    return [exe, str(file), "--search", str(root), "--search", lean_lib()] + (
+        ["--mathlib", str(mathlib)] if mathlib else [])
+
+
+def report(file, exe, mathlib=None, evidence=None, trust_olean=False):
+    file = file.resolve()
+    mod = module_name(file, mathlib)
+    reference = lean([file, mod])
+    command = frontend(exe, file, mathlib) if evidence is None else []
+    if trust_olean:
+        command.append("--trust-olean")
+    issue = None
+    cmds = []
+    data = ""
+    if evidence is None:
+        try:
+            p = subprocess.run(command, text=True, capture_output=True)
+        except FileNotFoundError:
+            issue = "executable not found: " + exe
+        else:
+            if p.returncode:
+                issue = f"exit {p.returncode}: {p.stderr[-1000:].strip()}"
+            data = p.stdout
+    else:
+        data = evidence.read_text()
+    for line in data.splitlines():
+        try:
+            cmds.extend(lines(line))
+        except ValueError as exc:
+            issue = f"malformed frontend stream: {exc}"
+            break
+
+    try:
+        header, cmds = split_stream(cmds, file)
+    except ValueError as exc:
+        issue, header, cmds = str(exc), None, []
+
+    def verify(candidates):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "candidates.jsonl"
+            path.write_text("".join(json_key(c) + "\n" for c in candidates))
+            return lean(["--check", file, mod, path])
+
+    rows, extra = compare(reference, cmds, verify)
+    counts = Counter(r["result"] for r in rows)
+    blockers = Counter(c["status"].partition(":")[2].strip() or c.get("reason") or c.get("what") or "unspecified"
+                       for c in cmds if c["status"] == "unsupported" or c["status"].startswith("unsupported:"))
+    return {"command_evidence_id": evidence_id(cmds), "verified": [r for r in rows if r["result"] in (EXACT, CHECKED)][:20],
+            "module": mod, "file": str(file), "import_ms": header["import_ms"] if header else None, "total": len(rows),
+            "counts": {k: counts[k] for k in CLASSES},
+            "unsupported_commands": blockers.most_common(20),
+            "unsupported": Counter(r["reason"] for r in rows if r["result"] == "unsupported").most_common(20),
+            "first_differences": [r for r in rows if r["result"] != EXACT][:10],
+            "driver_error": issue, "unmatched_commands": extra, "declarations": rows,
+            "all_same": bool(rows) and not issue and not extra and counts[EXACT] == len(rows)}
+
+
+def absolute(s):
+    path = Path(s)
+    if not path.is_absolute():
+        raise argparse.ArgumentTypeError("expected an absolute path")
+    return path.resolve()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("file", type=Path)
+    ap.add_argument("--mathlib", type=absolute)
+    ap.add_argument("--loeb-elab", default=os.environ.get("LOEB_ELAB", "loeb-elab"))
+    ap.add_argument("--evidence", type=Path, help="replay captured frontend JSONL")
+    ap.add_argument("--trust-olean", action="store_true", help="enable driver recovery; recovered declarations receive no credit")
+    ap.add_argument("--details", action="store_true")
+    args = ap.parse_args()
+    r = report(args.file, args.loeb_elab, args.mathlib, args.evidence, args.trust_olean)
+    if not args.details:
+        del r["declarations"]
+    print(json.dumps(r, indent=2, ensure_ascii=False))
+    return 0 if r["all_same"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

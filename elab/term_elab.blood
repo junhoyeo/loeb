@@ -1,7 +1,7 @@
 namespace loeb.elab
 
 @derive(Copy)
-pub enum TermProblem { Instance, Tactic { stx: u64 }, Postponed { stx: u64 } }
+pub enum TermProblem { Instance, Coercion { value: u64, stx: u64 }, Tactic { stx: u64 }, Postponed { stx: u64 } }
 
 @derive(Copy)
 pub struct PendingTerm { goal: u64, ctx: u64, ty: u64, problem: TermProblem }
@@ -9,6 +9,8 @@ pub struct PendingTerm { goal: u64, ctx: u64, ty: u64, problem: TermProblem }
 pub struct TermElabState {
     level_names: Vec<u64> = [],
     auto_bound_levels: bool = false,
+    auto_header: bool = false,
+    auto_request: u64 = 0,
     max_universe_offset: u64 = 32,
     check_binder_annotations: bool = true,
     references: Map<u64, u64> = Map.new(),
@@ -73,7 +75,13 @@ pub fn elab_term(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { E
     if kind == "num" || kind == "str" || kind == "char" || kind == "Lean.Parser.Term.rawNatLit" {
         return term_literal(mut s, stx, kind, expected)?
     }
-    if kind == "Lean.Parser.Term.paren" { return elab_term(mut s, s.stx_arg(stx, 1), expected)? }
+    if kind == "Lean.Parser.Term.paren" {
+        if term_section(mut s, stx, expected)? is .Some(e) { return e }
+        return elab_term(mut s, s.stx_arg(stx, 1), expected)?
+    }
+    if kind == "Lean.Parser.Term.binop" || kind == "Lean.Parser.Term.binrel" || kind == "Lean.Parser.Term.binrel_no_prop" {
+        return term_operator(mut s, stx, expected, kind)?
+    }
     if kind == "Lean.Parser.Term.hole" { return term_hole(mut s, expected, false, 0)? }
     if kind == "Lean.Parser.Term.syntheticHole" {
         let id = s.stx_arg(stx, 1)
@@ -95,6 +103,7 @@ pub fn elab_term(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { E
         return term_abstraction(mut s, stx, kind, expected)?
     }
     if kind == "Lean.Parser.Term.anonymousCtor" { return term_ctor(mut s, stx, expected)? }
+    if kind == "Lean.Parser.Term.subst" { return term_subst(mut s, stx, expected)? }
     if kind == "termIfThenElse" { return term_if(mut s, stx, expected)? }
     if kind == "coeNotation" || kind == "coeFunNotation" || kind == "coeSortNotation" {
         let arg = s.stx_arg(stx, 1)
@@ -151,7 +160,11 @@ pub fn elab_type(mut s: State, stx: u64) -> u64 fails { ElabError } {
 pub fn ensure_has_type(mut s: State, expected: u64, t: u64, stx: u64) -> u64 fails { ElabError } {
     let actual = infer_type(mut s, t)?
     if actual == expected || is_def_eq(mut s, expected, actual, .SemiReducible)? { return t }
-    term_coerce(mut s, t, .To { ty: expected }, stx)?
+    if find_const(mut s, s.name("CoeT"))?.is_none() && find_const(mut s, s.name("MonadLiftT"))?.is_none() {
+        fail .Message { text: "type mismatch", pos: s.stx[stx].start }
+    }
+    try { term_coerce(mut s, t, .To { ty: expected }, stx)? }
+    catch { ElabError.Postpone => term_pending(mut s, expected, .Coercion { value: t, stx })?, _ => ? }
 }
 
 priv fn term_synthesize(mut s: State, start: u64) fails { ElabError } {
@@ -173,10 +186,31 @@ priv fn term_synthesize(mut s: State, start: u64) fails { ElabError } {
                     let ty = instantiate_mvars(mut s, p.ty)?
                     if synth_instance(mut s, ty)? is .Some(v) { assign(mut s, p.goal, v)? } else { false }
                 },
-                .Postponed { stx } => {
+                .Coercion { value, stx } => {
+                    let checkpoint = save(mut s)?
                     let ty = instantiate_mvars(mut s, p.ty)?
-                    try { let v = term_checked(mut s, stx, .Some(ty))?; assign(mut s, p.goal, v)? }
+                    let ok = try {
+                        let actual = infer_type(mut s, value)?
+                        let coerced = if is_def_eq(mut s, actual, ty, .SemiReducible)? { value }
+                            else { term_coerce(mut s, value, .To { ty }, stx)? }
+                        assign(mut s, p.goal, coerced)?
+                    } catch { ElabError.Postpone => false, _ => ? }
+                    if !ok { restore(mut s, checkpoint)? }
+                    ok
+                },
+                .Postponed { stx } => {
+                    let mark = save(mut s)?
+                    let size = s.terms_elab.pending.len()
+                    let holes = s.terms_elab.named_holes.len()
+                    let ty = instantiate_mvars(mut s, p.ty)?
+                    let ok = try { let v = term_checked(mut s, stx, .Some(ty))?; assign(mut s, p.goal, v)? }
                     catch { ElabError.Postpone => false, _ => ? }
+                    if !ok {
+                        restore(mut s, mark)?
+                        s.terms_elab.pending.truncate(size)
+                        s.terms_elab.named_holes.truncate(holes)
+                    }
+                    ok
                 },
             }
             if done { progress = true } else { kept.push(p) }
@@ -184,6 +218,7 @@ priv fn term_synthesize(mut s: State, start: u64) fails { ElabError } {
         for i in last..s.terms_elab.pending.len() { kept.push(s.terms_elab.pending[i]) }
         s.terms_elab.pending.truncate(start)
         for p in kept { s.terms_elab.pending.push(p) }
+        if !progress && !run_tactics && term_default_step(mut s, start)? { continue }
         if !progress && run_tactics { fail .Unsupported("stuck synthetic metavariable or default instance") }
         run_tactics = !progress
     }
