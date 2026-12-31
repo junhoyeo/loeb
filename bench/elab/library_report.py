@@ -1,5 +1,6 @@
 """Render the frozen discovery sample; owners are triage assignments, not blame."""
 from collections import Counter, defaultdict
+from statistics import median
 import re
 
 from compare import SAME_TERMS, CHECKED, CLASSES
@@ -10,10 +11,22 @@ from type_audit import ALARM, EQUAL, CASCADE, UNKNOWN
 def classify(result, reason):
     reason = re.sub(r" at [0-9]+:", ":", reason).strip()
     text = reason.lower()
+    if "to_additive" in text:
+        return "to_additive", reason.split(": ")[0]
+    if text in {"missing field fromjson instance", "missing field tojson instance"} or re.search(r"\bderiving\b", text):
+        return "deriving", reason
+    if re.search(r"\b(simps!?|mk_iff)\b", text):
+        return "simps", reason
+    if text == "lean.parser.term.do" or text.startswith("lean.parser.term.doseq"):
+        return "do", reason
+    if text.startswith(("lean.parser.tactic.conv", "lean.elab.tactic.conv", "conv mode")):
+        return "conv", reason
     if result == "different type":
         return "meta", "structural type difference (see kernel audit)"
     if text.startswith("runtime macro ") or text.startswith("runtime tactic "):
         return "olean", "runtime: " + reason.rsplit(": ",1)[-1]
+    if text.startswith("depends on failed "):
+        return "commands", "depends on failed declaration (upstream not resolved)"
     if text.startswith("unavailable field:"):
         return "terms", "unavailable field"
     if "parent subobject" in text or "inherited field" in text:
@@ -128,7 +141,7 @@ def root_sections(results):
            f"{totals['command']:,} come from failed commands, {totals['dependent']:,} from dependent kernel terms, "
            f"and {totals['unvisited_suffix']:,} from source left unvisited after a terminal stop. "
            f"{unmapped:,} other nonmatching declarations lack a traced root; {unverified:,} were not verified.")
-    yield ("First, `roots.py` identifies failed commands that do not mention names from an earlier failed command "
+    yield ("An explicit `depends on failed NAME` links to its earlier failed producer when identified. Otherwise, `roots.py` identifies failed commands that do not mention names from an earlier failed command "
            "(a text heuristic, not proof of causation). Lean's per-command environments identify their constants, "
            "including generated siblings. Assign each affected declaration once: first to the earliest root of "
            "its failed command, then via the shortest local kernel-reference path, finally to a confirmed "
@@ -195,7 +208,19 @@ def type_sections(results):
            "reference constant must be absent from the candidate type and replaced by a same-named implicit binder. "
            "Generated siblings inherit that witness only across explicit type or inductive-family links in the "
            "same source command. A generated name or an earlier error by itself does not suppress an alarm. "
-           "A future `depends on failed NAME` command status is a failure with no type credit; it is not a kernel mismatch.")
+           "A `depends on failed NAME` command status is a failure with no type credit; it is not a kernel mismatch.")
+
+
+def file_distribution(results):
+    def matched(r):
+        return sum(r["counts"][k] for k in SAME_TERMS)
+
+    shares = [matched(r)/r["total"] for r in results if r["total"]]
+    # Select by Lean's inventory, independent of the driver's successes.
+    largest = min(results, key=lambda r: (-r["total"], r["module"]))
+    rest = [r for r in results if r["module"] != largest["module"]]
+    return (median(shares) if shares else None, len(shares), largest["module"],
+            largest["total"], sum(map(matched, rest)), sum(r["total"] for r in rest))
 
 
 def render(results, manifest, sig):
@@ -216,6 +241,13 @@ def render(results, manifest, sig):
              table([["Group","Files","Lean constants","Matched","Share","Complete files","Structural type differences","Alarms (a)"],
                     *[[k,*tally(groups[k])] for k in ("Init","Std","Lean","Mathlib")],
                     ["Init + Std",*tally(groups["Init"]+groups["Std"])],["All",*totals]])]
+    mid, nonempty, largest, size, rest_matches, rest_total = file_distribution(results)
+    median_text = f"{100*mid:.1f}%" if mid is not None else "undefined"
+    rest_pct = f"{100*rest_matches/rest_total:.1f}%" if rest_total else "undefined"
+    parts.insert(2, f"**Median strict share per file: {median_text}** across {nonempty} nonempty files. "
+                 f"**Without the largest file: {rest_matches:,} / {rest_total:,} ({rest_pct})** across "
+                 f"the other {len(results)-1} files. Largest by Lean declaration count: `{largest}` ({size:,}). "
+                 "Empty files have no per-file share; nonempty files with no verified matches count as zero.")
     folders = {r["module"].split(".")[1] for r in groups["Mathlib"]}
     statuses = Counter(r["status"] for r in results)
     parts.append(f"Frozen discovery seed: {manifest['seed']}; 25 Init/Std, 10 Lean and 45 Mathlib modules from "
@@ -228,13 +260,14 @@ def render(results, manifest, sig):
     previous = {
         "430cb8c": ("41fb32a", 473, 69, 5337),
         "73a531f": ("430cb8c", 714, 92, 4684),
+        "64b6ec8": ("73a531f", 793, 114, 4487),
     }.get(sig.get("base", "")[:7])
     if previous and manifest["modules"] == discovery_modules():
         rev, matched, wrong, unreached = previous
         current_unreached = sum(r["counts"]["not reached"] for r in results)
         parts.append(f"Previous frozen run ({rev}): {matched:,} matches, {wrong:,} structural type differences and "
                      f"{unreached:,} not reached. Change on {sig['base'][:7]}: {totals[2]-matched:+,} matches, "
-                     f"{totals[-1]-wrong:+,} structural type differences, {current_unreached-unreached:+,} not reached.")
+                     f"{totals[5]-wrong:+,} structural type differences, {current_unreached-unreached:+,} not reached.")
     parts.extend(type_sections(results))
     parts.extend(root_sections(results))
     exceptions = [r for r in results if r["status"] != "ok"]
