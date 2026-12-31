@@ -39,6 +39,12 @@ def vmGrindClosed (env : Environment) (target : Expr) (hidden : Array Bool) : IO
     unless ← isDefEq target (← inferType result) do throwError "wrong closed grind proof"
     return result
 
+/-- Build the current module's import environment. Source declarations must be
+    supplied by the caller before using this boundary later in a file. -/
+unsafe def vmGrindImport (mod : Name) : IO Environment := do
+  enableInitializersExecution
+  importModules #[{module := mod}] {} (loadExts := true)
+
 unsafe def main : IO Unit := do
   initSearchPath (← findSysroot)
   enableInitializersExecution
