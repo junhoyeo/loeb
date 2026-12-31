@@ -1,0 +1,119 @@
+namespace loeb.rt
+
+priv struct LevelInst { ctx: Value, memo: Map<u64,Value> = Map.new() }
+
+priv fn lean_level_has_mvar(vm: Vm,l: Value) -> bool fails { RtError } {
+    if l == .Tagged(0) { return false }
+    let .Ctor { fields, .. } = vm.heap[vm.object_id(l)?].obj else { fail .Panic }
+    vm.scalar(l,fields.len(),0,8)? & (1u64 << 32) != 0
+}
+
+// Borrow l, return an owned level, and compress chains in the returned mctx.
+// The getter and setter are Lean's own persistent-map operations.
+priv fn lean_inst_level(mut vm: Vm,mut inst: LevelInst,l: Value,depth: u64) -> Value fails { RtError } {
+    if !lean_level_has_mvar(vm,l)? { return expr_copy(mut vm,l)? }
+    if depth >= 512 || vm.fuel == 0 { fail .Timeout }
+    vm.fuel -= 1
+    let id = vm.object_id(l)?
+    if inst.memo.get_cloned(id) is .Some(v) { return expr_copy(mut vm,v)? }
+    let tag = vm.tag(l)?
+    let a = vm.field(l,0)?
+    let r = if tag == 5 {
+        let ctx = expr_copy(mut vm,inst.ctx)?
+        let key = expr_copy(mut vm,a)?
+        let lookup = vm.ir.names.of("Lean.getLevelMVarAssignmentExp")
+        let found = vm.call_boxed(lookup,[ctx,key])?
+        if found == .Tagged(0) { expr_copy(mut vm,l)? } else {
+            let v = vm.field(found,0)?
+            let out = lean_inst_level(mut vm,mut inst,v,depth+1)?
+            if v != out {
+                let assign = vm.ir.names.of("Lean.assignLevelMVarExp")
+                let key = expr_copy(mut vm,a)?
+                let val = expr_copy(mut vm,out)?
+                inst.ctx = vm.call_boxed(assign,[inst.ctx,key,val])?
+            }
+            vm.dec(found,1)?
+            out
+        }
+    } else if tag == 1 || tag == 2 || tag == 3 {
+        let x = lean_inst_level(mut vm,mut inst,a,depth+1)?
+        let args: Vec<Value> = [x]
+        let changed = x != a
+        if tag != 1 {
+            let b = vm.field(l,1)?
+            let y = lean_inst_level(mut vm,mut inst,b,depth+1)?
+            args.push(y)
+            changed = changed || y != b
+        }
+        if changed {
+            if tag == 1 { vm.call(vm.ir.names.of("Lean.Level.succ._override"),move args)? }
+            else { lean_update_max(mut vm,tag,args[0],args[1])? }
+        } else { for arg in args { vm.dec(arg,1)? }; expr_copy(mut vm,l)? }
+    } else { fail .Panic }
+    inst.memo.insert(id,expr_copy(mut vm,r)?)
+    r
+}
+
+priv fn lean_instantiate_levels(mut vm: Vm,args: Vec<Value>) -> Value fails { RtError } {
+    if args.len() != 2 { fail .Panic }
+    let inst = LevelInst {ctx:args[0]}
+    let result = lean_inst_level(mut vm,mut inst,args[1],0)?
+    for v in inst.memo.values_view() { vm.dec(v,1)? }
+    vm.dec(args[1],1)?
+    vm.ctor(0,[inst.ctx,result],0)?
+}
+
+priv fn lean_lvl_eq(mut vm: Vm,a: Value,b: Value) -> bool fails { RtError } {
+    extern_struct_eq(mut vm,2,[a,b])? == .Bits(1)
+}
+
+priv fn lean_level_offset(vm: Vm,v: Value) -> (Value,u64) fails { RtError } {
+    let x = v
+    let n: u64 = 0
+    while vm.tag(x)? == 1 { x = vm.field(x,0)?; n += 1; if n > vm.heap.len() { fail .Panic } }
+    (x,n)
+}
+
+priv fn lean_level_nonzero(vm: Vm,v: Value) -> bool fails { RtError } {
+    let work: Vec<Value> = [v]
+    let seen: Set<u64> = Set.new()
+    while !work.is_empty() {
+        let x = work.pop() ?? Value.Tagged(0)
+        if x == .Tagged(0) { continue }
+        if !seen.insert(vm.object_id(x)?) { continue }
+        match vm.tag(x)? {
+            1 => return true,
+            2 => { work.push(vm.field(x,0)?); work.push(vm.field(x,1)?) },
+            3 => work.push(vm.field(x,1)?),
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn lean_update_max(mut vm: Vm,tag: u64,x: Value,y: Value) -> Value fails { RtError } {
+    let selected: Option<Value> = .None
+    let imax = tag == 3 && !lean_level_nonzero(vm,y)?
+    if imax {
+        if y == .Tagged(0) || x == .Tagged(0) || (vm.tag(x)? == 1 && vm.field(x,0)? == .Tagged(0)) { selected = .Some(y) }
+        else if lean_lvl_eq(mut vm,x,y)? { selected = .Some(x) }
+    } else {
+        if lean_lvl_eq(mut vm,x,y)? || y == .Tagged(0) { selected = .Some(x) }
+        else if x == .Tagged(0) { selected = .Some(y) }
+        else if vm.tag(y)? == 2 && (lean_lvl_eq(mut vm,x,vm.field(y,0)?)? || lean_lvl_eq(mut vm,x,vm.field(y,1)?)?) { selected = .Some(y) }
+        else if vm.tag(x)? == 2 && (lean_lvl_eq(mut vm,y,vm.field(x,0)?)? || lean_lvl_eq(mut vm,y,vm.field(x,1)?)?) { selected = .Some(x) }
+        else {
+            let (a,i) = lean_level_offset(vm,x)?
+            let (b,j) = lean_level_offset(vm,y)?
+            if lean_lvl_eq(mut vm,a,b)? { selected = .Some(if i >= j {x} else {y}) }
+        }
+    }
+    if selected is .Some(r) {
+        vm.inc(r,1)?
+        vm.dec(x,1)?
+        vm.dec(y,1)?
+        return r
+    }
+    let name = if imax { "Lean.Level.imax._override" } else { "Lean.Level.max._override" }
+    vm.call(vm.ir.names.of(name),[x,y])?
+}

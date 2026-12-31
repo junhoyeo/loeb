@@ -1,0 +1,123 @@
+namespace loeb.rt
+
+pub struct ReadRegion {
+    part: loeb.elab.ModulePart,
+    /// One heap id per aligned word. Only a validated object start is queried.
+    ids: Vec<u64>,
+}
+
+priv fn lean_region_read(mut vm: Vm, args: Vec<Value>) -> Value needs { std.sys.Fs } fails { RtError } {
+    if args.len() != 2 { fail .Panic }
+    let path = extern_text(vm,args[0])?.to_owned()
+    let .Array { items } = vm.heap[vm.object_id(args[1])?].obj else { fail .Panic }
+    let deps: Vec<u64> = []
+    for v in items {
+        let .Some(id) = vm.region_handles.get_cloned(vm.object_id(v)?) else { fail .Panic }
+        deps.push(id)
+    }
+    let result = try loeb.elab.rt_read_region(mut vm,path,deps)
+    let (root,len,base,offset,id) = match move result {
+        .Ok(v) => v,
+        .Err(loeb.elab.ElabError.Unsupported {what}) => fail .Missing { name:what.clone() },
+        .Err(_) => {
+            let msg = vm.alloc(.String { text:"invalid or unreadable compacted region '$path'" })
+            let name = vm.ir.names.of("IO.userError")
+            let err = vm.call(name,[msg])?
+            return vm.ctor(1,[err],0)?
+        },
+    }
+    vm.inc(args[0],1)?
+    let handle = vm.ctor(0,[args[0],root],25)?
+    vm.put_scalar(handle,2,0,8,len)?
+    vm.put_scalar(handle,2,8,8,base)?
+    vm.put_scalar(handle,2,16,8,offset)?
+    vm.inc(handle,1)?
+    vm.region_handles.insert(vm.object_id(handle)?,id)
+    let pair = vm.ctor(0,[root,handle],0)?
+    vm.ctor(0,[pair],0)?
+}
+
+namespace loeb.elab
+
+priv fn rt_region_ref(im: ModuleImage, vm: loeb.rt.Vm, deps: Vec<u64>, ids: Vec<u64>, p: u64) -> loeb.rt.Value fails { ElabError } {
+    if p%2 == 1 { return .Tagged(p/2) }
+    let o = module_obj(im,p)?
+    if o.part == deps.len() { return .Ref(ids[o.at/8]) }
+    .Ref(vm.read_regions[deps[o.part]].ids[o.at/8])
+}
+
+// Temporarily borrow the existing part buffers by moving them into the validator,
+// rather than cloning all earlier .olean parts for each new dependent region.
+pub fn rt_read_region(mut vm: loeb.rt.Vm, path: str, deps: Vec<u64>) -> (loeb.rt.Value,u64,u64,u64,u64) needs { std.sys.Fs } fails { ElabError } {
+    let image = ModuleImage {}
+    let seen: Set<u64> = Set.new()
+    for id in deps {
+        if id >= vm.read_regions.len() || !seen.insert(id) { fail module_bad(id) }
+    }
+    for id in deps {
+        let empty = ModulePart { data:[],starts:[],base:0,root:0,gmp:false }
+        image.parts.push(std.mem.replace(mut vm.read_regions[id].part,move empty))
+    }
+    defer {
+        for i in 0..deps.len() {
+            let empty = ModulePart { data:[],starts:[],base:0,root:0,gmp:false }
+            vm.read_regions[deps[i]].part = std.mem.replace(mut image.parts[i],move empty)
+        }
+    }
+    module_load_part(mut image,path)?
+    let i = deps.len()
+    let b = image.parts[i].data
+    let end = b.len()
+    let base = image.parts[i].base
+    let ids = Vec.filled<u64>(end/8,0)
+    let at = 96u64
+    while at < end {
+        let size = module_size(b,at)?
+        let o = module_obj(image,base+at)?
+        let obj: loeb.rt.Object = if o.tag <= 243 {
+            let fields: Vec<loeb.rt.Value> = []
+            for j in 0..o.slots { fields.push(rt_region_ref(image,vm,deps,ids,module_child(image,o,j)?)?) }
+            .Ctor { tag:o.tag.to_u64(),fields: move fields,scalars:b.slice(at+8+8*o.slots,at+size) }
+        } else if o.tag == 249 { .String { text:module_string(image,o.addr)? } }
+        else if o.tag == 246 {
+            let items: Vec<loeb.rt.Value> = []
+            for j in 0..module_count(image,o) { items.push(rt_region_ref(image,vm,deps,ids,module_item(image,o,j)?)?) }
+            .Array { items: move items }
+        } else if o.tag == 248 { .ScalarArray { width:o.slots,bytes:b.slice(at+24,at+size) } }
+        else if o.tag == 250 {
+            let gmp = image.parts[i].gmp
+            let h = if gmp {24u64} else {32u64}
+            let neg = if gmp {std.bytes.load_u32_le(b,at+12).to_i32() < 0} else {b[at+8] != 0}
+            let n = (size-h)/4
+            let mag = loeb.BigNat.zero()
+            while n != 0 {
+                n -= 1
+                mag = mag.shift_left(32).add(loeb.BigNat.from_u64(std.bytes.load_u32_le(b,at+h+4*n).to_u64()))
+            }
+            .Big { negative:neg,magnitude: move mag }
+        } else {
+            let child = rt_region_ref(image,vm,deps,ids,module_word(b,at+8))?
+            match o.tag {
+                251 => .Thunk { value:child,forced:true },
+                252 => .Task { result:child },
+                253 => .Reference { value:child },
+                _ => fail .Unsupported("compacted promise payload"),
+            }
+        }
+        let .Ref { id } = vm.alloc(move obj) else { fail module_bad(at) }
+        // Lean maps these already-allocated objects; materialization is a VM detail.
+        vm.heartbeats -= 1
+        vm.heap[id].rc = std.u64.MAX
+        ids[at/8] = id
+        at += size + (8-size%8)%8
+    }
+    let addr = image.parts[i].root
+    let root = rt_region_ref(image,vm,deps,ids,addr)?
+    let id = vm.read_regions.len()
+    let part = image.parts.pop() ?? (fail module_bad(0))
+    vm.read_regions.push(loeb.rt.ReadRegion { part:move part,ids:move ids })
+    (root,end,base,rt_region_offset(addr,base),id)
+}
+
+@overflow(wrap)
+priv fn rt_region_offset(addr: u64, base: u64) -> u64 { addr-base }

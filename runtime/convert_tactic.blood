@@ -1,0 +1,114 @@
+namespace loeb.elab
+
+@derive(Copy)
+pub struct CompiledTacticRequest { syntax: u64,target: u64,ctx: u64,namespace_name: u64 }
+
+pub struct CompiledTacticState {
+    enabled: bool = false,
+    pending: Option<CompiledTacticRequest> = .None,
+    answer: Option<(CompiledTacticRequest,u64)> = .None,
+}
+
+priv fn is_compiled_tactic(s: State,stx: u64) -> bool {
+    let kind = s.names.show(s.stx_kind(stx))
+    kind == "Lean.Parser.Tactic.omega" || kind == "Lean.Parser.Tactic.grind"
+}
+
+/// Pure native elaboration never acquires host capabilities. A caller supplies
+/// a command-position environment to service a request and retries this tactic.
+/// The answer is single-use and bound to this syntax, local context and target.
+pub fn run_lean_tactic(mut s: State,goal: u64,stx: u64) fails { ElabError } {
+    if !s.tactics.compiled.enabled || !is_compiled_tactic(s,stx) {
+        fail .Unsupported(s.names.show(s.stx_kind(stx)))
+    }
+    let g = close_runtime_goal(mut s,goal)?
+    let req = CompiledTacticRequest {syntax:stx,target:g.target,ctx:g.ctx,namespace_name:s.scope.curr_namespace}
+    if s.tactics.compiled.answer is .Some((r,proof)) {
+        s.tactics.compiled.answer = .None
+        if r.syntax != stx || r.target != g.target || r.ctx != g.ctx || r.namespace_name != req.namespace_name {
+            fail .Unsupported("compiled tactic result belongs to a different goal")
+        }
+        assign_runtime_goal(mut s,g,proof)?
+        return
+    }
+    s.tactics.compiled.pending = .Some(req)
+    fail .Unsupported("compiled tactic requires current Lean environment")
+}
+
+/// Check the result in a separate kernel environment before publishing it to
+/// the tactic frame. No temporary theorem or axiom is inserted in the native state.
+priv fn compiled_kernel_check(mut s: State,mut b: Bridge,target: u64,proof: u64) fails { ElabError } {
+    let use = CommandUses {}
+    command_uses(s.terms,mut use,target)?
+    command_uses(s.terms,mut use,proof)?
+    if !use.fvars.is_empty() { fail .Unsupported("free variable in closed tactic proof") }
+    if use.nat { let _ = use.consts.insert(s.name("Nat")) }
+    if use.string { let _ = use.consts.insert(s.name("String")) }
+    for n in use.consts.items_view() {
+        if n == s.name("sorryAx") { fail .Unsupported("sorry in compiled tactic result") }
+        let .Some(id) = find_const(mut s,n)? else { fail .Unsupported("compiled tactic dependency: ${s.names.show(n)}") }
+        let visiting: Set<u64> = Set.new()
+        command_admit_tree(mut b,mut s,id,mut visiting)?
+    }
+    let l = Lowering {ranked:bridge_ranked(s.names,use.params.items_view().to_vec()),levels:Map.new(),terms:Map.new()}
+    let ty = bridge_lower(mut b,mut l,s,target)?
+    let p = bridge_lower(mut b,mut l,s,proof)?
+    let checked = try b.kernel.check(p,ty)
+    if checked is .Err(e) {fail .Kernel {name:"compiled tactic result",error:e}}
+}
+
+priv fn compiled_tactic_error(vm: loeb.rt.Vm,e: loeb.rt.RtError) -> ElabError {
+    match e {
+        .Missing {name} => .Unsupported("compiled tactic extern: $name"),
+        .Timeout => .Timeout,
+        .Panic => .Unsupported("compiled tactic VM panic in ${vm.ir.names.show(vm.last_function)}"),
+        .Lean {value} => {
+            let msg = try { let str = vm.field(value,0)?; rt_macro_text(vm,str)? }
+            if msg is .Ok(text) { .Unsupported("compiled tactic: $text") } else { .Unsupported("compiled tactic raised a Lean exception") }
+        },
+    }
+}
+
+/// Run the caller's native goal, exporting its exact syntax (including any
+/// tactic arguments). The environment and VM belong to the same source position.
+pub fn run_lean_tactic_io(mut s: State,mut vm: loeb.rt.Vm,env: loeb.rt.Value,
+                          mut bridge: Bridge,goal: u64,stx: u64)
+    needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { ElabError } {
+    if !is_compiled_tactic(s,stx) { fail .Unsupported(s.names.show(s.stx_kind(stx))) }
+    if !s.scope.opens.is_empty() || !s.scope.options.is_empty() { fail .Unsupported("compiled tactic open declarations or options") }
+    let original = std.mem.replace(mut s.tactics.compiled,CompiledTacticState {enabled:true})
+    defer s.tactics.compiled = move original
+    let first = try run_tactic(mut s,goal,stx)
+    if first is .Ok(_) { return }
+    let .Some(req) = s.tactics.compiled.pending else {
+        match move first { .Err(e) => fail move e, _ => return }
+    }
+    let closed = close_runtime_goal(mut s,goal)?
+    let proof = try { compiled_tactic_proof(mut s,mut vm,env,closed,stx)? }
+                catch { e => fail compiled_tactic_error(vm,e) }
+    compiled_kernel_check(mut s,mut bridge,closed.target,proof)?
+    s.tactics.compiled.pending = .None
+    s.tactics.compiled.answer = .Some((req,proof))
+    run_tactic(mut s,goal,stx)?
+}
+
+priv fn compiled_tactic_proof(mut s: State,mut vm: loeb.rt.Vm,env: loeb.rt.Value,
+                              g: RuntimeGoal,stx: u64) -> u64
+    needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { loeb.rt.RtError } {
+    let target = loeb.rt.expr_to_vm(mut vm,s,g.target)?
+    let source = vm.alloc(.String {text:s.parser.source.clone()})
+    let known: Map<u64,u64> = Map.new()
+    let input = rt_macro_input(mut vm,s,stx,source,mut known,0)?
+    for id in known.keys_view() { vm.dec(.Ref(id),1)? }
+    vm.dec(source,1)?
+    let flags = [loeb.rt.Value.Tagged(if h {1u64} else {0u64}) for h in g.hidden]
+    let hidden = vm.alloc(.Array {items: move flags})
+    let ns = vm.lean_name(s.names,s.scope.curr_namespace)?
+    vm.inc(env,1)?
+    let result = vm.call_boxed_io(vm.ir.names.of("Loeb.Runtime.runClosed"),[env,target,hidden,ns,input,.Tagged(0)])?
+    let value = vm.field(result,0)?
+    if vm.tag(result)? != 0 { vm.inc(value,1)?; vm.dec(result,1)?; fail .Lean(value) }
+    let term = try loeb.rt.expr_from_vm_for_kernel(vm,mut s,value)
+    vm.dec(result,1)?
+    match move term { .Err(err) => fail move err, .Ok(id) => id }
+}
