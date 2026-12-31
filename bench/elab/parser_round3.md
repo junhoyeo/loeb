@@ -43,8 +43,20 @@ build. The other 121, all in Mathlib, were not compared.
 | The file imports a module that is not compiled in the shared build, so Löb stops at the import | 5 |
 | Computed syntax priority, `(priority := low - 1)`, in `Mathlib.Data.Set.Defs` | 1 |
 
-There are no other causes. The five import failures are files with one `deprecated_module` command;
-they count as failures here. The computed priority was fixed after the measurement.
+There are no other causes. The computed priority was fixed after the measurement.
+
+**Correction.** The five import failures were not valid measurements. Lean cannot import those files
+here either: it reports the missing `.olean` and continues with an empty environment. The reference
+tool ignored that error, so it recorded a tree of the builtin grammar. It now gives no reference in
+this case. The five files belong to the modules that were not compared, 126 instead of 121. This is
+a change after the result was known, so both counts are given. The rows file keeps the original rows.
+
+| Set, valid references only | References | Exact files | Exact commands |
+| --- | ---: | ---: | ---: |
+| All | 174 | 173 (99.4%) | 10,064 / 10,065 (99.99%) |
+| Without the files of earlier samples or tuning | 149 | 148 (99.3%) | 8,156 / 8,157 (99.99%) |
+
+The third and fourth samples contain no file with a missing import.
 
 ## Files that were used for tuning
 
@@ -58,7 +70,8 @@ in the [round 2 checkpoint](parser_round2.md), which used a temporary overlay of
 
 Of the three files in the second row that are not exact, two consist of a `deprecated_module`
 command and import a module that is not compiled in the shared build (`Mathlib.Algebra.Lie.Basis`,
-`Mathlib.Condensed.CartesianClosed`). `Mathlib.Util.Notation3` was exact, 57 of 57, after `96738b1`.
+`Mathlib.Condensed.CartesianClosed`), so their references are invalid as described above.
+`Mathlib.Util.Notation3` was exact, 57 of 57, after `96738b1`.
 
 ## Macro steps
 
