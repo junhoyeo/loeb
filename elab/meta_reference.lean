@@ -35,3 +35,25 @@ run_meta do
   unless ← processPostponed false do throwError "unsolved universe constraint"
   unless (← instantiateLevelMVars u) == param do throwError "unexpected universe assignment"
   logInfo m!"universe assignment: {← instantiateLevelMVars u}"
+  let z := Level.param `z
+  let a := Level.param `a
+  let arrow := mkForall .anonymous .default (mkSort z) (mkSort a)
+  let got ← inferType arrow
+  let expected := mkSort (mkLevelMax (mkLevelSucc a) (mkLevelSucc z))
+  unless got == expected do throwError "universe order: {repr got}"
+
+run_meta do
+  let u := Level.param `u
+  let v := Level.param `v
+  let one := mkLevelSucc Level.zero
+  for propLift in [false, true] do
+    let eqLevel ← mkFreshLevelMVar
+    let [r, s] ← mkFreshLevelMVars 2 | throwError "two levels expected"
+    let raw := if propLift then mkLevelMax s (mkLevelMax r one) else mkLevelSucc (mkLevelMax s r)
+    unless ← isLevelDefEq eqLevel raw do throwError "lift universe equation"
+    unless ← isLevelDefEq s u do throwError "first assignment"
+    unless ← isLevelDefEq r v do throwError "second assignment"
+    let expected := if propLift then mkLevelMax (mkLevelMax one u) v
+      else mkLevelMax (mkLevelSucc u) (mkLevelSucc v)
+    unless (← instantiateMVars (mkConst `Eq [eqLevel])) == mkConst `Eq [expected] do
+      throwError "lift equality universe order"
