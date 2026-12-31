@@ -26,6 +26,12 @@ pub struct MetaState {
     priv proof_irrel: bool = true,
     priv at_matcher: bool = false,
     priv cache_depth: u64 = 0,
+    /// Nested comparisons, reductions and type inferences: Lean's withIncRecDepth.
+    priv nesting: u64 = 0,
+    /// Cached results are not keyed by the local variables they read, because nothing changes a
+    /// variable while the caches live. `check_locals` tests that, see `meta_end`.
+    pub check_locals: bool = false,
+    priv locals_read: Map<u64, LocalDecl> = Map.new(),
     /// Lean's defeq approximations. Term elaboration can opt into these; MetaM defaults to false.
     pub fo_approx: bool = false,
     pub ctx_approx: bool = false,
@@ -116,6 +122,20 @@ priv fn meta_rollback(mut s: State, point: u64) {
     }
 }
 
+/// Undo the assignments since `point` to the metavariables that are older than the given counts.
+/// The trail stays, so a rollback over them gives the same values.
+priv fn meta_reopen(mut s: State, point: u64, exprs: u64, levels: u64) {
+    let i = s.meta.trail.len()
+    while i > point {
+        i -= 1
+        match s.meta.trail[i] {
+            .Expr { id,previous } => { if id < exprs { s.mvars[id].value = previous } },
+            .Universe { id,previous } => { if id < levels { s.level_mvars[id] = previous } },
+            _ => {},
+        }
+    }
+}
+
 priv fn meta_set_expr(mut s: State, id: u64, value: u64) {
     s.meta.trail.push(.Expr { id,previous:s.mvars[id].value })
     s.mvars[id].value = .Some(value)
@@ -189,13 +209,41 @@ priv fn meta_bind(mut s: State, xs: Vec<u64>, body: u64, lambda: bool) -> u64 fa
     e
 }
 
+/// This limit protects the stack too: how deep comparison, inference and reduction call each other.
+/// An unoptimized x64 build fits into half of an 8 MB stack at 400 levels and not at 600 (arm64: 800
+/// and 1,500), so that a walk over the highest term still fits on top. The files of Mathlib that
+/// were measured need about 120. Lean's maxRecDepth is 512, with another count.
+priv fn max_meta_depth() -> u64 { 400 }
+
+priv fn meta_nest(mut s: State) fails { ElabError } {
+    if s.meta.nesting >= max_meta_depth() { fail .Depth }
+    s.meta.nesting += 1
+}
+
 // Reducibility attributes are mutable. Scope caches to one outer meta operation;
 // recursive calls share results, subsequent commands cannot observe stale entries.
 priv fn meta_begin(mut s: State) { s.meta.cache_depth += 1 }
 
+priv fn meta_read_local(mut s: State, id: u64) {
+    if s.meta.check_locals && s.meta.cache_depth != 0 && !s.meta.locals_read.contains(id) { s.meta.locals_read.insert(id, s.fvars[id]) }
+}
+
+priv fn meta_locals_unchanged(s: State) -> bool {
+    for id in s.meta.locals_read.keys_view() {
+        let .Some(old) = s.meta.locals_read.get_cloned(id) else { continue }
+        let now = s.fvars[id]
+        if old.ty != now.ty || old.value != now.value || old.nondep != now.nondep || old.hidden != now.hidden { return false }
+    }
+    true
+}
+
 priv fn meta_end(mut s: State) {
     s.meta.cache_depth -= 1
     if s.meta.cache_depth == 0 {
+        if s.meta.check_locals {
+            assert meta_locals_unchanged(s)
+            s.meta.locals_read = Map.new()
+        }
         s.meta.inference = Map.new()
         s.meta.reductions = Map.new()
         s.meta.verdicts = Map.new()
@@ -206,4 +254,9 @@ priv fn meta_end(mut s: State) {
 priv fn meta_settled(ts: Terms, e: u64) -> bool {
     let f = ts.facts[e]
     !f.mvar && !f.level_mvar && f.loose == 0
+}
+
+/// While `letToHave` tracks the let variables that reduction unfolds, a cached result would hide one.
+priv fn meta_cacheable(s: State, e: u64) -> bool {
+    meta_settled(s.terms, e) && (s.meta.zeta_used.is_none() || !s.terms.facts[e].fvar)
 }
