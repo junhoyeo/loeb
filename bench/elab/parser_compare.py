@@ -7,6 +7,7 @@ Build the diagnostic executable once:
 Set LEAN_PATH as for DumpSyntax.lean when comparing Mathlib files.
 """
 import argparse
+import sys
 from itertools import zip_longest
 from pathlib import Path
 import subprocess
@@ -28,10 +29,12 @@ def commands(dump):
     return result
 
 
-def run(argv):
+def run(argv, *, diagnostic=False):
     proc = subprocess.run(argv, capture_output=True, text=True, check=True)
     if proc.stderr:
-        raise RuntimeError(proc.stderr)
+        if not diagnostic:
+            raise RuntimeError(proc.stderr)
+        print(proc.stderr, file=sys.stderr, end="")
     return commands(proc.stdout)
 
 
@@ -43,7 +46,7 @@ def compare(source, parser, reference):
                         str(Path(__file__).with_name("DumpSyntax.lean")), str(source)])
     if expected and expected[-1][-1].endswith(" Lean.Parser.Command.eoi 1"):
         expected.pop()  # parse_command returns None for this synthetic sentinel.
-    actual = run([parser, str(source)])
+    actual = run([parser, str(source)], diagnostic=True)
     if actual == expected:
         print(f"{source}: {len(expected)}/{len(expected)} equal (100%), contiguous")
         return True
@@ -52,7 +55,7 @@ def compare(source, parser, reference):
     with tempfile.TemporaryDirectory() as tmp:
         offsets = Path(tmp, "offsets")
         offsets.write_text("".join(f"{cmd[-1].split()[1]}\n" for cmd in expected))
-        isolated = run([parser, str(source), str(offsets)])
+        isolated = run([parser, str(source), str(offsets)], diagnostic=True)
     equal = 0
     for i, (want, got) in enumerate(zip_longest(expected, isolated, fillvalue=[]), 1):
         difference = next(((a, b) for a, b in zip_longest(want, got)
