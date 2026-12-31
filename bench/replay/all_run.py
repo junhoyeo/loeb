@@ -121,8 +121,11 @@ def read_replay(name: str, rc: int, out: str, err: str) -> dict:
     return dict(status="complete" if complete else "rejected" if rejected else "unsupported",
                 own=totals["own"], accepted=totals["accepted"], kinds=dict(accepted),
                 rejected=totals["rejected"], unsupported=totals["unsupported"],
-                skipped_unsafe=totals["skipped_unsafe"], skipped_partial=totals["skipped_partial"],
-                axioms=sorted(axioms), failures=failures[:FAILURES_KEPT])
+                # A binary with the kernel's safety rules checks these declarations and skips none.
+                unsafe=totals.get("unsafe", 0), partial=totals.get("partial", 0),
+                skipped_unsafe=totals.get("skipped_unsafe", 0), skipped_partial=totals.get("skipped_partial", 0),
+                axioms=sorted(axioms), failures=failures[:FAILURES_KEPT],
+                **{k: totals[k] for k in ("max_steps", "max_steps_name", "heavy") if k in totals})
 
 
 def read_probe(name: str, rc: int, out: str, err: str) -> dict:
@@ -212,6 +215,8 @@ def command_for(args, roots: list[str], name: str) -> list[str]:
     if args.engine == "probe":
         return [binary, name, ":".join(roots)]
     extra = ["--public"] if args.engine == "public" else []
+    if args.budget:
+        extra += ["--budget", str(args.budget)]
     return [binary, name, *extra, *(x for r in roots for x in ("--search", r))]
 
 
@@ -252,6 +257,8 @@ def run(args, plan: dict, names: list[str]) -> int:
     results = args.out / "results.jsonl"
     stamp = {"engine": args.engine, "commit": args.commit, "cpu": args.cpu, "mib": args.mib, "toolchain": TOOLCHAIN,
              "sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest()}
+    if args.budget:
+        stamp["budget"] = args.budget
     done = load(results)
     if other := next((r for r in done.values() if r["run"] != stamp), None):
         sys.exit(f"error: {results} is of another binary or other limits: {other['run']}; use a new --out")
@@ -343,6 +350,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--cpu", type=int, default=600, help="CPU seconds per module")
     parser.add_argument("--mib", type=int, default=3072, help="resident memory per module")
+    parser.add_argument("--budget", type=int, help="steps of the kernel per declaration, for `replay` and `public`; default: that of the binary")
     parser.add_argument("--free", type=int, default=20, help="start a second worker only above this percentage of free memory")
     parser.add_argument("--poll", type=float, default=0.1)
     parser.add_argument("--quiet-file", type=Path, default=Path.home() / "loeb-refs/QUIET")
