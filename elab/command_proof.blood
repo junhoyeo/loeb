@@ -1,0 +1,172 @@
+namespace loeb.elab
+
+/// Lean.Meta.Closure processes the type and value before the types of captured locals.
+priv fn command_proof_aux(mut s: State, owner: u64, ty: u64, value: u64, definition: u64 = 0) -> u64 fails { ElabError } {
+    let use = CommandUses {locals_only:true}
+    command_uses(s.terms,mut use,ty)?
+    command_uses(s.terms,mut use,value)?
+    let xs: Vec<u64> = []
+    let order = InductLevelOrder {}
+    induct_visit_levels(s.terms,ty,mut order)
+    induct_visit_levels(s.terms,value,mut order)
+    let locals = s.locals(s.ctx)
+    let i = locals.len()
+    while i != 0 {
+        i -= 1
+        let id = locals[i]
+        if !use.fvars.contains(id) { continue }
+        let x = s.terms.mk(.FVar(id))
+        let dt = instantiate_mvars(mut s,s.fvars[id].ty)?
+        s.fvars[id].ty = dt
+        if s.fvars[id].value.is_some() { fail .Unsupported("nested proof capturing a local let") }
+        command_uses(s.terms,mut use,dt)?
+        induct_visit_levels(s.terms,dt,mut order)
+        xs.push(x)
+    }
+    xs.reverse()
+    let params: Vec<u64> = [s.name("u_${j+1}") for j in 0..order.params.len()]
+    let levels = s.terms.list_at(induct_levels(mut s.terms,params))
+    let t = s.terms.instantiate_params(mk_pi(mut s,xs,ty)?,order.params,levels)
+    let key = (t,command_project(s.names,owner) == s.name("_private"))
+    let prev = s.scope.proof_cache.get_cloned(key)
+    let n = if definition == 0 && prev is .Some(old) && s.env.by_name.contains(old) { old } else {
+        let n = definition
+        if n == 0 { n = s.names.str(owner,"_proof_${s.scope.proof_index}"); s.scope.proof_index += 1 }
+        while s.env.by_name.contains(n) || s.modules.constants.contains(n) {
+            n = s.names.str(owner,"_proof_${s.scope.proof_index}")
+            s.scope.proof_index += 1
+        }
+        let body = s.terms.instantiate_params(mk_lambda(mut s,xs,value)?,order.params,levels)
+        let k = if definition == 0 { ConstKind.Theorem(body) } else { ConstKind.Definition {value:body,height:command_height(mut s,body)?,abbreviation:false} }
+        induct_add(mut s,ConstInfo {name:n,params:move params,ty:t,kind:move k})?
+        if definition == 0 { s.scope.proof_cache.insert(key,n) }
+        n
+    }
+    s.terms.apps(s.terms.mk(.Const {name:n,levels:induct_levels(mut s.terms,order.params)}),xs)
+}
+
+priv fn command_abstract_tactic(mut s: State, goal: u64) fails { ElabError } {
+    let .MVar(id) = s.terms.at(goal) else { return }
+    let ty = instantiate_mvars(mut s,s.mvars[id].ty)?
+    let v = instantiate_mvars(mut s,goal)?
+    if s.terms.at(v) is .FVar(_) || term_type_level(mut s,ty)? != 0 { return }
+    // run_tactic already trailed this assignment. Keep the same rollback point.
+    s.mvars[id].value = .Some(command_proof_aux(mut s,s.scope.proof_owner,ty,v)?)
+}
+
+priv fn command_proof_atomic(ts: Terms, t: u64) -> bool {
+    match ts.at(t) { .App {..} | .Pi {..} | .Lam {..} | .Let {..} | .Proj {..} => false, _ => true }
+}
+
+priv fn command_proof_visit(mut s: State, owner: u64, t: u64, mut memo: Map<u64,u64>) -> u64 fails { ElabError } {
+    if command_proof_atomic(s.terms,t) { return t }
+    if memo.get_cloned(t) is .Some(v) { return v }
+    s.tick()?
+    let core = t
+    while s.terms.at(core) is .Lam {body,..} { core = body }
+    let h = s.terms.head(core)
+    let nested = !command_proof_atomic(s.terms,h) || s.terms.args(core).any { a => !command_proof_atomic(s.terms,a) }
+    let v = if nested && !(s.terms.at(s.terms.head(t)) is .Const {name,..} && name == s.name("Grind.nestedProof")) && meta_is_proof(mut s,t)? {
+        let ty = infer_type(mut s,t)?
+        let target = command_proof_visit(mut s,owner,ty,mut memo)?
+        command_proof_aux(mut s,owner,target,t)?
+    } else {
+        match s.terms.at(t) {
+            .App {..} => {
+                let args = s.terms.args(t)
+                let fnc = command_proof_visit(mut s,owner,s.terms.head(t),mut memo)?
+                let xs: Vec<u64> = []
+                for a in args { xs.push(command_proof_visit(mut s,owner,a,mut memo)?) }
+                s.terms.apps(fnc,xs)
+            },
+            .Proj {strukt,index,value} => s.terms.mk(.Proj {strukt,index,value:command_proof_visit(mut s,owner,value,mut memo)?}),
+            .Lam {..} | .Pi {..} | .Let {..} => {
+                let ctx = s.ctx
+                defer s.ctx = ctx
+                let pi = s.terms.at(t) is .Pi {..}
+                let xs: Vec<u64> = []
+                let body = t
+                loop {
+                    let x = match s.terms.at(body) {
+                        .Pi {name,info,ty,body:b} | .Lam {name,info,ty,body:b} => {
+                            if pi != (s.terms.at(body) is .Pi {..}) { break }
+                            let d = command_proof_visit(mut s,owner,ty,mut memo)?
+                            body = b
+                            s.push_local(LocalDecl {name,info,ty:d})
+                        },
+                        .Let {name,ty,value,body:b,nondep} => {
+                            if pi { break }
+                            let d = command_proof_visit(mut s,owner,ty,mut memo)?
+                            let val = command_proof_visit(mut s,owner,value,mut memo)?
+                            body = b
+                            s.push_local(LocalDecl {name,info:.Default,ty:d,value:.Some(val),nondep})
+                        },
+                        _ => break,
+                    }
+                    body = s.terms.instantiate(body,[x])
+                    xs.push(x)
+                }
+                let b = command_proof_visit(mut s,owner,body,mut memo)?
+                if pi { mk_pi(mut s,xs,b)? } else { mk_lambda(mut s,xs,b)? }
+            },
+            _ => t,
+        }
+    }
+    memo.insert(t,v)
+    v
+}
+
+priv fn command_private_term(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let owner = s.scope.proof_owner
+    if owner == 0 { return elab_term(mut s,stx,expected)? }
+    let n = s.names.str(owner,"_private_${s.scope.proof_index}")
+    s.scope.proof_index += 1
+    s.scope.proof_owner = 0
+    defer s.scope.proof_owner = owner
+    let start = s.terms_elab.pending.len()
+    defer s.terms_elab.pending.truncate(start)
+    let raw = term_checked(mut s,stx,expected)?
+    term_synthesize(mut s,start)?
+    let v = instantiate_mvars(mut s,raw)?
+    let ty = instantiate_mvars(mut s,infer_type(mut s,v)?)?
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let bindings: Vec<(u64,u64)> = []
+    defer command_restore_proof_mvars(mut s,bindings)
+    let seen: Set<u64> = Set.new()
+    command_close_mvars(mut s,ty,mut bindings,mut seen)?
+    command_close_mvars(mut s,v,mut bindings,mut seen)?
+    let e = command_proof_aux(mut s,owner,instantiate_mvars(mut s,ty)?,instantiate_mvars(mut s,v)?,n)?
+    let xs: Vec<u64> = []
+    let ms: Vec<u64> = []
+    for pair in bindings { xs.push(pair.1); ms.push(s.terms.mk(.MVar(pair.0))) }
+    e = s.terms.instantiate(s.terms.abstract_over(e,xs),ms)
+    let attr = s.name("inline")
+    let ns = s.env.attributes.remove(attr) ?? []
+    ns.push(n)
+    s.env.attributes.insert(attr,move ns)
+    e
+}
+
+priv fn command_close_mvars(mut s: State,t: u64,mut pairs: Vec<(u64,u64)>,mut seen: Set<u64>) fails { ElabError } {
+    if !s.terms.facts[t].mvar || !seen.insert(t) { return }
+    match s.terms.at(t) {
+        .MVar(id) => {
+            if s.mvars[id].value.is_some() { return }
+            let ty = s.mvars[id].ty
+            command_close_mvars(mut s,ty,mut pairs,mut seen)?
+            let x = s.push_local(LocalDecl {name:s.name("_x_${pairs.len()+1}"),info:.Default,ty:instantiate_mvars(mut s,ty)?})
+            s.mvars[id].value = .Some(x)
+            pairs.push((id,x))
+        },
+        .App {fun,arg} => { command_close_mvars(mut s,fun,mut pairs,mut seen)?; command_close_mvars(mut s,arg,mut pairs,mut seen)? },
+        .Pi {ty,body,..} | .Lam {ty,body,..} => { command_close_mvars(mut s,ty,mut pairs,mut seen)?; command_close_mvars(mut s,body,mut pairs,mut seen)? },
+        .Let {ty,value,body,..} => { command_close_mvars(mut s,ty,mut pairs,mut seen)?; command_close_mvars(mut s,value,mut pairs,mut seen)?; command_close_mvars(mut s,body,mut pairs,mut seen)? },
+        .Proj {value,..} => command_close_mvars(mut s,value,mut pairs,mut seen)?,
+        _ => {},
+    }
+}
+
+priv fn command_restore_proof_mvars(mut s: State,pairs: Vec<(u64,u64)>) {
+    for p in pairs { s.mvars[p.0].value = .None }
+}
