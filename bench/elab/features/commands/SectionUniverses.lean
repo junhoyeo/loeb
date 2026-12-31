@@ -14,5 +14,5 @@ def inner (β : Type _) (b : β) : α → β := fun _ => b
 def uses (β : Type _) (b : β) (a : α) : α × β := (f a, b)
 end
 variable (β : Type _) in
-def scoped (b : β) (a : α) : β × α := (b, a)
+def within (b : β) (a : α) : β × α := (b, a)
 def last (β : Type _) (b : β) (a : α) : β × α := (b, a)
