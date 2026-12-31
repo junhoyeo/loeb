@@ -26,8 +26,6 @@ priv struct Nested {
 /// What a constant of the auxiliary declaration becomes.
 @derive(Copy)
 priv enum Restored {
-    /// Another declaration, at the same levels.
-    Decl { decl: u64 }
     /// `aux[i].nested`.
     Type { aux: u64 }
     /// The constructor `ctor` of the type that `aux[i]` copies.
@@ -88,7 +86,7 @@ priv fn replace_if_nested(mut k: Kernel, mut b: Block, mut n: Nested, own: Vec<u
     let nested = replace_fvars(mut k, applied, own, n.params)
     let found: Option<u64> = .None
     for a in n.aux {
-        if same_term(k, a.nested, nested) {
+        if a.nested == nested {
             found = .Some(a.decl)
             break
         }
@@ -189,79 +187,48 @@ priv fn aux_type(mut k: Kernel, mut n: Nested, own: Vec<u64>, decl: u64, us: Vec
     pi_over(mut k, own, instance)
 }
 
-/// The end of Lean's `add_inductive` for a nested declaration: declare the constructors of
-/// `types` and all recursors again, translated back, and check them. `b` has the auxiliary types
-/// after `types`, and `auxiliary` are the recursors of all of them. The auxiliary declarations
-/// stay in the environment without a name, and no restored term mentions them.
-priv fn restore_block(mut k: Kernel, b: Block, n: Nested, auxiliary: Vec<u64>, types: Vec<u64>, elim_rank: u64) -> InductiveResult fails { Error } {
-    let arity = b.levels.len()
+/// The end of Lean's `add_inductive` for a nested declaration: translate the new constructors and
+/// recursors back. `b` has the auxiliary types after the first `ntypes` types.
+priv fn restore_new(
+    mut k: Kernel, b: Block, n: Nested, mut ctors: Vec<NewCtor>, mut recs: Vec<NewRecursor>, ntypes: u64, elim_rank: u64,
+) fails { Error } {
     let restored = Map.new<u64, Restored>()
     for i in 0..n.aux.len() {
         restored.insert(n.aux[i].decl, .Type { aux: i })
-        let copies = b.types[types.len() + i].ctors
+        let copies = b.types[ntypes + i].ctors
         for j in 0..copies.len() { restored.insert(copies[j].decl, .Ctor { aux: i, ctor: n.aux[i].ctors[j] }) }
     }
     let nested = [a.nested for a in n.aux]
-    let ctors: Vec<Vec<u64>> = []
-    for i in 0..types.len() {
-        let ids: Vec<u64> = []
-        for c in b.types[i].ctors {
-            let .Constructor(old) = k.env[c.decl].kind else { fail .BadInductive }
-            let ty = restore_nested(mut k, n.params, nested, restored, c.ty)?
-            ids.push(declare_constructor(mut k, c.name, arity, ty, k.constructors[old]))
-        }
-        if k.env[types[i]].kind is .Inductive(info) {
-            k.inductives[info].all = types.clone()
-            k.inductives[info].ctors = ids.clone()
-        }
-        ctors.push(move ids)
-    }
-    for i in 0..types.len() {
-        for j in 0..ctors[i].len() { restored.insert(b.types[i].ctors[j].decl, .Decl { decl: ctors[i][j] }) }
-    }
+    for c in mut ctors { c.ty = restore_nested(mut k, n.params, nested, restored, c.ty)? }
 
-    let rec_arity = k.env[auxiliary[0]].arity
     // The universe parameters have other numbers in the recursors.
-    let ranks = recursor_ranks(arity, if rec_arity > arity { .Some(elim_rank) } else { .None })
+    let arity = b.levels.len()
+    let large = k.env[recs[0].decl].arity > arity
+    let ranks = recursor_ranks(arity, if large { .Some(elim_rank) } else { .None })
     let rec_nested: Vec<u64> = []
     for t in nested { rec_nested.push(renumber(mut k, t, ranks)) }
-    let recursors: Vec<u64> = []
-    for i in 0..auxiliary.len() {
-        let old = auxiliary[i]
-        let main = b.types[0].name
-        let name = if i < types.len() { recursor_name(b.types[i].name) } else { aux_recursor_name(main, i - types.len()) }
-        let ty = restore_nested(mut k, n.params, rec_nested, restored, k.env[old].ty)?
-        let .Recursor(info) = k.env[old].kind else { fail .BadInductive }
-        let data = RecursorInfo { all: types.clone(), rules: [], ..k.recursors[info].clone() }
-        recursors.push(declare_recursor(mut k, name, rec_arity, ty, move data))
-        restored.insert(old, .Decl { decl: recursors[i] })
-    }
-    for i in 0..auxiliary.len() {
-        let .Recursor(info) = k.env[auxiliary[i]].kind else { fail .BadInductive }
-        let rules: Vec<RecRule> = []
-        for r in k.recursors[info].rules.clone() {
-            let ctor = match restored.lookup(r.ctor) {
-                .Some(.Decl { decl }) => decl
-                .Some(.Ctor { ctor, .. }) => ctor
-                _ => fail .BadInductive
-            }
-            let rhs = restore_nested(mut k, n.params, rec_nested, restored, r.rhs)?
-            rules.push(RecRule { ctor, nfields: r.nfields, rhs })
+    for r in mut recs {
+        r.ty = restore_nested(mut k, n.params, rec_nested, restored, r.ty)?
+        for rule in mut r.info.rules {
+            rule.rhs = restore_nested(mut k, n.params, rec_nested, restored, rule.rhs)?
+            if restored.lookup(rule.ctor) is .Some(.Ctor { ctor, .. }) { rule.ctor = ctor }
         }
-        set_rules(mut k, recursors[i], move rules)
     }
+}
 
-    // The parameters `Ds` are not in the auxiliary declaration, so nothing has checked them yet.
+/// Lean's last checks of a nested declaration, in an environment without the auxiliary types:
+/// the nested types, which are closed here, and everything that `restore_nested` made.
+priv fn check_restored(mut k: Kernel, arity: u64, ctors: Vec<NewCtor>, recs: Vec<NewRecursor>, nested: Vec<u64>) fails { Error } {
+    let start = mark(k)
     k.arity = .Some(arity)
     for t in nested { let _ = tc_check(mut k, t)? }
-    for row in ctors { for c in row { let _ = tc_check(mut k, k.env[c].ty)? } }
-    k.arity = .Some(rec_arity)
-    for r in recursors {
-        let _ = tc_check(mut k, k.env[r].ty)?
-        let .Recursor(info) = k.env[r].kind else { fail .BadInductive }
-        for rule in k.recursors[info].rules.clone() { let _ = tc_check(mut k, rule.rhs)? }
+    for c in ctors { let _ = tc_check(mut k, c.ty)? }
+    k.arity = .Some(k.env[recs[0].decl].arity)
+    for r in recs {
+        let _ = tc_check(mut k, r.ty)?
+        for rule in r.info.rules { let _ = tc_check(mut k, rule.rhs)? }
     }
-    InductiveResult { types: types.clone(), ctors: move ctors, recursors: move recursors }
+    rollback(mut k, start)
 }
 
 /// Lean's `restore_nested`. `nested[i]` is what `aux[i]` replaces, over the free variables
@@ -280,9 +247,6 @@ priv fn restore_nested(mut k: Kernel, params: Vec<u64>, nested: Vec<u64>, restor
     for x in nested { at_own.push(replace_fvars(mut k, x, params, own)) }
     let done = Map.new<u64, u64>()
     let new = restore_at(mut k, own.len(), at_own, restored, t, mut done)
-    // Lean checks the result in an environment without the auxiliary declarations.
-    let seen = Set.new<u64>()
-    if (find(k, new, mut seen) { e => e is .Const { id, .. } && restored.contains(id) }) { fail .BadInductive }
     if is_pi { pi_over(mut k, own, new) } else { lam_over(mut k, own, new) }
 }
 
@@ -297,15 +261,12 @@ priv fn restore_at(mut k: Kernel, nparams: u64, nested: Vec<u64>, restored: Map<
 /// The function that Lean's `restore_nested` gives to `replace`.
 priv fn restore_head(mut k: Kernel, nparams: u64, nested: Vec<u64>, restored: Map<u64, Restored>, t: u64) -> Option<u64> {
     let (head, n) = spine(k, t)
-    let .Const { id, levels } = k.nodes[head] else { return .None }
+    let .Const { id, .. } = k.nodes[head] else { return .None }
     let .Some(r) = restored.lookup(id) else { return .None }
-    if r is .Decl { decl } {
-        return if n == 0 { .Some(intern(mut k, decl, k.instances[levels].us.clone())) } else { .None }
-    }
+    // It stays an unknown constant for `restore_kept`, where Lean throws at once.
     if n < nparams { return .None }
     let rest = spine_args(k, t, n)[nparams..n].to_vec()
     match r {
-        .Decl { .. } => .None
         .Type { aux } => .Some(mk_app(mut k, nested[aux], rest))
         .Ctor { aux, ctor } => {
             let (ind, m) = spine(k, nested[aux])
