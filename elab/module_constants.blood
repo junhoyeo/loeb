@@ -1,0 +1,157 @@
+namespace loeb.elab
+
+/// The constants of the imported modules, by the hash that Lean saved with each name. The names stay
+/// in the files: a lookup compares the name with the bytes there. Of two modules with one constant,
+/// the entry is the one that `module_index` keeps.
+pub struct ModuleConstants {
+    /// The image and the address of the `ConstantInfo`, and the address of its name.
+    priv hashed: Map<u64,ModuleConstant> = Map.new(),
+    /// Constants whose hash another name has already.
+    priv clashes: Vec<(u64,ModuleConstant)> = [],
+    /// The bytes of the images are gone. Only a replay does that: all its constants are imported.
+    dropped: bool = false,
+}
+
+@derive(Copy)
+pub struct ModuleConstant { image: u64, info: u64, name: u64 }
+
+pub fn ModuleConstants.len(t: ModuleConstants) -> u64 { t.hashed.len()+t.clashes.len() }
+
+/// The image and the address of an imported constant.
+pub fn module_imported(s: State, name: u64) -> Option<(u64,u64)> {
+    if name == 0 || s.modules.constants.hashed.is_empty() { return .None }
+    let .Some((_,c)) = module_constant_place(s,name,rt_name_hash(s.names,name)) else { return .None }
+    .Some((c.image,c.info))
+}
+
+pub fn module_has(s: State, name: u64) -> bool { module_imported(s,name).is_some() }
+
+/// The entry of a name: 0 for the one in `hashed`, or one more than its place in `clashes`.
+priv fn module_constant_place(s: State, name: u64, hash: u64) -> Option<(u64,ModuleConstant)> {
+    let .Some(first) = s.modules.constants.hashed.get_cloned(hash) else { return .None }
+    if module_constant_is(s,first,name) { return .Some((0,first)) }
+    for i in 0..s.modules.constants.clashes.len() {
+        let (h,c) = s.modules.constants.clashes[i]
+        if h == hash && module_constant_is(s,c,name) { return .Some((i+1,c)) }
+    }
+    .None
+}
+
+/// The hash decides alone only for the image that the import is adding, and after a replay dropped the
+/// bytes. A constant whose image is lent out counts as not imported: then the kernel checks it.
+priv fn module_constant_is(s: State, c: ModuleConstant, name: u64) -> bool {
+    if s.modules.constants.dropped || c.image == s.modules.images.len() { return true }
+    module_name_is(s.modules.images[c.image],c.name,s.names,name)
+}
+
+/// Whether the name at `addr` is `name`. A name that cannot be read is no name.
+priv fn module_name_is(img: ModuleImage, addr: u64, ns: Names, name: u64) -> bool {
+    let p = addr
+    let n = name
+    while p != 1 && n != 0 {
+        let .Ok((parent,same)) = (try module_limb_is(img,p,ns,n)) else { return false }
+        if !same { return false }
+        p = parent
+        n = ns.parent(n)
+    }
+    p == 1 && n == 0
+}
+
+priv fn module_limb_is(img: ModuleImage, p: u64, ns: Names, n: u64) -> (u64,bool) fails { ElabError } {
+    let o = module_obj(img,p)?
+    if (o.tag != 1 && o.tag != 2) || o.slots != 2 { fail module_damaged(img,o.at) }
+    let parent = module_child(img,o,0)?
+    let limb = module_child(img,o,1)?
+    let same = match ns.node(n) {
+        .Str { .. } => o.tag == 1 && module_string(img,limb)? == ns.last(n),
+        .Num { value, .. } => o.tag == 2 && limb == 2*value+1,
+        .Anonymous => false,
+    }
+    (parent,same)
+}
+
+/// Index the constants of a module that becomes the next image. With `check_on_read` the saved hashes
+/// are trusted like the rest of an import. Without it, every name is read and its hash compared.
+priv fn module_index(mut s: State, mut img: ModuleImage) fails { ElabError } {
+    let r = module_root(img)?
+    let names = module_array(img, module_child(img, r, 1)?)?
+    let cis = module_array(img, module_child(img, r, 2)?)?
+    if module_count(img, names) != module_count(img, cis) { fail module_bad(r.at) }
+    let count = module_count(img, names)
+    let image = s.modules.images.len()
+    let entries: Vec<(u64,ModuleConstant,Option<u64>)> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = module_item(img,names,i)?
+        let hash = rt_saved_hash(img,at)?
+        let c = ModuleConstant { image,info: module_item(img,cis,i)?,name: at }
+        if at == 1 { fail module_bad(names.at) }
+        if !s.modules.check_on_read && rt_name_hash(s.names,module_name(mut img,mut s.names,at)?) != hash { fail module_bad(names.at) }
+        let place: Option<u64> = .None
+        if s.modules.constants.hashed.contains(hash) {
+            let name = module_name(mut img,mut s.names,at)?
+            if module_constant_place(s,name,hash) is .Some((old,prev)) {
+                if !module_subsumes(mut s,mut img,name,c.info,(prev.image,prev.info))? { continue }
+                let _ = s.env.by_name.remove(name)
+                place = .Some(old)
+            }
+        }
+        entries.push((hash,c,place))
+    }
+    if img.parts.len() > 1 && s.modules.import_mode == .Some(false) { module_hidden_bodies(mut s,mut img,entries)? }
+    for (hash,c,place) in entries {
+        if place is .Some(old) {
+            if old == 0 { s.modules.constants.hashed.insert(hash,c) } else { s.modules.constants.clashes[old-1] = (hash,c) }
+            continue
+        }
+        let .Some(first) = s.modules.constants.hashed.get_cloned(hash) else { s.modules.constants.hashed.insert(hash,c); continue }
+        // A module has each name once.
+        let name = module_name(mut img,mut s.names,c.name)?
+        if first.image == image && module_name_is(img,first.name,s.names,name) { fail module_bad(names.at) }
+        for (h,other) in s.modules.constants.clashes {
+            if h == hash && other.image == image && module_name_is(img,other.name,s.names,name) { fail module_bad(names.at) }
+        }
+        s.modules.constants.clashes.push((hash,c))
+    }
+}
+
+/// The names of the constants that come from an image, in the order of its file.
+pub fn module_constant_names(mut s: State, image: u64) -> Vec<u64> fails { ElabError } {
+    let img = std.mem.replace(mut s.modules.images[image],ModuleImage {})
+    let read = try module_all_names(mut img,mut s.names)
+    s.modules.images[image] = move img
+    let out: Vec<u64> = []
+    for n in read? { if module_imported(s,n) is .Some((i,_)) && i == image { out.push(n) } }
+    out
+}
+
+priv fn module_all_names(mut img: ModuleImage, mut ns: Names) -> Vec<u64> fails { ElabError } {
+    let r = module_root(img)?
+    let names = module_array(img,module_child(img,r,1)?)?
+    let out: Vec<u64> = Vec.with_capacity(module_count(img,names))
+    for i in 0..module_count(img,names) { out.push(module_name(mut img,mut ns,module_item(img,names,i)?)?) }
+    out
+}
+
+/// Take a constant out of the table, for a program that elaborates it again.
+pub fn module_hide(mut s: State, name: u64) -> Option<ModuleConstant> {
+    let hash = rt_name_hash(s.names,name)
+    let .Some((place,c)) = module_constant_place(s,name,hash) else { return .None }
+    if place != 0 { module_drop_clash(mut s,place-1); return .Some(c) }
+    let _ = s.modules.constants.hashed.remove(hash)
+    if s.modules.constants.clashes.find_index({ x => x.0 == hash }) is .Some(i) {
+        s.modules.constants.hashed.insert(hash,s.modules.constants.clashes[i].1)
+        module_drop_clash(mut s,i)
+    }
+    .Some(c)
+}
+
+priv fn module_drop_clash(mut s: State, at: u64) {
+    let kept: Vec<(u64,ModuleConstant)> = []
+    for i in 0..s.modules.constants.clashes.len() { if i != at { kept.push(s.modules.constants.clashes[i]) } }
+    s.modules.constants.clashes = move kept
+}
+
+pub fn module_unhide(mut s: State, name: u64, c: ModuleConstant) {
+    let hash = rt_name_hash(s.names,name)
+    if s.modules.constants.hashed.contains(hash) { s.modules.constants.clashes.push((hash,c)) } else { s.modules.constants.hashed.insert(hash,c) }
+}
