@@ -30,23 +30,42 @@ priv fn meta_is_proof(mut s: State, e: u64) -> bool fails { ElabError } {
     s.terms.at(w) is .Sort { level } && level == 0
 }
 
+/// Lean's isDefEqEtaStruct: `v =?= mk a b` field by field. Two constructor applications are left
+/// to the comparison of their arguments, which can assign a proof that irrelevance would skip.
 priv fn meta_eq_struct(mut s: State, ctor: u64, v: u64, t: Reducibility) -> bool fails { ElabError } {
-    let .Const { name, .. } = s.terms.at(s.terms.head(ctor)) else { return false }
+    let .Const { name, levels } = s.terms.at(s.terms.head(ctor)) else { return false }
     let .Some(ci) = find_const(mut s, name)? else { return false }
     let .Constructor { induct, nparams, nfields, .. } = s.env.consts[ci].kind else { return false }
+    if s.terms.at(s.terms.head(v)) is .Const { name: other, .. } && find_const(mut s, other)? is .Some(oi) &&
+       s.env.consts[oi].kind is .Constructor { return false }
     let .Some(ii) = find_const(mut s, induct)? else { return false }
     let .Inductive { recursive, nindices, ctors, .. } = s.env.consts[ii].kind else { return false }
     if recursive || nindices != 0 || ctors.len() != 1 { return false }
     let args = s.terms.args(ctor)
     if args.len() != nparams + nfields { return false }
-    let ty = infer_type(mut s, ctor)?
     let vty = infer_type(mut s, v)?
-    if !meta_eq(mut s, ty, vty, t)? { return false }
+    let ty = infer_type(mut s, ctor)?
+    if !meta_eq(mut s, vty, ty, t)? { return false }
+    let params = args.slice(0, nparams)
     for j in 0..nfields {
-        let proj = s.terms.mk(.Proj { strukt: induct, index: j, value: v })
-        if !meta_eq(mut s, args[nparams + j], proj, t)? { return false }
+        let arg = args[nparams + j]
+        let proj = meta_proj_fn(mut s, induct, levels, params, j, v)
+        if meta_is_proof(mut s, proj)? && !meta_open_hole(s, arg) { continue }
+        if !meta_eq(mut s, proj, arg, t)? { return false }
     }
     true
+}
+
+/// Lean's mkProjFn: the projection function of the field if the structure has one.
+priv fn meta_proj_fn(mut s: State, strukt: u64, levels: u64, params: Vec<u64>, index: u64, value: u64) -> u64 {
+    if s.env.structures.get_view(strukt) is .Some(info) && index < info.fields.len() {
+        let field = info.field_projections.get_cloned(info.fields[index]) ?? info.fields[index]
+        if s.env.projections.contains(field) {
+            let f = s.terms.apps(s.terms.mk(.Const { name: field, levels }), params)
+            return s.terms.mk(.App { fun: f, arg: value })
+        }
+    }
+    s.terms.mk(.Proj { strukt, index, value })
 }
 
 priv fn meta_congr(mut s: State, a: u64, b: u64, t: Reducibility) -> bool fails { ElabError } {
@@ -177,11 +196,7 @@ priv fn meta_eq(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails
             restore(mut s, pt)?
         }
     }
-    let ha = s.terms.at(s.terms.head(a))
-    let hb = s.terms.at(s.terms.head(b))
-    if s.terms.head(a) == s.terms.head(b) ||
-       (ha is .Const { name, .. } && hb is .Const { name: right, .. } && name == right) ||
-       (ha is .Proj {strukt,index,..} && hb is .Proj {strukt:r,index:j,..} && strukt==r && index==j) {
+    if s.terms.head(a) == s.terms.head(b) && s.terms.at(s.terms.head(a)) is .MVar {
         let pt = save(mut s)?
         if meta_congr(mut s, a, b, t)? { return true }
         restore(mut s, pt)?
@@ -191,81 +206,50 @@ priv fn meta_eq(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails
         let r = infer_type(mut s, b)?
         return meta_proof_types_eq(mut s,l,r,t)?
     }
-    let wa = meta_whnf_core(mut s, a, t, false)?
-    let wb = meta_whnf_core(mut s, b, t, false)?
+    // whnfCoreAtDefEq: a projection only looks through instances here, see Lean issue 1986.
+    let wa = meta_whnf_core(mut s, a, t, false, true)?
+    let wb = meta_whnf_core(mut s, b, t, false, true)?
     if wa != a || wb != b { return meta_eq(mut s, wa, wb, t)? }
-    if meta_eq_offset(mut s,a,b,t)? is .Some(ok) {return ok}
-    if s.meta.hints_enabled && (s.meta.hints.len() != 0 || !s.meta.wildcard_hints.is_empty()) && (meta_try_hint(mut s, a, b, t)? || meta_try_hint(mut s, b, a, t)?) { return true }
-    let ca = meta_delta_candidate(mut s, a, t)?
-    let cb = meta_delta_candidate(mut s, b, t)?
-    if ca.is_some() || cb.is_some() {
-        let left_first = if ca is .Some(c) && cb is .Some(d) {
-            !s.terms.facts[a].mvar && !s.terms.facts[b].mvar && c.2 > d.2
-        } else { false }
-        let right_first = if ca is .Some(c) && cb is .Some(d) {
-            !s.terms.facts[a].mvar && !s.terms.facts[b].mvar && d.2 > c.2
-        } else { false }
-        let l = a
-        let r = b
-        if !right_first && ca is .Some(c) { l = meta_delta_step(mut s, a, c, t)? }
-        if (!left_first || l == a) && cb is .Some(d) { r = meta_delta_step(mut s, b, d, t)? }
-        if right_first && r == b && ca is .Some(c) { l = meta_delta_step(mut s, a, c, t)? }
-        if l != a || r != b { return meta_eq(mut s, l, r, t)? }
-    }
+    let cache = meta_settled(s.terms, a) && meta_settled(s.terms, b) && s.meta.zeta_set.len() == 0
+    let mode = meta_rank(t) + (if s.meta.zeta_delta { 8 } else { 0 }) + (if s.meta.proof_irrel { 16 } else { 0 }) +
+        (if s.meta.stuck_ex { 32 } else { 0 }) + (if s.meta.hints_enabled { 64 } else { 0 }) + (if s.meta.at_matcher { 128 } else { 0 })
+    let key = if a < b { (a, b, mode) } else { (b, a, mode) }
+    if cache && s.meta.verdicts.get_cloned(key) is .Some(ok) { return ok }
+    let ok = meta_eq_slow(mut s, a, b, t)?
+    if cache { s.meta.verdicts.insert(key, ok) }
+    ok
+}
+
+/// Lean's isExprDefEqExpensive.
+priv fn meta_eq_slow(mut s: State, a: u64, b: u64, t: Reducibility) -> bool fails { ElabError } {
+    let x = s.terms.at(a)
+    let y = s.terms.at(b)
+    let alternatives = [(a, b), (b, a)]
     for (l, r) in alternatives {
         if s.terms.at(l) is .Lam { name, info, ty, body } {
             return meta_eq_binder(mut s, name, info, ty, body, r, true, t)?
         }
     }
-    if x is .Proj && y is .Proj {
-        let pt = save(mut s)?
-        if meta_congr(mut s, a, b, t)? { return true }
-        meta_rollback(mut s, pt)
-    }
+    let point = save(mut s)?
+    if meta_eq_proj(mut s, a, b, t)? { return true }
+    restore(mut s, point)?
+    let wa = meta_whnf_core(mut s, a, t, false)?
+    let wb = meta_whnf_core(mut s, b, t, false)?
+    if wa != a || wb != b { return meta_eq(mut s, wa, wb, t)? }
+    if meta_eq_offset(mut s,a,b,t)? is .Some(ok) {return ok}
+    if s.meta.hints_enabled && (s.meta.hints.len() != 0 || !s.meta.wildcard_hints.is_empty()) && (meta_try_hint(mut s, a, b, t)? || meta_try_hint(mut s, b, a, t)?) { return true }
+    if meta_eq_delta(mut s, a, b, t)? is .Some(ok) { return ok }
     for (l, r) in alternatives {
         let pt = save(mut s)?
         if meta_eq_struct(mut s, l, r, t)? { return true }
         restore(mut s, pt)?
     }
+    if meta_eq_app(mut s, a, b, t)? { return true }
+    let l = meta_project_instance(mut s, a, t)?
+    let r = meta_project_instance(mut s, b, t)?
+    if l.is_some() || r.is_some() { return meta_eq(mut s, l ?? a, r ?? b, t)? }
     if !(x is .Sort | .Pi | .Lam) && !(y is .Sort | .Pi | .Lam) && meta_unit_like(mut s, a, b, t)? { return true }
     if meta_try_pending(mut s, a, t,true)? || meta_try_pending(mut s, b, t,true)? { return meta_eq(mut s, a, b, t)? }
-    false
-}
-
-priv fn meta_try_pending(mut s: State, term: u64, t: Reducibility, on_failure: bool = false) -> bool fails { ElabError } {
-    if !s.terms.facts[term].mvar { return false }
-    let e = term
-    while true {
-        let h = s.terms.head(e)
-        match s.terms.at(h) {
-            .MVar { id } => {
-                let d = s.mvars[id]
-                if on_failure && s.meta.stuck_ex && d.depth < s.depth {fail .Postpone}
-                if d.kind == .SyntheticOpaque || d.depth != s.depth || s.meta.synth_active.contains(id) { return false }
-                let old = s.ctx
-                s.ctx = d.ctx
-                defer { s.ctx = old }
-                if s.env.classes.len() == 0 || class_of(mut s, d.ty)?.is_none() { return false }
-                let _ = s.meta.synth_active.insert(id)
-                defer { let _ = s.meta.synth_active.remove(id) }
-                let candidate: Option<u64> = try { synth_instance(mut s,d.ty)? } catch { ElabError.Postpone => Option.None, _ => ? }
-                let .Some(v) = candidate else { return false }
-                if s.mvars[id].value.is_some() { return false }
-                return meta_assign_core(mut s, h, v, t, false)?
-            },
-            .Proj { value, .. } => { e = whnf(mut s, value, t)? },
-            .Const { name, .. } => {
-                let args = s.terms.args(e)
-                let idx = if s.env.projections.get_cloned(name) is .Some(p) && p.from_class { p.nparams }
-                    else if find_const(mut s, name)? is .Some(i) && s.env.consts[i].kind is .Recursor { nparams, nindices, nmotives, nminors, .. } {
-                        nparams + nindices + nmotives + nminors
-                    } else { return false }
-                if idx >= args.len() { return false }
-                e = whnf(mut s, args[idx], t)?
-            },
-            _ => return false,
-        }
-    }
     false
 }
 

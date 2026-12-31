@@ -78,3 +78,74 @@ These follow from the code, and are not tested:
 * No table was shown to be unused. Which extensions `omega`, `grind` and the other compiled elaborators read is not measured.
 
 A linked step in `ir.linked` saves the map lookup of `ir_step` for straight-line code. On `Reject.lean` it took the user time from 8.8 and 8.5 s to 7.3 and 7.7 s, two runs each.
+
+## Where compiled tactics spend their steps, and a faster code format
+
+Measured on `/tmp/loeb-elab/Live2.lean`: one structure, one inductive type, two `omega` (one of them fails) and one `grind`, importing `Init`. An instrumented copy of the VM counted every executed IR step per function. Calls and returns are not steps here. One run.
+
+| Phase | IR steps | Share | Calls | Calls to an extern | Of all calls: small externs on numbers, names and arrays | Allocations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Initializers | 19.2 million | 21% | 6.4 million | 64% | 45% | 0.4 million |
+| Import of the header | 66.6 million | 73% | 18.8 million | 72% | 67% | 12.5 million |
+| The three tactics | 6.0 million | 6% | 1.6 million | 58% | 51% | 0.2 million |
+
+The kinds of steps are alike in the three phases. In the tactics: call 26%, case 15%, projection 11%, reference counts 15%, numerals 6%, join points and jumps 11%, return 6%, constructors 3%.
+
+The 30 functions with the most steps of their own in the tactics:
+
+| | Share | Steps | Function |
+| ---: | ---: | ---: | --- |
+| 1 | 5.6% | 333,129 | `_private.Lean.Data.Name.0.Lean.Name.quickCmpImpl` |
+| 2 | 3.6% | 215,346 | `Std.DHashMap.Internal.Raw₀.Const.get?._at_.Lean.SMap.find?'._at_.Lean.Kernel.Environment.find?.sp...` |
+| 3 | 2.7% | 158,256 | `Lean.Name.str._override` |
+| 4 | 2.1% | 127,088 | `Std.DHashMap.Internal.AssocList.get?._at_.Std.DHashMap.Internal.Raw₀.Const.get?._at_.Lean.SMap.fi...` |
+| 5 | 1.6% | 97,582 | `_private.Init.Data.ToString.Name.0.Lean.Name.needsNoEscapeAsciiRest` |
+| 6 | 1.5% | 91,614 | `Std.DTreeMap.Internal.Impl.Const.get?._at_.Lean.NameMap.find?.spec_0._redArg` |
+| 7 | 1.3% | 75,716 | `Lean.Expr.isAppOfArity` |
+| 8 | 1.3% | 74,799 | `Lean.Meta.whnfEasyCases._at_._private.Lean.Meta.WHNF.0.Lean.Meta.whnfCore.go.spec_3` |
+| 9 | 1.1% | 65,900 | `Lean.Meta.inferTypeImp` |
+| 10 | 1.0% | 59,454 | `Std.DTreeMap.Internal.Impl.insert._at_.Lean.NameMap.insert.spec_0._redArg` |
+| 11 | 0.9% | 53,053 | `Lean.Expr.forallE._override` |
+| 12 | 0.9% | 50,828 | `_private.Lean.Meta.Basic.0.Lean.Meta.Config.toKey` |
+| 13 | 0.8% | 45,391 | `_private.Lean.Meta.InferType.0.Lean.Meta.inferTypeImp.infer` |
+| 14 | 0.8% | 45,228 | `Lean.Name.quickLt` |
+| 15 | 0.8% | 44,749 | `_private.Lean.Environment.0.Lean.EnvExtension.getStateUnsafe._redArg` |
+| 16 | 0.7% | 41,220 | `Lean.Expr.getAppFn` |
+| 17 | 0.7% | 40,466 | `Lean.Environment.find?` |
+| 18 | 0.7% | 40,278 | `Lean.SMap.find?'._at_.Lean.Kernel.Environment.find?.spec_0._redArg` |
+| 19 | 0.7% | 40,278 | `Lean.Kernel.Environment.find?` |
+| 20 | 0.6% | 36,534 | `Lean.Meta.isExprDefEqAuxImpl` |
+| 21 | 0.6% | 34,596 | `Lean.Meta.whnfImp` |
+| 22 | 0.6% | 33,944 | `Array.binSearchAux._at_.Lean.getReducibilityStatusCore.spec_1._redArg` |
+| 23 | 0.6% | 33,894 | `Lean.Environment.findAsync?` |
+| 24 | 0.5% | 31,885 | `Lean.Expr.Data.hasExprMVar` |
+| 25 | 0.5% | 31,554 | `Lean.Expr.app._override` |
+| 26 | 0.5% | 30,920 | `Lean.Meta.inferTypeImp._lam_0` |
+| 27 | 0.5% | 30,732 | `_private.Lean.Environment.0.Lean.Environment.findAsyncCore?` |
+| 28 | 0.5% | 30,684 | `Lean.mkFreshId._at_.Lean.mkFreshMVarId._at_.Lean.Meta.mkFreshExprMVarAt.spec_0.spec_0._redArg` |
+| 29 | 0.5% | 30,670 | `Lean.Core.instantiateTypeLevelParams._redArg` |
+| 30 | 0.5% | 30,226 | `_private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.Lean.Compiler.LCNF.checkpoint.spec_4` |
+
+They cover only 35% of the tactics' steps, and 9,782 functions ran. In the import, 30 functions cover 68%, and in the initializers 89%. So native versions of single functions can help the import, but not the tactics: these need a cheaper step and a cheaper call.
+
+### What a step and a call cost today
+
+* A call to an extern builds a `Vec` of arguments and an `Invoke` action, looks up the declaration in a map, returns to the host loop, filters the arguments by type into a second `Vec`, dispatches on the group and the operation, and puts the result back through a `Return` action. For `Nat.decEq` on two small numbers all of this surrounds one comparison.
+* A call to a Lean function makes a frame with two vectors and a map for the join points.
+* A numeral is parsed from decimal text at every execution.
+* A branch, a jump and a call still find their target through the map from `(image, pointer)` to the step.
+
+### Proposed format
+
+Translate a function once, at its first call, into one array of fixed-size instructions:
+
+1. **Registers** are numbered densely from 0 for each function, and all frames share one stack of values. A call moves the arguments to the new frame; nothing is allocated.
+2. **Targets are resolved**: next, branch and join points are indices into the array, and a call has the index of its function. Numerals are values, and strings are persistent objects.
+3. **Small externs are instructions.** The operations on small `Nat`, on fixed-width integers, `Array.size`, reading an array, `Name.beq`, `ptrAddr` and `Expr.data` run in the loop. An argument outside of the fast case, a big number for example, uses the present extern, so there is one definition of the result.
+4. **Everything else stays**: `heap`, `Value`, the host externs, initialization and the order of evaluation. The present interpreter remains as the reference: both must give the same result and the same number of allocations, because Lean's heartbeats count allocations.
+
+Order of work: 3 on the present loop first, because about half of all calls are such operations and the change is local; then 2 and 1 together. The gain of each part is not measured yet.
+
+### Memory
+
+`Live2.lean` needed 6.3 GB with the counters and `Relation.lean` 7.5 GB without them. The import alone makes 12.5 million allocations for `Init`. A slot holds a tag, the count and an enum with up to two vectors, and each vector has a buffer of its own. A constructor with its fields in one shared array of words would avoid both. This changes every function that reads an object, so it comes after the code format.
