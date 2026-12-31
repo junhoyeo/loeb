@@ -1,0 +1,252 @@
+namespace loeb.elab
+
+/// The structures whose projections and constructors a structure instance may simplify:
+/// the structure and all its parents (StructInstState.structNameSet), with their constructors.
+/// `vars` are the local definitions of the parents while a structure is declared.
+priv struct InductFamily { names: Set<u64> = Set.new(), ctors: Set<u64> = Set.new(), vars: Set<u64> = Set.new() }
+
+priv fn induct_family(mut s: State, order: Vec<u64>) -> InductFamily fails { ElabError } {
+    let out = InductFamily {}
+    for n in order {
+        let _ = out.names.insert(n)
+        if find_const(mut s, n)? is .Some(id) && s.env.consts[id].kind is .Inductive { ctors, .. } && ctors.len() == 1 {
+            let _ = out.ctors.insert(ctors[0])
+        }
+    }
+    out
+}
+
+/// StructInst.reduceFieldProjs. The projected field replaces the head without beta reduction.
+priv fn induct_field_projs(mut s: State, fam: InductFamily, t: u64, mut cache: Map<u64, u64>) -> u64 fails { ElabError } {
+    if cache.get_cloned(t) is .Some(v) { return v }
+    let r = match s.terms.at(t) {
+        .App { .. } => {
+            let h = s.terms.head(t)
+            let args = s.terms.args(t)
+            let f = induct_field_projs(mut s, fam, h, mut cache)?
+            for a in mut args { a = induct_field_projs(mut s, fam, a, mut cache)? }
+            let e = s.terms.apps(f, args)
+            if induct_projected(mut s, fam, f, args) is .Some(v) { induct_field_projs(mut s, fam, v, mut cache)? } else { e }
+        },
+        .Lam { name, info, ty, body } => {
+            let d = induct_field_projs(mut s, fam, ty, mut cache)?
+            let b = induct_field_projs(mut s, fam, body, mut cache)?
+            s.terms.mk(.Lam { name, info, ty: d, body: b })
+        },
+        .Pi { name, info, ty, body } => {
+            let d = induct_field_projs(mut s, fam, ty, mut cache)?
+            let b = induct_field_projs(mut s, fam, body, mut cache)?
+            s.terms.mk(.Pi { name, info, ty: d, body: b })
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let d = induct_field_projs(mut s, fam, ty, mut cache)?
+            let v = induct_field_projs(mut s, fam, value, mut cache)?
+            let b = induct_field_projs(mut s, fam, body, mut cache)?
+            s.terms.mk(.Let { name, ty: d, value: v, body: b, nondep })
+        },
+        .Proj { strukt, index, value } => {
+            let v = induct_field_projs(mut s, fam, value, mut cache)?
+            s.terms.mk(.Proj { strukt, index, value: v })
+        },
+        _ => t,
+    }
+    cache.insert(t, r)
+    r
+}
+
+priv fn induct_reduce_projs(mut s: State, fam: InductFamily, t: u64) -> u64 fails { ElabError } {
+    let cache: Map<u64, u64> = Map.new()
+    induct_field_projs(mut s, fam, instantiate_mvars(mut s, t)?, mut cache)?
+}
+
+priv fn induct_projected(mut s: State, fam: InductFamily, f: u64, args: Vec<u64>) -> Option<u64> {
+    let .Const { name, .. } = s.terms.at(f) else { return .None }
+    let .Some(p) = s.env.projections.get_cloned(name) else { return .None }
+    if !fam.names.contains(p.strukt) || args.len() <= p.nparams { return .None }
+    let major = args[p.nparams]
+    if fam.vars.contains(major) && s.terms.at(major) is .FVar(id) && s.fvars[id].value is .Some(v) { major = v }
+    let .Const { name: ctor, .. } = s.terms.at(s.terms.head(major)) else { return .None }
+    if !fam.ctors.contains(ctor) { return .None }
+    let .Some(id) = s.env.by_name.get_cloned(ctor) else { return .None }
+    let .Constructor { induct, nparams, nfields, .. } = s.env.consts[id].kind else { return .None }
+    let xs = s.terms.args(major)
+    if induct != p.strukt || xs.len() != nparams + nfields { return .None }
+    .Some(s.terms.apps(xs[nparams + p.index], args.slice(p.nparams + 1, args.len())))
+}
+
+/// Whether a term has a constructor of the family, or a source variable when `fam` has none.
+priv fn induct_mentions(s: State, fam: Option<view InductFamily>, t: u64, mut seen: Map<u64, bool>) -> bool {
+    if fam.is_none() && !s.terms.facts[t].fvar { return false }
+    if seen.get_cloned(t) is .Some(v) { return v }
+    let r = match s.terms.at(t) {
+        .Const { name, .. } => if fam is .Some(f) { f.ctors.contains(name) } else { false },
+        .FVar(id) => fam.is_none() && s.fvars[id].hidden && s.fvars[id].value.is_some(),
+        .App { fun, arg } => induct_mentions(s, fam, fun, mut seen) || induct_mentions(s, fam, arg, mut seen),
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } => induct_mentions(s, fam, ty, mut seen) || induct_mentions(s, fam, body, mut seen),
+        .Let { ty, value, body, .. } => induct_mentions(s, fam, ty, mut seen) || induct_mentions(s, fam, value, mut seen) ||
+            induct_mentions(s, fam, body, mut seen),
+        .Proj { value, .. } => induct_mentions(s, fam, value, mut seen),
+        _ => false,
+    }
+    seen.insert(t, r)
+    r
+}
+
+/// Lean.Meta.etaStructReduce for the structures of the family.
+priv fn induct_eta_reduce(mut s: State, fam: InductFamily, t: u64) -> u64 fails { ElabError } {
+    let seen: Map<u64, bool> = Map.new()
+    let cache: Map<u64, u64> = Map.new()
+    let e = instantiate_mvars(mut s, t)?
+    induct_open_transform(mut s, .Some(fam), e, mut seen, mut cache)?
+}
+
+/// StructInst.zetaDeltaImplDetailsInProps: propositions must not mention the variables of sources.
+priv fn induct_zeta_props(mut s: State, t: u64) -> u64 fails { ElabError } {
+    let seen: Map<u64, bool> = Map.new()
+    let cache: Map<u64, u64> = Map.new()
+    induct_open_transform(mut s, .None, t, mut seen, mut cache)?
+}
+
+/// Meta.transform for the two steps above, which must infer types and so open the binders.
+priv fn induct_open_transform(mut s: State, fam: Option<view InductFamily>, t: u64, mut seen: Map<u64, bool>,
+                              mut cache: Map<u64, u64>) -> u64 fails { ElabError } {
+    if !induct_mentions(s, fam, t, mut seen) { return t }
+    if cache.get_cloned(t) is .Some(v) { return v }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    if fam.is_none() && induct_is_prop(mut s, t)? {
+        let done: Map<u64, u64> = Map.new()
+        let r = induct_unfold_sources(mut s, t, mut seen, mut done)?
+        cache.insert(t, r)
+        return r
+    }
+    let r = match s.terms.at(t) {
+        .App { .. } => {
+            let f = induct_open_transform(mut s, fam, s.terms.head(t), mut seen, mut cache)?
+            let args = s.terms.args(t)
+            for a in mut args { a = induct_open_transform(mut s, fam, a, mut seen, mut cache)? }
+            let e = s.terms.apps(f, args)
+            if fam is .Some(names) && induct_eta_struct(mut s, names, f, args)? is .Some(x) { x } else { e }
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            let d = induct_open_transform(mut s, fam, ty, mut seen, mut cache)?
+            let x = s.push_local(LocalDecl { name, info, ty: d })
+            let b = induct_open_transform(mut s, fam, s.terms.instantiate(body, [x]), mut seen, mut cache)?
+            let closed = s.terms.abstract_over(b, [x])
+            if s.terms.at(t) is .Lam { .. } { s.terms.mk(.Lam { name, info, ty: d, body: closed }) }
+            else { s.terms.mk(.Pi { name, info, ty: d, body: closed }) }
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let d = induct_open_transform(mut s, fam, ty, mut seen, mut cache)?
+            let v = induct_open_transform(mut s, fam, value, mut seen, mut cache)?
+            let x = s.push_local(LocalDecl { name, info: .Default, ty: d, value: .Some(v), nondep })
+            let b = induct_open_transform(mut s, fam, s.terms.instantiate(body, [x]), mut seen, mut cache)?
+            s.terms.mk(.Let { name, ty: d, value: v, body: s.terms.abstract_over(b, [x]), nondep })
+        },
+        .Proj { strukt, index, value } => {
+            let v = induct_open_transform(mut s, fam, value, mut seen, mut cache)?
+            s.terms.mk(.Proj { strukt, index, value: v })
+        },
+        _ => t,
+    }
+    cache.insert(t, r)
+    r
+}
+
+priv fn induct_is_prop(mut s: State, t: u64) -> bool fails { ElabError } {
+    if s.terms.at(t) is .Lam { .. } | .Sort(_) | .NatLit(_) | .StrLit(_) { return false }
+    let ty = whnf(mut s, infer_type(mut s, t)?, .SemiReducible)?
+    s.terms.at(ty) is .Sort(0)
+}
+
+priv fn induct_unfold_sources(mut s: State, t: u64, mut seen: Map<u64, bool>, mut done: Map<u64, u64>) -> u64 fails { ElabError } {
+    if !induct_mentions(s, .None, t, mut seen) { return t }
+    if done.get_cloned(t) is .Some(v) { return v }
+    let h = s.terms.head(t)
+    let r = if s.terms.at(h) is .FVar(id) && s.fvars[id].hidden && s.fvars[id].value is .Some(value) {
+        let v = instantiate_mvars(mut s, value)?
+        let e = meta_beta_apps(mut s.terms, v, s.terms.args(t))
+        induct_unfold_sources(mut s, e, mut seen, mut done)?
+    } else {
+        match s.terms.at(t) {
+            .App { .. } => {
+                let f = induct_unfold_sources(mut s, h, mut seen, mut done)?
+                let args = s.terms.args(t)
+                for a in mut args { a = induct_unfold_sources(mut s, a, mut seen, mut done)? }
+                s.terms.apps(f, args)
+            },
+            .Lam { name, info, ty, body } => {
+                let d = induct_unfold_sources(mut s, ty, mut seen, mut done)?
+                let b = induct_unfold_sources(mut s, body, mut seen, mut done)?
+                s.terms.mk(.Lam { name, info, ty: d, body: b })
+            },
+            .Pi { name, info, ty, body } => {
+                let d = induct_unfold_sources(mut s, ty, mut seen, mut done)?
+                let b = induct_unfold_sources(mut s, body, mut seen, mut done)?
+                s.terms.mk(.Pi { name, info, ty: d, body: b })
+            },
+            .Let { name, ty, value, body, nondep } => {
+                let d = induct_unfold_sources(mut s, ty, mut seen, mut done)?
+                let v = induct_unfold_sources(mut s, value, mut seen, mut done)?
+                let b = induct_unfold_sources(mut s, body, mut seen, mut done)?
+                s.terms.mk(.Let { name, ty: d, value: v, body: b, nondep })
+            },
+            .Proj { strukt, index, value } => {
+                let v = induct_unfold_sources(mut s, value, mut seen, mut done)?
+                s.terms.mk(.Proj { strukt, index, value: v })
+            },
+            _ => t,
+        }
+    }
+    done.insert(t, r)
+    r
+}
+
+/// Lean.Meta.etaStruct?: `S.mk ps x.1 .. x.n` is `x` when the parameters agree.
+priv fn induct_eta_struct(mut s: State, fam: InductFamily, f: u64, args: Vec<u64>) -> Option<u64> fails { ElabError } {
+    let .Const { name: ctor, .. } = s.terms.at(f) else { return .None }
+    if !fam.ctors.contains(ctor) { return .None }
+    let .Some(id) = find_const(mut s, ctor)? else { return .None }
+    let .Constructor { induct, nparams, nfields, .. } = s.env.consts[id].kind else { return .None }
+    if nfields == 0 || args.len() != nparams + nfields { return .None }
+    let source: Option<u64> = .None
+    for i in 0..nfields {
+        let arg = args[nparams + i]
+        let (x, params) = match s.terms.at(arg) {
+            .Proj { strukt, index, value } if strukt == induct && index == i => {
+                let ty = whnf(mut s, infer_type(mut s, value)?, .SemiReducible)?
+                (value, s.terms.args(ty))
+            },
+            _ => {
+                let .Const { name, .. } = s.terms.at(s.terms.head(arg)) else { return .None }
+                let .Some(p) = s.env.projections.get_cloned(name) else { return .None }
+                let xs = s.terms.args(arg)
+                if p.strukt != induct || p.index != i || xs.len() != p.nparams + 1 { return .None }
+                (xs[p.nparams], xs.slice(0, p.nparams))
+            },
+        }
+        if source is .Some(old) && old != x { return .None }
+        if !induct_same_params(mut s, args.slice(0, nparams), params)? { return .None }
+        source = .Some(x)
+    }
+    source
+}
+
+priv fn induct_same_params(mut s: State, xs: Vec<u64>, ys: Vec<u64>) -> bool fails { ElabError } {
+    if xs == ys { return true }
+    if xs.len() != ys.len() { return false }
+    let saved = meta_enter_depth(mut s, false)
+    defer meta_leave_depth(mut s, saved)
+    for i in 0..xs.len() {
+        if xs[i] == ys[i] { continue }
+        let same = try { is_def_eq(mut s, xs[i], ys[i], .SemiReducible)? } catch { ElabError.Postpone => false, _ => ? }
+        if !same { return false }
+    }
+    true
+}
+
+/// StructInst.normalizeExpr.
+priv fn induct_normalize(mut s: State, fam: InductFamily, t: u64) -> u64 fails { ElabError } {
+    let e = induct_zeta_props(mut s, instantiate_mvars(mut s, t)?)?
+    induct_eta_reduce(mut s, fam, induct_reduce_projs(mut s, fam, e)?)?
+}
