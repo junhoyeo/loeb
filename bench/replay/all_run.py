@@ -45,6 +45,10 @@ PAUSE_AT_MOST = 600
 FAILURES_KEPT = 200
 
 
+def is_core(name: str) -> bool:
+    return name.split(".")[0] in CORE
+
+
 def depth_order(modules: dict[str, dict]) -> list[str]:
     """Lean, then the rest; in each part every module after its imports, by depth and name."""
     depth: dict[str, int] = {}
@@ -59,7 +63,7 @@ def depth_order(modules: dict[str, dict]) -> list[str]:
             else:
                 depth[name] = 1 + max((depth[i] for i in imports), default=0)
                 stack.pop()
-    return sorted(modules, key=lambda n: (n.split(".")[0] not in CORE, depth[n], n))
+    return sorted(modules, key=lambda n: (not is_core(n), depth[n], n))
 
 
 def leaves(names: list[str]) -> set[str]:
@@ -212,6 +216,8 @@ def select(args, plan: dict) -> list[str]:
         names = [n for n, row in load(args.redo / "results.jsonl").items() if row["status"] != "complete"]
     if unknown := [n for n in names if n not in plan["modules"]]:
         sys.exit(f"error: not in the plan: {', '.join(unknown[:5])}")
+    if args.part:
+        names = [n for n in names if is_core(n) == (args.part == "lean")]
     if args.engine == "leanchecker":
         keep = leaves(list(plan["modules"]))
         names = [n for n in names if n in keep]
@@ -329,6 +335,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--poll", type=float, default=0.1)
     parser.add_argument("--quiet-file", type=Path, default=Path.home() / "loeb-refs/QUIET")
     parser.add_argument("--names", type=Path, help="only these modules: a file with one name on each line")
+    parser.add_argument("--part", choices=("lean", "mathlib"), help="only Lean, or only Mathlib with its packages")
     parser.add_argument("--redo", type=Path, help="only the modules that are not complete in this --out of another run")
     parser.add_argument("--random", type=int, help="only so many random modules")
     parser.add_argument("--seed", type=int, default=20270101)
