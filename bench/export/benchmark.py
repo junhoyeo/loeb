@@ -41,10 +41,11 @@ SELFTEST_DIR = HERE / "selftest"
 LEAN = ["elan", "run", TOOLCHAIN, "lean"]
 
 ERROR = re.compile(r"Error\.([A-Za-z0-9_]+)")
-# Löb's axiom policy is stricter than the kernel on purpose: an axiom other than propext,
-# Classical.choice and Quot.sound, and an unsafe or partial declaration, are refused by policy.
-# The kernel accepting such a file is not a verdict difference: it is the class `policy`.
-POLICY_ERRORS = ("Error.AxiomNotAllowed", "Error.Unsupported")
+# Löb is stricter than the kernel on purpose: an axiom other than propext, Classical.choice and
+# Quot.sound, a constant that the kernel knows by name and that is not Lean's own declaration,
+# and an unsafe or partial declaration are refused by policy. The kernel accepting such a file
+# is not a verdict difference: it is the class `policy`.
+POLICY_ERRORS = ("Error.AxiomNotAllowed", "Error.PrimitiveMismatch", "Error.Unsupported")
 VERDICT = re.compile(r"^(accept|reject: ?(?P<reason>.*))$")
 
 # file in bench/export/selftest, what Lean's kernel does, what Löb must do, the error code Löb must
