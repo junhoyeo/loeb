@@ -232,7 +232,7 @@ private unsafe def record (selection : Selection) (out : IO.FS.Stream) (dir : Sy
     let scopes := stack.head?.map (·.activeScopes.toList.toArray) |>.getD #[]
     let mut opts := #[]
     for (n,v) in ci.options do opts := opts.push (n,toString v)
-    let pkt : Packet := ⟨syntaxTree t.stx, gs.toArray, ci.currNamespace, ci.openDecls, scopes, opts, ci.parentDecl?.getD .anonymous,#[],#[]⟩
+    let pkt : Packet := ⟨syntaxTree t.stx, gs.toArray, ci.currNamespace, ci.openDecls, scopes, opts, ci.parentDecl?.getD .anonymous,#[],#[],#[],0⟩
     let _ ← CompactedRegion.save (dir / s!"call{id}.bin") `ReplayCall pkt #[] none
     let mut localConsts := #[]
     for g in gs do

@@ -14,41 +14,70 @@ unsafe def beginFile (src path : String) (moduleName : Name) : IO Session := do
   enableInitializersExecution
   let input := Parser.mkInputContext src path
   let (header, _, messages) ← Parser.parseHeader input
-  let opts := Elab.async.set {} false
+  -- Lean's frontend elaborates asynchronously, and the names of auxiliary theorems show it.
+  let opts := Elab.async.set {} true
   let (env, messages) ← processHeader (mainModule := moduleName) header opts messages input
   if messages.hasErrors then throw (IO.userError "compiled import header rejected")
   return ⟨input, Command.mkState env messages opts⟩
 
 def environment (s : Session) : Environment := s.cmd.env
 
+/-- Wait for the proofs and checks that a command started. -/
+def settle (cmd : Command.State) : IO Command.State := do
+  let tree := Language.SnapshotTree.mk { diagnostics := .empty } cmd.snapshotTasks
+  let mut logs := #[cmd.messages]
+  for snap in tree.getAll do logs := logs.push snap.diagnostics.msgLog
+  for log in logs do
+    for msg in log.toList do
+      if msg.severity matches .error then
+        throw (IO.userError s!"compiled command rejected: {← msg.data.toString}")
+  let _ := cmd.env.toKernelEnv
+  return { cmd with messages := {}, snapshotTasks := #[] }
+
 def runAt (s : Session) (pos : Nat) (action : Command.CommandElabM Unit) : IO Session := do
   let ctx : Command.Context := { fileName := s.input.fileName, fileMap := s.input.fileMap, cmdPos := ⟨pos⟩, snap? := none, cancelTk? := none }
   match ← EIO.toIO' <| (action ctx).run s.cmd with
   | .error err => throw (IO.userError (← err.toMessageData.toString))
-  | .ok (_, cmd) =>
-    if cmd.messages.hasErrors then throw (IO.userError "compiled command rejected")
-    return {s with cmd}
+  | .ok (_, cmd) => return {s with cmd := ← settle cmd}
 
-def replay (s : Session) (pos : Nat) (stx : Syntax) : IO Session :=
-  runAt s pos (Command.elabCommandTopLevel stx #[])
+/-- `Command.elabCommandTopLevel` without the linters. They run after the command, and Lean
+    discards the environment that they return. -/
+def replay (s : Session) (pos : Nat) (stx : Syntax) : IO Session := runAt s pos <| withRef stx do
+  let text := stx.getSubstring? (withLeading := false) (withTrailing := false)
+  Command.withInitQuotContext (text.map (hash ·.toString.trimAscii.copy)) do
+    Command.elabCommand stx
 
-def add (s : Session) (pos : Nat) (ds : Array Declaration) : IO Session :=
-  runAt s pos <| Command.liftCoreM <| ds.forM addDecl
+/-- Add axioms and theorems that the native kernel accepted, with the modifiers of the command.
+    `main` is the last of them, after its auxiliary theorems. -/
+def add (s : Session) (pos : Nat) (ds : Array Declaration) (main : Name) (isProtected : Nat)
+    (attrs : Syntax) : IO Session :=
+  runAt s pos <| Command.liftTermElabM do
+    for d in ds do
+      withExporting (isExporting := !d.getNames.all isPrivateName) do addDecl d
+    if isProtected == 1 then modifyEnv (addProtected · main)
+    withExporting (isExporting := !isPrivateName main) do
+        let attrs ← if attrs.isMissing then pure #[] else elabDeclAttrs attrs
+        Term.applyAttributesAt main attrs .beforeElaboration
+        Term.applyAttributesAt main attrs .afterTypeChecking
+        Meta.saveEqnAffectingOptions main
+        enableRealizationsForConst main
+        Term.applyAttributesAt main attrs .afterCompilation
 
-/-- Compare everything the native constant model represents before publishing a
-    replayed state. Read full theorem and opaque bodies even in a module file. -/
-def matchesDecl (s : Session) (n : Name) (nparams : List Name) (ty : Expr)
-    (kind safety : Nat) (value : Option Expr) : Bool := Id.run do
-  let some c := s.cmd.env.toKernelEnv.find? n | return false
-  let k := match c with
+/-- What the native constant model represents, with full theorem and opaque bodies. -/
+structure Found where
+  kind : Nat
+  safety : Nat
+  levelParams : List Name
+  type : Expr
+  value : Option Expr
+
+def findDecl (s : Session) (n : Name) : Option Found := do
+  let c ← s.cmd.env.toKernelEnv.find? n
+  let kind := match c with
     | .axiomInfo _ => 0 | .defnInfo _ => 1 | .thmInfo _ => 2 | .opaqueInfo _ => 3
     | .quotInfo _ => 4 | .inductInfo _ => 5 | .ctorInfo _ => 6 | .recInfo _ => 7
-  let val := match value, c.value? (allowOpaque := true) with
-    | some a, some b => a.equal b
-    | none, none => true
-    | _, _ => false
-  let actualSafety := if c.isUnsafe then 1 else if c.isPartial then 2 else 0
-  return k == kind && actualSafety == safety && c.levelParams == nparams && c.type.equal ty && val
+  let safety := if c.isUnsafe then 1 else if c.isPartial then 2 else 0
+  return ⟨kind, safety, c.levelParams, c.type, c.value? (allowOpaque := true)⟩
 
 def containsName (s : Session) (n : Name) : Bool := (s.cmd.env.find? n).isSome
 
