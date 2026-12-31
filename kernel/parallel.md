@@ -43,6 +43,11 @@ times the memory. So the budgets of all workers together are at most one full bu
 
 Many files take the same rounds, with a file in the place of a declaration.
 
+Large numbers have a limit of their own. A step pays for 1 KB of a number, so 32 workers with 1/32 of
+the fuel each could still hold 6 GB of them. So the new numbers of all workers together have at most
+256 MB (`SHARED_LIMBS`), and a check that needs more counts as one that ran out: it goes to the next
+round, and the last one has no such limit. The size is estimated before a number is made.
+
 A check that ends with fuel left gives the same answer with any larger budget: the budget is only
 read when it is used up (`within_fuel`, and `make hostile` sweeps all budgets). A worker's kernel
 goes away at the end of its round, with its memory.
