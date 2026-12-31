@@ -54,6 +54,13 @@ priv fn term_head(mut s: State, stx: u64) -> u64 fails { ElabError } {
         let candidates = resolve_global(mut s, name)?
         if candidates.len() == 1 && candidates[0].1 == 0 { return term_const(mut s, candidates[0].0, us, stx)? }
         if candidates.is_empty() {
+            if s.terms_elab.auto_header && s.names.parent(name) == 0 {
+                if s.scope.options.get_cloned(s.name("relaxedAutoImplicit")) == Option.Some("false") {
+                    fail .Unsupported("strict auto implicit names")
+                }
+                s.terms_elab.auto_request = name
+                fail .Unsupported("restart declaration header")
+            }
             if s.terms_elab.auto_bound_levels { fail .Unsupported("auto-bound implicit local") }
             fail .Message { text: "unknown identifier: ${s.names.show(name)}", pos: s.stx[id].start }
         }
@@ -80,6 +87,10 @@ priv fn term_application(mut s: State, stx: u64, expected: Option<u64>) -> u64 f
             return term_field(mut s, x, 0, .Some(i), args, expected, explicit, stx)?
         }
         return term_field(mut s, x, term_id(s, field)?, .None, args, expected, explicit, stx)?
+    }
+    if s.stx[head].node is .Ident { name, .. } && s.names.parent(name) == 0 && term_local(mut s, name).is_none() {
+        let choices = resolve_global(mut s, name)?
+        if choices.len() > 1 { return term_overloaded(mut s, choices, args, expected, explicit, head)? }
     }
     if s.stx[head].node is .Ident { name, .. } && s.names.parent(name) != 0 &&
         term_local(mut s, name).is_none() && term_local(mut s, s.names.parent(name)) is .Some(x) {
@@ -162,6 +173,8 @@ priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, 
     let auto = s.name("autoParam")
     let i = 0u64
     let eta: Vec<u64> = []
+    let inst_goals: Vec<PendingTerm> = []
+    let out: Option<u64> = .None
     let result = f
     let ty = infer_type(mut s, f)?
     let propagate = expected.is_some()
@@ -195,6 +208,8 @@ priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, 
             supplied = .Some(positional[i])
             i += 1
         }
+        let annotation = s.terms.args(dom)
+        let domain = if term_default(s.terms, dom, opt, auto).1.is_some() { annotation[0] } else { dom }
         let v = if supplied is .Some(arg) {
             let kind = term_kind(s, arg)
             if propagate && !s.terms_elab.references.contains(arg) && eta.is_empty() && expected is .Some(e) && kind != "Lean.Parser.Term.hole" &&
@@ -204,16 +219,23 @@ priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, 
                 if is_def_eq(mut s, e, ret, .SemiReducible)? { propagate = false }
             }
             if explicit && info == .InstImplicit && term_kind(s, arg) == "Lean.Parser.Term.hole" {
-                term_pending(mut s, dom, .Instance)?
+                term_app_instance(mut s, domain, mut inst_goals)?
             } else {
-                try { term_checked(mut s, arg, .Some(dom))? } catch {
-                    ElabError.Postpone => term_pending(mut s, dom, .Postponed { stx: arg })?,
+                try { term_checked(mut s, arg, .Some(domain))? } catch {
+                    ElabError.Postpone => term_pending(mut s, domain, .Postponed { stx: arg })?,
                     _ => ?,
 
                 }
             }
         } else if !explicit && info != .Default {
-            if info == .InstImplicit { term_pending(mut s, dom, .Instance)? } else { mk_mvar(mut s, dom, .Natural, 0)? }
+            if info == .InstImplicit { term_app_instance(mut s, domain, mut inst_goals)? } else {
+                let m = mk_mvar(mut s, domain, .Natural, 0)?
+                if out.is_none() && term_result_out(s, body) && find_const(mut s, s.name("Lean.Internal.coeM"))?.is_some() {
+                    propagate = false
+                    out = .Some(m)
+                }
+                m
+            }
         } else {
             let (tactic, default_value) = term_default(s.terms, dom, opt, auto)
             if !explicit && tactic { fail .Unsupported("auto parameter tactic syntax") }
@@ -233,6 +255,80 @@ priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, 
         result = s.terms.mk(.App { fun: result, arg: v })
         ty = s.terms.instantiate(body, [v])
     }
-    if eta.is_empty() { result } else { mk_lambda(mut s, eta, result)? }
+    for p in inst_goals {
+        let old = s.ctx
+        s.ctx = p.ctx
+        let cls = instantiate_mvars(mut s, p.ty)?
+        if synth_instance(mut s, cls)? is .Some(v) { let _ = assign(mut s, p.goal, v)? }
+        s.ctx = old
+    }
+    if !eta.is_empty() { result = mk_lambda(mut s, eta, result)? }
+    let inferred = infer_type(mut s, result)?
+    if out.is_none() && expected is .Some(e) { let _ = is_def_eq(mut s, e, inferred, .SemiReducible)? }
+    if out is .Some(m) && m == inferred && s.terms.at(m) is .MVar { id } && s.mvars[id].value.is_none() {
+        if !inst_goals.is_empty() { fail .Unsupported("default instance propagation for output parameter") }
+    }
+    result
 }
 
+
+priv fn term_candidate(mut s: State, name: u64, args: Vec<u64>, expected: Option<u64>, explicit: bool, stx: u64)
+    -> u64 fails { ElabError } {
+    let f = term_const(mut s, name, [], stx)?
+    let app = if explicit && args.is_empty() { f } else { term_apply(mut s, f, args, expected, explicit)? }
+    if expected is .Some(e) { return ensure_has_type(mut s, e, app, stx)? }
+    app
+}
+
+priv fn term_overloaded(mut s: State, choices: Vec<(u64,u64)>, args: Vec<u64>, expected: Option<u64>,
+        explicit: bool, stx: u64) -> u64 fails { ElabError } {
+    let winner: Option<u64> = .None
+    let pending = s.terms_elab.pending.len()
+    let holes = s.terms_elab.named_holes.len()
+    let levels = s.terms_elab.level_names.len()
+    for choice in choices {
+        if choice.1 != 0 { fail .Unsupported("ambiguous field notation") }
+        let mark = save(mut s)?
+        let trial = try term_candidate(mut s, choice.0, args, expected, explicit, stx)
+        let stuck = s.terms_elab.pending.len() != pending
+        restore(mut s, mark)?
+        s.terms_elab.pending.truncate(pending)
+        s.terms_elab.named_holes.truncate(holes)
+        s.terms_elab.level_names.truncate(levels)
+        match trial {
+            .Ok(_) => {
+                if stuck { fail .Unsupported("overloaded candidate pending synthesis") }
+                if winner.is_some() { fail .Message { text: "ambiguous term", pos: s.stx[stx].start } }
+                winner = .Some(choice.0)
+            },
+            .Err(.Message { .. }) => {},
+            .Err(e) => fail e,
+        }
+    }
+    let .Some(name) = winner else { fail .Message { text: "no matching overloaded name", pos: s.stx[stx].start } }
+    term_candidate(mut s, name, args, expected, explicit, stx)?
+}
+
+priv fn term_app_instance(mut s: State, dom: u64, mut goals: Vec<PendingTerm>) -> u64 fails { ElabError } {
+    let x = term_pending(mut s, dom, .Instance)?
+    goals.push(s.terms_elab.pending[s.terms_elab.pending.len()-1])
+    x
+}
+
+priv fn term_result_out(s: State, tail: u64) -> bool {
+    let i = 0u64
+    let t = tail
+    let found = false
+    while s.terms.at(t) is .Pi { ty, body, info, .. } {
+        if info == .InstImplicit && s.terms.at(s.terms.head(ty)) is .Const { name, .. } &&
+            s.env.classes.get_view(name) is .Some(outputs) {
+            let args = s.terms.args(ty)
+            for pos in outputs {
+                if pos < args.len() && s.terms.at(args[pos]) is .BVar { index } && index == i { found = true }
+            }
+        }
+        i += 1
+        t = body
+    }
+    found && s.terms.at(t) is .BVar { index } && index == i
+}
