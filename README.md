@@ -464,7 +464,9 @@ Other limits:
   device, and the contents where those differ. So it does not see a change
   that keeps all of them. Whoever can write to that folder can make a tactic
   fail or give another term, but the kernel checks every term that a tactic
-  gives, with or without the file. Delete the folder at any time.
+  gives, with or without the file. The folder holds at most 200 MB: a new
+  file replaces those of programs that are gone, then the oldest. Delete it
+  at any time.
 - Lean's kernel keeps a universe level as it is when an instantiation puts the
   same object back into it. Löb has no such object identity and always
   simplifies. A proof whose verdict depends on this can differ.
