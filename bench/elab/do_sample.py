@@ -86,7 +86,7 @@ def draw(args):
     rng = random.Random(SEED)
     args.out.mkdir(parents=True, exist_ok=True)
     stop = time.monotonic() + 60*args.minutes
-    # Modules without three usable definitions, so that a later run does not try them again.
+    # Modules with too few usable definitions, so that a later run does not try them again.
     skipped = args.out/"skipped.txt"
     unusable = set(skipped.read_text().split()) if skipped.exists() else set()
 
