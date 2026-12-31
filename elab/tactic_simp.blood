@@ -5,6 +5,7 @@ priv struct TacticSimpStep { expr: u64, proof: Option<u64> = .None, done: bool =
 @derive(Copy)
 priv struct TacticSimpRule { rhs: u64, proof: u64, origin: u64 }
 priv struct TacticSimpSet {
+    pre_procs: TacticRuleTrie = TacticRuleTrie {}, post_procs: TacticRuleTrie = TacticRuleTrie {},
     poly: Map<u64,Vec<u64>> = Map.new(), equations: Vec<u64> = [],
     procs: Set<u64> = Set.new(), erased: Set<u64> = Set.new(), selected: Set<u64> = Set.new(),
     parent_proof: Map<u64,u64> = Map.new(), local_origins: Set<u64> = Set.new(), unfold: Set<u64> = Set.new(),
@@ -37,11 +38,17 @@ priv fn tactic_simp_rules(mut s: State, args: u64) -> TacticSimpSet fails { Elab
         if term_kind(s,rule) != "Lean.Parser.Tactic.simpLemma" { fail .Unsupported("simp argument: ${term_kind(s,rule)}") }
         let id = s.stx_arg(rule,2)
         let phase = s.stx_arg(s.stx_arg(rule,0),0)
-        if phase != 0 && term_kind(s,phase) != "Lean.Parser.Tactic.simpPost" { fail .Unsupported("explicit pre-simp theorem") }
         let sym = tactic_arity(s,s.stx_arg(rule,1)) != 0
         if s.stx[id].node is .Ident {name,scopes,..} && scopes.is_empty() && term_local(mut s,name).is_none() {
             let rs = resolve_global(mut s,name)?
             let candidate = if rs.len() == 1 && rs[0].1 == 0 { rs[0].0 } else { name }
+            if rs.len() == 1 && rs[0].1 == 0 && s.tactics.simp.declared_procs.get_view(candidate) is .Some(path) {
+                if sym { fail .Unsupported("reverse simproc") }
+                let entry = TacticIndexedRule {index: candidate,scope: 0,priority: 0,proc: true}
+                if term_kind(s,phase) == "Lean.Parser.Tactic.simpPre" { tactic_index_insert(mut set.pre_procs,path,entry) }
+                else { tactic_index_insert(mut set.post_procs,path,entry) }
+                continue
+            }
             if (rs.is_empty() || rs.len() == 1) && s.tactics.simp.procedures.contains(candidate) {
                 if sym || phase != 0 { fail .Unsupported("modified explicit simproc") }
                 let _ = set.procs.insert(candidate)
@@ -49,6 +56,7 @@ priv fn tactic_simp_rules(mut s: State, args: u64) -> TacticSimpSet fails { Elab
                 continue
             }
         }
+        if phase != 0 && term_kind(s,phase) != "Lean.Parser.Tactic.simpPost" { fail .Unsupported("explicit pre-simp theorem") }
         let h = if s.stx[id].node is .Ident {name,..} {
             let base = name
             while s.names.parent(base) != 0 && term_local(mut s,base).is_none() { base = s.names.parent(base) }
@@ -156,8 +164,31 @@ priv fn tactic_simp_expr(mut s: State, e: u64, mut set: TacticSimpSet) -> Tactic
         r = tactic_simp_expr(mut s,s.terms.instantiate(body,[value]),mut set)?
     } else if s.terms.at(e) is .App && s.terms.at(s.terms.head(e)) is .Lam {
         r = tactic_simp_expr(mut s,meta_beta_apps(mut s.terms,s.terms.head(e),s.terms.args(e)),mut set)?
+    } else if s.terms.at(e) is .Proj {strukt,index,value} {
+        let ctx = s.ctx
+        defer s.ctx = ctx
+        let ty = infer_type(mut s,value)?
+        let v = s.push_local(LocalDecl {name: s.name("s"),info: .Default,ty})
+        let proj = s.terms.mk(.Proj {strukt,index,value: v})
+        let dep = tactic_depends(mut s,infer_type(mut s,proj)?,[v])?
+        s.ctx = ctx
+        let rv = if dep {
+            let local = set.clone()
+            local.cache.clear()
+            local.defeq = true
+            tactic_simp_expr(mut s,value,mut local)?
+        } else { tactic_simp_expr(mut s,value,mut set)? }
+        if dep && rv.proof.is_some() { fail .Unsupported("dependent projection simplification") }
+        let dst = s.terms.mk(.Proj {strukt,index,value: rv.expr})
+        if rv.proof is .Some(h) {
+            let fun = mk_lambda(mut s,[v],proj)?
+            let us = [term_type_level(mut s,ty)?,term_type_level(mut s,infer_type(mut s,e)?)?].to_vec()
+            r = TacticSimpStep {expr: dst,proof: .Some(tactic_constant_app(mut s,"congrArg",us,[ty,infer_type(mut s,e)?,value,rv.expr,fun,h])?)}
+        } else { r = TacticSimpStep {expr: dst} }
     } else if s.terms.at(e) is .FVar { id } {
-        if s.fvars[id].value.is_some() { fail .Unsupported("simp local definitions") }
+        if !s.fvars[id].nondep && s.fvars[id].value is .Some(v) && s.fvars[id].hidden {
+            r = tactic_simp_expr(mut s,v,mut set)?
+        }
         if !set.defeq && set.rules.get_cloned(e) is .Some(rule) {
             let step = TacticSimpStep { expr: rule.rhs, proof: .Some(rule.proof) }
             r = tactic_trans(mut s, e, step, tactic_simp_expr(mut s, step.expr, mut set)?)?
@@ -187,7 +218,13 @@ priv fn tactic_simp_expr(mut s: State, e: u64, mut set: TacticSimpSet) -> Tactic
                 defer { set.defeq = old_def; set.cache = move saved }
                 set.defeq = true
                 let step = tactic_simp_expr(mut s,args[i],mut set)?
-                if step.expr != args[i] { fail .Unsupported("dependent congruence cast") }
+                if step.expr != args[i] {
+                    if !is_def_eq(mut s,args[i],step.expr,.SemiReducible)? { fail .Unsupported("non-definitional dependent congruence") }
+                    args[i] = step.expr
+                    // The new application is definitionally equal to the previous
+                    // one, so any proof accumulated on earlier arguments still applies.
+                    r.expr = s.terms.apps(fun,args)
+                }
                 ty = s.terms.instantiate(body,[args[i]])
                 continue
             }
