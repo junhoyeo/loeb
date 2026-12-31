@@ -1,0 +1,413 @@
+namespace loeb.elab
+
+/// proveCondEqThm: Lean's proof of the closed statement `∀ xs, matcher … = rhs`.
+priv fn match_conditional_proof(mut s: State, matcher: u64, statement: u64) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let count = 0u64
+    let t = statement
+    while s.terms.at(t) is .Pi { body, .. } { count += 1; t = body }
+    let g = match_goal_new(mut s, [], statement)
+    let xs = match_goal_intros(mut s, mut g, count)?
+    s.ctx = g.ctx
+    let proof = if match_prove_refl(mut s, g)? is .Some(p) { p } else {
+        let next = match_delta(mut s, g.target, matcher)?
+        match_prove_change(mut s, g, next)?
+    }
+    mk_lambda(mut s, xs, proof)?
+}
+
+/// MVarId.refl
+priv fn match_prove_refl(mut s: State, g: MatchGoal) -> Option<u64> fails { ElabError } {
+    s.ctx = g.ctx
+    let .Some(eq) = match_relation(mut s, g.target, "Eq", 3, false)? else { fail .Unsupported("matcher equation goal") }
+    if !match_def_eq_guarded(mut s, eq[1], eq[2])? { return .None }
+    let .Const { levels, .. } = s.terms.at(s.terms.head(g.target)) else { return .None }
+    .Some(s.terms.apps(match_const(mut s, s.name("Eq.refl"), levels), [eq[0], eq[1]]))
+}
+
+/// replaceTargetDefEq, and then the rest of the proof.
+priv fn match_prove_change(mut s: State, g: MatchGoal, target: u64) -> u64 fails { ElabError } {
+    let proof = match_prove_equation(mut s, MatchGoal { target, ..g.clone() })?
+    if target == g.target { return proof }
+    match_builtin_app(mut s, "id", [0], [g.target, proof])?
+}
+
+/// replaceTargetEq, and then the rest of the proof.
+priv fn match_prove_transport(mut s: State, g: MatchGoal, target: u64, step: u64) -> u64 fails { ElabError } {
+    let proof = match_prove_equation(mut s, MatchGoal { target, ..g.clone() })?
+    s.ctx = g.ctx
+    let prop = s.terms.mk(.Sort { level: 0 })
+    let hint = match_builtin_app(mut s, "id", [0], [match_eq(mut s, prop, g.target, .Some(target))?, step])?
+    match_builtin_app(mut s, "Eq.mpr", [0], [g.target, target, hint, proof])?
+}
+
+/// modifyTargetEqLHS: the target of `g` with another left-hand side.
+priv fn match_with_lhs(mut s: State, g: MatchGoal, lhs: u64) -> u64 fails { ElabError } {
+    s.ctx = g.ctx
+    let .Some(eq) = match_relation(mut s, g.target, "Eq", 3, false)? else { fail .Unsupported("matcher equation goal") }
+    match_eq(mut s, infer_type(mut s, lhs)?, lhs, .Some(eq[2]))?
+}
+
+/// proveCondEqThm.go
+priv fn match_prove_equation(mut s: State, start: MatchGoal) -> u64 fails { ElabError } {
+    s.tick()?
+    s.ctx = start.ctx
+    let g = MatchGoal { target: instantiate_mvars(mut s, start.target)?, ..start.clone() }
+    let .Some(eq) = match_relation(mut s, g.target, "Eq", 3, false)? else { fail .Unsupported("matcher equation goal") }
+    let lhs = match_whnf_core(mut s, eq[1])?
+    let next = match_with_lhs(mut s, g, lhs)?
+    if next != g.target { return match_builtin_app(mut s, "id", [0], [g.target, match_prove_step(mut s, MatchGoal { target: next, ..g.clone() }, lhs)?])? }
+    match_prove_step(mut s, g, lhs)?
+}
+
+/// whnfCore, which also unfolds auxiliary recursors as `casesOn`.
+priv fn match_whnf_core(mut s: State, start: u64) -> u64 fails { ElabError } {
+    let e = start
+    loop {
+        s.tick()?
+        e = meta_whnf_core(mut s, e, .SemiReducible, false)?
+        let .Const { name, levels } = s.terms.at(s.terms.head(e)) else { return e }
+        let by_name = name == s.name("Eq.ndrec") || name == s.name("Eq.ndrec_symm") || name == s.name("Eq.ndrecOn")
+        if !by_name && !tactic_aux_rec(mut s, name) { return e }
+        let .Some(id) = find_const(mut s, name)? else { return e }
+        let .Definition { value, .. } = s.env.consts[id].kind else { return e }
+        e = meta_beta_apps(mut s.terms, meta_const_inst(mut s, id, value, levels)?, s.terms.args(e))
+    }
+}
+
+/// The alternatives of `go`, after whnfCore made `lhs` the left-hand side of `g`.
+priv fn match_prove_step(mut s: State, g: MatchGoal, lhs: u64) -> u64 fails { ElabError } {
+    if match_prove_refl(mut s, g)? is .Some(p) { return p }
+    s.ctx = g.ctx
+    if match_refute(mut s, g, true, true)? is .Some(p) { return p }
+    let offset = match_delta(mut s, g.target, s.name("Nat.Internal.elimOffset"))?
+    if offset != g.target { return match_prove_change(mut s, g, offset)? }
+    if match_stuck_major(mut s, lhs)? is .Some(x) && g.locals.contains(x) {
+        let point = save(mut s)?
+        match (try match_cases(mut s, g, x, .None)) {
+            .Ok(cases) => return match_prove_minors(mut s, cases)?,
+            .Err(e) => { if !(e is .Message { .. }) { fail e }; restore(mut s, point)? },
+        }
+    }
+    if s.terms.at(s.terms.head(lhs)) is .Const { name, .. } && match_sparse_info(mut s, name)? is .Some(info) && s.terms.args(lhs).len() > info.last {
+        return match_prove_sparse(mut s, g, lhs, info)?
+    }
+    s.ctx = g.ctx
+    let step = match_simp_if(mut s, g.target, true)?
+    if step.expr != g.target {
+        return if step.proof is .Some(h) { match_prove_transport(mut s, g, step.expr, h)? } else { match_prove_change(mut s, g, step.expr)? }
+    }
+    if match_prove_split(mut s, g)? is .Some(p) { return p }
+    // substSomeVar
+    for h in g.locals {
+        s.ctx = g.ctx
+        let .Some(a) = match_relation(mut s, infer_type(mut s, h)?, "Eq", 3, true)? else { continue }
+        if !(s.terms.at(a[1]) is .FVar { .. }) || match_depends(mut s, a[2], [a[1]])? { continue }
+        if match_subst_var(mut s, g, a[1])? is .Some((next, frames)) {
+            let proof = match_prove_equation(mut s, next)?
+            return match_wrap(mut s, frames, proof)?
+        }
+    }
+    fail .Unsupported("matcher equation on a stuck case analysis")
+}
+
+priv fn match_prove_minors(mut s: State, cases: MatchCases) -> u64 fails { ElabError } {
+    let solutions: Vec<u64> = []
+    for m in cases.minors { solutions.push(if m.closed is .Some(v) { v } else { match_prove_equation(mut s, m.goal)? }) }
+    match_cases_close(mut s, cases, solutions)?
+}
+
+/// casesOnStuckLHS.findFVar?
+priv fn match_stuck_major(mut s: State, lhs: u64) -> Option<u64> fails { ElabError } {
+    let e = lhs
+    loop {
+        let h = s.terms.head(e)
+        if s.terms.at(h) is .Proj { value, .. } { e = value; continue }
+        let .Const { name, .. } = s.terms.at(h) else { return .None }
+        let args = s.terms.args(e)
+        if s.env.projections.get_cloned(name) is .Some(p) {
+            if p.nparams >= args.len() { return .None }
+            e = args[p.nparams]
+            continue
+        }
+        let .Some(id) = find_const(mut s, name)? else { return .None }
+        let .Recursor { nparams, nindices, nmotives, nminors, .. } = s.env.consts[id].kind else { return .None }
+        let major = nparams + nmotives + nminors + nindices
+        return if major < args.len() && s.terms.at(args[major]) is .FVar { .. } { .Some(args[major]) } else { .None }
+    }
+}
+
+/// deltaExpand for one definition.
+priv fn match_delta(mut s: State, t: u64, name: u64) -> u64 fails { ElabError } {
+    let memo: Map<u64, u64> = Map.new()
+    match_delta_visit(mut s, t, name, mut memo)?
+}
+
+priv fn match_delta_visit(mut s: State, t: u64, name: u64, mut memo: Map<u64, u64>) -> u64 fails { ElabError } {
+    if memo.get_cloned(t) is .Some(v) { return v }
+    s.tick()?
+    let v = match s.terms.at(t) {
+        .App { .. } | .Const { .. } => {
+            let head = s.terms.head(t)
+            let args = s.terms.args(t)
+            if s.terms.at(head) is .Const { name: n, levels } && n == name {
+                let .Some(id) = find_const(mut s, name)? else { return t }
+                let .Definition { value, .. } = s.env.consts[id].kind else { return t }
+                let e = meta_beta_apps(mut s.terms, meta_const_inst(mut s, id, value, levels)?, args)
+                match_delta_visit(mut s, e, name, mut memo)?
+            } else if args.is_empty() { t } else {
+                let f = match_delta_visit(mut s, head, name, mut memo)?
+                let vs = [match_delta_visit(mut s, a, name, mut memo)? for a in args]
+                s.terms.apps(f, vs)
+            }
+        },
+        .Lam { name: n, info, ty, body } => {
+            let d = match_delta_visit(mut s, ty, name, mut memo)?
+            s.terms.mk(.Lam { name: n, info, ty: d, body: match_delta_visit(mut s, body, name, mut memo)? })
+        },
+        .Pi { name: n, info, ty, body } => {
+            let d = match_delta_visit(mut s, ty, name, mut memo)?
+            s.terms.mk(.Pi { name: n, info, ty: d, body: match_delta_visit(mut s, body, name, mut memo)? })
+        },
+        .Let { name: n, ty, value, body, nondep } => {
+            let d = match_delta_visit(mut s, ty, name, mut memo)?
+            let w = match_delta_visit(mut s, value, name, mut memo)?
+            s.terms.mk(.Let { name: n, ty: d, value: w, body: match_delta_visit(mut s, body, name, mut memo)?, nondep })
+        },
+        .Proj { strukt, index, value } => s.terms.mk(.Proj { strukt, index, value: match_delta_visit(mut s, value, name, mut memo)? }),
+        _ => t,
+    }
+    memo.insert(t, v)
+    v
+}
+
+/// splitIfTarget? and trySubst on the branch where the condition holds.
+priv fn match_prove_split(mut s: State, g: MatchGoal) -> Option<u64> fails { ElabError } {
+    s.ctx = g.ctx
+    let .Some(e) = tactic_find_split(mut s, g.target, .Conditional, Set.new())? else { return .None }
+    let args = s.terms.args(e)
+    let cond = args[1]
+    let neg = s.terms.apps(match_const(mut s, s.name("Not"), 0), [cond])
+    let goals: Vec<MatchGoal> = []
+    let hyps: Vec<u64> = []
+    let steps: Vec<TacticSimpStep> = []
+    for ty in [cond, neg] {
+        let sub = g.clone()
+        sub.target = s.terms.mk(.Pi { name: s.name("h"), info: .Default, ty, body: g.target })
+        hyps.push(match_goal_intros(mut s, mut sub, 1)?[0])
+        s.ctx = sub.ctx
+        steps.push(match_simp_if(mut s, sub.target, false)?)
+        goals.push(move sub)
+    }
+    if steps.all({ r => r.expr == g.target }) { return .None }
+    let branches: Vec<u64> = []
+    for i in 0..2 {
+        let sub = goals[i].clone()
+        let next = MatchGoal { target: steps[i].expr, ..sub.clone() }
+        let frames: Vec<MatchFrame> = []
+        if i == 0 && match_subst_hypothesis(mut s, next, hyps[0], mut frames)? is .Some(rest) { next = rest }
+        let proof = match_wrap(mut s, frames, match_prove_equation(mut s, next)?)?
+        s.ctx = sub.ctx
+        let whole = proof
+        if steps[i].expr != sub.target {
+            whole = if steps[i].proof is .Some(h) {
+                let prop = s.terms.mk(.Sort { level: 0 })
+                let hint = match_builtin_app(mut s, "id", [0], [match_eq(mut s, prop, sub.target, .Some(steps[i].expr))?, h])?
+                match_builtin_app(mut s, "Eq.mpr", [0], [sub.target, steps[i].expr, hint, proof])?
+            } else { match_builtin_app(mut s, "id", [0], [sub.target, proof])? }
+        }
+        branches.push(mk_lambda(mut s, [hyps[i]], whole)?)
+    }
+    s.ctx = g.ctx
+    .Some(match_builtin_app(mut s, "dite", [0], [g.target, cond, args[2], branches[0], branches[1]])?)
+}
+
+/// subst? with an equation.
+priv fn match_subst_hypothesis(mut s: State, g: MatchGoal, h: u64, mut frames: Vec<MatchFrame>) -> Option<MatchGoal> fails { ElabError } {
+    s.ctx = g.ctx
+    let .Some(a) = match_relation(mut s, infer_type(mut s, h)?, "Eq", 3, true)? else { return .None }
+    let subst = MatchSubst {}
+    match_subst_core(mut s, g, h, s.terms.at(a[2]) is .FVar { .. }, mut subst, mut frames)?
+}
+
+/// substVar: the first equation of the context that eliminates `x`.
+priv fn match_subst_var(mut s: State, g: MatchGoal, x: u64) -> Option<(MatchGoal, Vec<MatchFrame>)> fails { ElabError } {
+    for h in g.locals {
+        s.ctx = g.ctx
+        let .Some(a) = match_relation(mut s, infer_type(mut s, h)?, "Eq", 3, true)? else { continue }
+        let symm = a[2] == x && !match_depends(mut s, a[1], [x])?
+        if !symm && (a[1] != x || match_depends(mut s, a[2], [x])?) { continue }
+        let subst = MatchSubst {}
+        let frames: Vec<MatchFrame> = []
+        let .Some(next) = match_subst_core(mut s, g, h, symm, mut subst, mut frames)? else { return .None }
+        return .Some((next, move frames))
+    }
+    .None
+}
+
+/// SparseCasesOnInfo: the positions of the discriminant and of the catch-all alternative.
+priv struct MatchSparseInfo { major: u64, last: u64, ctors: Vec<u64> }
+
+priv fn match_sparse_info(mut s: State, name: u64) -> Option<MatchSparseInfo> fails { ElabError } {
+    if name == 0 || !(s.names.node(name) is .Str { .. }) || !s.names.last(name).starts_with("_sparseCasesOn_") { return .None }
+    let old = s.ctx
+    defer s.ctx = old
+    let id = find_const(mut s, name)? ?? (fail .Unsupported("missing sparse case analysis"))
+    let t = s.env.consts[id].ty
+    let xs: Vec<u64> = []
+    while s.terms.at(t) is .Pi { .. } { let (x, b) = match_open_pi(mut s, t)?; xs.push(x); t = b }
+    let args = s.terms.args(t)
+    let major = xs.find_index { x => x == args[args.len() - 1] } ?? (fail .Unsupported("sparse case analysis"))
+    let ctors: Vec<u64> = []
+    for x in xs.slice(major + 1, xs.len() - 1) {
+        let ty = infer_type(mut s, x)?
+        while s.terms.at(ty) is .Pi { .. } { ty = match_open_pi(mut s, ty)?.1 }
+        let vs = s.terms.args(ty)
+        let .Const { name: c, .. } = s.terms.at(s.terms.head(vs[vs.len() - 1])) else { fail .Unsupported("sparse case analysis") }
+        ctors.push(c)
+    }
+    .Some(MatchSparseInfo { major, last: xs.len() - 1, ctors: move ctors })
+}
+
+/// reduceSparseCasesOn on a constructor, and splitSparseCasesOn on a variable.
+priv fn match_prove_sparse(mut s: State, g: MatchGoal, lhs: u64, info: MatchSparseInfo) -> u64 fails { ElabError } {
+    s.ctx = g.ctx
+    let x = s.terms.args(lhs)[info.major]
+    if match_ctor_app(mut s, x)? is .Some((ctor, _)) {
+        if info.ctors.contains(ctor) { return match_prove_unfolded(mut s, g)? }
+        let fam = match_family(mut s, infer_type(mut s, x)?)?
+        let index = fam.ctors.find_index({ c => c == ctor }) ?? (fail .Unsupported("sparse constructor index"))
+        let proof = match_not_bit_proof(mut s, match_mask(mut s, fam.ctors, info.ctors), index)?
+        return match_prove_else(mut s, g, info, proof)?
+    }
+    if !g.locals.contains(x) { fail .Unsupported("matcher equation on a stuck case analysis") }
+    let cases = match_cases(mut s, g, x, .Some(info.ctors.clone()))?
+    let solutions: Vec<u64> = []
+    for m in cases.minors {
+        solutions.push(if m.closed is .Some(v) { v } else if m.ctor != 0 { match_prove_unfolded(mut s, m.goal)? } else { match_prove_else(mut s, m.goal, info, m.fields[0])? })
+    }
+    match_cases_close(mut s, cases, solutions)?
+}
+
+/// unfoldDefinition on the left-hand side.
+priv fn match_prove_unfolded(mut s: State, g: MatchGoal) -> u64 fails { ElabError } {
+    s.ctx = g.ctx
+    let .Some(eq) = match_relation(mut s, g.target, "Eq", 3, false)? else { fail .Unsupported("matcher equation goal") }
+    let .Const { name, levels } = s.terms.at(s.terms.head(eq[1])) else { fail .Unsupported("sparse case analysis") }
+    let id = find_const(mut s, name)? ?? (fail .Unsupported("missing sparse case analysis"))
+    let .Definition { value, .. } = s.env.consts[id].kind else { fail .Unsupported("sparse case analysis") }
+    let lhs = meta_beta_apps(mut s.terms, meta_const_inst(mut s, id, value, levels)?, s.terms.args(eq[1]))
+    match_prove_change(mut s, g, match_with_lhs(mut s, g, lhs)?)?
+}
+
+/// Rewrites the left-hand side with the catch-all equation, whose hypothesis `excluded` proves.
+priv fn match_prove_else(mut s: State, g: MatchGoal, info: MatchSparseInfo, excluded: u64) -> u64 fails { ElabError } {
+    s.ctx = g.ctx
+    let .Some(eq) = match_relation(mut s, g.target, "Eq", 3, false)? else { fail .Unsupported("matcher equation goal") }
+    let .Const { name, levels } = s.terms.at(s.terms.head(eq[1])) else { fail .Unsupported("sparse case analysis") }
+    let thm = match_sparse_equation(mut s, name)?
+    s.ctx = g.ctx
+    let step = s.terms.apps(match_const(mut s, thm, levels), s.terms.args(eq[1]).slice(0, info.last + 1))
+    step = s.terms.apps(step, [excluded])
+    let .Some(own) = match_relation(mut s, infer_type(mut s, step)?, "Eq", 3, false)? else { fail .Unsupported("sparse case analysis equation") }
+    let rest = s.terms.args(eq[1]).slice(info.last + 1, s.terms.args(eq[1]).len())
+    let left = s.terms.apps(s.terms.mk(.BVar { index: 0 }), rest)
+    let body = s.terms.apps(s.terms.head(g.target), [eq[0], left, eq[2]])
+    let prop = s.terms.mk(.Sort { level: 0 })
+    let motive = s.terms.mk(.Lam { name: s.name("_a"), info: .Default, ty: own[0], body })
+    let one = s.terms.level(.Succ { of: 0 })
+    let proof = match_builtin_app(mut s, "congrArg", [meta_get_level(mut s, own[0])?, one], [own[0], prop, own[1], own[2], motive, step])?
+    match_prove_transport(mut s, g, s.terms.instantiate(body, [own[2]]), proof)?
+}
+
+/// getSparseCasesOnEq: the equation of the catch-all alternative, with Lean's proof.
+priv fn match_sparse_equation(mut s: State, name: u64) -> u64 fails { ElabError } {
+    let thm = s.names.str(name, "else_eq")
+    if find_const(mut s, thm)?.is_some() { return thm }
+    let old = s.ctx
+    defer s.ctx = old
+    let id = find_const(mut s, name)? ?? (fail .Unsupported("missing sparse case analysis"))
+    let info = match_sparse_info(mut s, name)? ?? (fail .Unsupported("sparse case analysis"))
+    let params = s.env.consts[id].params.clone()
+    let ls = s.terms.list([s.terms.level(.Param { name: p }) for p in params])
+    let g = match_goal_new(mut s, [], s.env.consts[id].ty)
+    s.ctx = 0
+    let xs = match_goal_intros(mut s, mut g, info.last + 1)?
+    s.ctx = g.ctx
+    let ty = g.target
+    g.target = infer_type(mut s, xs[info.last])?
+    let h = match_goal_intros(mut s, mut g, 1)?[0]
+    s.ctx = g.ctx
+    let equation = match_eq(mut s, ty, s.terms.apps(match_const(mut s, name, ls), xs), .Some(s.terms.apps(xs[info.last], [h])))?
+    // generalize hidx : x.ctorIdx = idx
+    let bit = s.terms.args(infer_type(mut s, h)?)
+    if bit.len() != 2 { fail .Unsupported("sparse case analysis hypothesis") }
+    let nat = match_const(mut s, s.name("Nat"), 0)
+    let one = s.terms.level(.Succ { of: 0 })
+    let value = match_builtin_app(mut s, "Eq.refl", [one], [nat, bit[1]])?
+    let hidx = match_builtin_app(mut s, "Eq", [one], [nat, s.terms.mk(.BVar { index: 0 }), bit[1]])?
+    let inner = s.terms.mk(.Pi { name: s.name("hidx"), info: .Default, ty: hidx, body: equation })
+    g.target = s.terms.mk(.Pi { name: s.name("idx"), info: .Default, ty: nat, body: inner })
+    let ys = match_goal_intros(mut s, mut g, 2)?
+    let frames: Vec<MatchFrame> = [.Cut { proof: value }, .Cut { proof: bit[1] }, .Lam { xs: ys.clone() }]
+    // The bit of `idx`, which the kernel checks without a look at the constructor.
+    let on_idx = s.terms.apps(match_const(mut s, s.name("Nat.hasNotBit"), 0), [bit[0], ys[0]])
+    let around: Vec<MatchFrame> = []
+    let side = MatchSubst {}
+    if match_subst_core(mut s, MatchGoal { target: on_idx, ..g.clone() }, ys[1], false, mut side, mut around)?.is_none() { fail .Unsupported("sparse case analysis index") }
+    s.ctx = g.ctx
+    frames.push(.Cut { proof: match_wrap(mut s, around, h)? })
+    g.target = s.terms.mk(.Pi { name: s.name("h"), info: .Default, ty: on_idx, body: equation })
+    let bits = match_goal_intros(mut s, mut g, 1)?
+    frames.push(.Lam { xs: bits.clone() })
+    let cases = match_cases(mut s, g, xs[info.major], .None)?
+    let solutions: Vec<u64> = []
+    for m in cases.minors {
+        if m.closed is .Some(v) { solutions.push(v); continue }
+        if !info.ctors.contains(m.ctor) {
+            solutions.push(match_prove_refl(mut s, m.goal)? ?? (fail .Unsupported("sparse case analysis equation")))
+            continue
+        }
+        let steps: Vec<MatchFrame> = []
+        let subst = m.subst.clone()
+        let at = match_replace_vars(mut s, ys[1], subst.from, subst.to)
+        let .Some(sub) = match_subst_core(mut s, m.goal, at, false, mut subst, mut steps)? else { fail .Unsupported("sparse case analysis index") }
+        s.ctx = sub.ctx
+        let no = match_replace_vars(mut s, bits[0], subst.from, subst.to)
+        let .Some(yes) = match_refute_bit(mut s, infer_type(mut s, no)?)? else { fail .Unsupported("sparse case analysis bit") }
+        solutions.push(match_wrap(mut s, steps, match_absurd(mut s, sub.target, yes, no)?)?)
+    }
+    let proof = match_wrap(mut s, frames, match_cases_close(mut s, cases, solutions)?)?
+    let binders = xs.clone()
+    binders.push(h)
+    let statement = mk_pi(mut s, binders, equation)?
+    let closed = mk_lambda(mut s, binders, proof)?
+    if s.terms.facts[statement].fvar || s.terms.facts[closed].fvar { fail .Unsupported("open equation of a sparse case analysis") }
+    let _ = s.add_const(ConstInfo { name: thm, params, ty: statement, kind: .Theorem { value: closed } })
+    match_aux_skip(mut s, 1)
+    thm
+}
+
+/// processGenDiseq: a hypothesis `∀ xs, eqs → False` whose equations all close by reflexivity.
+priv fn match_refute_excluded(mut s: State, h: u64, ty: u64) -> Option<u64> fails { ElabError } {
+    if !tactic_eqn_hypothesis(mut s, ty) { return .None }
+    let point = save(mut s)?
+    let t = ty
+    let args: Vec<u64> = []
+    while s.terms.at(t) is .Pi { ty: dom, body, .. } {
+        let arg = 0u64
+        if s.terms.facts[body].loose == 0 {
+            let heq = match_relation(mut s, dom, "HEq", 4, false)?
+            let a = match_relation(mut s, dom, "Eq", 3, false)? ?? heq.clone() ?? fail ElabError.Unsupported("condition of a matcher equation")
+            let same = heq.is_none() || match_def_eq_guarded(mut s, a[0], a[2])?
+            if !same || !match_def_eq_guarded(mut s, a[1], a[a.len() - 1])? { restore(mut s, point)?; return .None }
+            arg = match_builtin_app(mut s, if heq.is_some() { "HEq.refl" } else { "Eq.refl" }, [meta_get_level(mut s, a[0])?], [a[0], a[1]])?
+        } else { arg = mk_mvar(mut s, dom, .Natural, 0)? }
+        args.push(arg)
+        t = s.terms.instantiate(body, [arg])
+    }
+    let proof = instantiate_mvars(mut s, s.terms.apps(h, args))?
+    if s.terms.facts[proof].mvar { restore(mut s, point)?; return .None }
+    .Some(proof)
+}
