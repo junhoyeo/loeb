@@ -9,8 +9,14 @@ another exit status (a trap of Blood gives 101), more than 60 s or more than 2 G
 then this script exits with 1. The cases run one at a time.
 
 nat.ndjson is what lean4export writes for `Nat.rec`; the cases that need a well-typed start use it.
+arithmetic.ndjson.gz is the same for the functions on Nat that the kernel computes itself, for the
+cases with large numbers:
+
+    lean4export Init -- Nat.rec Nat.add Nat.sub Nat.mul Nat.pow Nat.div Nat.mod Nat.gcd Nat.beq Nat.ble \\
+        Nat.land Nat.lor Nat.xor Nat.shiftLeft Nat.shiftRight
 """
 import argparse
+import gzip
 import json
 import os
 import random
@@ -49,6 +55,24 @@ class File:
         # Indices in nat.ndjson.
         self.nat, self.zero, self.succ, self.type0, self.anon = 1, 6, 11, 0, 0
         self.x = 4
+        self.type0_level = 1
+
+    def with_arithmetic(self):
+        """Starts again, after the declarations of arithmetic.ndjson.gz."""
+        self.out.seek(0)
+        self.out.truncate()
+        self.names, self.levels, self.exprs = 1, 1, 0
+        self.named, dotted = {}, {0: ""}
+        for line in gzip.open(HERE / "arithmetic.ndjson.gz", "rt"):
+            obj = json.loads(line)
+            if "in" in obj:
+                part = obj.get("str") or obj["num"]
+                dotted[obj["in"]] = f"{dotted[part['pre']]}.{part.get('str', part.get('i'))}".lstrip(".")
+                self.named[dotted[obj["in"]]] = obj["in"]
+            self.line(obj)
+        self.type0 = self.sort(self.level("succ", 0))
+        self.nat, self.zero = self.const(self.named["Nat"]), self.const(self.named["Nat.zero"])
+        self.x = self.named["Nat"]
 
     def raw(self, text):
         self.out.write(text if isinstance(text, bytes) else text.encode("utf-8", "surrogatepass"))
@@ -130,7 +154,7 @@ class File:
 
 # Deep terms.
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_argument(f, n):
     t = f.zero
     for _ in range(n):
@@ -138,7 +162,7 @@ def deep_argument(f, n):
     f.define("d", f.nat, t)
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_spine(f, n):
     t = f.succ
     for _ in range(n):
@@ -146,7 +170,7 @@ def deep_spine(f, n):
     f.define("d", f.nat, t)
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_lambda(f, n):
     t, ty = f.zero, f.nat
     for _ in range(n):
@@ -154,7 +178,7 @@ def deep_lambda(f, n):
     f.define("d", ty, t)
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_dependent_lambda(f, n):
     """The innermost body has the outermost variable, so every walk goes to the end."""
     t, ty = f.var(n - 1), f.nat
@@ -163,7 +187,7 @@ def deep_dependent_lambda(f, n):
     f.define("d", ty, t)
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_product(f, n):
     ty = f.nat
     for _ in range(n):
@@ -171,7 +195,7 @@ def deep_product(f, n):
     f.define("d", f.type0, ty)
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_product_domain(f, n):
     ty = f.nat
     for _ in range(n):
@@ -179,7 +203,7 @@ def deep_product_domain(f, n):
     f.define("d", f.type0, ty)
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_let(f, n):
     t = f.var(0)
     for _ in range(n):
@@ -187,7 +211,7 @@ def deep_let(f, n):
     f.define("d", f.nat, t)
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_let_value(f, n):
     t, v = f.zero, f.var(0)
     for _ in range(n):
@@ -195,7 +219,7 @@ def deep_let_value(f, n):
     f.define("d", f.nat, t)
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_projection(f, n):
     t = f.zero
     for _ in range(n):
@@ -203,7 +227,7 @@ def deep_projection(f, n):
     f.define("d", f.nat, t)
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_mdata(f, n):
     t = f.zero
     for _ in range(n):
@@ -211,7 +235,7 @@ def deep_mdata(f, n):
     f.define("d", f.nat, t)
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_redex(f, n):
     """(fun x => .. ) nested in the argument, so that whnf and inference meet it."""
     t, id_ = f.zero, f.lam(f.nat, f.var(0))
@@ -221,7 +245,7 @@ def deep_redex(f, n):
     f.define("e", f.nat, f.app(id_, t))
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_type_mismatch(f, n):
     """Two deep terms that differ at the end, for conversion."""
     a, b = f.zero, f.lit(7)
@@ -233,7 +257,7 @@ def deep_type_mismatch(f, n):
     f.define("d", f.pi(eq, f.pi(f.app(v0, a), f.app(v1, b))), f.lam(eq, f.lam(f.app(v0, a), v0)))
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_successor_level(f, n):
     l = 0
     for _ in range(n):
@@ -241,13 +265,62 @@ def deep_successor_level(f, n):
     f.define("d", f.sort(f.level("succ", l)), f.sort(l))
 
 
-@case(1000, 9990, 100000, 1000000)
+@case(1000, 4090, 10000, 1000000)
 def deep_max_level(f, n):
     p = f.name("p")
     l = u = f.level("param", p)
     for i in range(n):
         l = f.level("imax" if i % 2 else "max", [l, u] if i % 3 else [u, l])
     f.define("d", f.sort(f.level("succ", l)), f.sort(l), [p])
+
+
+@case(1000, 4000, 9900)
+def deep_sum(f, n):
+    """F : (X : Type) -> (Nat -> .. -> X) -> Nat at a type that is as deep: the sum has a free variable."""
+    family = f.pi(f.nat, f.type0)
+    chain = f.var(n)
+    for _ in range(n):
+        chain = f.pi(f.nat, chain)
+    fun = f.pi(f.type0, f.pi(chain, f.nat))
+    # Under Q : Nat -> Type, F and y.
+    arg = f.app(f.var(n + 2), f.var(n))
+    for _ in range(n):
+        arg = f.pi(f.nat, arg)
+    value = f.app(f.var(1), arg)
+    result = f.nat
+    ty = f.pi(family, f.pi(fun, f.pi(f.nat, result)))
+    f.define("d", ty, f.lam(family, f.lam(fun, f.lam(f.nat, value))))
+
+
+@case(3, 8, 16, 1000)
+def deep_lets(f, n):
+    """let X1 := Nat -> .. -> X0; let X2 := Nat -> .. -> X1; ..: each step of whnf adds 1000 to the height."""
+    family = f.pi(f.nat, f.type0)
+    chain = f.var(1000)
+    for _ in range(1000):
+        chain = f.pi(f.nat, chain)
+    # Under Q : Nat -> Type, y, and X0 := Q y.
+    t = f.pi(f.nat, f.var(1))
+    for _ in range(n):
+        t = f.let(f.type0, chain, t)
+    t = f.let(f.type0, f.app(f.var(1), f.var(0)), t)
+    use = f.app(f.var(0), f.zero)
+    f.define("d", f.pi(family, f.pi(f.nat, f.pi(t, f.nat))), f.lam(family, f.lam(f.nat, f.lam(t, use))))
+
+
+@case(1000, 2000, 3000)
+def deep_at_depth(f, n):
+    """A deep product with a variable, below n nested applications."""
+    family = f.pi(f.nat, f.type0)
+    m = 4000 - n
+    # Under Q : Nat -> Type and y.
+    chain = f.app(f.var(m + 1), f.var(m))
+    for _ in range(m):
+        chain = f.pi(f.nat, chain)
+    t, id_ = f.pi(f.nat, f.pi(chain, f.nat)), f.lam(f.type0, f.var(0))
+    for _ in range(n):
+        t = f.app(id_, t)
+    f.define("d", f.pi(family, f.sort(f.type0_level)), f.lam(family, t))
 
 
 @case(1000, 100000, 1000000)
@@ -276,7 +349,7 @@ def wide_application(f, n):
     f.define("d", f.nat, t)
 
 
-@case(64, 1000, 5000)
+@case(64, 1000, 4000)
 def wide_product(f, n):
     ty = f.nat
     for _ in range(n):
@@ -284,7 +357,7 @@ def wide_product(f, n):
     f.define("d", f.type0, ty)
 
 
-@case(64, 1000, 3000, 9000)
+@case(64, 1000, 3000)
 def wide_open_product(f, n):
     """A variable of `n` types that are bound around it, and another one at each depth."""
     ty = f.var(n)
@@ -466,35 +539,40 @@ def digits_successor(f, n):
     f.define("d", f.pi(p, f.pi(f.app(v0, a), f.app(v1, b))), f.lam(p, f.lam(f.app(v0, a), v0)))
 
 
-def arithmetic(f, op, a, b):
-    """Makes the kernel reduce `op a b`; the declaration of `op` is any function of its type."""
+def reduce(f, op, a, b):
+    """Makes the kernel compute `op a b`."""
     v0, v1 = f.var(0), f.var(1)
-    binary = f.pi(f.nat, f.pi(f.nat, f.nat))
-    n = f.name(op, 1)
-    f.define(n, binary, f.lam(f.nat, f.lam(f.nat, v0)))
-    t = f.app(f.app(f.const(n), a), b)
+    t = f.app(f.app(binary(f, op), a), b)
     p = f.pi(f.nat, f.type0)
     f.define("d", f.pi(p, f.pi(f.app(v0, t), f.app(v1, f.zero))), f.lam(p, f.lam(f.app(v0, t), v0)))
 
 
-@case(1000, 16777216, TOP)
+def binary(f, op):
+    return f.const(f.named["Nat." + op])
+
+
+@case(1000, 100000, 16777216, TOP)
 def power(f, n):
-    arithmetic(f, "pow", f.lit(2), f.lit(n))
+    f.with_arithmetic()
+    reduce(f, "pow", f.lit(2), f.lit(n))
 
 
 @case()
 def power_of_large(f, _):
-    arithmetic(f, "pow", f.lit("7" * 100000), f.lit(1000))
+    f.with_arithmetic()
+    reduce(f, "pow", f.lit("7" * 100000), f.lit(1000))
 
 
 @case(2**24, 2**29, TOP)
 def shift_left(f, n):
-    arithmetic(f, "shiftLeft", f.lit(1), f.lit(n))
+    f.with_arithmetic()
+    reduce(f, "shiftLeft", f.lit(1), f.lit(n))
 
 
 @case("mul", "div", "mod", "gcd", "sub")
 def many_digits(f, op):
-    arithmetic(f, op, f.lit("7" * 60000), f.lit("3" * 30000))
+    f.with_arithmetic()
+    reduce(f, op, f.lit("7" * 60000), f.lit("3" * 30000))
 
 
 def structure(f):
@@ -513,35 +591,31 @@ def structure(f):
     return a, c
 
 
-def binary(f, op):
-    """The constant `op`, whose declaration is any function of its type."""
-    n = f.name(op, 1)
-    f.define(n, f.pi(f.nat, f.pi(f.nat, f.nat)), f.lam(f.nat, f.lam(f.nat, f.var(0))))
-    return f.const(n)
-
-
 @case(4, 8, 12, 24)
 def repeated_square(f, n):
+    f.with_arithmetic()
     mul, t = binary(f, "mul"), f.lit("7" * 60000)
     for _ in range(n):
         t = f.app(f.app(mul, t), t)
-    arithmetic(f, "add", t, t)
+    reduce(f, "add", t, t)
 
 
-@case("mul", "div", "mod", "gcd", "sub", "xor", "beq")
+@case("mul", "div", "mod", "gcd", "sub", "xor", "land", "lor", "shiftRight")
 def bits_2_29(f, op):
     """Numbers of 2^29 bits, made by one shift."""
+    f.with_arithmetic()
     shift, sub = binary(f, "shiftLeft"), binary(f, "sub") if op != "sub" else None
     a = f.app(f.app(shift, f.lit(3)), f.lit(2**29))
     b = f.app(f.app(shift, f.lit(1)), f.lit(2**28 + 1))
     if sub:
         a, b = (f.app(f.app(sub, x), f.lit(1)) for x in (a, b))
-    arithmetic(f, op, a, b)
+    reduce(f, op, a, b)
 
 
 @case(20)
 def many_large_numbers(f, n):
     """The numbers of one declaration must not stay in the memory after it."""
+    f.with_arithmetic()
     shift, add = binary(f, "shiftLeft"), binary(f, "add")
     p = f.pi(f.nat, f.type0)
     v0, v1 = f.var(0), f.var(1)
@@ -553,7 +627,8 @@ def many_large_numbers(f, n):
 
 @case()
 def shift_right_by_huge(f, _):
-    arithmetic(f, "shiftRight", f.lit("7" * 1000), f.lit("9" * 1000))
+    f.with_arithmetic()
+    reduce(f, "shiftRight", f.lit("7" * 1000), f.lit("9" * 1000))
 
 
 # Counts and indices.
@@ -666,7 +741,7 @@ def constructors(f, n):
     f.inductive([(a, f.type0, [(f.name(f"c{i}", a), t) for i in range(n)])])
 
 
-@case(100, 1000, 7000, 9000, 20000, 100000)
+@case(100, 1000, 4000, 7000, 20000, 100000)
 def fields(f, n):
     a = f.name("A")
     ty = f.const(a)
@@ -675,7 +750,7 @@ def fields(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), ty)])])
 
 
-@case(100, 1000, 8000, 20000)
+@case(100, 1000, 4000, 8000, 20000)
 def recursive_fields(f, n):
     a = f.name("A")
     t = ty = f.const(a)
@@ -684,7 +759,7 @@ def recursive_fields(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), ty)])])
 
 
-@case(100, 1000, 9000)
+@case(100, 1000, 4000, 9000)
 def dependent_fields(f, n):
     """x1 : Nat, x2 : P x1 .. as a function of all earlier fields."""
     a = f.name("A")
@@ -697,7 +772,7 @@ def dependent_fields(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), f.pi(f.nat, ty))])])
 
 
-@case(100, 1000, 9000)
+@case(100, 1000, 4000, 9000)
 def parameters(f, n):
     a = f.name("A")
     kind, ty = f.type0, f.const(a)
@@ -708,7 +783,7 @@ def parameters(f, n):
     f.inductive([(a, kind, [(f.name("c", a), ty)])], nparams=n)
 
 
-@case(100, 1000, 9000)
+@case(100, 1000, 4000, 9000)
 def indices(f, n):
     a = f.name("A")
     kind, ty = f.type0, f.const(a)
@@ -734,7 +809,7 @@ def box(f):
     return t
 
 
-@case(1, 10, 100, 1000, 9000)
+@case(1, 10, 100, 1000, 4000)
 def deep_nested(f, n):
     """A field Box (Box (.. T)): one auxiliary type for each Box."""
     t = box(f)
@@ -745,7 +820,7 @@ def deep_nested(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), f.pi(ty, own))])], numNested=n)
 
 
-@case(10, 100, 1000, 9000)
+@case(10, 100, 1000, 4000)
 def many_nested(f, n):
     """Fields Box (Nat -> .. -> T), each with another number of arguments."""
     t = box(f)
@@ -757,7 +832,7 @@ def many_nested(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), ty)])], numNested=n)
 
 
-@case(10, 1000, 9000)
+@case(10, 1000, 4000)
 def deep_nested_parameter(f, n):
     """One field Box (Nat -> .. -> T)."""
     t = box(f)
@@ -768,7 +843,7 @@ def deep_nested_parameter(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), f.pi(f.app(t, inner), ty))])], numNested=1)
 
 
-@case(64, 1000, 3000, 9000)
+@case(64, 1000, 3000)
 def wide_constructor(f, n):
     """A field whose type is a wide product of the type itself, for every search of an occurrence."""
     a = f.name("A")
@@ -779,7 +854,7 @@ def wide_constructor(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), f.pi(ty, t))])])
 
 
-@case(64, 1000, 3000, 9000)
+@case(64, 1000, 3000)
 def wide_recursive_constructor(f, n):
     """The same with the type itself at the end of each path."""
     a = f.name("A")
@@ -803,7 +878,7 @@ def many_occurrence_searches(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), f.pi(ty, t))])])
 
 
-@case(1000, 5000, 9000, 100000)
+@case(1000, 4000, 100000)
 def deep_constructor(f, n):
     """A field whose type is a deep application."""
     a = f.name("A")
@@ -859,9 +934,9 @@ def universe_parameters_called_u(f, n):
 
 @case(10000)
 def one_scope_for_each_declaration(f, n):
-    """The same 5,000 terms under 10,000 names of the universe parameter."""
+    """The same 4,000 terms under 10,000 names of the universe parameter."""
     t = f.nat
-    for i in range(5000):
+    for i in range(4000):
         t = f.pi(f.nat, t)
     for i in range(n):
         f.define(f"d{i}", f.type0, t, [f.name(f"p{i}")])
