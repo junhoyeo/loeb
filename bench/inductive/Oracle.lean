@@ -208,6 +208,10 @@ def hands : List Hand :=
         [(`T.mk, pi (list .zero T) (pi (list .zero T) T)), (`T.mk', pi (list .zero (.app (.const ``Option [.zero]) T)) T)] }
   , { name := "nested-aux-name-taken", types := one type0
         [(`T.mk, pi (list .zero T) T), (.str (.str (.str .anonymous "_nested") "List_1") "nil", T)] }
+  , { name := "nested-quoted-aux-name-taken", types := one type0
+        [(`T.mk, pi (.app (.const (.mkSimple "a.b") []) T) T), (.str (.str .anonymous "_nested") "a.b_1", T)] }
+  , { name := "nested-quoted-aux-name-free", types := one type0
+        [(`T.mk, pi (.app (.const (.mkSimple "a.b") []) T) T), (.str (.str (.str .anonymous "_nested") "a.b") "_1", T)] }
   , { name := "nested-recursor-name-taken", types := one type0 [(`T.mk, pi (list .zero T) T), (`T.rec_1, T)] }
   , { name := "nested-container-constructor-outside", types := one type0 [(`T.mk, pi (.app (.const `Out []) T) T)] }
   , { name := "nested-containers-at-other-levels", types := one type0
@@ -229,9 +233,11 @@ def hands : List Hand :=
   ]
 
 /-- Accepted containers that Lean's own syntax cannot write: a constructor outside the namespace
-of its type, and a universe parameter that occurs nowhere. -/
+of its type, a universe parameter that occurs nowhere, and a name with a dot in a component. -/
 def containers : List Declaration :=
-  [ .inductDecl [] 1 [{ name := `Out, type := pi type0 type0, ctors :=
+  [ .inductDecl [] 1 [{ name := .mkSimple "a.b", type := pi type0 type0, ctors :=
+      [{ name := .str (.mkSimple "a.b") "mk", type := pi type0 (pi (v 0) (.app (.const (.mkSimple "a.b") []) (v 1))) }] }] false
+  , .inductDecl [] 1 [{ name := `Out, type := pi type0 type0, ctors :=
       [{ name := `outMk, type := pi type0 (pi (v 0) (.app (.const `Out []) (v 1))) }] }] false
   , .inductDecl [`u, `v] 1 [{ name := `Phantom, type := pi (.sort (.succ (.param `u))) (.sort (.succ (.param `u))), ctors :=
       [{ name := `Phantom.mk, type := pi (.sort (.succ (.param `u))) (.app (.const `Phantom [.param `u, .param `v]) (v 0)) }] }] false ]
