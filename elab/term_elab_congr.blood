@@ -1,0 +1,338 @@
+namespace loeb.elab
+
+// Mathlib.Tactic.TermCongr for an expected type with metavariables, which `congr(...)` assigns.
+// Lean marks a congruence hole with metadata. Here it is the application of `cHole` itself, so a
+// hole that an earlier quotation left in reach is refused.
+
+/// One proof of an Iff, Eq or HEq, or of a type that is still open, between the sides.
+@derive(Copy)
+priv struct CongrPart { lhs: u64, rhs: u64, proof: u64 }
+
+/// CongrResult. Without parts the sides are definitionally equal; several parts are a transitive chain.
+priv struct CongrResult { lhs: u64, rhs: u64, parts: Vec<CongrPart> = [] }
+
+priv fn congr_error(s: State, stx: u64, text: str) -> ElabError { .Message { text: "congr(...): $text",pos: s.stx[stx].start } }
+
+/// Expr.sides?
+priv fn congr_sides(mut s: State, ty: u64) -> Option<(u64,u64,u64,u64)> {
+    let prop = s.terms.mk(.Sort { level: 0 })
+    if tactic_app_of(mut s,ty,"Iff",2) is .Some(a) { return .Some((prop,a[0],prop,a[1])) }
+    if tactic_app_of(mut s,ty,"Eq",3) is .Some(a) { return .Some((a[0],a[1],a[0],a[2])) }
+    if tactic_app_of(mut s,ty,"HEq",4) is .Some(a) { return .Some((a[0],a[1],a[2],a[3])) }
+    .None
+}
+
+priv fn congr_type(mut s: State, e: u64) -> u64 fails { ElabError } {
+    let ty = infer_type(mut s,e)?
+    instantiate_mvars(mut s,whnf(mut s,instantiate_mvars(mut s,ty)?,.SemiReducible)?)?
+}
+
+priv fn congr_hole(mut s: State, e: u64) -> Option<Vec<u64>> { tactic_app_of(mut s,e,"Mathlib.Tactic.TermCongr.cHole",4) }
+
+/// removeCHoles
+priv fn congr_plain(mut s: State, e: u64) -> u64 {
+    if congr_hole(mut s,e) is .Some(a) { return a[1] }
+    match s.terms.at(e) {
+        .App { fun,arg } => s.terms.mk(.App { fun: congr_plain(mut s,fun),arg: congr_plain(mut s,arg) }),
+        .Lam { name,info,ty,body } => s.terms.mk(.Lam { name,info,ty: congr_plain(mut s,ty),body: congr_plain(mut s,body) }),
+        .Pi { name,info,ty,body } => s.terms.mk(.Pi { name,info,ty: congr_plain(mut s,ty),body: congr_plain(mut s,body) }),
+        .Let { name,ty,value,body,nondep } => s.terms.mk(.Let { name,ty: congr_plain(mut s,ty),value: congr_plain(mut s,value),body: congr_plain(mut s,body),nondep }),
+        .Proj { strukt,index,value } => s.terms.mk(.Proj { strukt,index,value: congr_plain(mut s,value) }),
+        _ => e,
+    }
+}
+
+/// `cHole% lhs h` and `cHole% rhs h`
+priv fn term_congr_hole(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let left = command_atom(s,s.stx_arg(stx,1)) == "lhs"
+    let proof = elab_term(mut s,s.stx_arg(stx,2),.None)?
+    let ty = infer_type(mut s,proof)?
+    if !is_def_eq(mut s,infer_type(mut s,ty)?,s.terms.mk(.Sort { level: 0 }),.SemiReducible)? { fail congr_error(s,stx,"a hole must be a proof") }
+    let val = if congr_sides(mut s,congr_type(mut s,proof)?) is .Some((_,a,_,b)) {
+        let side = if left { a } else { b }
+        if expected is .Some(t) { let _ = is_def_eq(mut s,t,infer_type(mut s,side)?,.SemiReducible)? }
+        side
+    } else {
+        mk_mvar(mut s,if expected is .Some(t) { t } else { term_fresh_type(mut s)? },.Natural,0)?
+    }
+    let dom = infer_type(mut s,val)?
+    let hole = term_builtin(mut s,"Mathlib.Tactic.TermCongr.cHole",[term_type_level(mut s,dom)?])?
+    s.terms.apps(hole,[dom,val,ty,proof])
+}
+
+/// processAntiquot
+priv fn congr_pattern(mut s: State, stx: u64, side: str) -> u64 fails { ElabError } {
+    if parser_is_antiquots(s,stx) {
+        let anti = if s.names.last(s.stx_kind(stx)) == "choice" { s.stx_arg(stx,0) } else { stx }
+        let kind = s.names.parent(s.stx_kind(anti))
+        if s.names.last(kind) == "pseudo" { kind = s.names.parent(kind) }
+        if kind != s.name("term") { fail congr_error(s,stx,"expecting a term") }
+        let h = s.stx_arg(anti,2)
+        if term_kind(s,h) == "antiquotNestedExpr" { h = s.stx_arg(h,1) }
+        let mark = parser_matom(mut s,side,stx)
+        return s.stx_node(s.name("Mathlib.Tactic.TermCongr.cHoleExpand"),[0,mark,h],s.stx[stx].start,s.stx[stx].end)
+    }
+    let .Node { kind,args } = s.stx[stx].node.clone() else { return stx }
+    let next: Vec<u64> = []
+    for a in args { next.push(congr_pattern(mut s,a,side)?) }
+    if next == args { stx } else { s.stx_node(kind,move next,s.stx[stx].start,s.stx[stx].end) }
+}
+
+/// elabTermCongr, for an expected type that is an Iff, Eq or HEq.
+priv fn term_congr(mut s: State, stx: u64, expected: u64) -> u64 fails { ElabError } {
+    let ty = instantiate_mvars(mut s,whnf(mut s,expected,.SemiReducible)?)?
+    let .Some((lt,l,rt,r)) = congr_sides(mut s,ty) else { fail .Unsupported("congr(...) without two sides") }
+    let ctx = s.ctx
+    while ctx != 0 {
+        let d = s.fvars[s.contexts[ctx].fvar]
+        if congr_has_hole(mut s,d.ty)? || (d.value is .Some(v) && congr_has_hole(mut s,v)?) { fail .Unsupported("congr(...) below an earlier congruence hole") }
+        ctx = s.contexts[ctx].parent
+    }
+    if congr_has_hole(mut s,ty)? { fail .Unsupported("congr(...) below an earlier congruence hole") }
+    let t = s.stx_arg(stx,1)
+    let lhs = term_checked(mut s,congr_pattern(mut s,t,"lhs")?,.Some(lt))?
+    let rhs = term_checked(mut s,congr_pattern(mut s,t,"rhs")?,.Some(rt))?
+    if !is_def_eq(mut s,l,lhs,.SemiReducible)? { fail congr_error(s,stx,"left-hand side differs from the expected type") }
+    if !is_def_eq(mut s,r,rhs,.SemiReducible)? { fail congr_error(s,stx,"right-hand side differs from the expected type") }
+    term_synth(mut s,std.num.min(s.terms_elab.synth_floor,s.terms_elab.pending.len()),.Light)?
+    let cache: Map<(u64,u64),CongrResult> = Map.new()
+    let res = congr_of(mut s,lhs,rhs,stx,0,mut cache)?
+    let now = instantiate_mvars(mut s,whnf(mut s,expected,.SemiReducible)?)?
+    let proof = if tactic_app_of(mut s,now,"Iff",2).is_some() {
+        if !(s.terms.at(congr_type(mut s,res.lhs)?) is .Sort { level: 0 }) { fail congr_error(s,stx,"expecting a proposition") }
+        tactic_constant_app(mut s,"iff_of_eq",[],[res.lhs,res.rhs,congr_eq(mut s,res,stx)?])?
+    } else if tactic_app_of(mut s,now,"Eq",3).is_some() { congr_eq(mut s,res,stx)? } else { congr_heq(mut s,res,stx)? }
+    tactic_hint(mut s,proof,expected)?
+}
+
+priv fn congr_has_hole(mut s: State, root: u64) -> bool fails { ElabError } {
+    let hole = s.name("Mathlib.Tactic.TermCongr.cHole")
+    let todo: Vec<u64> = [instantiate_mvars(mut s,root)?]
+    let seen: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let e = todo.pop() ?? break
+        if !seen.insert(e) { continue }
+        match s.terms.at(e) {
+            .Const { name, .. } => { if name == hole { return true } },
+            .App { fun,arg } => { todo.push(fun); todo.push(arg) },
+            .Lam { ty,body, .. } | .Pi { ty,body, .. } => { todo.push(ty); todo.push(body) },
+            .Let { ty,value,body, .. } => { todo.push(ty); todo.push(value); todo.push(body) },
+            .Proj { value, .. } => todo.push(value),
+            _ => {},
+        }
+    }
+    false
+}
+
+// ------------------------------------------------------------ proofs
+
+/// CongrResult.mk'
+priv fn congr_result(mut s: State, lhs: u64, rhs: u64, proof: u64) -> CongrResult {
+    CongrResult { lhs,rhs,parts: if tactic_app_of(mut s,proof,"Eq.refl",2).is_some() { [] } else { [CongrPart { lhs,rhs,proof }] } }
+}
+
+priv fn congr_eq(mut s: State, r: CongrResult, stx: u64) -> u64 fails { ElabError } {
+    if !is_def_eq(mut s,infer_type(mut s,r.lhs)?,infer_type(mut s,r.rhs)?,.SemiReducible)? { fail congr_error(s,stx,"sides of different types") }
+    if r.parts.is_empty() { return tactic_mk_refl(mut s,r.lhs)? }
+    let i = r.parts.len()-1
+    let out = congr_part_eq(mut s,r.parts[i],stx)?
+    while i > 0 { i -= 1; out = tactic_mk_trans(mut s,congr_part_eq(mut s,r.parts[i],stx)?,out)? }
+    out
+}
+
+priv fn congr_heq(mut s: State, r: CongrResult, stx: u64) -> u64 fails { ElabError } {
+    if r.parts.is_empty() {
+        let ty = infer_type(mut s,r.lhs)?
+        return tactic_constant_app(mut s,"HEq.refl",[term_type_level(mut s,ty)?],[ty,r.lhs])?
+    }
+    if r.parts.len() != 1 { fail .Unsupported("congr(...) with a chain of heterogeneous equalities") }
+    let p = r.parts[0]
+    let ty = congr_type(mut s,p.proof)?
+    let h = if tactic_app_of(mut s,ty,"HEq",4).is_some() { p.proof }
+        else if congr_sides(mut s,ty).is_some() { tactic_app_m(mut s,"heq_of_eq",[congr_to_eq(mut s,p,stx)?],.SemiReducible)? }
+        else { fail .Unsupported("congr(...) with an open heterogeneous hole") }
+    congr_check_sides(mut s,p,h,stx)?
+}
+
+priv fn congr_part_eq(mut s: State, p: CongrPart, stx: u64) -> u64 fails { ElabError } {
+    if !is_def_eq(mut s,infer_type(mut s,p.lhs)?,infer_type(mut s,p.rhs)?,.SemiReducible)? { fail congr_error(s,stx,"sides of different types") }
+    congr_check_sides(mut s,p,congr_to_eq(mut s,p,stx)?,stx)?
+}
+
+/// toEqPf
+priv fn congr_to_eq(mut s: State, p: CongrPart, stx: u64) -> u64 fails { ElabError } {
+    let ty = congr_type(mut s,p.proof)?
+    if tactic_app_of(mut s,ty,"Iff",2).is_some() { return tactic_app_m(mut s,"propext",[p.proof],.SemiReducible)? }
+    if tactic_app_of(mut s,ty,"Eq",3).is_some() { return p.proof }
+    if tactic_app_of(mut s,ty,"HEq",4) is .Some(a) {
+        if !is_def_eq(mut s,a[0],a[2],.SemiReducible)? { fail congr_error(s,stx,"a heterogeneous equality is not an equality") }
+        return tactic_app_m(mut s,"eq_of_heq",[p.proof],.SemiReducible)?
+    }
+    if s.terms.at(congr_type(mut s,p.lhs)?) is .Sort { level: 0 } {
+        let prop = s.terms.mk(.Sort { level: 0 })
+        let iff = s.terms.apps(term_builtin(mut s,"Iff",[])?,[mk_mvar(mut s,prop,.Natural,0)?,mk_mvar(mut s,prop,.Natural,0)?])
+        if !is_def_eq(mut s,infer_type(mut s,p.proof)?,iff,.SemiReducible)? { fail congr_error(s,stx,"a hole must be an equivalence") }
+        return tactic_app_m(mut s,"propext",[p.proof],.SemiReducible)?
+    }
+    let dom = term_fresh_type(mut s)?
+    let a = mk_mvar(mut s,dom,.Natural,0)?
+    let eq = match_eq(mut s,dom,a,.Some(mk_mvar(mut s,dom,.Natural,0)?))?
+    if !is_def_eq(mut s,infer_type(mut s,p.proof)?,eq,.SemiReducible)? { fail congr_error(s,stx,"a hole must be an equality") }
+    p.proof
+}
+
+/// ensureSidesDefeq
+priv fn congr_check_sides(mut s: State, p: CongrPart, h: u64, stx: u64) -> u64 fails { ElabError } {
+    let .Some((_,a,_,b)) = congr_sides(mut s,congr_type(mut s,h)?) else { fail .Unsupported("congruence proof without sides") }
+    if !is_def_eq(mut s,p.lhs,a,.SemiReducible)? { fail congr_error(s,stx,"left-hand side of a hole differs") }
+    if !is_def_eq(mut s,p.rhs,b,.SemiReducible)? { fail congr_error(s,stx,"right-hand side of a hole differs") }
+    h
+}
+
+// ------------------------------------------------------------ congruence
+
+/// CongrResult.defeq
+priv fn congr_defeq(mut s: State, r: CongrResult, stx: u64) fails { ElabError } {
+    if r.parts.is_empty() { return }
+    if !is_def_eq(mut s,r.lhs,r.rhs,.SemiReducible)? { fail congr_error(s,stx,"the two sides must be definitionally equal here") }
+    let _ = congr_eq(mut s,r,stx)?
+}
+
+/// CongrResult.mkDefault
+priv fn congr_default(mut s: State, lhs: u64, rhs: u64, stx: u64) -> CongrResult fails { ElabError } {
+    if is_def_eq(mut s,lhs,rhs,.SemiReducible)? { return CongrResult { lhs,rhs } }
+    for name in ["Subsingleton.elim","proof_irrel_heq"] {
+        let mark = save(mut s)?
+        let made = try tactic_app_m(mut s,name,[lhs,rhs],.SemiReducible)
+        match move made {
+            .Ok(h) => return congr_result(mut s,lhs,rhs,h),
+            .Err(.Message { .. }) => {},
+            // The ways in which mkAppM itself fails.
+            .Err(.Unsupported { what }) => {
+                if what != "argument type of $name" && what != "instance argument of $name" && what != "open implicit argument of $name" { fail .Unsupported(what.clone()) }
+            },
+            .Err(e) => fail move e,
+        }
+        restore(mut s,mark)?
+    }
+    fail congr_error(s,stx,"no congruence between the two sides")
+}
+
+/// mkCongrOfAux
+priv fn congr_of(mut s: State, left: u64, right: u64, stx: u64, depth: u64, mut cache: Map<(u64,u64),CongrResult>) -> CongrResult fails { ElabError } {
+    s.tick()?
+    if depth > 1000 { fail congr_error(s,stx,"out of gas") }
+    let lhs = instantiate_mvars(mut s,left)?
+    let rhs = instantiate_mvars(mut s,right)?
+    if cache.get_cloned((lhs,rhs)) is .Some(r) { return r }
+    let r = congr_core(mut s,lhs,rhs,stx,depth,mut cache)?
+    cache.insert((lhs,rhs),r.clone())
+    r
+}
+
+priv fn congr_core(mut s: State, lhs: u64, rhs: u64, stx: u64, depth: u64, mut cache: Map<(u64,u64),CongrResult>) -> CongrResult fails { ElabError } {
+    match (congr_hole(mut s,lhs),congr_hole(mut s,rhs)) {
+        (.Some(a),.Some(b)) => {
+            if !is_def_eq(mut s,infer_type(mut s,a[3])?,infer_type(mut s,b[3])?,.SemiReducible)? { fail congr_error(s,stx,"types of a hole differ") }
+            if congr_sides(mut s,congr_type(mut s,a[3])?) is .Some((_,x,_,y)) {
+                if !is_def_eq(mut s,a[1],x,.SemiReducible)? { fail congr_error(s,stx,"left-hand side of a hole differs") }
+                if !is_def_eq(mut s,b[1],y,.SemiReducible)? { fail congr_error(s,stx,"right-hand side of a hole differs") }
+            }
+            return congr_result(mut s,a[1],b[1],a[3])
+        },
+        (.None,.None) => {},
+        _ => fail congr_error(s,stx,"one side lost its hole"),
+    }
+    if tactic_eqv(mut s,lhs,rhs) { return CongrResult { lhs: congr_plain(mut s,lhs),rhs: congr_plain(mut s,rhs) } }
+    if !congr_has_hole(mut s,lhs)? && !congr_has_hole(mut s,rhs)? && is_def_eq(mut s,lhs,rhs,.SemiReducible)? { return CongrResult { lhs,rhs } }
+    if meta_is_proof(mut s,lhs)? || meta_is_proof(mut s,rhs)? { return congr_default(mut s,lhs,rhs,stx)? }
+    match (s.terms.at(lhs),s.terms.at(rhs)) {
+        (.App { .. },.App { .. }) => return congr_app(mut s,lhs,rhs,stx,depth,mut cache)?,
+        (.Lam { name,info,ty,body },.Lam { ty: other,body: rest, .. }) => return congr_binder(mut s,(name,info,ty,body),(other,rest),false,stx,depth,mut cache)?,
+        (.Pi { name,info,ty,body },.Pi { name: name2,info: info2,ty: other,body: rest }) => {
+            if s.terms.facts[body].loose != 0 || s.terms.facts[rest].loose != 0 { return congr_binder(mut s,(name,info,ty,body),(other,rest),true,stx,depth,mut cache)? }
+            let dom = congr_of(mut s,ty,other,stx,depth+1,mut cache)?
+            let cod = congr_of(mut s,body,rest,stx,depth+1,mut cache)?
+            let l = s.terms.mk(.Pi { name,info,ty: dom.lhs,body: cod.lhs })
+            let r = s.terms.mk(.Pi { name: name2,info: info2,ty: dom.rhs,body: cod.rhs })
+            if dom.parts.is_empty() && cod.parts.is_empty() { return CongrResult { lhs: l,rhs: r } }
+            let h = tactic_app_m(mut s,"implies_congr",[congr_eq(mut s,dom,stx)?,congr_eq(mut s,cod,stx)?],.SemiReducible)?
+            return congr_result(mut s,l,r,h)
+        },
+        (.Let { value,body, .. },.Let { value: v,body: b, .. }) => {
+            return congr_of(mut s,s.terms.instantiate(body,[value]),s.terms.instantiate(b,[v]),stx,depth+1,mut cache)?
+        },
+        (.Proj { strukt,index,value },.Proj { strukt: other,index: j,value: v }) => {
+            if strukt != other || index != j { fail congr_error(s,stx,"incompatible primitive projections") }
+            let r = congr_of(mut s,value,v,stx,depth+1,mut cache)?
+            congr_defeq(mut s,r,stx)?
+            return CongrResult { lhs: s.terms.mk(.Proj { strukt,index,value: r.lhs }),rhs: s.terms.mk(.Proj { strukt,index,value: r.rhs }) }
+        },
+        _ => {},
+    }
+    congr_base(mut s,lhs,rhs,stx)?
+}
+
+/// CongrResult.mkDefault'
+priv fn congr_base(mut s: State, lhs: u64, rhs: u64, stx: u64) -> CongrResult fails { ElabError } {
+    if congr_has_hole(mut s,lhs)? || congr_has_hole(mut s,rhs)? { fail congr_error(s,stx,"a congruence hole is left") }
+    congr_default(mut s,lhs,rhs,stx)?
+}
+
+/// A lambda, or a dependent function type.
+priv fn congr_binder(mut s: State, a: (u64,BinderInfo,u64,u64), b: (u64,u64), pi: bool, stx: u64, depth: u64, mut cache: Map<(u64,u64),CongrResult>) -> CongrResult fails { ElabError } {
+    let dom = congr_of(mut s,a.2,b.0,stx,depth+1,mut cache)?
+    congr_defeq(mut s,dom,stx)?
+    let old = s.ctx
+    defer s.ctx = old
+    let x = s.push_local(LocalDecl { name: a.0,info: a.1,ty: dom.lhs })
+    let r = congr_of(mut s,s.terms.instantiate(a.3,[x]),s.terms.instantiate(b.1,[x]),stx,depth+1,mut cache)?
+    let l = if pi { mk_pi(mut s,[x],r.lhs)? } else { mk_lambda(mut s,[x],r.lhs)? }
+    let q = if pi { mk_pi(mut s,[x],r.rhs)? } else { mk_lambda(mut s,[x],r.rhs)? }
+    if r.parts.is_empty() { return CongrResult { lhs: l,rhs: q } }
+    let h = mk_lambda(mut s,[x],congr_eq(mut s,r,stx)?)?
+    s.ctx = old
+    congr_result(mut s,l,q,tactic_app_m(mut s,if pi { "pi_congr" } else { "funext" },[h],.SemiReducible)?)
+}
+
+/// The number of arguments. A hole in head position is not an application in Lean.
+priv fn congr_arity(mut s: State, e: u64) -> u64 {
+    let n = 0u64
+    let t = e
+    while congr_hole(mut s,t).is_none() && s.terms.at(t) is .App { fun,.. } { t = fun; n += 1 }
+    n
+}
+
+/// mkCongrOfApp, up to arguments that a later argument depends on.
+priv fn congr_app(mut s: State, lhs: u64, rhs: u64, stx: u64, depth: u64, mut cache: Map<(u64,u64),CongrResult>) -> CongrResult fails { ElabError } {
+    if congr_arity(mut s,lhs) != congr_arity(mut s,rhs) { return congr_base(mut s,lhs,rhs,stx)? }
+    // getJointAppFns
+    let (f,g) = (lhs,rhs)
+    let count = 0u64
+    while !tactic_eqv(mut s,f,g) && congr_arity(mut s,f) != 0 && s.terms.at(f) is .App { fun,.. } && s.terms.at(g) is .App { fun: other,.. } { f = fun; g = other; count += 1 }
+    let xs = s.terms.args(lhs)
+    let ys = s.terms.args(rhs)
+    if !tactic_eqv(mut s,f,g) && !is_def_eq(mut s,infer_type(mut s,f)?,infer_type(mut s,g)?,.SemiReducible)? { return congr_base(mut s,lhs,rhs,stx)? }
+    xs = xs.slice(xs.len()-count,xs.len())
+    ys = ys.slice(ys.len()-count,ys.len())
+    let head = congr_of(mut s,f,g,stx,depth+1,mut cache)?
+    let proof = congr_eq(mut s,head,stx)?
+    let l = head.lhs
+    let r = head.rhs
+    let infos = tactic_fun_info(mut s,f,.Some(count))?
+    let from = 0u64
+    for i in 0..count {
+        if i-from >= infos.len() {
+            infos = tactic_fun_info(mut s,l,.Some(count-from))?
+            from = i
+            if infos.is_empty() { fail .Unsupported("congr(...) at an argument of a non-function") }
+        }
+        let a = congr_of(mut s,xs[i],ys[i],stx,depth+1,mut cache)?
+        if a.parts.is_empty() { proof = tactic_mk_congr_fun(mut s,proof,a.lhs)? }
+        else if !infos[i-from].forward { proof = tactic_mk_congr(mut s,proof,congr_eq(mut s,a,stx)?)? }
+        else { fail .Unsupported("congr(...) at an argument that a later one depends on") }
+        l = s.terms.mk(.App { fun: l,arg: a.lhs })
+        r = s.terms.mk(.App { fun: r,arg: a.rhs })
+    }
+    congr_result(mut s,l,r,proof)
+}
