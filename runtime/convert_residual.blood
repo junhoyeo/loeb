@@ -1,18 +1,69 @@
 namespace loeb.elab
 
+/// A goal that a compiled tactic left. `position` is its place in Lean's list, and `natural` says
+/// that unification may assign it. `locals` is its context in order: an incoming local is its index
+/// plus two, a new one is zero, or one when it is hidden.
+priv struct RuntimeResidual { position:u64, natural:bool, locals:Vec<u64> }
+
+priv fn runtime_residuals(vm:loeb.rt.Vm,rows:loeb.rt.Value) -> Vec<RuntimeResidual> fails {loeb.rt.RtError} {
+    let out:Vec<RuntimeResidual> = []
+    for row in vm.items(rows)? {
+        let locals:Vec<u64> = []
+        for n in vm.items(vm.field(row,2)?)? {locals.push(rt_macro_nat(n)?)}
+        out.push(RuntimeResidual {position:rt_macro_nat(vm.field(row,0)?)?,natural:rt_macro_nat(vm.field(row,1)?)? != 0,locals:move locals})
+    }
+    out
+}
+
 /// The kernel accepted a function of the incoming locals and of one explicit argument for each
-/// goal that the tactic left, in Lean's order. The binder names are Lean's goal tags.
-priv fn runtime_residual_goals(mut s:State,g:RuntimeGoal,builder:u64,count:u64) -> Vec<u64> fails {ElabError} {
+/// goal that the tactic left. The argument is a function of the new locals of the goal, and its
+/// binder name is Lean's goal tag.
+priv fn runtime_residual_goals(mut s:State,mut f:TacticFrame,g:RuntimeGoal,builder:u64,rows:Vec<RuntimeResidual>) -> Vec<u64> fails {ElabError} {
     let ctx = s.ctx
     defer s.ctx = ctx
     s.ctx = g.ctx
     let t = open_runtime_result(mut s,g,builder)?
-    let goals:Vec<u64> = []
-    for _ in 0..count {
-        let .Lam {name,ty,body,info:.Default} = s.terms.at(t) else {fail .Unsupported("compiled residual goal")}
-        goals.push(mk_mvar(mut s,s.terms.instantiate(ty,goals),.SyntheticOpaque,name)?)
+    let args:Vec<u64> = []
+    let goals:Vec<u64> = Vec.filled<u64>(rows.len(),0)
+    for r in rows {
+        let .Lam {name,ty:closed,body,info:.Default} = s.terms.at(t) else {fail .Unsupported("compiled residual goal")}
         t = body
+        let ty = s.terms.instantiate(closed,args)
+        let kind = if r.natural {MVarKind.Natural} else {MVarKind.SyntheticOpaque}
+        if r.position >= goals.len() || goals[r.position] != 0 {fail .Unsupported("compiled residual goal")}
+        s.ctx = g.ctx
+        let same = r.locals.len() == g.locals.len()
+        for i in 0..r.locals.len() {if r.locals[i] != i+2 {same = false}}
+        if same {
+            let m = mk_mvar(mut s,ty,kind,name)?
+            args.push(m)
+            goals[r.position] = m
+            continue
+        }
+        let outer = mk_mvar(mut s,ty,.SyntheticOpaque,name)?
+        let base = s.locals(g.ctx)
+        s.ctx = 0
+        for id in base {if tactic_is_aux(s,id) {s.contexts.push(Context {parent:s.ctx,fvar:id}); s.ctx = s.contexts.len()-1}}
+        let news:Vec<u64> = []
+        for l in r.locals {
+            if l >= 2 {
+                if l-2 >= g.locals.len() {fail .Unsupported("compiled residual goal")}
+                let .FVar {id} = s.terms.at(g.locals[l-2]) else {fail .Unsupported("invalid runtime goal local")}
+                s.contexts.push(Context {parent:s.ctx,fvar:id})
+                s.ctx = s.contexts.len()-1
+                continue
+            }
+            let .Pi {name:n,info,ty:dom,body:rest} = s.terms.at(ty) else {fail .Unsupported("compiled residual goal")}
+            let x = s.push_local(LocalDecl {name:n,info,ty:dom,hidden:l == 1})
+            news.push(x)
+            ty = s.terms.instantiate(rest,[x])
+        }
+        let inner = mk_mvar(mut s,ty,kind,name)?
+        f.binders.push(TacticBinder {goal:outer,body:inner,locals:move news})
+        args.push(outer)
+        goals[r.position] = inner
     }
-    if !assign(mut s,g.mvar,s.terms.instantiate(t,goals))? {fail .Unsupported("could not assign compiled proof builder")}
+    s.ctx = g.ctx
+    if !assign(mut s,g.mvar,s.terms.instantiate(t,args))? {fail .Unsupported("could not assign compiled proof builder")}
     goals
 }
