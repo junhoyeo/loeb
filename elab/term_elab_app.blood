@@ -25,14 +25,16 @@ priv fn term_const(mut s: State, name: u64, univs: Vec<u64>, stx: u64) -> u64 fa
     s.terms.mk(.Const { name, levels })
 }
 
-priv fn term_local(mut s: State, name: u64) -> Option<u64> {
+priv fn term_local(mut s: State, name: u64) -> Option<u64> { term_local_name(mut s,name,false) }
+
+priv fn term_local_name(mut s: State, name: u64, skip_aux: bool) -> Option<u64> {
     let ctx = s.ctx
     while ctx != 0 {
         let c = s.contexts[ctx]
         let d = s.fvars[c.fvar]
-        if !d.hidden && d.name == name { return .Some(s.terms.mk(.FVar { id: c.fvar })) }
-        if s.terms_elab.rec_name is .Some(rec) && rec.0 == name &&
-            s.terms.at(rec.1) is .FVar { id } && id == c.fvar { return .Some(rec.1) }
+        if s.terms_elab.rec_name is .Some(rec) && s.terms.at(rec.1) is .FVar {id} && id == c.fvar {
+            if !skip_aux && (rec.0 == name || d.name == name) { return .Some(rec.1) }
+        } else if !d.hidden && d.name == name { return .Some(s.terms.mk(.FVar { id:c.fvar })) }
         ctx = c.parent
     }
     .None
@@ -48,12 +50,12 @@ priv fn term_head(mut s: State, stx: u64) -> u64 fails { ElabError } {
         while i < args.len() { us.push(elab_level(mut s, args[i])?); i += 2 }
     }
     if s.terms_elab.preresolved.get_cloned(id) is .Some(target) { return term_const(mut s,target,us,stx)? }
-    if s.stx[id].node is .Ident { .. } {
-        let name = term_id(s, id)?
-        if term_local(mut s, name) is .Some(x) {
+    if s.stx[id].node is .Ident { name:occurrence,.. } {
+        if term_local(mut s, occurrence) is .Some(x) {
             if !us.is_empty() { fail .Message { text: "local variable has no universe parameters", pos: s.stx[id].start } }
             return x
         }
+        let name = term_id(s,id)?
         let candidates = resolve_global(mut s, name)?
         if candidates.len() == 1 && candidates[0].1 == 0 { return term_const(mut s, candidates[0].0, us, stx)? }
         if candidates.is_empty() {
@@ -96,7 +98,8 @@ priv fn term_application(mut s: State, stx: u64, expected: Option<u64>) -> u64 f
             let i = std.num.parse_u64(term_nat_digits(s, field)?) ?? (fail .Unsupported("oversized projection index"))
             return term_field(mut s, x, 0, .Some(i), args, expected, explicit, stx)?
         }
-        return term_field(mut s, x, term_id(s, field)?, .None, args, expected, explicit, stx)?
+        let parts = term_field_components(mut s,term_id(s,field)?)?
+        return term_fields(mut s,x,parts,args,expected,explicit,stx)?
     }
     if !s.terms_elab.preresolved.contains(head) && s.stx[head].node is .Ident { name, .. } && s.names.parent(name) == 0 && term_local(mut s, name).is_none() {
         let choices = resolve_global(mut s, name)?
@@ -104,23 +107,21 @@ priv fn term_application(mut s: State, stx: u64, expected: Option<u64>) -> u64 f
     }
     if !s.terms_elab.preresolved.contains(head) && s.stx[head].node is .Ident { name, scopes, .. } &&
         scopes.is_empty() && s.names.parent(name) != 0 && term_local(mut s, name).is_none() {
+        let choices = resolve_global(mut s,name)?
+        let global_suffix = if choices.is_empty() { std.u64.MAX } else { term_field_components(mut s,choices[0].1)?.len() }
         let prefix = name
         let rev: Vec<u64> = []
         while s.names.parent(prefix) != 0 {
             rev.push(s.names.str(0,s.names.last(prefix)))
             prefix = s.names.parent(prefix)
-            if term_local(mut s,prefix) is .Some(x) {
+            if term_local_name(mut s,prefix,rev.len() > global_suffix) is .Some(x) {
                 rev.reverse()
                 return term_fields(mut s,x,rev,args,expected,explicit,stx)?
             }
         }
-        let choices = resolve_global(mut s,name)?
         if choices.len() == 1 && choices[0].1 != 0 {
             let x = term_const(mut s,choices[0].0,[],stx)?
-            let fields: Vec<u64> = []
-            let suffix = choices[0].1
-            while suffix != 0 { fields.push(s.names.str(0,s.names.last(suffix))); suffix = s.names.parent(suffix) }
-            fields.reverse()
+            let fields = term_field_components(mut s,choices[0].1)?
             return term_fields(mut s,x,fields,args,expected,explicit,stx)?
         }
     }
@@ -163,7 +164,7 @@ priv fn term_has_defaults(ts: Terms, tail: u64, opt: u64, auto: u64) -> bool {
     false
 }
 
-priv fn term_result_type(s: State, tail: u64, left: u64, named: Map<u64,u64>, explicit: bool,
+priv fn term_result_type(s: State, tail: u64, left: u64, named: Map<u64,u64>, explicit: bool, ellipsis: bool,
         opt: u64, auto: u64) -> Option<u64> {
     let n = left
     let names = named.clone()
@@ -173,7 +174,7 @@ priv fn term_result_type(s: State, tail: u64, left: u64, named: Map<u64,u64>, ex
             if !explicit && info == .StrictImplicit && n == 0 && names.is_empty() { break }
             if explicit || info == .Default {
                 if n > 0 { n -= 1 }
-                else if explicit || term_default(s.terms, ty, opt, auto).1.is_none() { break }
+                else if !ellipsis && (explicit || term_default(s.terms, ty, opt, auto).1.is_none()) { break }
             }
         }
         t = body
@@ -201,7 +202,10 @@ priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, 
     defer s.ctx = original
     let positional: Vec<u64> = []
     let named: Map<u64, u64> = Map.new()
-    for arg in args {
+    let ellipsis = !args.is_empty() && term_kind(s,args[args.len()-1]) == "Lean.Parser.Term.ellipsis"
+    let count = if ellipsis { args.len()-1 } else { args.len() }
+    for j in 0..count {
+        let arg = args[j]
         if term_kind(s, arg) == "Lean.Parser.Term.namedArgument" {
             let name = term_id(s, s.stx_arg(arg, 1))?
             if named.contains(name) { fail .Message { text: "duplicate named argument", pos: s.stx[arg].start } }
@@ -221,7 +225,7 @@ priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, 
         let no_expected = s.name("elab_without_expected_type")
         let elim = s.name("elab_as_elim")
         if s.env.attributes.get_view(no_expected) is .Some(entries) && entries.contains(name) { propagate = false }
-        if !explicit && s.terms.at(f) is .Const { .. } {
+        if !explicit && !ellipsis && s.terms.at(f) is .Const { .. } {
             let tagged = s.env.attributes.get_view(elim) is .Some(entries) && entries.contains(name)
             let recursor = find_const(mut s, name)? is .Some(id) && s.env.consts[id].kind is .Recursor { .. }
             let aux = s.env.attributes.get_view(s.name("Lean.auxRecExt")) is .Some(entries) && entries.contains(name)
@@ -258,7 +262,7 @@ priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, 
             if propagate && !s.terms_elab.references.contains(arg) && eta.is_empty() && expected is .Some(e) && kind != "Lean.Parser.Term.hole" &&
                 kind != "Lean.Parser.Term.syntheticHole" && kind != "Lean.Parser.Term.byTactic" &&
                 !(s.terms.at(e) is .Sort { level: 0 }) &&
-                term_result_type(s, body, positional.len() - i, named, explicit, opt, auto) is .Some(ret) {
+                term_result_type(s, body, positional.len() - i, named, explicit, ellipsis, opt, auto) is .Some(ret) {
                 if is_def_eq(mut s, e, ret, .SemiReducible)? { propagate = false }
             }
             if explicit && info == .InstImplicit && term_kind(s, arg) == "Lean.Parser.Term.hole" {
@@ -281,7 +285,7 @@ priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, 
             }
         } else {
             let (tactic, default_value) = term_default(s.terms, dom, opt, auto)
-            if !explicit && default_value is .Some(d) { if tactic { term_auto_arg(mut s, domain, d)? } else { d } } else {
+            if !explicit && default_value is .Some(d) { if tactic { term_auto_arg(mut s, domain, d)? } else { d } } else if ellipsis { mk_mvar(mut s,domain,.Natural,0)? } else {
                 if named.is_empty() && (explicit || !term_has_defaults(s.terms, body, opt, auto)) { break }
                 let ctx = s.ctx
                 let x = s.push_local(LocalDecl { name, info: .Default, ty: dom, hidden: true })
@@ -396,4 +400,16 @@ priv fn term_fields(mut s: State, receiver: u64, fields: Vec<u64>, args: Vec<u64
     let last = fields.len()-1
     for i in 0..last { x = term_field(mut s,x,fields[i],.None,[],.None,false,stx)? }
     term_field(mut s,x,fields[last],.None,args,expected,explicit,stx)?
+}
+
+priv fn term_field_components(mut s: State, name: u64) -> Vec<u64> fails { ElabError } {
+    let fields: Vec<u64> = []
+    let n = name
+    while n != 0 {
+        let .Str { parent,.. } = s.names.node(n) else { fail .Unsupported("numeric limb in named projection") }
+        fields.push(s.names.str(0,s.names.last(n)))
+        n = parent
+    }
+    fields.reverse()
+    fields
 }

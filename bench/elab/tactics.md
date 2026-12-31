@@ -79,7 +79,7 @@ Lean and Löb elaborated the four modules against the installed 4.35.0 library. 
 
 The comparator pairs source byte spans and compares the ordered goals, local hypothesis types and values, and targets. It ignores binder display names and consistently renames universe parameters across the before/after pair. It does not reduce expressions or use proof irrelevance. A temporary universe parameter in the diagnostic represents a still-unassigned universe; it is never assigned in the production elaboration.
 
-At byte 30,902 in Data.List.Basic both sides closed the goal from different input states. At byte 18,620, `simp only [length_tail] at h` entered with four locals on Löb and ten on Lean; the states still differed afterward. Comparing the target and the changed hypothesis using only their referenced locals gave equal expressions before and after. Neither row is counted as a full-state match. In the other 22 calls Löb returned `Unsupported`; nine named a simproc, eight stopped on simp-rule syntax, four had an open metavariable, and one stopped on local pattern indexing.
+At byte 30,902 in Data.List.Basic both sides closed the goal from different input states. At byte 18,620, `simp only [length_tail] at h` entered with four locals on Löb and ten on Lean; the states still differed afterward. Comparing the target and the changed hypothesis using only their referenced locals gave equal expressions before and after. Neither row is counted as a full-state match. In the other 22 calls Löb returned `Unsupported`. The event JSON attributes eleven to a simproc (nine `reduceCtorEq`, one `Nat.reduceLT`, one `Fin.reduceFinMk`), eight to simp-rule syntax, two to an open metavariable, and one to local pattern indexing.
 
 [tactic_normal_forms.json](tactic_normal_forms.json) lists every observation and reason. To reproduce, put Mathlib and its dependency build directories on `LEAN_PATH`, select Blood 0.0.28, then run:
 
@@ -88,3 +88,64 @@ bench/elab/tactic_normal_forms.sh /path/to/mathlib /tmp/loeb-simp-report
 ```
 
 The output directory contains the complete pre/post expression DAGs and per-command records, not just the totals.
+
+## Independent tactic replay
+
+`bench/elab/tactic_replay.sh MATHLIB_ROOT OUTPUT_DIR` captures Lean's tactic entries and runs
+one Blood tactic per packet in a fresh elaborator state. The executable reads the module snapshot
+at that position, the active simp theorem and simproc trees, registered congruence lemmas, scoped
+and local instances, options, resolved syntax, and local telescope. It never reads the expected
+output. These snapshots use the source-position environment, not the final Mathlib module. The separate comparator requires the restored **before** state to agree before it
+compares any output. It compares every ordered goal, its tag, local types, values, binder
+annotations, and target, modulo binder display names and consistent metavariable and universe
+renaming. These are tactic-state observations, not independent certifications of each proof.
+
+The four modules produced 590 selected entries. The `rw` row counts the macro invocation rather
+than counting its child `rewrite` a second time. `split` had no invocation. “Different” includes
+normal tactic rejection where Lean succeeded; the event JSON distinguishes rejection from
+returning a different goal. An unsupported callback in a successfully captured call is an
+unsupported tactic, not a missing observation.
+
+| Tactic | Calls | Equal | Unsupported | Different | Unavailable |
+|---|---:|---:|---:|---:|---:|
+| simp | 192 | 160 | 24 | 8 | 0 |
+| rcases | 14 | 4 | 2 | 8 | 0 |
+| refine | 89 | 53 | 10 | 26 | 0 |
+| cases | 28 | 18 | 8 | 2 | 0 |
+| rw | 76 | 53 | 9 | 14 | 0 |
+| exact | 130 | 115 | 13 | 2 | 0 |
+| constructor | 8 | 8 | 0 | 0 | 0 |
+| induction | 53 | 19 | 22 | 12 | 0 |
+| split | 0 | 0 | 0 | 0 | 0 |
+| **Total** | **590** | **430** | **88** | **72** | **0** |
+
+Of the eight discrepant `simp` events, six rejected an input on which Lean succeeded.
+Two returned different goal terms: event 49 in Logic.Function.Basic contains a different
+proof in a cast; event 56 in Data.List.Basic left open a goal Lean closed.
+
+[Per-event results](tactic_replay_results.json) give the event id, module, byte span and reason.
+The [runtime handoff](tactic_runtime.json) lists the actual external handler names and per-module
+counts. There were eight calls to Mathlib’s registered `simp_rw` elaborator, four calls to
+`Aesop.evalAesop`, and three to Batteries’ `map_tacs`. The handoff distinguishes executed macro
+handlers from tactic elaborators. `ExistsAndEq.existsAndEq` is a Mathlib simproc, not a Lean core
+builtin. `grind` is in core but is assigned to the runtime.
+
+Of the original 22 no-result source observations, 18 now have equal isolated outputs for all
+Lean invocations at their source spans. Two are still unsupported; the other two reject with
+“simp made no progress.” This span-based comparison does not imply that source elaboration
+reached those positions in the latest strict run.
+
+| Core procedure(s), by registered name | Lean 4.35.0 source | Native coverage |
+|---|---|---|
+| `reduceCtorEq` | BuiltinSimprocs/Core.lean | Distinct recognized constructors reduce to False; equal constructors and neutral operands continue. Unresolved natural offsets remain unsupported. |
+| `reduceIte`, `reduceDIte` | BuiltinSimprocs/Core.lean | Simplify the condition, justify the selected branch, then visit it. |
+| `dreduceIte`, `dreduceDIte` | BuiltinSimprocs/Core.lean | In definitional mode, check the decision projection before reducing a branch. |
+| `Nat.reduceLT/GT/LE/GE`, `Int.reduceLT/GT/LE/GE` | BuiltinSimprocs/Nat.lean, Int.lean | Literal comparisons, respecting the matched operator; symbolic operands continue. |
+| `Nat.reduceAdd/Sub/Mul/Div/Mod` | BuiltinSimprocs/Nat.lean | Literal operations, with unbounded arithmetic. |
+| `Fin.reduceFinMk` | BuiltinSimprocs/Fin.lean | Literal positive bounds produce Lean's `OfNat` representation; unsupported computed bounds are reported. |
+| `List.reduceReplicate` | BuiltinSimprocs/List.lean | Literal lengths build list constructors; nonliteral lengths continue. |
+| `BitVec.reduceCast` | BuiltinSimprocs/BitVec.lean | Rejects the matching literal case as unsupported; mismatched heads and nonliteral shapes continue. |
+
+A missing table entry does not imply a no-op. The builtin registration index includes procedures
+without a native implementation; an applicable unknown procedure reports its name. The `simp only`
+reflexivity rules are Lean's `eq_self` and `iff_self` theorems.

@@ -28,6 +28,9 @@ def key(goals, pool, universes):
             for i in REFS.get(row[0], ()):
                 row[i] = ids[row[i]]
             if row[0] == "const":
+                if row[1][-1:] == ["_tacticReplayMVar"]:
+                    name = ("hole", tuple(row[1]))
+                    row[1] = ["_tacticReplayMVar", universes.setdefault(name, len(universes))]
                 row[2] = [ids[i] for i in row[2]]
             term = json.dumps(row, separators=(",", ":"), ensure_ascii=False)
             ids.append(pool.setdefault(term, len(pool)))

@@ -12,7 +12,7 @@ const site = path.resolve(__dirname, '../../site');
 const read = name => fs.readFileSync(path.join(site, name), 'utf8');
 const policy = JSON.parse(read('vercel.json')).headers[0].headers.find(h => h.key === 'Content-Security-Policy').value;
 const pages = { '/': 'index.html', '/compatibility': 'compatibility.html' };
-const rejected = new Set(['Mismatch', 'Unequal']);
+const verdicts = { Mismatch: 'type mismatch', Unequal: 'type mismatch', SevenIsZero: '1 different', FiveIsTwo: '1 different', FourBelowTwo: '1 different' };
 
 async function open(browser, errors, options = {}) {
   const page = await (await browser.newContext(options)).newPage();
@@ -39,11 +39,11 @@ async function checkPanel(page, id) {
   const panel = page.locator(`#${id}`);
   assert(await panel.isVisible(), id);
   assert.deepEqual(await overflow(page), [], id);
-  const download = panel.locator('.get');
+  const download = panel.locator('.get').first();
   if (await download.count()) {
     const file = await download.getAttribute('href');
     assert.equal((await panel.locator('.source').textContent()).trimEnd(), read(file).trimEnd(), file);
-    const verdict = rejected.has(path.basename(file, '.lean')) ? 'type mismatch' : 'accepted';
+    const verdict = verdicts[path.basename(file, '.lean')] ?? 'accepted';
     assert.equal(await panel.locator('.verdict .stamp').textContent(), verdict, file);
   }
   for (const step of await panel.locator('.track button').all()) {

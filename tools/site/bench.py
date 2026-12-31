@@ -60,7 +60,7 @@ def comparison(theorems, unit, word, show, show_total, label):
     ends = [f"{b / a:.1f}×" for a, b, _ in (pairs[0], pairs[-1])]
     legend = (f'<p class="legend"><span>{ends[0]}</span><span>each column is one theorem. red is Löb, the full height is '
               f"Lean.</span><span>{ends[1]}</span></p>")
-    rows = [(html.escape(name.replace("Mathlib.Tactic.", "")), a, b, 1, show)
+    rows = [(html.escape(name.replace("Mathlib.Tactic.", "")).replace(".", ".<wbr>"), a, b, 1, show)
             for a, b, name in (pairs[0], pairs[len(pairs) // 2], pairs[-1])]
     rows.append((f"all {len(pairs)} together", sum(p[0] for p in pairs), sum(p[1] for p in pairs), 1, show_total))
     return chart + legend + table("theorem", rows, word)

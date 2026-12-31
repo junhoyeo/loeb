@@ -45,9 +45,10 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     if !example && !generated {
         let ident = command_ident(s, s.stx_arg(decl_id, 0))?
         let root = s.name("_root_")
-        name = command_replace_prefix(mut s.names, ident, root, 0) ?? s.names.append(namespace_id, ident)
-        s.scope.curr_namespace = s.names.parent(name)
-        if protected_decl && s.scope.curr_namespace == 0 { fail command_fail(s, d, "protected declaration outside a namespace") }
+        let absolute = command_replace_prefix(mut s.names,ident,root,0)
+        name = absolute ?? s.names.append(namespace_id,ident)
+        if absolute.is_none() { s.scope.curr_namespace = s.names.parent(name) }
+        if protected_decl && s.names.parent(name) == 0 { fail command_fail(s, d, "protected declaration outside a namespace") }
         if command_lookup(mut s, name)?.is_some() { fail command_fail(s, decl_id, "already declared: ${s.names.show(name)}") }
         if vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public") {
             name = command_private_name(mut s, name)
@@ -88,9 +89,11 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     let expose = attrs.contains(s.name("expose")) || kind == "abbrev" || (kind == "definition" && s.scope.expose)
     if instance && expected is .Some(t) { expose = expose || term_type_level(mut s, t)? != 0 }
     s.matching.private_aux = s.scope.module_mode && (!expose || attrs.contains(s.name("no_expose")))
-    // MutualDef.elabAsync forks the declaration name generator after elaborating a theorem header.
-    let async = (s.scope.options.get_cloned(s.name("Elab.async")) ?? "true") == "true"
-    s.matching.parent_indices = if theorem && async && expected is .Some(t) && !s.terms.facts[t].mvar { [1] } else { [] }
+    s.matching.parent_indices = []
+    let matcher_count = s.matching.by_value.len()
+    let sparse_count = s.matching.sparse.len()
+    let forked_proof = false
+    defer { if forked_proof { command_end_proof_cache(mut s,matcher_count,sparse_count) } }
     s.matching.decl_name = name
     let clean = term_clean_locals(mut s)
     defer term_restore_locals(mut s, clean)
@@ -102,10 +105,16 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     let selected: Vec<u64> = []
     if theorem && expected is .Some(t) {
         let header = command_generalize(mut s, mk_pi(mut s, xs, instantiate_mvars(mut s, t)?)?)?
+        let async = (s.scope.options.get_cloned(s.name("Elab.async")) ?? "true") == "true"
+        forked_proof = async && !s.terms.facts[header].mvar && !s.terms.facts[header].level_mvar
+        if forked_proof { s.matching.parent_indices = [1] }
         selected = command_section_vars(mut s, outer, header, .None, true)?
         command_restrict_ctx(mut s, selected, xs)
     }
-    if kind != "axiom" {
+    if kind == "opaque" && s.stx_arg(s.stx_arg(d,sig_idx+1),0) == 0 {
+        let .Some(t) = expected else { fail command_fail(s,d,"opaque declaration requires a type") }
+        value = .Some(command_default(mut s,t)?)
+    } else if kind != "axiom" {
         let rhs = s.stx_arg(d, sig_idx + 1)
         if kind == "opaque" { rhs = s.stx_arg(rhs, 0) }
         if command_present(s, s.stx_arg(d, sig_idx + 2)) { fail .Unsupported("deriving clause") }
@@ -122,7 +131,7 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
             termination = command_termination(mut s,s.stx_arg(eqns,1),xs,expected)?
             body = s.stx_node(s.name("Lean.Parser.Term.fun"), [0, s.stx_arg(eqns, 0)], s.stx[rhs].start, s.stx[rhs].end)
         } else { fail .Unsupported("declaration body syntax") }
-        if !nonrec && (term_kind(s,rhs) == "Lean.Parser.Command.declValEqns" || termination.is_some() || partial || is_unsafe) {
+        if !nonrec {
             if (kind == "definition" || theorem) && expected is .Some(t) {
                 let rec_ty = mk_pi(mut s,xs,t)?
                 let short = s.names.str(0,s.names.last(name))
@@ -149,12 +158,12 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
             s.ctx = outer
             value = .Some(match_wf_fix(mut s,name,f,ty,v,hint.measure,hint.decreasing)?)
         }
-    } else if !raw_rec && rec_fun is .Some(f) && value is .Some(v) && s.terms.facts[v].fvar {
+    } else if !raw_rec && rec_fun is .Some(f) && value is .Some(v) && s.terms.facts[v].fvar && s.terms.abstract_over(v,[f]) != v {
         let defs = compile_recursion(mut s, [name], [f], [ty], [v])?
         value = .Some(defs[0])
     }
     if !theorem { selected = command_section_vars(mut s, outer, ty, value, false)? }
-    ty = mk_pi(mut s, selected, ty)?
+    ty = meta_section_pi(mut s, selected, ty)?
     if value is .Some(v) { value = .Some(mk_lambda(mut s, selected, v)?) }
     if !meta_process_postponed(mut s, true)? { fail .Unsupported("unresolved declaration constraints") }
     ty = command_generalize(mut s, ty)?
@@ -173,12 +182,14 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
             value = .Some(command_partial_witness(mut s,ty)?)
         } else { value = .Some(body) }
     }
+    if theorem && term_type_level(mut s,ty)? != 0 { fail command_fail(s,d,"type of theorem is not a proposition") }
     let prop_instance = instance && term_type_level(mut s,ty)? == 0
     let info: ConstKind = if value is .Some(v) {
         if theorem || prop_instance { .Theorem(v) } else if kind == "opaque" || partial_impl.is_some() { .Opaque(v) }
         else { .Definition { value: v, abbreviation: kind == "abbrev", height: if kind == "abbrev" || (raw_rec && is_unsafe) { 0 } else { command_height(mut s, v)? } } }
     } else { .Axiom }
     let id = s.add_const(ConstInfo { name, params: move params, ty, kind: move info, safety: if is_unsafe { .Unsafe } else { .Safe }, opaque_hint: raw_rec && is_unsafe })
+    if s.scope.strict_check { command_check_computable(mut s,id,mode == "noncomputable" || s.scope.noncomputable)? }
     if partial_impl is .Some(ci) { let _ = s.add_const(ci.clone()) }
     if example { let _ = s.env.by_name.remove(name); return }
     errdefer command_forget(mut s, id)
@@ -193,7 +204,7 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     command_collect_raw(mut s,name,s.stx_arg(s.stx_arg(s.stx_arg(mods,1),0),1))
     if protected_decl { let _ = s.env.protected.insert(name) }
     if kind == "abbrev" { s.env.reducibility.insert(name, .Reducible) }
-    let ns = s.scope.curr_namespace
+    let ns = s.names.parent(public_name)
     while ns != 0 { let _ = s.env.namespaces.insert(ns); ns = s.names.parent(ns) }
 }
 
@@ -217,5 +228,18 @@ priv fn command_forget(mut s: State, id: u64) {
             names.retain { n => n != name }
             s.env.attributes.insert(a, move names)
         }
+    }
+}
+
+/// matcherExt is local to the async proof environment (Lean.Meta.Match.Match).
+/// Keep the declarations and their reduction rules, but not new entries in the parent's lookup cache.
+priv fn command_end_proof_cache(mut s: State, matchers: u64, sparse: u64) {
+    while s.matching.by_value.len() > matchers {
+        let k = s.matching.by_value.keys_view()[s.matching.by_value.len()-1]
+        let _ = s.matching.by_value.remove(k)
+    }
+    while s.matching.sparse.len() > sparse {
+        let k = s.matching.sparse.keys_view()[s.matching.sparse.len()-1].clone()
+        let _ = s.matching.sparse.remove(k)
     }
 }
