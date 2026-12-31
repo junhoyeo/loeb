@@ -173,13 +173,76 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
     let values: Map<u64, u64> = Map.new()
     let ellipsis = s.stx_arg(s.stx_arg(s.stx_arg(stx, 3), 0), 0) != 0
     if inherited {
-        while s.terms.at(flat) is .Lam { name: f, ty: d, body, .. } {
-            let .Some(rhs) = vals.remove(f) else { fail .Unsupported("inherited default or missing ancestor field") }
-            let v = term_checked(mut s, rhs, .Some(d))?
-            flat = s.terms.instantiate(body, [v])
+        let flat_ctx = s.ctx
+        defer s.ctx = flat_ctx
+        let slots: Vec<u64> = []
+        let field_names: Vec<u64> = []
+        while s.terms.at(flat) is .Lam { name: field, ty: d, info, body } {
+            let x = induct_local(mut s, field, d, info)
+            slots.push(x)
+            field_names.push(field)
+            flat = s.terms.instantiate(body,[x])
+        }
+        let provided: Map<u64,u64> = Map.new()
+        for field in field_names {
+            if vals.remove(field) is .Some(rhs) { provided.insert(field,rhs) }
         }
         if !vals.is_empty() { fail .Unsupported("parent subobject or unrecognized inherited field") }
-        return flat
+        s.ctx = flat_ctx
+        // Defaults can refer to fields later in constructor order. Resolve only
+        // once their field values and the dependencies of their domain are known.
+        let args = slots.clone()
+        let done: Set<u64> = Set.new()
+        let solved = Vec.filled(slots.len(),false)
+        while done.len() < slots.len() {
+            let before = done.len()
+            for j in 0..slots.len() {
+                let field = field_names[j]
+                if done.contains(field) { continue }
+                let d = induct_decl(s,slots[j])?.ty
+                let abs = s.terms.abstract_over(d,slots)
+                let domain = s.terms.instantiate(abs,args)
+                let dependencies = Vec.filled(slots.len(),false)
+                let seen: Set<(u64,u64)> = Set.new()
+                induct_mark_vars(s.terms,abs,0,mut seen,mut dependencies)
+                let blocked = for i in 0..j {
+                    if !solved[i] && dependencies[i] { break true }
+                } else { false }
+                if blocked { continue }
+                let v: Option<u64> = if provided.get_cloned(field) is .Some(rhs) { .Some(term_checked(mut s,rhs,.Some(domain))?) }
+                    else { induct_default_at(mut s,name,field,levels,ps,values)? }
+                if v is .Some(x) {
+                    let actual = infer_type(mut s,x)?
+                    if actual != domain && !is_def_eq(mut s,actual,domain,.SemiReducible)? { fail .Unsupported("inherited field type mismatch") }
+                    solved[j] = true
+                    args[j] = x
+                    values.insert(field,x)
+                    let _ = done.insert(field)
+                }
+            }
+            if before == done.len() {
+                if !provided.is_empty() {
+                    for j in 0..slots.len() {
+                        if !solved[j] && provided.contains(field_names[j]) { fail .Unsupported("blocked inherited field assignment") }
+                    }
+                }
+                if !ellipsis { fail .Unsupported("missing inherited field or unresolved default") }
+                for j in 0..slots.len() {
+                    if solved[j] { continue }
+                    let d = induct_decl(s,slots[j])?.ty
+                    let a = s.terms.abstract_over(d,slots)
+                    let domain = s.terms.instantiate(a,args)
+                    let x = mk_mvar(mut s,domain,.Natural,0)?
+                    args[j] = x
+                    solved[j] = true
+                    values.insert(field_names[j],x)
+                    let _ = done.insert(field_names[j])
+                    break
+                }
+            }
+        }
+        let abstract = s.terms.abstract_over(flat,slots)
+        return s.terms.instantiate(abstract,args)
     }
     for f in si.fields {
         let .Pi { ty: d, body, .. } = s.terms.at(ctor_ty) else { fail .Unsupported("structure constructor field") }
@@ -202,20 +265,29 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
     t
 }
 
-/// Lean.Elab.Structure.mkFlatCtor for structures without parents.
-priv fn induct_flat_ctor(mut s: State, ind: ConstInfo, ctor: ConstInfo) fails { ElabError } {
+/// Lean.Elab.Structure.mkFlatCtor for disjoint subobjects and direct fields.
+priv fn induct_flat_ctor(mut s: State, ind: ConstInfo, ctor: ConstInfo, parents: u64) fails { ElabError } {
     let ctx = s.ctx
     defer s.ctx = ctx
     let .Constructor { nparams, .. } = ctor.kind else { fail .Unsupported("expected structure constructor") }
     let xs: Vec<u64> = []
     let _ = induct_open(mut s, ind.ty, mut xs, nparams)
     let rest = induct_apply_pi(mut s.terms, ctor.ty, xs)?
+    let args = xs.clone()
+    for _ in 0..parents {
+        let .Pi { ty, body, .. } = s.terms.at(rest) else { fail .Unsupported("flat parent binder") }
+        let (parent, fs) = induct_parent_flat(mut s,ty)?
+        xs.append_copy(fs)
+        args.push(parent)
+        rest = s.terms.instantiate(body,[parent])
+    }
     let fields: Vec<u64> = []
     let result = induct_open(mut s, rest, mut fields, std.u64.MAX)
     xs.append_copy(fields)
+    args.append_copy(fields)
     let us = induct_levels(mut s.terms, ind.params)
     let c = s.terms.mk(.Const { name: ctor.name, levels: us })
-    let body = s.terms.apps(c, xs)
+    let body = s.terms.apps(c, args)
     let value = mk_lambda(mut s, xs, body)?
     let t = mk_pi(mut s, xs, result)?
     let ty = induct_infer_implicit(mut s.terms, t, nparams, false)
@@ -272,7 +344,12 @@ priv fn induct_default_at(mut s: State, name: u64, field: u64, levels: u64, ps: 
     -> Option<u64> fails { ElabError } {
     let proj = s.names.append(name, field)
     let n = s.names.str(proj, "_default")
-    let .Some(id) = find_const(mut s, n)? else { return .None }
+    let direct = find_const(mut s,n)?
+    let fallback = if direct.is_some() { direct } else {
+        let inherited = s.names.str(proj,"_inherited_default")
+        find_const(mut s,inherited)?
+    }
+    let .Some(id) = fallback else { return .None }
     let d = s.env.consts[id]
     let .Definition { value, .. } = d.kind else { fail .Unsupported("opaque structure default") }
     let body = s.terms.instantiate_params(value, d.params, s.terms.list_at(levels))
@@ -281,7 +358,7 @@ priv fn induct_default_at(mut s: State, name: u64, field: u64, levels: u64, ps: 
         body = s.terms.instantiate(b, [p])
     }
     while s.terms.at(body) is .Lam { name: f, body: b, .. } {
-        let .Some(v) = values.get_cloned(f) else { fail .Unsupported("forward structure default dependency") }
+        let .Some(v) = values.get_cloned(f) else { return .None }
         body = s.terms.instantiate(b, [v])
     }
     let ident = s.name("id")
