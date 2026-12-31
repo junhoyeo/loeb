@@ -16,7 +16,7 @@ MATHLIB_PROOFS := reference/mathlib/Mathlib.Tactic.GCongr.imp_mono.proof \
                   reference/mathlib/BAll.imp_left.proof reference/mathlib/BAll.imp_right.proof
 
 .PHONY: build test verify verify-audit verify-export verify-mathlib check-fixtures benchmark differential differential-lean \
-        corpus benchmark-export differential-export
+        corpus benchmark-export differential-export hostile
 
 build:
 	mkdir -p .build
@@ -115,6 +115,11 @@ differential-lean: build
 differential: differential-lean benchmark
 	python3 bench/differential/fuzz.py --loeb .build/loeb --corpus .build/report.bundles \
 		--out .build/differential --seed 1 --mutants-per-bundle 20
+
+# Deep, huge and malformed exports must end with an answer: exit status 0 or 1, within
+# 60 s and 2 GB.
+hostile: build
+	python3 bench/hostile/hostile.py --loeb .build/loeb
 
 # The dependency closure of each selected Mathlib theorem and of 189 declarations of Lean
 # core, one lean4export file for each.
