@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from speed import environment, lean_commands, offsets, own_ratio, verdict
 from measure import MODULES
+from speed_commands import by_cause
 from speed_gate import GROUPS, judge
 from speed_report import mean
 
@@ -53,6 +54,13 @@ class Speed(unittest.TestCase):
                 self.assertEqual(environment(Path(tmp, "m"))["LEAN_PATH"], ":".join(map(str, built)))
             with patch.dict(os.environ, {"LEAN_PATH": "/given"}):
                 self.assertEqual(environment(Path(tmp, "m"))["LEAN_PATH"], "/given")
+
+    def test_a_command_belongs_to_its_largest_part(self):
+        c = {"module": "A", "name": "x", "line": 1, "lean_ms": 1.0}
+        slow = [{**c, "start": 0, "loeb_ms": 9.0}, {**c, "start": 5, "loeb_ms": 4.0}, {**c, "start": 7, "loeb_ms": 2.0}]
+        groups = by_cause(slow, {"A": {0: {"native": 2.0, "vm_sync": 7.0}, 5: {"native": 3.0, "vm_sync": 1.0}}})
+        self.assertEqual([(g["cause"], g["commands"], g["part_ms"], g["loeb_ms"]) for g in groups],
+                         [("vm_sync", 1, 8, 9), ("native", 1, 5, 4), ("no trace", 1, 0, 2)])
 
     def test_groups_split_the_six_files(self):
         self.assertEqual(sorted(m for ms in GROUPS.values() for m in ms), sorted(MODULES))
