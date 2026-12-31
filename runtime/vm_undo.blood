@@ -1,0 +1,92 @@
+namespace loeb.rt
+
+// A request for a compiled elaborator leaves the session of the file alone: the session is a value.
+// What it can change is state that existed before it. The log keeps the old contents, so that the
+// requests of a failed command leave nothing behind. Results of pure functions stay cached.
+
+priv struct UndoDecl { fun: u64, slot: Option<u64>, decl: Option<IrDecl> }
+
+pub struct UndoLog {
+    active: bool = false,
+    /// References and mutexes with their old contents. The log owns one count of each.
+    cells: Vec<(Value,Value)> = [], locks: Vec<(Value,u64)> = [], seen: Set<u64> = Set.new(),
+    /// References that the requests made themselves.
+    fresh: Set<u64> = Set.new(),
+    decls: Vec<UndoDecl> = [],
+    streams: Vec<Option<Value>> = [], waiting: Vec<Value> = [], heartbeats: u64 = 0,
+}
+
+/// Start to record. A command can make several requests; they share one log.
+pub fn Vm.undo_begin(mut vm: Vm) fails { RtError } {
+    if vm.undo.active { return }
+    let log = UndoLog {active:true,streams:vm.streams.clone(),waiting:vm.waiting.clone(),heartbeats:vm.heartbeats}
+    for s in log.streams { if s is .Some(v) { vm.inc(v,1)? } }
+    for t in log.waiting { vm.inc(t,1)? }
+    vm.undo = move log
+}
+
+/// Called before a write to a reference or a mutex.
+priv fn undo_cell(mut vm: Vm,id: u64) fails { RtError } {
+    if !vm.undo.active || vm.undo.fresh.contains(id) || !vm.undo.seen.insert(id) { return }
+    let cell: Value = .Ref {id}
+    if vm.heap[id].obj is .Reference {value} {
+        vm.inc(value,1)?
+        vm.undo.cells.push((cell,value))
+    } else if vm.heap[id].obj is .External {handle,..} { vm.undo.locks.push((cell,handle)) }
+    else { fail .Panic }
+    vm.inc(cell,1)?
+}
+
+priv fn undo_fresh(mut vm: Vm,v: Value) { if vm.undo.active && v is .Ref {id} { let _ = vm.undo.fresh.insert(id) } }
+
+/// Called before a function that Lean compiled for the file gets a new body.
+priv fn undo_decl(mut vm: Vm,fun: u64) {
+    if vm.undo.active { vm.undo.decls.push(UndoDecl {fun,slot:vm.ir.heap_decls.get_cloned(fun),decl:vm.ir.decls.get_cloned(fun)}) }
+}
+
+/// The command was accepted: keep what its requests cached.
+pub fn Vm.undo_keep(mut vm: Vm) fails { RtError } {
+    let log = std.mem.replace(mut vm.undo,UndoLog {})
+    for c in log.cells { vm.dec(c.0,1)?; vm.dec(c.1,1)? }
+    for l in log.locks { vm.dec(l.0,1)? }
+    for s in log.streams { if s is .Some(v) { vm.dec(v,1)? } }
+    for t in log.waiting { vm.dec(t,1)? }
+}
+
+/// The command failed: restore everything. A failure means that this was not possible.
+pub fn Vm.undo_restore(mut vm: Vm) fails { RtError } {
+    if !vm.undo.active { return }
+    // Stop recording first: the writes below are the undoing.
+    let log = std.mem.replace(mut vm.undo,UndoLog {})
+    let resolved = false
+    for t in log.waiting { if task_ready(vm,t)? { resolved = true } }
+    for c in log.cells {
+        let id = vm.slot(c.0)?
+        let .Reference {value} = vm.heap[id].obj else { fail .Panic }
+        vm.heap[id].obj = .Reference {value:c.1}
+        vm.dec(value,1)?
+        vm.dec(c.0,1)?
+    }
+    for l in log.locks {
+        let id = vm.slot(l.0)?
+        let .External {class,..} = vm.heap[id].obj else { fail .Panic }
+        vm.heap[id].obj = .External {class,handle:l.1}
+        vm.dec(l.0,1)?
+    }
+    let i = log.decls.len()
+    while i > 0 {
+        i -= 1
+        let fun = log.decls[i].fun
+        if log.decls[i].slot is .Some(slot) { vm.ir.heap_decls.insert(fun,slot) } else { let _ = vm.ir.heap_decls.remove(fun) }
+        if log.decls[i].decl is .Some(d) { vm.ir.decls.insert(fun,d.clone()) } else { let _ = vm.ir.decls.remove(fun) }
+        let _ = vm.constants.remove(fun)
+    }
+    let streams = std.mem.replace(mut vm.streams,log.streams.clone())
+    for s in streams { if s is .Some(v) { vm.dec(v,1)? } }
+    let waiting = std.mem.replace(mut vm.waiting,log.waiting.clone())
+    for t in waiting { vm.dec(t,1)? }
+    vm.active_constants.clear()
+    vm.heartbeats = log.heartbeats
+    vm.wake = false
+    if resolved { fail .Missing {name:"an earlier task finished during a failed command"} }
+}
