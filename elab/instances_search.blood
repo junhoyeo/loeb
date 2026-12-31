@@ -1,0 +1,177 @@
+namespace loeb.elab
+
+priv struct InstanceConsumer { gen: u64, val: u64, subgoals: Vec<u64>, size: u64 }
+@derive(Copy)
+priv struct InstanceAnswer { val: u64, size: u64, ty_key: u64 }
+priv struct InstanceGenerator {
+    goal: u64, candidates: Vec<InstanceCandidate>, next: u64 = 0,
+    waiters: Vec<u64> = [], answers: Vec<InstanceAnswer> = [],
+}
+
+priv struct InstanceSearch {
+    generators: Vec<InstanceGenerator> = [],
+    consumers: Vec<InstanceConsumer> = [],
+    table: Map<u64, u64> = Map.new(),
+    generate: Vec<u64> = [],
+    resume: Vec<(u64, InstanceAnswer)> = [],
+    first_level: u64,
+    ctx: u64,
+    result: Option<u64> = .None,
+}
+
+priv fn instance_goal(mut s: State, mut search: InstanceSearch, ty: u64) -> u64 fails { ElabError } {
+    let key = instance_copy(mut s, ty, search.first_level, true)?
+    if search.table.get_cloned(key) is .Some(id) { return id }
+    let goal = instance_copy(mut s, ty, search.first_level, false)?
+    let .Some(class) = class_of(mut s, goal)? else { fail .Message { text: "type class instance expected", pos: 0 } }
+    let ctx = s.ctx
+    defer instance_restore_ctx(mut s, ctx)
+    let body = instance_body(mut s, goal, .Instances)?
+    let candidates = instance_candidates(mut s, class, body, search.ctx)?
+    let id = search.generators.len()
+    search.generators.push(InstanceGenerator { goal, candidates: move candidates })
+    search.table.insert(key, id)
+    search.generate.push(id)
+    id
+}
+
+priv fn instance_binders(mut s: State, term: u64) -> (Vec<u64>, u64) fails { ElabError } {
+    let xs: Vec<u64> = []
+    let t = term
+    while true {
+        let w = instance_whnf(mut s, t, .Instances)?
+        let .Pi { name, info, ty, body } = s.terms.at(w) else { return (move xs, w) }
+        let x = s.push_local(LocalDecl { name, info, ty })
+        xs.push(x)
+        t = s.terms.instantiate(body, [x])
+    }
+    (move xs, t)
+}
+
+priv fn instance_lambda(mut s: State, xs: Vec<u64>, val: u64) -> u64 fails { ElabError } {
+    let result = val
+    let j = xs.len()
+    while j > 0 {
+        j -= 1
+        let x = xs[j]
+        if s.terms.at(result) is .App { fun, arg } && arg == x && s.terms.abstract_over(fun, [x]) == fun {
+            result = fun
+        } else { result = mk_lambda(mut s, [x], result)? }
+    }
+    result
+}
+
+priv fn instance_try(mut s: State, goal: u64, gen: u64, cand: InstanceCandidate) -> Option<InstanceConsumer> fails { ElabError } {
+    let order: Vec<u64> = []
+    let (val, ty) = match cand {
+        .Local { fvar } => (s.terms.mk(.FVar { id: fvar }), s.fvars[fvar].ty),
+        .Global { entry } => {
+            let name = s.env.instances[entry].name
+            let id = instance_decl(mut s, name)?
+            let us: Vec<u64> = []
+            for _ in 0..s.env.consts[id].params.len() { us.push(mk_level_mvar(mut s)?) }
+            let ls = s.terms.list(move us)
+            let c = s.terms.mk(.Const { name, levels: ls })
+            order = instance_synth_order(mut s, name)?
+            (c, infer_type(mut s, c)?)
+        },
+    }
+    let ctx = s.ctx
+    defer instance_restore_ctx(mut s, ctx)
+    let (xs, body) = instance_binders(mut s, goal)?
+    let ms: Vec<u64> = []
+    let t = ty
+    let app = val
+    while true {
+        let w = instance_whnf(mut s, t, .Instances)?
+        let .Pi { name, info, ty: d, body: tail } = s.terms.at(w) else { t = w; break }
+        if cand is .Local { .. } && info == .InstImplicit { order.push(ms.len()) }
+        let d1 = mk_pi(mut s, xs, d)?
+        let extended = s.ctx
+        s.ctx = ctx
+        let m = mk_mvar(mut s, d1, .Natural, name)?
+        s.ctx = extended
+        ms.push(m)
+        let a = s.terms.apps(m, xs)
+        app = s.terms.apps(app, [a])
+        t = s.terms.instantiate(tail, [a])
+    }
+    if !is_def_eq(mut s, body, t, .Instances)? { return .None }
+    let result = instance_lambda(mut s, xs, instantiate_mvars(mut s, app)?)?
+    let goals = [ms[i] for i in order]
+    .Some(InstanceConsumer { gen, val: result, subgoals: move goals, size: 0 })
+}
+
+priv fn instance_consume(mut s: State, mut search: InstanceSearch, move node: InstanceConsumer) fails { ElabError } {
+    if node.size >= s.classes.max_size { return }
+    let ren = InstanceRenaming { canonical: false, first_level: search.first_level }
+    let val = instance_rename(mut s, instantiate_mvars(mut s, node.val)?, mut ren)?
+    let pending: Vec<u64> = []
+    for m in node.subgoals {
+        let .MVar { id } = s.terms.at(m) else { fail .Unsupported("non-metavariable instance subgoal") }
+        if s.mvars[id].value.is_none() { pending.push(instance_rename(mut s, m, mut ren)?) }
+    }
+    if !pending.is_empty() {
+        let ty = infer_type(mut s, pending[0])?
+        let g = instance_goal(mut s, mut search, ty)?
+        let i = search.consumers.len()
+        search.consumers.push(InstanceConsumer { gen: node.gen, size: node.size, val, subgoals: move pending })
+        search.generators[g].waiters.push(i)
+        for answer in search.generators[g].answers { search.resume.push((i, answer)) }
+        return
+    }
+    // Lean abstracts residual mvars in non-root answers; consumers open fresh copies.
+    let ty = infer_type(mut s, val)?
+    let key = instance_copy(mut s, ty, search.first_level, true)?
+    for a in search.generators[node.gen].answers { if a.ty_key == key { return } }
+    let answer = InstanceAnswer { val, size: node.size + 1, ty_key: key }
+    search.generators[node.gen].answers.push(answer)
+    for waiter in search.generators[node.gen].waiters { search.resume.push((waiter, answer)) }
+    if node.gen == 0 && !s.terms.facts[val].mvar { search.result = .Some(val) }
+}
+
+priv fn instance_step(mut s: State, mut search: InstanceSearch) -> bool fails { ElabError } {
+    if !search.resume.is_empty() {
+        let pair = search.resume[search.resume.len()-1]
+        search.resume.truncate(search.resume.len()-1)
+        let waiter = search.consumers[pair.0].clone()
+        let m = waiter.subgoals[0]
+        let val = instance_copy(mut s, pair.1.val, search.first_level, false)?
+        if is_def_eq(mut s, m, val, .Instances)? {
+            instance_consume(mut s, mut search, InstanceConsumer { gen: waiter.gen, val: waiter.val,
+                size: waiter.size + pair.1.size, subgoals: waiter.subgoals.slice(1, waiter.subgoals.len()) })?
+        }
+        return true
+    }
+    if search.generate.is_empty() { return false }
+    let g = search.generate[search.generate.len()-1]
+    let i = search.generators[g].next
+    let goal = search.generators[g].goal
+    if i == search.generators[g].candidates.len()
+       || (!s.terms.facts[goal].mvar && !search.generators[g].answers.is_empty()
+           && !s.terms.facts[search.generators[g].answers[0].val].mvar) {
+        search.generate.truncate(search.generate.len()-1)
+        return true
+    }
+    let cand = search.generators[g].candidates[i]
+    search.generators[g].next += 1
+    if instance_try(mut s, goal, g, cand)? is .Some(c) { instance_consume(mut s, mut search, move c)? }
+    true
+}
+
+priv fn run_instance_search(mut s: State, ty: u64, first_level: u64) -> Option<u64> fails { ElabError } {
+    let search = InstanceSearch { first_level, ctx: s.ctx }
+    let _ = instance_goal(mut s, mut search, ty)?
+    let steps = 0u64
+    while true {
+        if s.classes.max_heartbeats != 0 && steps / 1000 >= s.classes.max_heartbeats { fail .Timeout }
+        s.tick()?
+        steps += 1
+        let pt = save(mut s)?
+        let step = try instance_step(mut s, mut search)
+        restore(mut s, pt)?
+        let more = match move step { .Ok(m) => m, .Err(e) => fail move e }
+        if search.result.is_some() || !more { return search.result }
+    }
+    .None
+}

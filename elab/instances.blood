@@ -7,28 +7,15 @@ pub struct ClassState {
     priv grouped: u64 = 0,
     priv buckets: Map<u64, u64> = Map.new(),
     priv pending: Vec<Vec<u64>> = [],
+    priv orders: Map<u64, Vec<u64>> = Map.new(),
+    priv out_levels: Map<u64, Vec<u64>> = Map.new(),
+    priv cache: Map<(u64, u64), Option<u64>> = Map.new(),
+    priv cache_epoch: Option<(u64, u64, u64, u64)> = .None,
     max_size: u64 = 128,
     max_heartbeats: u64 = 20000,
 }
 
 priv fn instance_whnf(mut s: State, ty: u64, mode: Reducibility) -> u64 fails { ElabError } {
-    let head = s.terms.at(s.terms.head(ty))
-    match head {
-        .Const { name, .. } => {
-            if s.env.classes.contains(name) { return ty }
-            if find_const(mut s, name)? is .Some(id) {
-                match s.env.consts[id].kind {
-                    .Definition { .. } | .Recursor { .. } | .Quot => {},
-                    _ => return ty,
-                }
-            }
-        },
-        .FVar { id } => { if s.fvars[id].value.is_none() { return ty } },
-        .BVar { .. } | .Pi { .. } | .Sort { .. } | .NatLit { .. } | .StrLit { .. } => return ty,
-        .MVar { id } => { if s.mvars[id].value.is_none() { return ty } },
-        .Lam { .. } => { if ! (s.terms.at(ty) is .App { .. }) { return ty } },
-        _ => {},
-    }
     whnf(mut s, ty, mode)?
 }
 
@@ -114,7 +101,7 @@ priv fn index_instance_class(mut s: State, class: u64) fails { ElabError } {
         let first = s.fvars.len()
         let body = instance_body(mut s, s.env.consts[id].ty, .Reducible)?
         let path = instance_path(mut s, body, first, true)?
-        insert_instance_path(mut s.classes.tree, path, i)
+        insert_instance_path(mut s, path, i)
     }
     s.classes.pending[bucket].clear()
 }
@@ -141,24 +128,31 @@ priv fn instance_candidates(mut s: State, class: u64, body: u64, ctx: u64) -> Ve
 }
 
 pub fn synth_instance(mut s: State, ty: u64) -> Option<u64> fails { ElabError } {
-    let .Some(c) = class_of(mut s, ty)? else { fail .Message { text: "type class instance expected", pos: 0 } }
-    let ctx = s.ctx
-    defer instance_restore_ctx(mut s, ctx)
-    let body = instance_body(mut s, ty, .Instances)?
-    let candidates = instance_candidates(mut s, c, body, ctx)?
-    for candidate in candidates {
-        let (val, cand_ty) = match candidate {
-            .Local { fvar } => (s.terms.mk(.FVar { id: fvar }), s.fvars[fvar].ty),
-            .Global { entry } => {
-                let name = s.env.instances[entry].name
-                let id = instance_decl(mut s, name)?
-                if !s.env.consts[id].params.is_empty() { fail .Unsupported("polymorphic instance application") }
-                (s.terms.mk(.Const { name, levels: 0 }), s.env.consts[id].ty)
-            },
-        }
-        if cand_ty == ty { return .Some(val) }
-        if s.ctx != ctx || s.terms.at(cand_ty) is .Pi { .. } { fail .Unsupported("instance telescope resolution") }
-        if is_def_eq(mut s, ty, cand_ty, .Instances)? { return .Some(val) }
+    let original = instantiate_mvars(mut s, ty)?
+    // Mutable environments only append declarations and instances. Reassignment or new
+    // local hypotheses cannot invalidate a cached closed goal in the empty context.
+    let facts = s.terms.facts[original]
+    let cacheable = s.ctx == 0 && !facts.fvar && !facts.mvar && !facts.level_mvar
+    let epoch = (s.env.instances.len(), s.env.consts.len(), s.env.reducibility.len(), s.env.classes.len())
+    if s.classes.cache_epoch != .Some(epoch) { s.classes.cache.clear(); s.classes.cache_epoch = .Some(epoch) }
+    let cache_key = (original, s.classes.max_size)
+    if cacheable && s.classes.cache.get_cloned(cache_key) is .Some(hit) { return hit }
+    let depth = s.depth
+    defer { s.depth = depth }
+    s.depth += 1
+    let first_level = s.level_mvars.len()
+    let goal = instance_preprocess(mut s, original)?
+    let answer = run_instance_search(mut s, goal, first_level)?
+    s.depth = depth
+    let result: Option<u64> = if answer is .Some(val) {
+        let fresh = instance_copy(mut s, val, first_level, false)?
+        if is_def_eq(mut s, original, infer_type(mut s, fresh)?, .SemiReducible)? { .Some(fresh) } else { .None }
+    } else {
+        if facts.mvar || facts.level_mvar { fail .Postpone }
+        .None
     }
-    .None
+    if cacheable && !(result is .Some(v) && s.terms.facts[v].level_mvar) {
+        s.classes.cache.insert(cache_key, result)
+    }
+    result
 }
