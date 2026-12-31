@@ -1,0 +1,238 @@
+namespace loeb.elab
+
+// Lean.Elab.Term.processDefDeriving: `deriving` on a definition finds the instance of the body
+// and gives it the type of the definition.
+
+/// The classes of a `deriving` clause after a definition. As in Lean, a class that fails does not
+/// remove the definition or the other instances.
+priv fn derive_def_clause(mut s: State, decl: u64, clause: u64) fails { ElabError } {
+    let i: u64 = 0
+    let classes = term_children(s, s.stx_arg(clause, 1))
+    while i < classes.len() {
+        let stx = s.stx_arg(classes[i], 1)
+        i += 2
+        let first = s.env.consts.len()
+        let instances = s.env.instances.len()
+        let point = save(mut s)?
+        let pending = s.terms_elab.pending.len()
+        let holes = s.terms_elab.named_holes.len()
+        let result = try derive_delta(mut s, decl, stx, s.scope.noncomputable, true)
+        s.terms_elab.pending.truncate(pending)
+        s.terms_elab.named_holes.truncate(holes)
+        let .Err(e) = result else { continue }
+        restore(mut s, point)?
+        for id in first..s.env.consts.len() {
+            if !s.modules.constants.contains(s.env.consts[id].name) { command_forget(mut s, id) }
+        }
+        truncate_instances(mut s, instances)
+        let label = "deriving ${command_source_text(s, stx)}"
+        let reason = command_status(e)
+        s.scope.missing_generated.push(CommandMissing { declaration: s.names.show(decl), attribute: label.clone(), name: .None, status: reason.clone() })
+        s.scope.incomplete_aux = .Some("$label: $reason")
+    }
+}
+
+/// `deriving instance ... for ...` is delta deriving when one of the names is a definition.
+priv fn derive_def_command(mut s: State, stx: u64) -> bool fails { ElabError } {
+    let targets: Vec<u64> = []
+    let definition = false
+    for t in term_children(s, s.stx_arg(stx, 5)) {
+        if command_atom(s, t) == "," { continue }
+        if !(s.stx[t].node is .Ident { .. }) { fail .Unsupported("deriving instance for a term") }
+        let n = command_resolve_unique(mut s, t)?
+        if find_const(mut s, n)? is .Some(id) && s.env.consts[id].kind is .Definition { .. } { definition = true }
+        targets.push(n)
+    }
+    if !definition { return false }
+    let classes = term_children(s, s.stx_arg(stx, 3))
+    for n in targets {
+        let i: u64 = 0
+        while i < classes.len() {
+            derive_delta(mut s, n, s.stx_arg(classes[i], 1), s.scope.noncomputable || command_present(s, s.stx_arg(stx, 1)), false)?
+            i += 2
+        }
+    }
+    true
+}
+
+priv fn command_source_text(s: State, stx: u64) -> str {
+    match s.stx[stx].node {
+        .Ident { raw, .. } => raw.clone(),
+        .Atom { text } => text.clone(),
+        .Node { args, .. } => std.text.join([command_source_text(s, a) for a in args], " "),
+        .Missing => "",
+    }
+}
+
+/// `processDefDeriving` for a constant with its own universe parameters. The class of a clause can
+/// name the parameters of the definition, `named`. The one of `deriving instance` cannot.
+priv fn derive_delta(mut s: State, name: u64, class_stx: u64, noncomputable: bool, named: bool) fails { ElabError } {
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("missing definition to derive for") }
+    let .Definition { value, .. } = s.env.consts[id].kind else { fail .Message { text: "failed to delta derive instance, not a definition", pos: s.stx[class_stx].start } }
+    let ctx = s.ctx
+    let private_aux = s.matching.private_aux
+    let decl_name = s.matching.decl_name
+    let indices = s.matching.parent_indices.clone()
+    let owner = s.terms_elab.aux_owner
+    let levels = s.terms_elab.level_names.clone()
+    let proof_owner = s.scope.proof_owner
+    let proof_index = s.scope.proof_index
+    let rec_name = s.terms_elab.rec_name
+    defer {
+        s.ctx = ctx
+        s.matching.private_aux = private_aux
+        s.matching.decl_name = decl_name
+        s.matching.parent_indices = indices
+        s.terms_elab.aux_owner = owner
+        s.terms_elab.level_names = levels
+        s.scope.proof_owner = proof_owner
+        s.scope.proof_index = proof_index
+        s.terms_elab.rec_name = rec_name
+    }
+    s.ctx = 0
+    s.terms_elab.rec_name = .None
+    s.terms_elab.level_names = s.scope.universes.clone()
+    let is_private = command_project(s.names, name) == s.name("_private")
+    // The body of the instance is as visible as the body of the definition.
+    s.matching.private_aux = s.scope.module_mode && (is_private || s.scope.unexposed.contains(name) || s.modules.hidden_bodies.contains(name))
+    let decl = s.terms.mk(.Const { name, levels: s.terms.list([s.terms.level(.Param(n)) for n in s.env.consts[id].params]) })
+    let body = value
+    while s.terms.at(body) is .Lam { name: user, info, ty, body: rest } {
+        let x = s.push_local(LocalDecl { name: if named { user } else { derive_delta_fresh(mut s, user) }, info, ty })
+        decl = s.terms.mk(.App { fun: decl, arg: x })
+        body = s.terms.instantiate(rest, [x])
+    }
+    let pending = s.terms_elab.pending.len()
+    let class = instantiate_mvars(mut s, elab_term(mut s, class_stx, .None)?)?
+    term_synth(mut s, pending, .Partial)?
+    class = instantiate_mvars(mut s, class)?
+    while s.terms.at(class) is .Pi { name: user, info, ty, body: rest } {
+        let x = s.push_local(LocalDecl { name: user, info, ty })
+        class = s.terms.instantiate(rest, [x])
+    }
+    let (ty, inst) = derive_delta_inst(mut s, class, decl, body)?
+    let xs = command_section_vars(mut s, s.ctx, ty, .Some(inst), false)?
+    let target = command_instance_name(mut s, mk_pi(mut s, xs, ty)?)?
+    if is_private { target = command_private_name(mut s, target) }
+    s.terms_elab.aux_owner = target
+    s.matching.decl_name = target
+    s.matching.parent_indices = []
+    s.scope.proof_owner = 0
+    s.scope.proof_index = 1
+    let depth = meta_enter_depth(mut s, false)
+    let wrapped = try instance_wrap(mut s, inst, ty, false)
+    meta_leave_depth(mut s, depth)
+    let result = match wrapped { .Ok(.Some(v)) => v, .Ok(.None) => fail .Unsupported("instance wrapping"), .Err(e) => fail e.clone() }
+    let _ = command_proof_aux(mut s, target, ty, result, target, s.scope.proof_index)?
+    let .Some(new) = s.env.by_name.get_cloned(target) else { fail .Unsupported("derived instance declaration") }
+    let prop = term_type_level(mut s, s.env.consts[new].ty)? == 0
+    if prop {
+        let .Definition { value: v, .. } = s.env.consts[new].kind else { fail .Unsupported("derived instance declaration") }
+        s.env.consts[new].kind = .Theorem { value: v }
+    } else {
+        s.env.reducibility.insert(target, .Instances)
+        if s.scope.strict_check { command_check_computable(mut s, new, noncomputable)? }
+    }
+    add_instance(mut s, target, 1000)?
+    if s.matching.private_aux && !is_private { let _ = s.scope.unexposed.insert(target) }
+}
+
+priv fn derive_delta_fresh(mut s: State, user: u64) -> u64 {
+    let n = user
+    let scoped = false
+    while n != 0 {
+        if s.names.node(n) is .Str { parent, .. } && s.names.last(n) == "_@" { scoped = true; n = parent; break }
+        n = s.names.parent(n)
+    }
+    term_fresh_binder_name(mut s, s.names.show(if scoped { n } else { user }))
+}
+
+/// `mkInst`: the type of the new instance and the instance for the value.
+priv fn derive_delta_inst(mut s: State, class: u64, decl: u64, value: u64) -> (u64, u64) fails { ElabError } {
+    let head = s.terms.head(meta_whnf_core(mut s, class, .SemiReducible, false)?)
+    let given = s.terms.args(meta_whnf_core(mut s, class, .SemiReducible, false)?)
+    let xs: Vec<u64> = []
+    let infos: Vec<BinderInfo> = []
+    let ty = infer_type(mut s, head)?
+    loop {
+        if !(s.terms.at(ty) is .Pi { .. }) { ty = whnf(mut s, ty, .SemiReducible)? }
+        let .Pi { info, ty: dom, body, .. } = s.terms.at(ty) else { break }
+        let x = if xs.len() < given.len() { given[xs.len()] } else { mk_mvar(mut s, dom, .Natural, 0)? }
+        xs.push(x)
+        infos.push(info)
+        ty = s.terms.instantiate(body, [x])
+    }
+    let goal = s.terms.apps(head, xs)
+    if class_of(mut s, goal)?.is_none() { fail .Message { text: "failed to delta derive instance, not a class", pos: 0 } }
+    let val = value
+    let error: Option<ElabError> = .None
+    loop {
+        val = meta_whnf_core(mut s, val, .SemiReducible, false)?
+        let val_ty = infer_type(mut s, val)?
+        for i in 0..xs.len() {
+            if infos[i] != .Default { continue }
+            let dom = instantiate_mvars(mut s, infer_type(mut s, xs[i])?)?
+            if s.terms.at(s.terms.head(dom)) is .Const { name, .. } && name == s.name("outParam") { continue }
+            // An argument that the user gave is not replaced.
+            if !(s.terms.at(s.terms.head(instantiate_mvars(mut s, xs[i])?)) is .MVar { .. }) { continue }
+            let point = save(mut s)?
+            let found = try derive_delta_option(mut s, head, xs, infos, i, dom, val, val_ty, decl)
+            match found {
+                .Ok(.Some(r)) => return r,
+                .Ok(.None) => restore(mut s, point)?,
+                .Err(.Message { text, pos }) => { restore(mut s, point)?; if error.is_none() { error = .Some(.Message { text: text.clone(), pos }) } },
+                .Err(e) => fail e.clone(),
+            }
+        }
+        let unfolded: Option<u64> = if meta_delta_candidate(mut s, val, .SemiReducible)? is .Some(c) { meta_unfolded(mut s, val, c, .SemiReducible)? } else { .None }
+        let .Some(next) = unfolded else { break }
+        s.tick()?
+        val = next
+    }
+    if error is .Some(e) { fail e.clone() }
+    fail .Message { text: "failed to delta derive instance, no explicit parameter for the definition", pos: 0 }
+}
+
+/// Insert the value at argument `at`. The result is nothing when it does not fit there.
+priv fn derive_delta_option(mut s: State, head: u64, xs: Vec<u64>, infos: Vec<BinderInfo>, at: u64, dom: u64, val: u64, val_ty: u64, decl: u64)
+    -> Option<(u64, u64)> fails { ElabError } {
+    if !is_def_eq(mut s, dom, val_ty, .SemiReducible)? || !is_def_eq(mut s, xs[at], val, .SemiReducible)? { return .None }
+    for j in 0..xs.len() {
+        if infos[j] != .InstImplicit || !(s.terms.at(instantiate_mvars(mut s, xs[j])?) is .MVar { .. }) { continue }
+        let inst = require_instance(mut s, instantiate_mvars(mut s, infer_type(mut s, xs[j])?)?)?
+        if !is_def_eq(mut s, xs[j], inst, .SemiReducible)? { fail .Message { text: "failed to assign instance", pos: 0 } }
+    }
+    let value = require_instance(mut s, instantiate_mvars(mut s, s.terms.apps(head, xs))?)?
+    let args: Vec<u64> = []
+    for x in xs { args.push(instantiate_mvars(mut s, x)?) }
+    let target = args.clone()
+    target[at] = decl
+    let base = instantiate_mvars(mut s, val)?
+    for j in 0..xs.len() {
+        if infos[j] != .InstImplicit { continue }
+        let memo: Map<u64, u64> = Map.new()
+        let ty = derive_replace(mut s.terms, instantiate_mvars(mut s, infer_type(mut s, args[j])?)?, base, decl, mut memo)
+        if synth_instance(mut s, ty)? is .Some(inst) {
+            if !is_def_eq(mut s, args[j], inst, .SemiReducible)? { fail .Message { text: "failed to delta derive instance: instance diamond", pos: 0 } }
+            target[j] = inst
+        }
+    }
+    .Some((instantiate_mvars(mut s, s.terms.apps(head, target))?, instantiate_mvars(mut s, value)?))
+}
+
+/// `Expr.replace` of one closed subterm.
+priv fn derive_replace(mut ts: Terms, t: u64, old: u64, new: u64, mut memo: Map<u64, u64>) -> u64 {
+    if t == old { return new }
+    if memo.get_cloned(t) is .Some(r) { return r }
+    let r = match ts.at(t) {
+        .App { fun, arg } => ts.mk(.App { fun: derive_replace(mut ts, fun, old, new, mut memo), arg: derive_replace(mut ts, arg, old, new, mut memo) }),
+        .Lam { name, info, ty, body } => ts.mk(.Lam { name, info, ty: derive_replace(mut ts, ty, old, new, mut memo), body: derive_replace(mut ts, body, old, new, mut memo) }),
+        .Pi { name, info, ty, body } => ts.mk(.Pi { name, info, ty: derive_replace(mut ts, ty, old, new, mut memo), body: derive_replace(mut ts, body, old, new, mut memo) }),
+        .Let { name, ty, value, body, nondep } => ts.mk(.Let { name, nondep, ty: derive_replace(mut ts, ty, old, new, mut memo),
+            value: derive_replace(mut ts, value, old, new, mut memo), body: derive_replace(mut ts, body, old, new, mut memo) }),
+        .Proj { strukt, index, value } => ts.mk(.Proj { strukt, index, value: derive_replace(mut ts, value, old, new, mut memo) }),
+        _ => t,
+    }
+    memo.insert(t, r)
+    r
+}
