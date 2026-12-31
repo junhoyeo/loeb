@@ -516,8 +516,9 @@ def run_lean_chunk(cmd, paths, tmp, timeout):
 
 def run_lean(cmd, paths, tmp, timeout, procs):
     """Replay paths in parallel Lean processes. Paths a process did not report (it crashed or timed
-    out on a neighbour) are bisected down to single files; a single file that still fails is an
-    infrastructure error for that file only. Raises HarnessError if the harness does not run."""
+    out, on that file or on a neighbour) run again in smaller chunks, down to single files; a
+    single file that still has no verdict is an infrastructure error for that file only. Raises
+    HarnessError if the harness does not run."""
     results, infra = {}, []
     chunks = [paths[i:i + 250] for i in range(0, len(paths), 250)]
 
@@ -531,17 +532,20 @@ def run_lean(cmd, paths, tmp, timeout, procs):
             for f in done:
                 chunk = futures.pop(f)
                 r = f.result()  # propagates HarnessError
-                if r is not None:
-                    results.update({k: v for k, v in r.items()})
-                    continue
+                if r:
+                    results.update(r)
+                # A process that crashed or timed out reports part of its chunk, or nothing.
                 missing = [p for p in chunk if str(p) not in results]
-                if len(missing) == 1:
-                    infra.append({"path": missing[0], "reason": f"Lean harness failed or timed out after {timeout}s"})
+                if not missing:
                     continue
-                half = len(missing) // 2
+                if len(chunk) == 1:
+                    infra.append({"path": str(missing[0]),
+                                  "reason": f"Lean harness failed or timed out after {timeout}s"})
+                    continue
+                half = (len(missing) + 1) // 2
                 for part in (missing[:half], missing[half:]):
-                    fut = ex.submit(work, part)
-                    futures[fut] = part
+                    if part:
+                        futures[ex.submit(work, part)] = part
     return results, infra
 
 
@@ -774,7 +778,12 @@ def run(args, loeb, cmd, classes, t_start):
         "lean_only_accept": [m for m in mutants if m["class"] == "LEAN-ONLY-ACCEPT"],
     }
     (args.out / "report.json").write_text(json.dumps(report, indent=1) + "\n")
-    return 2 if (loeb_only or st_fail or crashes or infra) else 0
+    # Any difference fails the run: in the corpus, in either direction among the mutants, or a
+    # bundle that one of the checkers never gave a verdict for.
+    corpus_bad = [n for n, v in parents.items() if v["class"] != "both-accept"]
+    unchecked = [m for m in mutants if m["class"] == "infra"]
+    different = loeb_only or report["lean_only_accept"] or corpus_bad
+    return 2 if (different or st_fail or crashes or infra or unchecked) else 0
 
 
 if __name__ == "__main__":
