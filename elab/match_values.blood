@@ -17,3 +17,92 @@ priv fn match_nat_digits(mut s: State, p: u64) -> Option<str> {
     }
     .None
 }
+
+/// Literals that a pattern can expand to a constructor: getNatValue?, getIntValue?, getFinValue?
+/// and getBitVecValue?. A value of `Fin n` or `BitVec w` is reduced.
+priv enum MatchLit {
+    Nat { v: std.bigint.BigInt },
+    Int { neg: bool, v: std.bigint.BigInt },
+    Fin { n: std.bigint.BigInt, v: std.bigint.BigInt },
+    BitVec { w: std.bigint.BigInt, v: std.bigint.BigInt },
+}
+
+priv fn match_big(mut s: State, e: u64) -> Option<std.bigint.BigInt> fails { ElabError } {
+    let digits = if s.terms.at(e) is .NatLit { id } { s.terms.nats.keys_view()[id].clone() } else {
+        let .Some(d) = match_nat_digits(mut s, e) else { return .None }
+        d
+    }
+    .Some(std.bigint.BigInt.parse(digits) ?? (fail .Unsupported("invalid natural literal")))
+}
+
+priv fn match_big_nat(mut s: State, n: std.bigint.BigInt) -> u64 { match_nat_lit(mut s, n.to_str()) }
+
+priv fn match_modulus(w: std.bigint.BigInt) -> std.bigint.BigInt fails { ElabError } {
+    if w.bit_len() > 32 { fail .Unsupported("bit vector pattern of this width") }
+    std.bigint.BigInt.one().shl(w.to_u64_wrapping())
+}
+
+priv fn match_literal(mut s: State, e: u64) -> Option<MatchLit> fails { ElabError } {
+    if match_big(mut s, e)? is .Some(v) { return .Some(.Nat { v }) }
+    let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return .None }
+    let args = s.terms.args(e)
+    if name == s.name("Neg.neg") && args.len() == 3 {
+        if match_literal(mut s, args[2])? is .Some(.Int { neg: false, v }) { return .Some(.Int { neg: !v.is_zero(), v: v.clone() }) }
+        return .None
+    }
+    if (name == s.name("BitVec.ofNat") && args.len() == 2) || (name == s.name("BitVec.ofNatLT") && args.len() == 3) {
+        let .Some(w) = match_big(mut s, args[0])? else { return .None }
+        let .Some(v) = match_big(mut s, args[1])? else { return .None }
+        return .Some(.BitVec { v: v.rem(match_modulus(w)?) ?? (fail .Unsupported("bit vector pattern")), w })
+    }
+    if name != s.name("OfNat.ofNat") || args.len() != 3 || !(s.terms.at(args[1]) is .NatLit { .. }) { return .None }
+    let .Some(v) = match_big(mut s, args[1])? else { return .None }
+    let ty = whnf(mut s, args[0], .SemiReducible)?
+    let .Const { name: family, .. } = s.terms.at(s.terms.head(ty)) else { return .None }
+    if family == s.name("Int") { return .Some(.Int { neg: false, v }) }
+    let fin = family == s.name("Fin")
+    let ps = s.terms.args(ty)
+    if (!fin && family != s.name("BitVec")) || ps.len() != 1 { return .None }
+    let .Some(n) = match_big(mut s, whnf(mut s, ps[0], .SemiReducible)?)? else { return .None }
+    if !fin { return .Some(.BitVec { v: v.rem(match_modulus(n)?) ?? (fail .Unsupported("bit vector pattern")), w: n }) }
+    if n.is_zero() { return .None }
+    .Some(.Fin { v: v.rem(n) ?? (fail .Unsupported("Fin pattern")), n })
+}
+
+/// Lean's ToExpr instances, which normLitValue uses.
+priv fn match_literal_term(mut s: State, l: MatchLit) -> u64 fails { ElabError } {
+    match l {
+        .Nat { v } => match_big_nat(mut s, v),
+        .Int { neg, v } => {
+            let int = term_builtin(mut s, "Int", [])?
+            let raw = s.terms.nat(v.to_str())
+            let inst = match_builtin_app(mut s, "instOfNat", [], [raw])?
+            let e = match_builtin_app(mut s, "OfNat.ofNat", [0], [int, raw, inst])?
+            if !neg { return e }
+            match_builtin_app(mut s, "Neg.neg", [0], [int, term_builtin(mut s, "Int.instNegInt", [])?, e])?
+        },
+        .Fin { n, v } => {
+            let size = match_big_nat(mut s, n)
+            let raw = s.terms.nat(v.to_str())
+            let below = match_big_nat(mut s, n.sub(std.bigint.BigInt.one()))
+            let nonzero = match_builtin_app(mut s, "Nat.instNeZeroSucc", [], [below])?
+            let inst = match_builtin_app(mut s, "Fin.instOfNat", [], [size, nonzero, raw])?
+            match_builtin_app(mut s, "OfNat.ofNat", [0], [match_builtin_app(mut s, "Fin", [], [size])?, raw, inst])?
+        },
+        .BitVec { w, v } => match_builtin_app(mut s, "BitVec.ofNat", [], [match_big_nat(mut s, w), match_big_nat(mut s, v)])?,
+    }
+}
+
+/// mkDecideProof (v < n).
+priv fn match_below_proof(mut s: State, v: std.bigint.BigInt, n: std.bigint.BigInt) -> u64 fails { ElabError } {
+    let nat = term_builtin(mut s, "Nat", [])?
+    let lt = match_builtin_app(mut s, "LT.lt", [0], [nat, term_builtin(mut s, "instLTNat", [])?, match_big_nat(mut s, v), match_big_nat(mut s, n)])?
+    let .Some(inst) = synth_instance(mut s, match_builtin_app(mut s, "Decidable", [], [lt])?)? else { fail .Unsupported("decidable Fin pattern") }
+    let bool = term_builtin(mut s, "Bool", [])?
+    let yes = term_builtin(mut s, "Bool.true", [])?
+    let one = s.terms.level(.Succ { of: 0 })
+    let decided = match_builtin_app(mut s, "Decidable.decide", [], [lt, inst])?
+    let goal = match_builtin_app(mut s, "Eq", [one], [bool, decided, yes])?
+    let refl = match_builtin_app(mut s, "Eq.refl", [one], [bool, yes])?
+    match_builtin_app(mut s, "of_decide_eq_true", [], [lt, inst, match_builtin_app(mut s, "id", [0], [goal, refl])?])?
+}
