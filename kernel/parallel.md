@@ -91,11 +91,13 @@ threads while one of them writes.
 - The jobs are checked in the order in which they were sent, and after the first failure no more.
   So that failure is the first one of the file.
 - The base is in memory twice, and rows that wait in the channel a third time.
-- The loader checks an inductive block with a full budget while the workers have one budget together.
-  So with the loader beside the checks the bound is two budgets, and not one.
+- The caller can check an inductive block with a full budget while the workers have one budget
+  together. So here the bound is two budgets, and not one.
 
-`load_export_on` uses this. An elaborator can use the same two functions: nothing counts as checked
-until `check_deltas` has returned `.None` after the channel closed.
+`loeb import` does not use this: on the server it was not faster than a check after the load, and it
+costs the second copy and the second budget. It is for an elaborator, whose own work takes longer
+than the load of a file. Nothing counts as checked until `check_deltas` has returned `.None` after the
+channel closed. No command uses it yet, only the tests.
 
 ## The trusted code
 
