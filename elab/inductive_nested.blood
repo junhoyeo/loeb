@@ -1,0 +1,146 @@
+namespace loeb.elab
+
+/// A nested family is expanded into an internal mutual block. The table maps
+/// the names of temporary constants to their closed interpretations. They are
+/// never inserted in the elaborator environment.
+priv struct InductNested {
+    ps: Vec<u64>, levels: u64, root: u64, specs: Vec<InductSpec>,
+    copies: Map<u64,u64> = Map.new(), restore: Map<u64,u64> = Map.new(),
+    names: Map<u64,u64> = Map.new(), seen: Map<u64,u64> = Map.new(),
+    occurrence: Map<u64,bool> = Map.new(),
+}
+
+priv fn induct_nested_term(mut s: State,t: u64,mut n: InductNested,reverse: bool) -> u64 fails { ElabError } {
+    if n.seen.get_cloned(t) is .Some(r) { return r }
+    let h = s.terms.head(t)
+    if s.terms.at(h) is .Const { name,levels } {
+        if reverse && n.restore.get_cloned(name) is .Some(f) {
+            let args = s.terms.args(t)
+            let vs: Vec<u64> = []
+            for x in args { vs.push(induct_nested_term(mut s,x,mut n,true)?) }
+            let r = meta_beta_apps(mut s.terms,f,vs)
+            n.seen.insert(t,r)
+            return r
+        }
+        if !reverse && name != n.root && h != t && induct_contains(s.terms,t,[n.root],mut n.occurrence) {
+            if find_const(mut s,name)? is .Some(id) && s.env.consts[id].kind is .Inductive { nparams,all,ctors,.. } {
+                let all_names = all.clone()
+                let ctor_names = ctors.clone()
+                let args = s.terms.args(t)
+                if nparams <= args.len() {
+                    let ds = args.slice(0,nparams)
+                    let nested = s.terms.apps(h,ds)
+                    if induct_contains(s.terms,nested,[n.root],mut n.occurrence) {
+                        if s.terms.facts[nested].loose > 0 || all_names.len() != 1 { fail .Unsupported("dependent or mutual nested parameter") }
+                        let aux = if n.copies.get_cloned(nested) is .Some(a) { a } else {
+                            let idx = n.specs.len()
+                            let aux = s.names.num(s.name("_nested"),idx)
+                            if (find_const(mut s,aux)?).is_some() { fail .Unsupported("nested name collision") }
+                            n.copies.insert(nested,aux)
+                            let new_rec = s.names.str(n.root,"rec_$idx")
+                            let old_rec = s.names.str(aux,"rec")
+                            n.names.insert(old_rec,new_rec)
+                            n.restore.insert(aux,mk_lambda(mut s,n.ps,nested)?)
+                            let ci = s.env.consts[id].clone()
+                            let ul = s.terms.list_at(levels)
+                            let ty = s.terms.instantiate_params(ci.ty,ci.params,ul)
+                            let header = mk_pi(mut s,n.ps,induct_apply_pi(mut s.terms,ty,ds)?)?
+                            if induct_contains(s.terms,header,[n.root],mut n.occurrence) { fail .Unsupported("dependent nested indices") }
+                            let cs: Vec<InductCtor> = []
+                            for c in ctor_names {
+                                let .Some(j) = find_const(mut s,c)? else { fail .Unsupported("nested constructor") }
+                                let info = s.env.consts[j].clone()
+                                let original = s.terms.mk(.Const { name:c,levels })
+                                let cname = s.names.append(aux,induct_suffix(mut s.names,name,c)?)
+                                n.restore.insert(cname,mk_lambda(mut s,n.ps,s.terms.apps(original,ds))?)
+                                n.names.insert(cname,c)
+                                let cty = s.terms.instantiate_params(info.ty,info.params,ul)
+                                let tail = induct_apply_pi(mut s.terms,cty,ds)?
+                                cs.push(InductCtor { name:cname,ty:mk_pi(mut s,n.ps,tail)? })
+                            }
+                            n.specs.push(InductSpec { name:aux,ty:header,ctors:move cs })
+                            aux
+                        }
+                        let c = s.terms.mk(.Const { name:aux, levels:n.levels })
+                        let result = s.terms.apps(s.terms.apps(c,n.ps),args.slice(nparams,args.len()))
+                        n.seen.insert(t,result)
+                        return result
+                    }
+                }
+            }
+        }
+    }
+    let result = match s.terms.at(t) {
+        .App { fun,arg } => {
+            let f = induct_nested_term(mut s,fun,mut n,reverse)?
+            let a = induct_nested_term(mut s,arg,mut n,reverse)?
+            s.terms.apps(f,[a])
+        },
+        .Pi { name,ty,info,body } | .Lam { name,ty,info,body } => {
+            let a = induct_nested_term(mut s,ty,mut n,reverse)?
+            let b = induct_nested_term(mut s,body,mut n,reverse)?
+            if s.terms.at(t) is .Pi { .. } { s.terms.mk(.Pi { name,ty:a,info,body:b }) }
+            else { s.terms.mk(.Lam { name,ty:a,info,body:b }) }
+        },
+        .Const { name,levels } => if reverse && n.names.get_cloned(name) is .Some(r) { s.terms.mk(.Const { name:r,levels }) } else { t },
+        .Let { .. } | .Proj { .. } => {
+            if !reverse && induct_contains(s.terms,t,[n.root],mut n.occurrence) { fail .Unsupported("nested occurrence under let or projection") }
+            t
+        },
+        _ => t,
+    }
+    n.seen.insert(t,result)
+    result
+}
+
+priv fn induct_with_nested(mut s: State,spec: InductSpec,univs: Vec<u64>,np: u64) -> Vec<ConstInfo> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let ps: Vec<u64> = []
+    let _ = induct_open(mut s,spec.ty,mut ps,np)
+    let n = InductNested { ps,levels:induct_levels(mut s.terms,univs),root:spec.name,specs:[spec.clone()] }
+    let i: u64 = 0
+    while i < n.specs.len() {
+        let cs = n.specs[i].ctors.clone()
+        for j in 0..cs.len() {
+            let t = induct_apply_pi(mut s.terms,cs[j].ty,n.ps)?
+            let mapped = induct_nested_term(mut s,t,mut n,false)?
+            if mapped != t {
+                let own: Vec<u64> = []
+                let _ = induct_open(mut s,cs[j].ty,mut own,np)
+                let open = s.terms.instantiate(s.terms.abstract_over(mapped,n.ps),own)
+                n.specs[i].ctors[j].ty = mk_pi(mut s,own,open)?
+            }
+        }
+        i += 1
+    }
+    let out = induct_recursors(mut s,n.specs,univs,np)?
+    if n.specs.len() == 1 { return out }
+    n.seen.clear()
+    let result: Vec<ConstInfo> = []
+    for item in out {
+        match item.kind {
+            .Inductive { nparams,nindices,ctors,recursive,.. } => if item.name == spec.name {
+                result.push(ConstInfo { name:spec.name,params:univs.clone(),ty:spec.ty,
+                    kind:.Inductive { nparams,nindices,ctors:ctors.clone(),all:[spec.name],nested:true,recursive } })
+            },
+            .Constructor { induct,index,.. } => if induct == spec.name {
+                let mutc = item.clone()
+                mutc.ty = spec.ctors[index].ty
+                result.push(move mutc)
+            },
+            .Recursor { nparams,nindices,nmotives,nminors,rules,k,.. } => {
+                let rs: Vec<RecRule> = []
+                for rule in rules {
+                    rs.push(RecRule { ctor:n.names.get_cloned(rule.ctor) ?? rule.ctor,nfields:rule.nfields,
+                        rhs:induct_nested_term(mut s,rule.rhs,mut n,true)? })
+                }
+                let name = n.names.get_cloned(item.name) ?? item.name
+                result.push(ConstInfo { name,params:item.params.clone(),ty:induct_nested_term(mut s,item.ty,mut n,true)?,
+                    kind:.Recursor { all:[spec.name],nparams,nindices,nmotives,nminors,rules:move rs,k } })
+            },
+            _ => fail .Unsupported("unexpected nested declaration kind"),
+        }
+    }
+    result
+}
