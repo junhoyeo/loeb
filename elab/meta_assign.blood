@@ -3,6 +3,10 @@ namespace loeb.elab
 priv struct MetaScopeCheck {
     id: u64,
     ctx: u64,
+    /// The variables that the assignment abstracts, and whether one of them is in `ctx`.
+    vars: Set<u64> = Set.new(),
+    in_ctx: bool = false,
+    mode: Reducibility = .SemiReducible,
     seen: Map<u64, Option<u64>> = Map.new(),
 }
 
@@ -19,7 +23,7 @@ priv fn meta_scope_check(mut s: State, t: u64, mut c: MetaScopeCheck) -> Option<
             else if !s.fvars[id].nondep && s.fvars[id].value is .Some(v) {
                 let .Some(x) = meta_scope_check(mut s, v, mut c)? else { return .None }
                 x
-            } else { return .None }
+            } else if c.vars.contains(id) { t } else { return .None }
         },
         .MVar { id } => {
             if id == c.id { return .None }
@@ -29,13 +33,14 @@ priv fn meta_scope_check(mut s: State, t: u64, mut c: MetaScopeCheck) -> Option<
                 c.seen.insert(t, r)
                 return r
             }
+            if c.in_ctx { return .None }
             if s.meta.delayed.get_view(id) is .Some(delay) {
                 if meta_delayed_occurs(s, c.id, delay.pending) { return .None }
             }
             let .Some(ty) = meta_scope_check(mut s, d.ty, mut c)? else { return .None }
             let small = true
             if c.ctx != d.ctx {
-                for l in s.locals(d.ctx) { if !meta_ctx_has(s, c.ctx, l) { small = false; break } }
+                for l in s.locals(d.ctx) { if !meta_ctx_has(s, c.ctx, l) && !c.vars.contains(l) { small = false; break } }
             }
             if small { t } else {
                 if !s.meta.ctx_approx { return .None }
@@ -43,12 +48,15 @@ priv fn meta_scope_check(mut s: State, t: u64, mut c: MetaScopeCheck) -> Option<
                 if d.depth != s.depth || (!s.meta.assign_opaque && d.kind == .SyntheticOpaque) || s.meta.delayed.contains(id) { return .None }
                 let old = s.ctx
                 defer { s.ctx = old }
+                // A variable of the assignment stays, unless its type needs a dropped one.
+                let dropped: Vec<u64> = []
                 s.ctx = 0
                 for l in s.locals(d.ctx) {
-                    if meta_ctx_has(s, c.ctx, l) {
+                    let keep = meta_ctx_has(s, c.ctx, l) || (c.vars.contains(l) && !meta_depends_on(mut s, s.fvars[l].ty, dropped)?)
+                    if keep {
                         s.contexts.push(Context { parent: s.ctx, fvar: l })
                         s.ctx = s.contexts.len() - 1
-                    }
+                    } else { dropped.push(s.terms.mk(.FVar { id: l })) }
                 }
                 let aux = mk_mvar(mut s, ty, .Natural, 0)?
                 meta_set_expr(mut s, id, aux)
@@ -56,9 +64,21 @@ priv fn meta_scope_check(mut s: State, t: u64, mut c: MetaScopeCheck) -> Option<
             }
         },
         .App { fun, arg } => {
-            let .Some(f) = meta_scope_check(mut s, fun, mut c)? else { return .None }
-            let .Some(a) = meta_scope_check(mut s, arg, mut c)? else { return .None }
-            s.terms.mk(.App { fun: f, arg: a })
+            if s.meta.ctx_approx && s.terms.at(s.terms.head(t)) is .MVar && s.terms.args(t).all({ x => s.terms.at(x) is .FVar }) {
+                let .Some(v) = meta_scope_spine(mut s, t, mut c)? else { return .None }
+                v
+            } else {
+                let f = meta_scope_check(mut s, fun, mut c)?
+                let a: Option<u64> = if f.is_some() { meta_scope_check(mut s, arg, mut c)? } else { .None }
+                if f is .Some(g) && a is .Some(b) { s.terms.mk(.App { fun: g, arg: b }) }
+                else {
+                    if !(s.terms.at(s.terms.head(t)) is .Lam) { return .None }
+                    let head = s.terms.head(t)
+                    let args = s.terms.args(t)
+                    let .Some(v) = meta_scope_check(mut s, meta_beta_apps(mut s.terms, head, args), mut c)? else { return .None }
+                    v
+                }
+            }
         },
         .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
             let .Some(d) = meta_scope_check(mut s, ty, mut c)? else { return .None }
@@ -82,6 +102,44 @@ priv fn meta_scope_check(mut s: State, t: u64, mut c: MetaScopeCheck) -> Option<
     .Some(r)
 }
 
+/// `?f x y` in an assignment where one of the variables is out of scope: with ctx_approx `?f`
+/// becomes a function that ignores them (Lean's assignToConstFun).
+priv fn meta_scope_spine(mut s: State, t: u64, mut c: MetaScopeCheck) -> Option<u64> fails { ElabError } {
+    let .Some(f) = meta_scope_check(mut s, s.terms.head(t), mut c)? else { return .None }
+    let args: Vec<u64> = []
+    for x in s.terms.args(t) {
+        if meta_scope_check(mut s, x, mut c)? is .Some(v) { args.push(v); continue }
+        let .MVar { id } = s.terms.at(f) else { return .None }
+        if s.meta.delayed.contains(id) { return .None }
+        let .Some(ty) = meta_scope_check(mut s, infer_type(mut s, t)?, mut c)? else { return .None }
+        let old = s.ctx
+        defer { s.ctx = old }
+        s.ctx = c.ctx
+        let aux = mk_mvar(mut s, ty, .Natural, 0)?
+        s.ctx = old
+        return if meta_assign_const(mut s, f, s.terms.args(t), 0, aux, c.mode)? { .Some(aux) } else { .None }
+    }
+    .Some(s.terms.apps(f, args))
+}
+
+/// Lean's assignConst: `?h := fun a_1 ... a_p x ... => v`, where only the first `prefix` binders
+/// are the arguments themselves.
+priv fn meta_assign_const(mut s: State, h: u64, args: Vec<u64>, prefix: u64, v: u64, t: Reducibility) -> bool fails { ElabError } {
+    let old = s.ctx
+    defer { s.ctx = old }
+    let ty = infer_type(mut s, h)?
+    let xs: Vec<u64> = []
+    for j in 0..args.len() {
+        let w = whnf(mut s, ty, t)?
+        let .Pi { name, info, ty: dom, body } = s.terms.at(w) else { return false }
+        let x = if j < prefix { args[j] } else { s.push_local(LocalDecl { name, info, ty: dom }) }
+        xs.push(x)
+        ty = s.terms.instantiate(body, [x])
+    }
+    let constant = meta_assignment_lambda(mut s, xs, v)?
+    meta_assign_core(mut s, h, constant, t, false)?
+}
+
 priv fn meta_assign_core(mut s: State, mvar: u64, value: u64, transparency: Reducibility, explicit: bool) -> bool fails { ElabError } {
     let .MVar { id } = s.terms.at(mvar) else { return false }
     let d = s.mvars[id]
@@ -89,7 +147,7 @@ priv fn meta_assign_core(mut s: State, mvar: u64, value: u64, transparency: Redu
     if d.value is .Some(v) { return meta_eq(mut s, v, value, transparency)? }
     let v = instantiate_mvars(mut s, value)?
     if s.terms.facts[v].loose != 0 || mvar == v { return false }
-    let c = MetaScopeCheck { id, ctx: d.ctx }
+    let c = MetaScopeCheck { id, ctx: d.ctx, mode: transparency }
     let .Some(r) = meta_scope_check(mut s, v, mut c)? else { return false }
     let old = s.ctx
     s.ctx = d.ctx
@@ -106,7 +164,7 @@ priv fn meta_assign_core(mut s: State, mvar: u64, value: u64, transparency: Redu
     // Type unification can itself solve unknowns occurring in the proposed value.
     if s.mvars[id].value is .Some(now) { return meta_eq(mut s, now, r, transparency)? }
     let final_value = instantiate_mvars(mut s, r)?
-    let again = MetaScopeCheck { id, ctx: d.ctx }
+    let again = MetaScopeCheck { id, ctx: d.ctx, mode: transparency }
     let .Some(checked) = meta_scope_check(mut s, final_value, mut again)? else { return false }
     meta_set_expr(mut s, id, checked)
     true
@@ -130,19 +188,11 @@ priv fn meta_approx(mut s: State, lhs: u64, rhs: u64, prefix: u64, t: Reducibili
     let args = s.terms.args(lhs)
     // processConstApprox: binders that the metavariable was abstracted over need no approximation.
     if !s.meta.const_approx && !(s.terms.at(h) is .MVar { id } && s.mvars[id].scope_args == args.len()) { return false }
-    let old = s.ctx
-    defer { s.ctx = old }
-    let ty = infer_type(mut s, h)?
-    let xs: Vec<u64> = []
-    for j in 0..args.len() {
-        let w = whnf(mut s, ty, t)?
-        let .Pi { name, info, ty: dom, body } = s.terms.at(w) else { return false }
-        let x = if j < prefix { args[j] } else { s.push_local(LocalDecl { name, info, ty: dom }) }
-        xs.push(x)
-        ty = s.terms.instantiate(body, [x])
-    }
-    let constant = meta_assignment_lambda(mut s,xs,rhs)?
-    meta_assign_core(mut s, h, constant, t, false)?
+    let pt = save(mut s)?
+    if meta_assign_const(mut s, h, args, prefix, rhs, t)? { return true }
+    if prefix == 0 { return false }
+    meta_rollback(mut s, pt)
+    meta_assign_const(mut s, h, args, 0, rhs, t)?
 }
 
 priv fn meta_pattern(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool fails { ElabError } {
@@ -163,7 +213,13 @@ priv fn meta_pattern(mut s: State, lhs: u64, rhs: u64, t: Reducibility) -> bool 
             return meta_approx(mut s, lhs, rhs, j, t)?
         }
     }
-    let v = meta_assignment_lambda(mut s,args,rhs)?
+    // checkAssignment runs before the abstraction. Afterwards a hole in `rhs` would still depend on
+    // hypotheses that are neither in scope nor among the arguments.
+    let c = MetaScopeCheck { id, ctx: d.ctx, vars, in_ctx: quasi, mode: t }
+    let .Some(checked) = meta_scope_check(mut s, instantiate_mvars(mut s, rhs)?, mut c)? else {
+        return meta_approx(mut s, lhs, rhs, args.len(), t)?
+    }
+    let v = meta_assignment_lambda(mut s,args,checked)?
     if !quasi { return meta_assign_core(mut s,h,v,t,false)? }
     // The abstraction over a variable that other hypotheses depend on may be ill-typed.
     let seen: Set<u64> = Set.new()
