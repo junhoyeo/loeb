@@ -46,6 +46,15 @@ end Loeb.Runtime
 
 namespace Loeb.Runtime
 
+/-- A theorem that the current command made before this request, or made by it. -/
+structure AuxTheorem where
+  name : Name
+  levelParams : List Name
+  type : Expr
+  value : Expr
+  /-- 1 when `mkAuxLemma` may reuse it. -/
+  cached : Nat
+
 /-- Scope at the source position, passed independently from the command's environment. -/
 structure DispatchScope where
   currNamespace : Name
@@ -55,10 +64,23 @@ structure DispatchScope where
   opts : Array (Name × String)
   universes : List Name
   nextScope : Nat
+  /-- The enclosing declaration, or anonymous when its auxiliary theorems are not kept. -/
+  declName : Name
+  parentIdxs : List Nat
+  auxIdx : Nat
+  exporting : Nat
+  aux : Array AuxTheorem
+
+structure Answer where
+  value : Expr
+  type : Expr
+  remaining : Nat
+  aux : Array AuxTheorem
+  auxIdx : Nat
 
 private def optionsOf (scope : DispatchScope) : IO Options := do
   let decls ← getOptionDecls
-  let mut opts : Options := {}
+  let mut opts : Options := Elab.async.set {} true
   for (n,raw) in scope.opts do
     let some d := decls.find? n | throw <| IO.Error.unsupportedOperation 0 s!"unregistered option {n}"
     match d.defValue with
@@ -73,17 +95,67 @@ private def optionsOf (scope : DispatchScope) : IO Options := do
 
 private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM α) : IO α := do
   let ctx : PPContext := {env, currNamespace := scope.currNamespace, openDecls := scope.opens, opts := ← optionsOf scope}
-  ctx.runMetaM do
+  ctx.runMetaM <| withCurrHeartbeats do
     for ns in scope.activeScopes do activateScoped ns
+    for d in scope.aux do
+      addDecl <| .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
+      if d.cached == 1 then
+        let key := {type := d.type, isPrivate := !env.header.isModule || isPrivateName d.name, defeq := false}
+        modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert key (d.name, d.levelParams)⟩)
     withTheReader Core.Context (fun c => { c with quotContext := scope.quotation, currMacroScope := scope.nextScope }) do
-      modifyThe Core.State fun st => { st with nextMacroScope := scope.nextScope+1 }
-      act
+      modifyThe Core.State fun st => { st with
+        nextMacroScope := scope.nextScope+1
+        auxDeclNGen := {namePrefix := scope.declName, idx := scope.auxIdx, parentIdxs := scope.parentIdxs} }
+      withExporting (isExporting := scope.exporting == 1) act
 
-/-- Both term and tactic calls use the active attribute table. New local
-    auxiliaries are inlined before returning a value to the original environment. -/
+/-- One generator numbers all auxiliary names, so its index gives the order of creation. -/
+private def auxOrder (n : Name) : Nat :=
+  match n with
+  | .str _ s => ((s.splitOn "_").getLast?.bind String.toNat?).getD 0
+  | _ => 0
+
+/-- The theorems of `ext` that `env` lacks, or none when it also has another new constant. -/
+private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := Id.run do
+  let old := env.toKernelEnv
+  let lemmas := (auxLemmasExt.getState ext).lemmas
+  let mut out := #[]
+  for (n,c) in ext.toKernelEnv.constants.map₂.toList do
+    if (old.find? n).isSome then continue
+    let .thmInfo t := c | return none
+    let known (isPrivate : Bool) := match lemmas.find? {type := t.type, isPrivate, defeq := false} with
+      | some (m,_) => m == n
+      | none => false
+    out := out.push ⟨n, t.levelParams, t.type, t.value, if known true || known false then 1 else 0⟩
+  return some (out.qsort fun a b => auxOrder a.name < auxOrder b.name)
+
+/-- A residual goal in the original local context becomes a typed argument of
+    the closed proof. Its binder name carries Lean's goal tag. -/
+private def abstractRemaining (xs : Array Expr) (goal : Expr) (rest : List MVarId) :
+    MetaM (Option Expr) := do
+  let mut ds := #[]
+  let ids := xs.map Expr.fvarId!
+  for g in rest do
+    let d ← g.getDecl
+    if d.lctx.getFVarIds != ids || (← g.isAssigned) || (← g.isDelayedAssigned) then return none
+    if d.localInstances != (← getLocalInstances) then return none
+    let t ← instantiateMVars d.type
+    if t.hasMVar then return none
+    ds := ds.push (← g.getTag, t)
+  let p ← instantiateMVars goal
+  withLocalDeclsDND ds fun hs => do
+    let pairs := rest.toArray.zip hs
+    let p := p.replace fun e => do
+      let .mvar id := e | none
+      return (← pairs.find? (·.1 == id)).2
+    if p.hasMVar then return none
+    return some (← mkLambdaFVars hs p)
+
+/-- Both term and tactic calls use the active attribute table. New theorems are returned with
+    Lean's names for them. Other new constants, and those of an `example`, are inlined. -/
 unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Bool)
-    (scope : DispatchScope) (stx : Syntax) (isTerm : Bool) (hasExpected : Bool) : IO (Expr × Expr) := do
+    (scope : DispatchScope) (stx : Syntax) (isTerm : Bool) (hasExpected : Bool) : IO Answer := do
   let r ← scopedMeta env scope do
+    let ctx : Elab.Term.Context := {declName? := if scope.declName.isAnonymous then none else some scope.declName}
     if isTerm then
       unless !(Elab.Term.termElabAttribute.getEntries (← getEnv) stx.getKind).isEmpty do
         return none
@@ -91,24 +163,30 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
       unless !(Elab.Tactic.tacticElabAttribute.getEntries (← getEnv) stx.getKind).isEmpty do
         return none
     let (out, ext) ← withoutModifyingEnv' <| withLocals target hidden (fun xs body => do
-      let val ← if isTerm then
-        Elab.Term.TermElabM.run' (Elab.Term.elabTermAndSynthesize stx (if hasExpected then some body else none))
-          {} {levelNames := scope.universes}
+      let (val, count) ← if isTerm then do
+        let v ← Elab.Term.TermElabM.run' (Elab.Term.elabTermAndSynthesize stx (if hasExpected then some body else none))
+          ctx {levelNames := scope.universes}
+        pure (v, 0)
       else do
         let hole ← mkFreshExprMVar body .syntheticOpaque
-        let (rest, _) ← Elab.runTactic hole.mvarId! stx {} {levelNames := scope.universes}
-        if !rest.isEmpty || !(← hole.mvarId!.isAssigned) then return none
-        instantiateMVars hole
+        let (rest, _) ← Elab.runTactic hole.mvarId! stx ctx {levelNames := scope.universes}
+        let some p ← abstractRemaining xs hole rest | return none
+        pure (p, rest.length)
       let val ← instantiateMVars val
       let ty ← instantiateMVars (← inferType val)
-      if hasExpected then unless ← isDefEq ty body do throwError "compiled result has wrong type"
+      if hasExpected && count == 0 then unless ← isDefEq ty body do throwError "compiled result has wrong type"
       let val ← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false)
       let ty ← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false)
       if val.hasMVar || ty.hasMVar || val.hasFVar || ty.hasFVar || val.hasSorry || ty.hasSorry then
         throwError "incomplete compiled result"
-      return some (val,ty)) #[] hidden.size
-    let some (val,ty) := out | return none
-    return some (← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty)
+      return some (val,ty,count)) #[] hidden.size
+    let some (val,ty,count) := out | return none
+    let auxIdx := (← getDeclNGen).idx
+    if !scope.declName.isAnonymous then
+      if let some aux := newTheorems (← getEnv) ext then
+        if aux.any fun d => d.type.hasSorry || d.value.hasSorry then throwError "incomplete compiled result"
+        return some ⟨val, ty, count, aux, auxIdx⟩
+    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, count, #[], auxIdx⟩
   let some answer := r | throw <| IO.Error.unsupportedOperation 0 s!"unhandled syntax or residual goals: {stx.getKind}"
   return answer
 
