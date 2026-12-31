@@ -24,7 +24,7 @@ def main():
     for case in cases:
         run = subprocess.run([loeb, "import", CASES / case["file"]], capture_output=True, text=True)
         verdict = {0: "accepted", 1: "rejected"}.get(run.returncode, "crashed")
-        if (verdict == case["lean"]) == ("open_issue" in case):
+        if verdict == "crashed" or (verdict == case["lean"]) == ("open_issue" in case):
             failures += 1
             print(f"{case['file']}: Lean {case['lean']}, Löb {verdict} {run.stdout}{run.stderr}".rstrip())
     known = sum("open_issue" in case for case in cases)
