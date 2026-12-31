@@ -133,6 +133,11 @@ def memcmpSample (i : Nat) (x y : UInt64) : UInt64 := Id.run do
       return flag (String.Slice.Pattern.Internal.memcmpStr a b lp rp len hl hr)
   panic! "invalid reference range"
 
+def containsSample (_ : Nat) (x y : UInt64) : UInt64 := Id.run do
+  let s := #["", "abc", "가나🙂", "a\x00b", "éxλ"][x.toNat%5]!
+  let c := Char.ofNat (#[0,97,98,44032,128578,233,955,769][y.toNat%8]!)
+  return flag (String.Internal.contains s c)
+
 def main : IO Unit := do
   printGroup natOps 20
   printGroup intOps 14
@@ -144,3 +149,5 @@ def main : IO Unit := do
   printGroup containers 4
   for w in [8,16,32,64,64] do printGroup (signedOps w) 25
   IO.println (digest memcmpSample)
+  IO.println (digest containsSample)
+  IO.println (digest fun _ x _ => x.toFloat.toBits)

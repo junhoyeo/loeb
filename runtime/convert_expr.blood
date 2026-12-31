@@ -1,0 +1,109 @@
+namespace loeb.rt
+
+// Entries own one reference until the root is completely built. A shared native
+// subterm therefore becomes a shared VM object, even across level and term spines.
+priv struct ExprBuild {
+    levels: Map<u64,Value> = Map.new(),
+    exprs: Map<u64,Value> = Map.new(),
+    names: Map<u64,Value> = Map.new(),
+}
+
+priv fn convert_name(mut vm: Vm,s: loeb.elab.State,mut b: ExprBuild,name: u64) -> Value fails { RtError } {
+    if b.names.get_cloned(name) is .Some(v) { return expr_copy(mut vm,v)? }
+    let v = vm.lean_name(s.names,name)?
+    b.names.insert(name,expr_copy(mut vm,v)?)
+    v
+}
+
+priv fn convert_level(mut vm: Vm,s: loeb.elab.State,mut b: ExprBuild,l: u64,depth: u64) -> Value fails { RtError } {
+    if b.levels.get_cloned(l) is .Some(v) { return expr_copy(mut vm,v)? }
+    if depth > 512 { fail .Timeout }
+    let args: Vec<Value> = []
+    let name = match s.terms.level_at(l) {
+        .Zero => "zero",
+        .Succ { of } => { args.push(convert_level(mut vm,s,mut b,of,depth+1)?); "succ" },
+        .Max { a,b: r } | .IMax { a,b: r } => {
+            args.push(convert_level(mut vm,s,mut b,a,depth+1)?)
+            args.push(convert_level(mut vm,s,mut b,r,depth+1)?)
+            if s.terms.level_at(l) is .Max { .. } { "max" } else { "imax" }
+        },
+        .Param { name: n } => { args.push(convert_name(mut vm,s,mut b,n)?); "param" },
+        .MVar { id } => { args.push(var_name_to_vm(mut vm,.LevelMVar,id)?); "mvar" },
+    }
+    let v = vm.call(vm.ir.names.of("Lean.Level.${name}._override"),move args)?
+    b.levels.insert(l,expr_copy(mut vm,v)?)
+    v
+}
+
+priv fn convert_bi(info: loeb.elab.BinderInfo) -> Value {
+    .Bits(match info { .Default => 0, .Implicit => 1, .StrictImplicit => 2, .InstImplicit => 3 })
+}
+
+priv fn convert_expr(mut vm: Vm,s: loeb.elab.State,mut b: ExprBuild,t: u64,depth: u64) -> Value fails { RtError } {
+    if b.exprs.get_cloned(t) is .Some(v) { return expr_copy(mut vm,v)? }
+    if depth > 512 { fail .Timeout }
+    let d = depth+1
+    let args: Vec<Value> = []
+    let name = match s.terms.at(t) {
+        .BVar { index } => { args.push(extern_box_nat(mut vm,loeb.BigNat.from_u64(index))); "bvar" },
+        .FVar { id } => { args.push(var_name_to_vm(mut vm,.FVar,id)?); "fvar" },
+        .MVar { id } => { args.push(var_name_to_vm(mut vm,.MVar,id)?); "mvar" },
+        .Sort { level } => { args.push(convert_level(mut vm,s,mut b,level,0)?); "sort" },
+        .Const { name: n,levels } => {
+            args.push(convert_name(mut vm,s,mut b,n)?)
+            let us = s.terms.list_at(levels)
+            let tail: Value = .Tagged(0)
+            let i = us.len()
+            while i > 0 {
+                i -= 1
+                let v = convert_level(mut vm,s,mut b,us[i],0)?
+                tail = vm.ctor(1,[v,tail],0)?
+            }
+            args.push(tail); "const"
+        },
+        .App { fun,arg } => {
+            args.push(convert_expr(mut vm,s,mut b,fun,d)?)
+            args.push(convert_expr(mut vm,s,mut b,arg,d)?); "app"
+        },
+        .Lam { name: n,info,ty,body } | .Pi { name: n,info,ty,body } => {
+            args.push(convert_name(mut vm,s,mut b,n)?)
+            args.push(convert_expr(mut vm,s,mut b,ty,d)?)
+            args.push(convert_expr(mut vm,s,mut b,body,d)?)
+            args.push(convert_bi(info))
+            if s.terms.at(t) is .Lam { .. } { "lam" } else { "forallE" }
+        },
+        .Let { name: n,ty,value,body,nondep } => {
+            args.push(convert_name(mut vm,s,mut b,n)?)
+            args.push(convert_expr(mut vm,s,mut b,ty,d)?)
+            args.push(convert_expr(mut vm,s,mut b,value,d)?)
+            args.push(convert_expr(mut vm,s,mut b,body,d)?)
+            args.push(extern_bit(nondep)); "letE"
+        },
+        .NatLit { id } => {
+            let n = loeb.BigNat.from_decimal(s.terms.nats.keys_view()[id]) ?? (fail .Panic)
+            let v = extern_box_nat(mut vm,move n)
+            args.push(vm.ctor(0,[v],0)?); "lit"
+        },
+        .StrLit { id } => {
+            let text = vm.alloc(.String { text:s.terms.strs.keys_view()[id].clone() })
+            args.push(vm.ctor(1,[text],0)?); "lit"
+        },
+        .Proj { strukt,index,value } => {
+            args.push(convert_name(mut vm,s,mut b,strukt)?)
+            args.push(extern_box_nat(mut vm,loeb.BigNat.from_u64(index)))
+            args.push(convert_expr(mut vm,s,mut b,value,d)?); "proj"
+        },
+    }
+    let out = vm.call(vm.ir.names.of("Lean.Expr.${name}._override"),move args)?
+    b.exprs.insert(t,expr_copy(mut vm,out)?)
+    out
+}
+
+pub fn expr_to_vm(mut vm: Vm,s: loeb.elab.State,t: u64) -> Value fails { RtError } {
+    let b = ExprBuild {}
+    let result = try convert_expr(mut vm,s,mut b,t,0)
+    for v in b.exprs.values_view() { vm.dec(v,1)? }
+    for v in b.levels.values_view() { vm.dec(v,1)? }
+    for v in b.names.values_view() { vm.dec(v,1)? }
+    match move result { .Ok(v) => v, .Err(e) => fail move e }
+}
