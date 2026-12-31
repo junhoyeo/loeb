@@ -18,6 +18,14 @@ def named : List Nat → List Nat → Nat
   | l@(_ :: _), [] => l.length
   | [], m@(x :: _) => m.length + x
   | l, m => l.length + m.length
+def last (d : Nat) : List Nat → Nat
+  | [] => d
+  | [a] => a
+  | [_, b] => b
+  | _ :: _ :: l => last d l
+theorem split_last (l : List Nat) : last 0 l = last 0 l + 0 := by
+  unfold last
+  split <;> rfl
 theorem simp_ten (n : Nat) (h : n ≠ 0) : ten 0 n = n := by simp [ten, h]
 theorem split_ten (n m : Nat) (h : n ≠ 0) : ten m n = n := by
   unfold ten
