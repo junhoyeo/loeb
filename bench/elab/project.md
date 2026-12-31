@@ -1,7 +1,7 @@
 # Many files: `loeb check -j N` against Lean
 
 Measured with `project_bench.py`. Löb runs one process per file ([project_mode.md](../../elab/project_mode.md)).
-Shared Linux server with 32 threads and a load of 19 to 27 from other work; one run per row, so read
+Shared Linux server with 32 threads and a load of 12 to 27 from other work; one run per row, so read
 differences below about 20% as noise.
 
 ## Batteries
@@ -27,3 +27,29 @@ One chain of imports sets the limit. An earlier run (36bcc03, 67 accepted files)
   `Batteries/Data/Range/Lemmas.lean` 3.2 s against 0.3 s.
 - 47 of the 67 files are faster than in Lean. The median is 0.21 s against 0.25 s.
 - At 1 and at 24 jobs, the output had the lines of 67 separate runs.
+
+## Mathlib
+
+300 files drawn with a fixed seed, on 47e03cd. Each was checked alone against Lean's built modules, with a
+limit of 40 s: 59 accepted, 39 rejected, 191 not supported yet, 11 over the limit. **The 39 rejections are
+wrong verdicts**: Lean accepts these files. 18 of them say "compiled result has wrong type".
+
+The accepted files are of two kinds (three files at a time, each once):
+
+| Files | Löb CPU | Lean CPU | Slowest file, Löb / Lean | Largest memory in Löb |
+| --- | ---: | ---: | ---: | ---: |
+| 36 light | 35.7 s | 35.4 s | 3.4 s / 1.7 s | below 2.2 GB |
+| 23 heavy | 356.1 s | 33.2 s | 27.1 s / 2.0 s | 2.6 to 5.4 GB |
+
+Only the light files are timed in parallel. The 24 largest files together can need 93 GB, and the server had
+36 GB available, too little for 24 jobs of the light ones as well. So this table is **not** the speed on Mathlib.
+Lean runs as one `lean` per file here, not through Lake.
+
+| Jobs | Löb wall | Löb CPU | Lean wall | Lean CPU | Wall, Löb / Lean |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 30.7 s | 30.8 s | 31.3 s | 34.1 s | 0.98 |
+| 8 | 5.9 s | 32.3 s | 4.8 s | 34.7 s | 1.24 |
+| 16 | 5.4 s | 33.4 s | 4.5 s | 38.7 s | 1.20 |
+
+The output of Löb is the same for every N. The wall time cannot go below that of the slowest file. The plan,
+which runs before the first process starts, takes about 0.3 s of CPU for the 36 files (on a Mac).
