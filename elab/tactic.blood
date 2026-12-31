@@ -1,10 +1,171 @@
 namespace loeb.elab
 
-/// Goals and the state of the tactic framework. Owner: tactics.
+@derive(Copy)
 pub struct TacticState {}
 
-/// Run a tactic block (`Lean.Parser.Tactic.tacticSeq`) on the goal `mvar`, an `MVar` term, and
-/// assign it. It fails when goals remain.
+// A goal under an introduced binder must be closed in its extended context before
+// abstracting its locals. This is the tactic-side use of Lean's delayed assignment.
+priv struct TacticBinder { goal: u64, body: u64, locals: Vec<u64> }
+priv struct TacticFrame { goals: Vec<u64>, binders: Vec<TacticBinder> = [] }
+
+priv fn tactic_id(s: State, goal: u64) -> u64 fails { ElabError } {
+    let .MVar { id } = s.terms.at(goal) else { fail .Unsupported("expected a tactic goal") }
+    id
+}
+
+priv fn tactic_err(s: State, stx: u64, text: str) -> ElabError {
+    .Message { text: text.clone(), pos: s.stx[stx].start }
+}
+
+priv fn tactic_arity(s: State, stx: u64) -> u64 {
+    if s.stx[stx].node is .Node { args, .. } { args.len() } else { 0 }
+}
+
+priv fn tactic_assign(mut s: State, goal: u64, value: u64, stx: u64) fails { ElabError } {
+    if !assign(mut s, goal, value)? { fail tactic_err(s, stx, "could not assign tactic goal") }
+}
+
+priv fn tactic_prune(s: State, mut f: TacticFrame) fails { ElabError } {
+    let open: Vec<u64> = []
+    for g in f.goals {
+        if s.mvars[tactic_id(s, g)?].value.is_none() { open.push(g) }
+    }
+    f.goals = move open
+}
+
+priv fn tactic_main(s: State, f: TacticFrame, stx: u64) -> u64 fails { ElabError } {
+    if f.goals.is_empty() { fail tactic_err(s, stx, "no goals to be solved") }
+    f.goals[0]
+}
+
+priv fn tactic_replace(mut f: TacticFrame, move goals: Vec<u64>) {
+    for i in 1..f.goals.len() { goals.push(f.goals[i]) }
+    f.goals = move goals
+}
+
+priv fn tactic_done(s: State, f: TacticFrame, stx: u64) fails { ElabError } {
+    if !f.goals.is_empty() { fail tactic_err(s, stx, "unsolved goals") }
+}
+
+priv fn tactic_seq(mut s: State, mut f: TacticFrame, seq: u64) fails { ElabError } {
+    let n = tactic_arity(s, seq)
+    let i = 0u64
+    while i < n {
+        let t = s.stx_arg(seq, i)
+        tactic_eval(mut s, mut f, t)?
+        i += 2
+    }
+}
+
+priv fn tactic_focus(mut s: State, mut f: TacticFrame, stx: u64, bracket: bool, close: bool) fails { ElabError } {
+    let g = tactic_main(s, f, stx)?
+    let tail = f.goals.slice(1, f.goals.len())
+    f.goals = [g]
+    let body = s.stx_arg(stx, 1)
+    if bracket { tactic_seq(mut s, mut f, body)? } else { tactic_eval(mut s, mut f, body)? }
+    tactic_prune(s, mut f)?
+    if close { tactic_done(s, f, stx)? }
+    f.goals.append_move(move tail)
+}
+
+// Only an ordinary Lean rejection may select another branch. Unsupported syntax,
+// kernel errors and exhausted fuel do not establish that Lean would backtrack.
+priv fn tactic_attempt(mut s: State, mut f: TacticFrame, stx: u64) -> bool fails { ElabError } {
+    let point = save(mut s)?
+    let old = f.clone()
+    let term_state = s.terms_elab.clone()
+    try {
+        tactic_eval(mut s, mut f, stx)?
+        true
+    } catch {
+        ElabError.Message { .. } => {
+            restore(mut s, point)?
+            s.terms_elab = move term_state
+            f = move old
+            false
+        },
+        _ => ?,
+    }
+}
+
+priv fn tactic_each(mut s: State, mut f: TacticFrame, body: u64, any: bool) fails { ElabError } {
+    let goals = std.mem.take(mut f.goals)
+    let result: Vec<u64> = []
+    let success = false
+    for g in goals {
+        if s.mvars[tactic_id(s, g)?].value.is_some() { continue }
+        f.goals = [g]
+        if any {
+            if tactic_attempt(mut s, mut f, body)? { success = true }
+        } else { tactic_eval(mut s, mut f, body)? }
+        tactic_prune(s, mut f)?
+        result.append_move(std.mem.take(mut f.goals))
+    }
+    if any && !success { fail tactic_err(s, body, "tactic failed on all goals") }
+    f.goals = move result
+}
+
+priv fn tactic_eval(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    s.tick()?
+    tactic_prune(s, mut f)?
+    let full = s.names.show(s.stx_kind(stx))
+    if full == "Lean.cdot" { return tactic_focus(mut s, mut f, stx, false, true)? }
+    if full.starts_with("Lean.Parser.Tactic.") {
+        let kind = s.names.last(s.stx_kind(stx))
+        let body = s.stx_arg(stx, 1)
+        match kind {
+            "tacticSeq" => return tactic_eval(mut s, mut f, s.stx_arg(stx, 0))?,
+            "tacticSeq1Indented" | "seq1" => return tactic_seq(mut s, mut f, s.stx_arg(stx, 0))?,
+            "paren" => return tactic_eval(mut s, mut f, body)?,
+            "tacticSeqBracketed" => return tactic_focus(mut s, mut f, stx, true, true)?,
+            "focus" => return tactic_focus(mut s, mut f, stx, false, false)?,
+            "skip" => return,
+            "done" => return tactic_done(s, f, stx)?,
+            "fail" => fail tactic_err(s, stx, "fail tactic invoked"),
+            "first" => {
+                let n = tactic_arity(s, body)
+                for i in 0..n {
+                    let alt = s.stx_arg(s.stx_arg(body, i), 1)
+                    if i + 1 == n { return tactic_eval(mut s, mut f, alt)? }
+                    if tactic_attempt(mut s, mut f, alt)? { return }
+                }
+                fail .Unsupported("empty first tactic")
+            },
+            "tacticRepeat_" => {
+                while tactic_attempt(mut s, mut f, body)? {}
+                return
+            },
+            "allGoals" | "anyGoals" => return tactic_each(mut s, mut f, body, kind == "anyGoals")?,
+            "exact" | "refine" | "assumption" | "intro" | "intros" | "applyRfl" | "eqRefl" =>
+                return tactic_on_goal(mut s, mut f, stx, kind)?,
+            _ => {},
+        }
+    }
+    // Macros, including try and <;>, belong to the active parser environment.
+    let expansion = try { expand_macro(mut s, stx)? } catch {
+        ElabError.Unsupported { what } if what == "expand_macro" => Option.None<u64>,
+        _ => ?,
+    }
+    if expansion is .Some(expanded) {
+        return tactic_eval(mut s, mut f, expanded)?
+    }
+    fail .Unsupported(full)
+}
+
+/// Run without recovery. Goal lists are local so a nested by-term cannot consume a sibling goal.
 pub fn run_tactic(mut s: State, mvar: u64, stx: u64) fails { ElabError } {
-    fail .Unsupported("run_tactic")
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let f = TacticFrame { goals: [mvar] }
+    tactic_eval(mut s, mut f, stx)?
+    tactic_prune(s, mut f)?
+    tactic_done(s, f, stx)?
+    while !f.binders.is_empty() {
+        let b = f.binders.pop() ?? break
+        s.ctx = s.mvars[tactic_id(s, b.body)?].ctx
+        let value = instantiate_mvars(mut s, b.body)?
+        let closed = mk_lambda(mut s, b.locals, value)?
+        s.ctx = s.mvars[tactic_id(s, b.goal)?].ctx
+        tactic_assign(mut s, b.goal, closed, stx)?
+    }
 }
