@@ -53,34 +53,107 @@ priv fn match_key(mut ts: Terms, t: u64, mut seen: Map<u64, u64>) -> u64 {
     k
 }
 
-priv fn match_register(mut s: State, reserved: (u64,u64),ctx: u64, ty: u64, value: u64, fresh: u64, actual: u64, discrs: u64, move split: Vec<u64>, move arities: Vec<u64>,move forced: Vec<Vec<u64>>,predicate_let: Option<(u64,u64)>) -> u64 fails { ElabError } {
-    let c = MatchClosure {}
-    match_collect(s.terms, ty, mut c)?
-    match_collect(s.terms, value, mut c)?
-    let type_body=ty
-    let val_body=value
-    if predicate_let is .Some((v,definition)) && s.terms.at(v) is .FVar { id } && c.free.contains(id) {
-        let d=s.fvars[id]
-        type_body=s.terms.mk(.Let { name:d.name,ty:d.ty,value:definition,body:s.terms.abstract_over(ty,[v]),nondep:false })
-        val_body=s.terms.mk(.Let { name:d.name,ty:d.ty,value:definition,body:s.terms.abstract_over(value,[v]),nondep:false })
-        let _=c.free.remove(id)
-        match_collect(s.terms,d.ty,mut c)?
-        match_collect(s.terms,definition,mut c)?
+/// The comparisons of Meta.check, for the `let` variables that they unfold. The kernel decides
+/// whether the matcher has a type.
+priv fn match_zeta_visit(mut s: State, t: u64, mut seen: Set<u64>) fails { ElabError } {
+    if !s.terms.facts[t].fvar || !seen.insert(t) { return }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    match s.terms.at(t) {
+        .App { fun, arg } => {
+            match_zeta_visit(mut s, fun, mut seen)?
+            match_zeta_visit(mut s, arg, mut seen)?
+            let w = whnf(mut s, infer_type(mut s, fun)?, .Irreducible)?
+            if s.terms.at(w) is .Pi { ty, .. } { let _ = is_def_eq(mut s, ty, infer_type(mut s, arg)?, .Irreducible)? }
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            match_zeta_visit(mut s, ty, mut seen)?
+            let x = s.push_local(LocalDecl { name, info, ty })
+            match_zeta_visit(mut s, s.terms.instantiate(body, [x]), mut seen)?
+        },
+        .Let { name, ty, value, body, nondep } => {
+            match_zeta_visit(mut s, ty, mut seen)?
+            match_zeta_visit(mut s, value, mut seen)?
+            let _ = is_def_eq(mut s, ty, infer_type(mut s, value)?, .Irreducible)?
+            let x = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(value), nondep })
+            match_zeta_visit(mut s, s.terms.instantiate(body, [x]), mut seen)?
+        },
+        .Proj { value, .. } => match_zeta_visit(mut s, value, mut seen)?,
+        _ => {},
     }
+}
+
+/// Closure.collectExpr.
+priv fn match_closure_add(mut s: State, t: u64, mut c: MatchClosure, check: bool) fails { ElabError } {
+    if check {
+        let seen: Set<u64> = Set.new()
+        match_zeta_visit(mut s, t, mut seen)?
+    }
+    match_collect(s.terms, t, mut c)?
+}
+
+/// Closure.mkLambda and mkForall: the variables come from the innermost one to the outermost one,
+/// and the dependent `let` variables stay below all others.
+priv fn match_closure_bind(mut s: State, xs: Vec<u64>, types: Vec<u64>, lets: Vec<(u64, u64, u64)>, t: u64, pi: bool) -> u64 {
+    let e = t
+    for (x, ty, value) in lets {
+        let body = s.terms.abstract_over(e, [x])
+        if body == e { continue }
+        if s.terms.at(x) is .FVar { id } { e = s.terms.mk(.Let { name: s.fvars[id].name, ty, value, body, nondep: false }) }
+    }
+    for i in 0..xs.len() {
+        let .FVar { id } = s.terms.at(xs[i]) else { continue }
+        let d = s.fvars[id]
+        let body = s.terms.abstract_over(e, [xs[i]])
+        let info = if d.value.is_some() { BinderInfo.Default } else { d.info }
+        e = if pi { s.terms.mk(.Pi { name: d.name, info, ty: types[i], body }) } else { s.terms.mk(.Lam { name: d.name, info, ty: types[i], body }) }
+    }
+    e
+}
+
+priv fn match_register(mut s: State, reserved: (u64,u64),ctx: u64, ty: u64, value: u64, fresh: u64, actual: u64, discrs: u64, move split: Vec<u64>, move arities: Vec<u64>,move forced: Vec<Vec<u64>>,marked: Vec<(u64, u64)>) -> u64 fails { ElabError } {
+    s.ctx = ctx
+    let c = MatchClosure {}
+    // Closure.process with zetaDelta := false: `check` finds the `let` variables that types unfold.
+    let track = match_has_let(s, ctx)
+    let zeta = std.mem.replace(mut s.meta.zeta_used, if track { .Some(Set.new()) } else { .None })
+    defer s.meta.zeta_used = zeta
+    // A remembered comparison would hide what it unfolded.
+    if track { s.meta.verdicts = Map.new(); s.meta.reductions = Map.new() }
+    for (t, at) in marked {
+        s.ctx = at
+        let seen: Set<u64> = Set.new()
+        match_zeta_visit(mut s, t, mut seen)?
+    }
+    s.ctx = ctx
+    match_closure_add(mut s, ty, mut c, track)?
+    match_closure_add(mut s, value, mut c, track)?
     let capture: Vec<u64> = []
+    let types: Vec<u64> = []
+    let lets: Vec<(u64, u64, u64)> = []
     let cx = ctx
     while cx != 0 {
         let id = s.contexts[cx].fvar
-        if c.free.contains(id) {
-            let d = s.fvars[id]
-            if d.value.is_some() { fail .Unsupported("let in matcher closure") }
-            capture.push(s.terms.mk(.FVar { id }))
-            let dom = instantiate_mvars(mut s, d.ty)?
-            match_collect(s.terms, dom, mut c)?
-        }
         cx = s.contexts[cx].parent
+        if !c.free.contains(id) { continue }
+        let d = s.fvars[id]
+        let x = s.terms.mk(.FVar { id })
+        let dom = instantiate_mvars(mut s, d.ty)?
+        let used = if s.meta.zeta_used is .Some(set) { set.contains(id) } else { false }
+        match_closure_add(mut s, dom, mut c, track)?
+        if d.value is .Some(v) && used {
+            let val = instantiate_mvars(mut s, v)?
+            match_closure_add(mut s, val, mut c, track)?
+            for i in 0..types.len() { types[i] = match_replace_vars(mut s, types[i], [x], [val]) }
+            lets.push((x, dom, val))
+        } else {
+            capture.push(x)
+            types.push(dom)
+        }
     }
-    if capture.len() != c.free.len() { fail .Unsupported("escaped matcher variable") }
+    if capture.len() + lets.len() != c.free.len() { fail .Unsupported("escaped matcher variable") }
+    let type_closed = match_closure_bind(mut s, capture, types, lets, ty, true)
+    let val_closed = match_closure_bind(mut s, capture, types, lets, value, false)
     capture.reverse()
     let params: Vec<u64> = []
     let us: Vec<u64> = []
@@ -100,8 +173,6 @@ priv fn match_register(mut s: State, reserved: (u64,u64),ctx: u64, ty: u64, valu
         params.push(n)
         args.push(if p is .Param { name } && name == fresh { actual } else { u })
     }
-    let type_closed = mk_pi(mut s, capture, type_body)?
-    let val_closed = mk_lambda(mut s, capture, val_body)?
     let decl_type = meta_visit(mut s, s.terms.instantiate_params(type_closed, orig, us), mut visit)?
     let decl_val = meta_visit(mut s, s.terms.instantiate_params(val_closed, orig, us), mut visit)?
     let keys: Map<u64, u64> = Map.new()
@@ -149,7 +220,6 @@ priv fn match_aux_name(mut s: State, owner: u64, kind: str) -> (u64,u64) fails {
     if s.matching.aux_progress.get_cloned(key) is .Some((next,anchor,id)) && (anchor==0 || s.env.by_name.get_cloned(anchor)==.Some(id)) {
         i=next
     }
-    if kind=="match" { i+=s.matching.pred_forks }
     let public_owner=command_replace_prefix(mut s.names,owner,command_private_name(mut s,0),0) ?? owner
     while true {
         let suffix="${base}_$i"
@@ -166,6 +236,16 @@ priv fn match_aux_key(mut s: State) -> (u64,u64) {
     let path=if s.matching.header { s.names.str(0,"header") } else { 0u64 }
     for i in s.matching.parent_indices { path=s.names.num(path,i) }
     (s.matching.decl_name,path)
+}
+
+/// The declaration name generator after `n` forks that leave no name.
+priv fn match_aux_skip(mut s: State, n: u64) {
+    if (s.scope.options.get_cloned(s.name("Elab.async")) ?? "true") != "true" { return }
+    let key = match_aux_key(mut s)
+    let next = 1u64
+    if s.matching.aux_progress.get_cloned(key) is .Some((v, anchor, id)) && (anchor == 0 || s.env.by_name.get_cloned(anchor) == .Some(id)) { next = v }
+    s.env.undo.push(.Index { key, old: s.matching.aux_progress.get_cloned(key) })
+    s.matching.aux_progress.insert(key, (next + n, 0, 0))
 }
 
 /// addDecl and compileDecl each fork a child name generator when async is enabled.
@@ -198,7 +278,7 @@ priv fn match_aux_fork(mut s: State, name: u64, anchor: u64) {
     if !s.matching.realized.insert(name) { return }
     let key = match_aux_key(mut s)
     let next = 1u64
-    if s.matching.aux_progress.get_cloned(key) is .Some((v,known,old)) && s.env.by_name.get_cloned(known) == .Some(old) { next = v }
+    if s.matching.aux_progress.get_cloned(key) is .Some((v,known,old)) && (known == 0 || s.env.by_name.get_cloned(known) == .Some(old)) { next = v }
     s.env.undo.push(.Index { key, old: s.matching.aux_progress.get_cloned(key) })
     s.matching.aux_progress.insert(key,(next+1,anchor,id))
 }
