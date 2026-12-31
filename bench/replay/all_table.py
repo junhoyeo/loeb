@@ -27,9 +27,7 @@ def merge(passes: list[dict[str, dict]]) -> dict[str, dict]:
     for one in passes:
         for name, row in one.items():
             before = rows.get(name, {})
-            # The probe counts unsafe and partial declarations as one; an earlier pass tells them apart.
-            skipped = {k: before[k] for k in ("skipped_unsafe", "skipped_partial") if k in before}
-            rows[name] = {**skipped, **row, "cpu_s": row["cpu_s"] + before.get("cpu_s", 0.0)}
+            rows[name] = {**row, "cpu_s": row["cpu_s"] + before.get("cpu_s", 0.0)}
     return rows
 
 
@@ -50,12 +48,13 @@ def row_of(title: str, names: list[str], rows: dict[str, dict]) -> list:
     accepted, cpu = total("accepted"), total("cpu_s")
     return [title, number(len(names)), number(len(run)), number(status["complete"]), number(accepted),
             number(total("rejected")), number(total("unsupported")), steps,
-            f"{status['memory']} / {status['time']}", number(total("skipped_unsafe")), number(total("skipped_partial")),
+            f"{status['memory']} / {status['time']}", number(total("unsafe")), number(total("partial")),
+            number(total("skipped_unsafe") + total("skipped_partial")),
             f"{cpu / 3600:.2f}", f"{1000 * cpu / accepted:.1f}" if accepted else "-"]
 
 
-HEADER = ["Part", "Modules", "Run", "Complete without unsafe and partial", "Accepted", "Rejected", "Unsupported", "Out of steps",
-          "Memory / time", "Unsafe left out", "Partial left out", "CPU h", "CPU s per 1,000"]
+HEADER = ["Part", "Modules", "Run", "Complete", "Accepted", "Rejected", "Unsupported", "Out of steps",
+          "Memory / time", "Unsafe accepted", "Partial accepted", "Unsafe and partial left out", "CPU h", "CPU s per 1,000"]
 
 
 def part_of(name: str) -> str:
@@ -70,11 +69,13 @@ def compare(title: str, other: dict[str, dict], rows: dict[str, dict]) -> str:
     a, b = (sum(x[n]["cpu_s"] for n in both) for x in (other, rows))
     ratio = statistics.median(other[n]["cpu_s"] / max(rows[n]["cpu_s"], 0.01) for n in both)
     memory = [max(x[n]["peak_mib"] for n in both) for x in (other, rows)]
-    different = [n for n in both if other[n].get("accepted", rows[n]["accepted"]) != rows[n]["accepted"]]
+    # The probe skips unsafe and partial declarations, and `leanchecker` counts nothing.
+    safe = {n: rows[n]["accepted"] - rows[n].get("unsafe", 0) - rows[n].get("partial", 0) for n in both}
+    different = [n for n in both if other[n].get("accepted", safe[n]) != safe[n]]
     return (f"{title}: {len(both)} modules complete in both of {len(other)} tried, {number(sum(rows[n]['accepted'] for n in both))} "
             f"declarations. CPU {a:.1f} s against {b:.1f} s for Löb's run ({a / b:.1f} times, median {ratio:.1f}). "
             f"Largest process {number(memory[0])} MiB against {number(memory[1])} MiB. "
-            f"Modules with another number of accepted declarations: {len(different)}.")
+            f"Modules with another number of accepted safe declarations: {len(different)}.")
 
 
 def main(argv: list[str] | None = None) -> int:
