@@ -29,6 +29,14 @@ priv fn match_alts(mut s: State, stx: u64) -> Vec<MatchAltSyntax> fails { ElabEr
     rows
 }
 
+priv fn match_stx_mentions(s: State, stx: u64, n: u64) -> bool {
+    match s.stx[stx].node {
+        .Ident { name, .. } => name == n,
+        .Node { args, .. } => args.any { a => match_stx_mentions(s, a, n) },
+        _ => false,
+    }
+}
+
 priv fn match_ident(s: State, stx: u64) -> u64 fails { ElabError } {
     if s.stx[stx].node is .Ident { name, scopes, .. } && scopes.is_empty() { return name }
     fail .Unsupported("pattern identifier or macro scopes")
@@ -60,7 +68,7 @@ priv fn match_head_const(mut s: State, stx: u64) -> Option<u64> fails { ElabErro
     if s.env.consts[id].kind is .Constructor { .. } { return .Some(id) }
     let attr = s.name("match_pattern")
     if s.env.attributes.get_view(attr) is .Some(tagged) {
-        for n in tagged { if n == resolved { fail .Unsupported("match_pattern unfolding") } }
+        for n in tagged { if n == resolved { return .Some(id) } }
     }
     .None
 }
@@ -68,14 +76,15 @@ priv fn match_head_const(mut s: State, stx: u64) -> Option<u64> fails { ElabErro
 priv struct MatchFamily { induct: u64, ty: u64, levels: u64, params: Vec<u64>, ctors: Vec<u64> }
 
 priv fn match_family(mut s: State, ty: u64) -> MatchFamily fails { ElabError } {
-    let h = s.terms.head(ty)
+    let reduced = whnf(mut s, ty, .SemiReducible)?
+    let h = s.terms.head(reduced)
     let .Const { name, levels } = s.terms.at(h) else { fail .Unsupported("discriminant type reduction") }
     let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("missing inductive declaration") }
     let .Inductive { nparams, nindices, ctors, .. } = s.env.consts[id].kind else {
         fail .Unsupported("non-inductive discriminant")
     }
     if nindices != 0 { fail .Unsupported("indexed pattern matching") }
-    let params = s.terms.args(ty)
+    let params = s.terms.args(reduced)
     if params.len() != nparams { fail .Unsupported("unsaturated discriminant type") }
     MatchFamily { induct: name, ty, levels, params: move params, ctors: ctors.clone() }
 }
@@ -99,6 +108,15 @@ priv fn match_pattern(mut s: State, stx: u64, ty: u64, fallback: u64, mut vars: 
     let k = s.stx_kind(stx)
     if k == s.name("Lean.Parser.Term.paren") {
         return match_pattern(mut s, s.stx_arg(stx, 1), ty, fallback, mut vars, mut used)?
+    }
+    if k == s.name("Lean.Parser.Term.namedPattern") {
+        return match_named(mut s, stx, ty, fallback, mut vars, mut used)?
+    }
+    if k == s.name("num") {
+        if ty != match_const(mut s, s.name("Nat"), 0) { fail .Unsupported("non-Nat literal pattern") }
+        let checked = elab_term_and_synthesize(mut s, stx, .Some(ty))?
+        let .Some(digits) = match_nat_digits(mut s, checked) else { fail .Unsupported("nonstandard numeral pattern") }
+        return match_nat_lit(mut s, digits)
     }
     let hole = k == s.name("Lean.Parser.Term.hole")
     let id: Option<u64> = if s.stx[stx].node is .Ident { .. } { match_head_const(mut s, stx)? } else { .None }
@@ -131,21 +149,45 @@ priv fn match_pattern(mut s: State, stx: u64, ty: u64, fallback: u64, mut vars: 
     } else if s.stx[head].node is .Ident { .. } {
         let cid = if head == stx { id } else { match_head_const(mut s, head)? }
         let .Some(ci) = cid else { fail .Unsupported("pattern application head") }
+        if !(s.env.consts[ci].kind is .Constructor { .. }) {
+            return match_tagged(mut s, ci, stx, args, ty, explicit, mut vars, mut used)?
+        }
         s.env.consts[ci].name
-    } else { fail .Unsupported(s.names.show(k)) }
+    } else {
+        if expand_macro(mut s, stx)? is .Some(expanded) {
+            s.tick()?
+            return match_pattern(mut s, expanded, ty, fallback, mut vars, mut used)?
+        }
+        fail .Unsupported(s.names.show(k))
+    }
     let (tel, fields) = match_ctor_fields(mut s, fam, ctor)?
-    if explicit && !fam.params.is_empty() { fail .Unsupported("explicit constructor parameters") }
+    if explicit && !fam.params.is_empty() {
+        if args.len() < fam.params.len() { fail .Unsupported("missing explicit constructor parameters") }
+        for i in 0..fam.params.len() {
+            let arg = args[i]
+            if s.stx_kind(arg) == s.name("Lean.Parser.Term.hole") { continue }
+            let v = elab_term(mut s, arg, .Some(infer_type(mut s, fam.params[i])?))?
+            if !is_def_eq(mut s, v, fam.params[i], .SemiReducible)? { fail .Unsupported("inaccessible constructor parameter") }
+        }
+        args = args.slice(fam.params.len(), args.len())
+    }
     let ps = fam.params.clone()
     let i: u64 = 0
     for _ in 0..fields {
         let .Pi { name, info, ty: dom, body } = s.terms.at(tel) else { fail .Unsupported("constructor field telescope") }
-        if info != .Default && !explicit { fail .Unsupported("implicit constructor field") }
-        if i >= args.len() { fail .Unsupported("missing constructor pattern argument") }
-        let p = match_pattern(mut s, args[i], dom, name, mut vars, mut used)?
+        let p = if info != .Default && !explicit {
+            let v = s.push_local(LocalDecl { name, info: .Default, ty: dom, hidden: true })
+            vars.push(v)
+            v
+        } else {
+            if i >= args.len() { fail .Unsupported("missing constructor pattern argument") }
+            let v = match_pattern(mut s, args[i], dom, name, mut vars, mut used)?
+            i += 1
+            v
+        }
         ps.push(p)
         tel = s.terms.instantiate(body, [p])
-        i += 1
     }
-    if i != args.len() || tel != ty { fail .Unsupported("constructor pattern arguments or result type") }
+    if i != args.len() || !is_def_eq(mut s, tel, ty, .SemiReducible)? { fail .Unsupported("constructor pattern arguments or result type") }
     s.terms.apps(match_const(mut s, ctor, fam.levels), ps)
 }
