@@ -272,6 +272,9 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
       let val ← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false)
       let ty ← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false)
       if val.hasMVar || ty.hasMVar || val.hasFVar || ty.hasFVar || val.hasSorry || ty.hasSorry then
+        -- Lean's tactics log an error of a nested proof and go on with `sorry`.
+        for msg in (← Core.getMessageLog).toList do
+          if msg.severity matches .error then throwError "incomplete compiled result: {msg.data}"
         throwError "incomplete compiled result"
       return some (val,ty,goals)) #[] hidden.size
     let some (val,ty,goals) := out | return none
