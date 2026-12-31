@@ -51,3 +51,22 @@ were accepted by Lean. Before the assignment compression and unification changes
 frequent unsupported inputs were unrepresented meta configurations (6,770),
 Lean exceptions (1,587), and expression metadata (982). The timing column
 excludes zero-duration Lean observations and is not an end-to-end benchmark.
+
+## Equality-only replay
+
+Use `collect.py … --equality-only` to capture 20,000 equality calls, or use
+`equality_sample/` directly as the data argument to `run.py`. This is a new
+deterministic sample across the same four files. The four quotas were 3,907
+(Relation), 6,605 (List.Basic), 3,714 (Filter.Basic) and 5,774 (Finset fold).
+
+At `78de96d`, 12,005 calls matched both decision and assignments, 13 differed
+on the decision, 11 differed only on assignments, and 7,971 were unsupported.
+All 13 differing decisions were accepted by Lean. Among matched calls, 101
+took over ten times as long in this run. Comparing applied projection heads
+resolved eight previously differing decisions on the exact same inputs.
+
+The source-command results in `library_first_failures.json` use the earliest
+reported root by byte position in each frozen survey file. Acceptance means
+that the source command produced a kernel-checked declaration. It does not
+establish structural parity: in particular, the accepted `Matrix.proj_diagonal`
+selects a different `SMulCommClass` instance in its type than Lean does.
