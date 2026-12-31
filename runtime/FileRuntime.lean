@@ -30,6 +30,9 @@ unsafe def beginFile (src path : String) (moduleName : Name)
 
 def environment (s : Session) : Environment := s.cmd.env
 
+/-- Write the module files of the session, as `lean -o PATH` does at the end of a file. -/
+def save (s : Session) (path : String) : IO Unit := writeModule s.cmd.env path
+
 /-- Wait for the proofs and checks that a command started. -/
 def settle (cmd : Command.State) : IO Command.State := do
   let tree := Language.SnapshotTree.mk { diagnostics := .empty } cmd.snapshotTasks
