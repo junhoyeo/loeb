@@ -30,5 +30,12 @@ class Canary(unittest.TestCase):
         self.assertEqual(self.verdict(good, dict(module="M", status="driver exit -9")), [0, 0, 1])
 
 
+    def test_a_file_without_a_base_is_not_compared(self):
+        new = {m: result(dict(a="error")) for m in FILES}
+        first, *rest = FILES
+        lost, _, unmeasured = judge({first: result(dict(a=EXACT))}, new)
+        self.assertEqual(([x[0] for x in lost], unmeasured), ([first], []))
+
+
 if __name__ == "__main__":
     unittest.main()
