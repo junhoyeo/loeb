@@ -1,0 +1,139 @@
+namespace loeb.elab
+
+// One process for the files of a project: see project_mode.md. A `ModuleStore` has what the
+// imports of all files share. A file borrows it: its `State` gets the arenas and the images, and
+// gives them back at the end. Everything that depends on the set of imports or on their order is
+// in the `State`, which is new for each file.
+
+/// The extension entries of one module.
+priv struct ModuleTables { entries: Vec<ModuleEntry> = [], additive: AdditiveTable = AdditiveTable {} }
+
+/// A module in one of its two views: the public part, or with the server and private parts.
+priv struct StoredModule {
+    file: str, system: bool, image: ModuleImage,
+    /// The number of parts of this view. An elaboration can load more of them.
+    parts: u64,
+    imports: Vec<(u64,bool,bool)>,
+    /// The other fields are decoded when the first file imports the module.
+    ready: bool = false,
+    constants: Vec<(u64,u64)> = [], tables: ModuleTables = ModuleTables {},
+}
+
+/// What a file leaves in the store. The terms of its commands are dropped, and with them what an
+/// image or a table says about one of them.
+priv struct StoreMark { terms: u64, descriptors: u64, descr_terms: u64, exprs: Vec<u64> }
+
+pub struct ModuleStore {
+    /// Without it the store serves one file, and keeps nothing that a second one would need.
+    keep: bool = false,
+    priv ids: Map<(u64,bool),u64> = Map.new(),
+    priv modules: Vec<StoredModule> = [],
+    /// The modules of the current file, in the order of its images.
+    priv used: Vec<u64> = [],
+    priv mark: Option<StoreMark> = .None,
+    priv names: Names = Names.new(), priv terms: Terms = Terms.new(),
+    priv code: loeb.rt.IrStore = loeb.rt.IrStore {}, priv externs: Map<str,u64> = Map.new(),
+    priv descriptors: Vec<ModuleDescr> = [], priv descr_terms: Map<u64,u64> = Map.new(),
+}
+
+/// The number of a module in the store. A module that cannot be read is not stored.
+priv fn store_module(mut s: State, mut st: ModuleStore, search: Vec<str>, name: u64, full: bool) -> u64 needs { std.sys.Fs } fails { ElabError } {
+    if st.ids.get_cloned((name,full)) is .Some(id) { return id }
+    let (img,file) = module_read(s.names,search,name,full)?
+    let system = module_byte(img,module_root(img)?,0)? != 0
+    let imports = module_imports(mut s,mut img)?
+    let id = st.modules.len()
+    st.modules.push(StoredModule { file: move file,system,parts: img.parts.len(),image: move img,imports: move imports })
+    st.ids.insert((name,full),id)
+    id
+}
+
+/// Make a module the next image of the file.
+priv fn store_enter(mut s: State, mut st: ModuleStore, id: u64) fails { ElabError } {
+    let img = std.mem.replace(mut st.modules[id].image,ModuleImage {})
+    let entered = try {
+        if st.modules[id].ready {
+            module_index_apply(mut s,mut img,st.modules[id].constants)?
+            for e in st.modules[id].tables.entries { module_entry_apply(mut s,e.clone()) }
+            module_additive_apply(mut s,st.modules[id].tables.additive.clone())
+        } else {
+            let constants = module_names_index(mut s,mut img)?
+            module_index_apply(mut s,mut img,constants)?
+            let tables = module_extensions(mut s,mut img,st.keep)?
+            module_cool(mut img)
+            if st.keep {
+                st.modules[id].constants = move constants
+                st.modules[id].tables = move tables
+                st.modules[id].ready = true
+            }
+        }
+    }
+    // The image goes to the file also after a failure: `store_return` collects it from there.
+    s.modules.files.push(st.modules[id].file.clone())
+    s.modules.images.push(move img)
+    st.used.push(id)
+    entered?
+}
+
+priv fn module_additive_apply(mut s: State, move t: AdditiveTable) {
+    let to = std.mem.replace(mut s.modules.extensions.additive,AdditiveTable {})
+    if to.rules.is_empty() && to.fixed.is_empty() && to.docs.is_empty() { s.modules.extensions.additive = move t; return }
+    t.rules.for_each { name, rule => to.rules.insert(name,rule.clone()) }
+    for name in t.fixed.items_view() { let _ = to.fixed.insert(name) }
+    s.modules.extensions.additive = move to
+}
+
+/// Exchange the shared arenas of the store with those of `s`.
+priv fn store_swap(mut s: State, mut st: ModuleStore) {
+    std.mem.swap(mut s.names,mut st.names)
+    std.mem.swap(mut s.terms,mut st.terms)
+    std.mem.swap(mut s.parser.runtime,mut st.code)
+    std.mem.swap(mut s.parser.runtime_externs,mut st.externs)
+    std.mem.swap(mut s.modules.extensions.descriptors,mut st.descriptors)
+    std.mem.swap(mut s.modules.extensions.descr_terms,mut st.descr_terms)
+}
+
+/// The state for the next file. It must come back with `store_return`.
+pub fn store_begin(mut st: ModuleStore) -> State {
+    let s = State.new()
+    store_swap(mut s,mut st)
+    s.terms.highest = 0
+    rt_next_file(mut s.parser.runtime)
+    st.used.clear()
+    st.mark = .None
+    s
+}
+
+/// The imports are complete: what `s` has now stays for the next file.
+pub fn store_settle(s: State, mut st: ModuleStore) {
+    if !st.keep { return }
+    st.mark = .Some(StoreMark { terms: s.terms.terms.len(),descriptors: s.modules.extensions.descriptors.len(),
+        descr_terms: s.modules.extensions.descr_terms.len(),exprs: [img.exprs.len() for img in s.modules.images] })
+}
+
+/// The end of a file. Names, levels and literals of its commands stay, because they are few.
+pub fn store_return(move s: State, mut st: ModuleStore) {
+    if !st.keep { return }
+    let images = std.mem.replace(mut s.modules.images,[])
+    let i = 0u64
+    for img in move images {
+        let id = st.used[i]
+        while img.parts.len() > st.modules[id].parts { img.spare.push(img.parts.pop() ?? break) }
+        if st.mark is .Some(m) { command_map_cut(mut img.exprs,m.exprs[i]) }
+        st.modules[id].image = move img
+        i += 1
+    }
+    if st.mark is .Some(m) {
+        s.modules.extensions.descriptors.truncate(m.descriptors)
+        command_map_cut(mut s.modules.extensions.descr_terms,m.descr_terms)
+        terms_cut(mut s.terms,m.terms)
+    }
+    store_swap(mut s,mut st)
+}
+
+priv fn terms_cut(mut ts: Terms, len: u64) {
+    if ts.terms.len() == len { return }
+    while ts.terms.len() > len { let last = ts.terms.keys_view()[ts.terms.len()-1]; let _ = ts.terms.remove(last) }
+    ts.facts.truncate(len)
+    ts.instantiated = Map.new()
+}
