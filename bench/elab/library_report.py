@@ -2,7 +2,7 @@
 from collections import Counter, defaultdict
 import re
 
-from compare import SAME_TERMS, CHECKED
+from compare import SAME_TERMS, CHECKED, CLASSES
 from render_report import table
 
 
@@ -13,6 +13,8 @@ def classify(result, reason):
         return "meta", "different kernel type (investigate first divergence)"
     if any(x in text for x in ("tactic metaprogram", "lean metaprogram", "unsupported tactic implementation",
                               "lean code", "computed macro action", "non-quotation macro action")):
+        return "olean", "runtime: " + reason
+    if text in {"lean.parser.tactic.grind", "lean.parser.tactic.omega"} or text.startswith("simproc:"):
         return "olean", "runtime: " + reason
     if re.search(r"(registered (?:term|command|tactic) elaborator|aesop|mathlib\.tactic|batteries\.tactic)", text):
         return "olean", reason
@@ -80,7 +82,7 @@ def render(results, manifest, sig):
                  "Folder-balanced discovery coverage is not an estimate of uniform whole-library coverage. "
                  "This public list is a regression set once used for engineering; the final check uses an independent private draw.")
     parts.append("Named verdict totals: " + "; ".join(
-        f"{k}: {sum(r['counts'][k] for r in results):,}" for k in results[0]["counts"]) + ".")
+        f"{k}: {sum(r['counts'][k] for r in results):,}" for k in CLASSES) + ".")
     parts += ["## Wrong types (highest priority)",
               table([["Module","Declaration"], *[[r["module"],n] for r in results for n in r["wrong_types"]]])
               if totals[-1] else "No different types observed; unreached or unverified declarations are not evidence of type agreement."]
@@ -119,10 +121,12 @@ def render(results, manifest, sig):
                         "yes" if r["complete"] else "no",r["status"],
                         next((x["status"] for x in r.get("unnamed",[])), "—")] for r in results]])]
     parts += ["## Reproduce",
-              f"Lean: {sig['lean']}. Mathlib: `{sig['mathlib']}`. Frontend SHA-256: `{sig['binary']}`. "
+              f"Frontend base: `{sig.get('base', 'see build provenance')}`. Lean: {sig['lean']}. Mathlib: `{sig['mathlib']}`. Frontend SHA-256: `{sig['binary']}`. "
               "Use the checked-in manifest; resume by passing the same cache directory. At most two files run at once. "
-              "Only compact per-module records are retained; proof terms and command streams are temporary.",
+              "Only compact per-module records are retained; proof terms and command streams are temporary. "
+              "Build the binary at the indicated frontend revision, then use the harness revision containing this report to run the survey.",
               "```sh\nexport PATH=\"$HOME/.elan/bin:$PATH\"\nexport LEAN_PATH=\"$(cat /tmp/loeb-side/LEAN_PATH.txt)\"\n"
-              "nice python3 bench/elab/library.py --loeb-elab /absolute/path/to/loeb-elab "
+              "BLOOD_CC=/usr/bin/clang BLOOD_JOBS=1 nice \"$HOME/.blood/toolchains/v0.0.28/blood\" build loeb.elab.main --release -o /tmp/loeb-elab-library\n"
+              f"nice python3 bench/elab/library.py --base {sig.get('base','HEAD')} --loeb-elab /tmp/loeb-elab-library "
               "--mathlib /absolute/path/to/mathlib --out /tmp/library-survey --jobs 1 --report bench/elab/library.md\n```"]
     return "\n\n".join(parts)+"\n"

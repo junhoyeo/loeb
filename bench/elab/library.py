@@ -158,6 +158,7 @@ def main():
     ap.add_argument("--jobs", choices=(1,2), type=int, default=1)
     ap.add_argument("--manifest", type=Path, default=HERE/"library-sample.json")
     ap.add_argument("--report", type=Path)
+    ap.add_argument("--base", help="frontend source revision to print alongside its binary digest")
     ap.add_argument("--final-seed-file", type=absolute, help="final check only: private integer seed file")
 
     args=ap.parse_args()
@@ -239,7 +240,10 @@ def main():
         lockfile.close()
     if args.report:
         from library_report import render
-        args.report.write_text(render(results,manifest,sig))
+        provenance = dict(sig)
+        if args.base:
+            provenance["base"] = subprocess.check_output(["git","rev-parse","--verify",args.base+"^{commit}"],text=True).strip()
+        args.report.write_text(render(results,manifest,provenance))
     print(f"{len(results)} files recorded",flush=True)
 
 
