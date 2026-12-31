@@ -62,25 +62,19 @@ priv fn close_term(mut k: Kernel, t: u64, r: u64) -> u64 {
         let lifted = lift_vars(mut k, r, fvars.len(), 0)
         closed = abstract_fvars(mut k, lifted, fvars)
     }
-    cache_clear(mut k.memo)
-    find_part(mut k, t, closed) ?? closed
+    let seen = Set.new<u64>()
+    find_part(k, t, closed, mut seen) ?? closed
 }
 
 /// The first part of `t` that is equal to `target`. Below a term that stands for itself there
 /// are only such terms.
-priv fn find_part(mut k: Kernel, t: u64, target: u64) -> Option<u64> {
+priv fn find_part(k: Kernel, t: u64, target: u64, mut seen: Set<u64>) -> Option<u64> {
     let own = k.facts[t].canon.to_u64()
     if own == target { return .Some(t) }
-    if own == t || cache_get(k.memo, t).is_some() { return .None }
-    cache_put(mut k.memo, t, 0)
-    let parts: Vec<u64> = match k.nodes[t] {
-        .App { fun, arg } => [fun, arg],
-        .Lam { domain, body } | .Pi { domain, body } => [domain, body],
-        .Let { ty, value, body } => [ty, value, body],
-        .Proj { value, .. } => [value],
-        .Sort(_) | .Var(_) | .FVar(_) | .Const { .. } | .NatLit(_) | .StrLit(_) => [],
+    if own == t || !seen.insert(t) { return .None }
+    for (part, _) in parts(k.nodes[t]) {
+        if find_part(k, part, target, mut seen) is .Some(found) { return .Some(found) }
     }
-    for part in parts { if find_part(mut k, part, target) is .Some(found) { return .Some(found) } }
     .None
 }
 
@@ -92,7 +86,9 @@ priv fn infer_core(mut k: Kernel, term: u64, infer_only: bool) -> u64 fails { Er
     }
     let t = open_term(mut k, term)
     let ty = infer_type_core(mut k, t, infer_only)?
-    close_term(mut k, term, ty)
+    let r = close_term(mut k, term, ty)
+    fuel_left(k)?
+    r
 }
 
 priv fn check_core(mut k: Kernel, term: u64, expected: u64) fails { Error } {
@@ -100,53 +96,87 @@ priv fn check_core(mut k: Kernel, term: u64, expected: u64) fails { Error } {
     let actual = infer_type_core(mut k, t, false)?
     let ty = open_term(mut k, expected)
     if !tc_defeq(mut k, actual, ty)? { fail .TypeMismatch }
+    fuel_left(k)?
 }
 
 /// Lean's `ensure_sort` on the type of `term`.
 priv fn sort_of(mut k: Kernel, term: u64, infer_only: bool) -> u64 fails { Error } {
     let t = open_term(mut k, term)
     let ty = infer_type_core(mut k, t, infer_only)?
-    tc_ensure_sort(mut k, ty)?
+    let level = tc_ensure_sort(mut k, ty)?
+    fuel_left(k)?
+    level
 }
 
 /// Lean's `whnf`.
 priv fn whnf_core(mut k: Kernel, term: u64) -> u64 fails { Error } {
     let t = open_term(mut k, term)
-    let r = tc_whnf(mut k, t)?
-    close_term(mut k, term, r)
+    let head = tc_whnf(mut k, t)?
+    let r = close_term(mut k, term, head)
+    fuel_left(k)?
+    r
 }
 
 /// Lean's `is_def_eq`.
 priv fn convert(mut k: Kernel, lhs: u64, rhs: u64) -> bool fails { Error } {
     let a = open_term(mut k, lhs)
     let b = open_term(mut k, rhs)
-    tc_defeq(mut k, a, b)?
+    let equal = tc_defeq(mut k, a, b)?
+    fuel_left(k)?
+    equal
+}
+
+/// Ends a public query that started with `count` free variables. Its result has none of the
+/// newer ones, so the next query takes the same ids, and the same terms, again.
+priv fn end_query(mut k: Kernel, count: u64) {
+    k.fvars.truncate(count)
+    clear_caches(mut k)
+    k.opened.clear()
 }
 
 pub fn Kernel.infer(mut k: Kernel, term: u64) -> u64 fails { Error } {
+    let count = k.fvars.len()
     begin_query(mut k, term)?
-    infer_core(mut k, term, false)?
+    defer end_query(mut k, count)
+    let r = try infer_core(mut k, term, false)
+    within_fuel(k, move r)?
 }
 
 pub fn Kernel.check(mut k: Kernel, term: u64, expected: u64) fails { Error } {
+    let count = k.fvars.len()
     begin_query(mut k, term)?
     if expected >= k.nodes.len() { fail .BadTerm }
-    let _ = sort_of(mut k, expected, false)?
-    check_core(mut k, term, expected)?
+    defer end_query(mut k, count)
+    let r = try {
+        let _ = sort_of(mut k, expected, false)?
+        check_core(mut k, term, expected)?
+    }
+    within_fuel(k, move r)?
 }
 
 /// Public reduction never evaluates unchecked terms.
 pub fn Kernel.whnf(mut k: Kernel, term: u64) -> u64 fails { Error } {
-    let _ = k.infer(term)?
-    whnf_core(mut k, term)?
+    let count = k.fvars.len()
+    begin_query(mut k, term)?
+    defer end_query(mut k, count)
+    let r = try {
+        let _ = infer_core(mut k, term, false)?
+        whnf_core(mut k, term)?
+    }
+    within_fuel(k, move r)?
 }
 
 pub fn Kernel.defeq(mut k: Kernel, lhs: u64, rhs: u64) -> bool fails { Error } {
+    let count = k.fvars.len()
     begin_query(mut k, lhs)?
     if rhs >= k.nodes.len() { fail .BadTerm }
-    let a = infer_core(mut k, lhs, false)?
-    let b = infer_core(mut k, rhs, false)?
-    convert(mut k, a, b)? && convert(mut k, lhs, rhs)?
+    defer end_query(mut k, count)
+    let r = try {
+        let a = infer_core(mut k, lhs, false)?
+        let b = infer_core(mut k, rhs, false)?
+        convert(mut k, a, b)? && convert(mut k, lhs, rhs)?
+    }
+    within_fuel(k, move r)?
 }
 
 /// Appends a term as it is, without looking for an equal one.
