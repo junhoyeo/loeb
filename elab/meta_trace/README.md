@@ -33,3 +33,21 @@ excludes decoding and import; the two engines do not have identical cache state.
 The fixed four-module sample is in `sample/`; use it instead of rerunning the
 collector when comparing two Löb revisions. `sample/census.json` holds the
 unsampled per-module counts in equality, reduction, instance order.
+
+## Fixed-sample result
+
+At `6ef7182`, using the included sample and the four final public Mathlib
+module environments:
+
+| Operation | Equal | Different result | Different assignment | Unsupported | Equal, slower than 10× |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| isDefEq | 6,020 | 8 | 4 | 3,968 | 39 |
+| whnf | 6,016 | 0 | 0 | 3,984 | 109 |
+| synthInstance | 3,087 | 23 | 0 | 1,890 | 355 |
+
+All 25,000 sampled calls produced a row. The eight differing equality decisions
+were accepted by Lean. Before the assignment compression and unification changes,
+287 equality calls had different assignments; the new count is four. The most
+frequent unsupported inputs were unrepresented meta configurations (6,770),
+Lean exceptions (1,587), and expression metadata (982). The timing column
+excludes zero-duration Lean observations and is not an end-to-end benchmark.
