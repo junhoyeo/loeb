@@ -1,6 +1,6 @@
 # Fresh sample of 100 library files
 
-The 80 files of [library.md](library.md) have guided the work, so they no longer estimate the whole library. These 100 files have not.
+The 80 files of [library.md](library.md) have guided the work, so they no longer estimate the whole library. These 100 files were drawn afterwards, and no survey of their declarations had been made before.
 
 | Base | Files | Declarations | Matched | Share | Median per file | Complete files | Wrong types | Files at the memory limit |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ Strict comparison, the same harness for both rows, 900 s and 8 GB per file. Draw
 
 Seed 811947206, chosen after the 80 files were fixed and before any of these files was measured. `full_survey.py plan --sample 400 --seed 811947206` draws uniformly from all modules of Init, Std, Lean and Mathlib that have a source file and an .olean, without the 80 files and the six target files. The 100 files are the first 100 of that draw, kept in [library-fresh-100.json](library-fresh-100.json). Overlap with the 80 files: 0. Overlap with the six: 0.
 
-19 of the 100 occur in separate lists of the parser and tactic tests; 7 of these are in the list of files that the parser was tuned on. Their declarations were never used as targets of this comparison. Two files, `Mathlib.Topology.Gluing` and `Mathlib.CategoryTheory.Abelian.GrothendieckAxioms.Sheaf`, were named to the engineers after the run on `670a309`, because they used too much memory. They have no match on either base. From now on they are not fresh.
+The files are not unseen. 21 of them are named somewhere else in this repository: 17 only in lists and results of the parser tests, `Lean.Elab.Tactic.Classical` in the sample of the tactic tests, and `Mathlib.Data.Nat.Notation`, `Init.Dynamic` and `Lean.Meta.Constructions.CasesOnSameCtor` in scripts, tests or comments of the source. 7 are in `parser_tuned_files.json`, the files that the parser was tuned on. Without these 7, `42c04a9` matches 4,130 of 6,500 (63.5%) in 93 files; without all 21, 3,607 of 5,730 (62.9%) in 79 files. The parser alone has also run over every module of Init, Std and Mathlib (`parser_full_run.json`); that compares syntax, not declarations. Two files, `Mathlib.Topology.Gluing` and `Mathlib.CategoryTheory.Abelian.GrothendieckAxioms.Sheaf`, were named to the engineers after the run on `670a309`, because they used too much memory. They have no match on either base. From now on they are not fresh.
 
 ## How a file counts
 
