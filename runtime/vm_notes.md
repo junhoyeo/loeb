@@ -81,16 +81,13 @@ A linked step in `ir.linked` saves the map lookup of `ir_step` for straight-line
 
 ### Native parts of the import
 
-`projects_native.blood` replaces four compiled functions: the two loops of `finalizeImport` that fill `const2ModIdx` and the constant map, the shift of `Array.insertIdx`, and `Name.quickCmp`. A function is replaced only when its declaration has the expected types. Known constants, maps that grow and shared objects go to Lean's own code. The two loops run only in an import and allocate less than Lean's code; the other two also run in tactics and keep the number of allocations, which Lean counts as heartbeats.
+`projects_native.blood` replaces functions of Lean's library that the start calls most: the loops of `finalizeImport` and `setImportedEntries`, the shift of `Array.insertIdx`, `Name.quickCmp`, and the search for known tokens in `addParserTokens`. A function is replaced only when its declaration has the expected types, and Lean's own code does every step that is not the plain case. The functions that also run in tactics keep the number of allocations, which Lean counts as heartbeats.
 
-`loeb.env_check.main ROOTS MODULE` imports a module with and without them and compares the sessions: constants, module indices, extension states and the global references. `IO.stdGenRef` is left out, because Lean seeds it from random bytes. A comparison holds two sessions; the one for `Mathlib.Order.Basic` needs 16 GB.
+`projects_delayed.blood` does not run the import of a scoped or simple extension before compiled code reads its state. The file describes the rules.
 
-| Module | Steps, Lean's code | Steps, native | Objects compared | Result |
-| --- | ---: | ---: | ---: | --- |
-| `Init` | 120,390,974 | 90,053,716 | 11,862,461 | equal |
-| `Mathlib.Order.Basic` | 250,956,532 | 146,303,349 | 36,799,382 | only `IO.stdGenRef` differs |
+`loeb.env_check.main ROOTS FILE.lean` runs the commands of a file with Lean's code alone and with these changes, forces the delayed states at the end or at random points, and compares the sessions: constants, module indices, extension states and global references. `IO.stdGenRef` is left out, because Lean seeds it from random bytes. Both sides run in this VM, so this shows that the changes have no effect; it does not compare the VM with Lean's own process. A global that only one side has evaluated is skipped. The fixture is `runtime/live/Scopes.lean`.
 
-The steps include the initializers. The run for `Mathlib.Order.Basic` was made before `IO.stdGenRef` was left out. Both sides run in this VM, so the comparison shows that the native functions change nothing; it does not compare the VM with Lean's own process. A global that only one side has evaluated is skipped.
+One `omega` with `import Mathlib.Order.Basic` took 5.9 s of CPU before the last three changes (one profile, sampled every ms): 3.1 s for Lean's code in the VM without the initializers, 1.0 s for the initializers, 0.6 s for the native import, 0.5 s to index the IR, 0.3 s for the kernel, 0.2 s to list the builtin initializers. Loading files, in several of these parts, was 0.9 s.
 
 ## Where compiled tactics spend their steps, and a faster code format
 

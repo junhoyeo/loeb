@@ -1,0 +1,193 @@
+namespace loeb.elab
+
+/// The entry of a map before a command changed it. A map that only grows needs no log: its
+/// length before the command is enough. `Map.remove` moves the last entry, so a list that is
+/// taken out, extended and put back does not keep its place.
+priv enum EnvUndo {
+    Attribute { attr: u64, len: u64 },
+    Syntax { key: (u64,u64), len: u64 },
+    Reducibility { name: u64, old: Option<Reducibility> },
+    Alias { name: u64, old: Option<Vec<u64>> },
+    Doc { name: u64 },
+    Hint { key: MetaKey, name: u64 },
+    Index { key: (u64,u64), old: Option<(u64,u64,u64)> },
+    Clauses { kind: u64, len: u64 },
+    Descr { name: u64 },
+    ScopedTokens { scope: u64, edges: u64, ends: u64 },
+}
+
+/// The sizes of the registries before a command. Names, terms, syntax, locals and metavariables
+/// stay after a failure, because nothing refers to the new ones any more.
+priv struct CommandMark {
+    trail: u64, consts: u64, ctx: u64, depth: u64,
+    instances: u64, scoped_instances: u64, defaults: u64, namespaces: u64, simp: u64, wildcard: u64,
+    ns: u64, universes: u64, stars: u64, opens: u64, scoped: u64, spellings: u64, annotations: u64, frames: u64,
+    proof_owner: u64, proof_index: u64, by_value: u64, sparse: u64, equations: u64, realized: u64,
+    dont_translate: u64, additive: u64, docs: u64,
+    rules: u64, edges: u64, ends: u64, cats: u64, heads: u64, executable: u64,
+}
+
+priv fn command_mark(mut s: State) -> CommandMark {
+    s.env.undo.clear()
+    CommandMark {
+        trail: s.meta.trail.len(), consts: s.env.consts.len(), ctx: s.ctx, depth: s.depth,
+        instances: s.env.instances.len(), scoped_instances: s.modules.extensions.scoped_instances.len(),
+        defaults: s.env.default_instances.len(), namespaces: s.env.namespaces.len(),
+        simp: s.modules.extensions.simp.len(), wildcard: s.meta.wildcard_hints.len(),
+        ns: s.scope.curr_namespace, universes: s.scope.universes.len(), stars: s.scope.star_levels.len(),
+        opens: s.scope.opens.len(), scoped: s.scope.scoped.len(), spellings: s.scope.spellings.len(),
+        annotations: s.scope.annotation_trail.len(), frames: s.scope.frames.len(),
+        proof_owner: s.scope.proof_owner, proof_index: s.scope.proof_index,
+        by_value: s.matching.by_value.len(), sparse: s.matching.sparse.len(), equations: s.tactics.made_equations.len(),
+        realized: s.matching.realized.len(), dont_translate: s.modules.extensions.additive.fixed.len(),
+        additive: s.modules.extensions.additive.rules.len(), docs: s.modules.extensions.additive.docs.len(),
+        rules: s.parser.registry.rules.len(), edges: s.parser.tokens.edges.len(), ends: s.parser.tokens.ends.len(),
+        cats: s.parser.registry.cats.len(), heads: s.parser.registry.nonreserved_heads.len(),
+        executable: s.parser.registry.local_executable.len(),
+    }
+}
+
+/// Append a declaration to the list of an attribute.
+priv fn command_attribute_add(mut s: State, attr: u64, name: u64) {
+    let names = s.env.attributes.remove(attr) ?? []
+    s.env.undo.push(.Attribute { attr, len: names.len() })
+    names.push(name)
+    s.env.attributes.insert(attr,move names)
+}
+
+priv fn command_set_cut(mut xs: Set<u64>, len: u64) {
+    while xs.len() > len { let last = xs.items_view()[xs.len()-1]; let _ = xs.remove(last) }
+}
+
+priv fn command_map_cut<V>(mut m: Map<u64,V>, len: u64) {
+    while m.len() > len { let last = m.keys_view()[m.len()-1]; let _ = m.remove(last) }
+}
+
+priv fn command_trie_cut(mut t: ParserTrie, edges: u64, ends: u64) {
+    while t.edges.len() > edges { let last = t.edges.keys_view()[t.edges.len()-1]; let _ = t.edges.remove(last) }
+    command_set_cut(mut t.ends,ends)
+}
+
+priv fn command_undo_entry(mut s: State, e: EnvUndo) {
+    match e {
+        .Attribute { attr, len } => {
+            let names = s.env.attributes.remove(attr) ?? []
+            names.truncate(len)
+            if len != 0 { s.env.attributes.insert(attr,move names) }
+        },
+        .Syntax { key, len } => {
+            let raw = s.env.attribute_syntax.remove(key) ?? []
+            raw.truncate(len)
+            if len != 0 { s.env.attribute_syntax.insert(key,move raw) }
+        },
+        .Reducibility { name, old } => { if old is .Some(r) { s.env.reducibility.insert(name,r) } else { let _ = s.env.reducibility.remove(name) } },
+        .Alias { name, old } => { if old is .Some(xs) { s.env.aliases.insert(name,xs.clone()) } else { let _ = s.env.aliases.remove(name) } },
+        .Doc { name } => { let _ = s.scope.inherited_docs.remove(name) },
+        .Hint { key, name } => {
+            let names = s.meta.hints.remove(key) ?? []
+            names.retain { n => n != name }
+            if !names.is_empty() { s.meta.hints.insert(key,move names) }
+        },
+        .Index { key, old } => { if old is .Some(v) { s.matching.aux_progress.insert(key,v) } else { let _ = s.matching.aux_progress.remove(key) } },
+        .Clauses { kind, len } => {
+            let clauses = s.parser.registry.clauses.remove(kind) ?? []
+            clauses.truncate(len)
+            if len != 0 { s.parser.registry.clauses.insert(kind,move clauses) }
+        },
+        .Descr { name } => { let _ = s.modules.extensions.descr_by_name.remove(name); let _ = s.parser.registry.abbreviations.remove(name) },
+        .ScopedTokens { scope, edges, ends } => {
+            let trie = s.parser.registry.scoped_tokens.remove(scope) ?? ParserTrie {}
+            command_trie_cut(mut trie,edges,ends)
+            if ends != 0 { s.parser.registry.scoped_tokens.insert(scope,move trie) }
+        },
+    }
+}
+
+/// The rules of a failed `syntax`, `notation` or `macro`.
+priv fn command_undo_rules(mut s: State, m: CommandMark) {
+    command_trie_cut(mut s.parser.tokens,m.edges,m.ends)
+    command_set_cut(mut s.parser.registry.cats,m.cats)
+    command_set_cut(mut s.parser.registry.nonreserved_heads,m.heads)
+    command_map_cut(mut s.parser.registry.local_executable,m.executable)
+    if s.parser.registry.rules.len() == m.rules { return }
+    s.parser.registry.kinds.retain { _, i => i < m.rules }
+    for k in s.parser.registry.by_token.keys_view().to_vec() {
+        if s.parser.registry.by_token.get_view(k) is .Some(xs) && xs.any({ i => i >= m.rules }) {
+            let xs = s.parser.registry.by_token.remove(k) ?? []
+            xs.retain { i => i < m.rules }
+            if !xs.is_empty() { s.parser.registry.by_token.insert(k,move xs) }
+        }
+    }
+    for k in s.parser.registry.fallback.keys_view().to_vec() {
+        if s.parser.registry.fallback.get_view(k) is .Some(xs) && xs.any({ i => i >= m.rules }) {
+            let xs = s.parser.registry.fallback.remove(k) ?? []
+            xs.retain { i => i < m.rules }
+            if !xs.is_empty() { s.parser.registry.fallback.insert(k,move xs) }
+        }
+    }
+    s.parser.registry.rules.truncate(m.rules)
+    s.parser.candidates = Map.new()
+    s.parser.cache = Map.new()
+}
+
+/// Undo a failed command. Constants that were only read from an imported module stay, with their
+/// index, because the kernel knows them by it.
+priv fn command_undo(mut s: State, m: CommandMark) fails { ElabError } {
+    if s.scope.frames.len() < m.frames { fail .Unsupported("undo of a closed scope") }
+    restore(mut s,m.trail)?
+    s.ctx = m.ctx
+    s.depth = m.depth
+    let gone: Set<u64> = Set.new()
+    for i in m.consts..s.env.consts.len() {
+        let n = s.env.consts[i].name
+        if s.modules.constants.contains(n) || s.modules.kernel_private.ids.contains(n) { continue }
+        let _ = gone.insert(n)
+        let _ = s.env.dropped.insert(i)
+        command_forget(mut s,i)
+    }
+    let log = std.mem.replace(mut s.env.undo,[])
+    log.reverse()
+    for e in log { command_undo_entry(mut s,e) }
+    truncate_instances(mut s,m.instances)
+    if s.modules.extensions.scoped_instances.len() > m.scoped_instances {
+        s.modules.extensions.scoped_instances.truncate(m.scoped_instances)
+        s.classes.scoped_source.retain { i, _ => i < m.scoped_instances }
+        instance_reset_index(mut s)
+    }
+    s.env.default_instances.truncate(m.defaults)
+    command_set_cut(mut s.env.namespaces,m.namespaces)
+    s.meta.wildcard_hints.truncate(m.wildcard)
+    if s.modules.extensions.simp.len() > m.simp {
+        s.modules.extensions.simp.truncate(m.simp)
+        s.tactics.simp = TacticSimpIndex { generated: std.mem.replace(mut s.tactics.simp.generated,Map.new()) }
+    }
+    term_restore_annotations(mut s,m.annotations)
+    s.scope.curr_namespace = m.ns
+    s.scope.universes.truncate(m.universes)
+    s.scope.star_levels.truncate(m.stars)
+    s.scope.opens.truncate(m.opens)
+    s.scope.scoped.truncate(m.scoped)
+    s.scope.spellings.truncate(m.spellings)
+    s.scope.frames.truncate(m.frames)
+    s.scope.proof_owner = m.proof_owner
+    s.scope.proof_index = m.proof_index
+    command_end_proof_cache(mut s,m.by_value,m.sparse)
+    command_set_cut(mut s.tactics.made_equations,m.equations)
+    command_set_cut(mut s.matching.realized,m.realized)
+    command_set_cut(mut s.modules.extensions.additive.fixed,m.dont_translate)
+    command_map_cut(mut s.modules.extensions.additive.rules,m.additive)
+    command_map_cut(mut s.modules.extensions.additive.docs,m.docs)
+    command_undo_rules(mut s,m)
+    if gone.is_empty() { return }
+    s.classes.cache.clear()
+    s.scope.proof_cache.retain { _, n => !gone.contains(n) }
+    s.tactics.simp_lemmas.retain { _, n => !gone.contains(n) }
+    for n in gone.items_view() {
+        let _ = s.scope.noncomputable_names.remove(n)
+        let _ = s.classes.out_levels.remove(n)
+        let _ = s.matching.smart.remove(n)
+        let _ = s.matching.rec_info.remove(n)
+        let _ = s.modules.extensions.matchers.remove(n)
+        let _ = s.tactics.simp.generated.remove(n)
+    }
+}

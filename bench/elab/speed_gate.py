@@ -13,14 +13,13 @@ than all the rest, and would hide a change of the elaborator.
 """
 import argparse
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 
 from compare import HERE, LEAN, absolute, frontend
 from measure import MODULES
-from speed import measure
+from speed import environment, measure
 
 BUDGETS = HERE / "speed-budgets.json"
 GROWTH = 1.05
@@ -64,8 +63,7 @@ def main():
     ap.add_argument("--update", action="store_true")
     args = ap.parse_args()
     prefix = Path(subprocess.check_output([*LEAN, "--print-prefix"], text=True).strip())
-    packages = sorted(args.mathlib.parent.glob("*/.lake/build/lib/lean"))
-    env = {**os.environ, "LEAN_PATH": ":".join(map(str, packages))}
+    env = environment(args.mathlib)
     if not args.update and not BUDGETS.exists():
         raise SystemExit(f"no recorded budgets: run with --update to write {BUDGETS.name}")
     budgets = {} if args.update else json.loads(BUDGETS.read_text())

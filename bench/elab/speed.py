@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""CPU time, instructions and memory of `loeb check` against `lean` on the same files.
+"""Time, instructions and memory of `loeb-elab` and `loeb check` against `lean` on the same files.
 
     python3 bench/elab/speed.py --loeb .build/loeb --loeb-elab .build/loeb-elab \\
         --mathlib MATHLIB --out .build/speed.json
 
 The groups of speed.json are never mixed:
   complete  files that Loeb finishes with the verdict of Lean, without compiled tactics
-  tactics   user files that run Lean's compiled tactics
+  tactics   files that run Lean's compiled tactics, and small ones that only seem to need them
   partial   files that Loeb finishes in part, compared per command that both finish
 
-A ratio exists only for a file with equal verdicts.
+A ratio exists only for a file with equal verdicts. The programs alternate, after one run of each
+that is not counted and fills the file cache.
+
+Both programs spend most of the time of a small file on its imports. `loeb_header` and `lean_header`
+run a file with only the header, so that `own` compares what is left: the commands of the file.
 """
 import argparse
 from bisect import bisect_right
@@ -18,36 +22,52 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 from statistics import median
 import subprocess
+import tempfile
+import time
 
 from compare import HERE, MATHLIB_OPTIONS, absolute, frontend, report
 
 TOOLCHAIN = ["elan", "run", "leanprover/lean4:v4.35.0", "lean"]
+# The linters that `lake build` switches on for Mathlib, from its lakefile.
+MATHLIB_LINTERS = [f"-Dweak.linter.{x}=true" for x in
+                   ("mathlibStandardSet", "style.header", "checkInitImports", "allScriptsDocumented")]
 # What options can switch off. `compiler.postponeCompile` acts only on files with `module`; no
-# option stops the compiler for other files.
-REDUCED = ["-Dlinter.all=false", "-Dcompiler.postponeCompile=true", "-DElab.async=false"]
+# option stops the compiler for other files. Lean keeps its threads: they are not work.
+REDUCED = ["-Dlinter.all=false", "-Dcompiler.postponeCompile=true"]
+MEASURES = ("wall_s", "cpu_s", "instructions", "footprint", "resident")
 NOT_IN_LOEB = ("compilation", "linting", "module linting")
 UNITS = {"s": 1000, "ms": 1, "us": .001, "µs": .001, "μs": .001, "ns": 1e-6}
 TOOK = re.compile(r"^(.*?) took ([0-9.]+)(ns|us|µs|μs|ms|s)$", re.M)
 ERROR_AT = re.compile(r":(\d+):(\d+): ")
 
 
+def environment(mathlib):
+    """LEAN_PATH as given, or the packages that `lake` or a checkout beside Mathlib has built."""
+    packages = [mathlib, *sorted((mathlib / ".lake/packages").glob("*")), *sorted(mathlib.parent.glob("*"))]
+    built = dict.fromkeys(p / ".lake/build/lib/lean" for p in packages if (p / ".lake/build/lib/lean").is_dir())
+    return {**os.environ, "LEAN_PATH": os.environ.get("LEAN_PATH") or ":".join(map(str, built))}
+
+
 def measure(command, env):
     """`footprint` is the memory of the process itself, compressed and swapped pages included.
     `resident` also counts the pages of mapped files that are in memory, but no swapped page, so it
     changes with the other load of the machine. Both programs map the .olean files."""
+    before, start = resource.getrusage(resource.RUSAGE_CHILDREN), time.perf_counter()
     p = subprocess.run(["/usr/bin/time", "-l", *command], capture_output=True, text=True,
                        env={**env, "LC_ALL": "C"}, cwd=HERE.parent.parent)
+    wall, after = time.perf_counter() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
     text, _, usage = p.stderr.rpartition(" real ")
     def count(label):
         found = re.search(r"(\d+)\s+" + label, usage)
         return int(found[1]) if found else None
-    seconds = re.search(r"([\d.]+) user\s+([\d.]+) sys", usage)
-    if not seconds:
+    if not usage:
         raise ValueError("no resource usage: " + p.stderr[-500:])
     return p.stdout + text, {
-        "exit": p.returncode, "cpu_s": round(float(seconds[1]) + float(seconds[2]), 2),
+        "exit": p.returncode, "wall_s": round(wall, 4), "cpu_s": round(cpu, 4),
         "instructions": count("instructions retired"), "footprint": count("peak memory footprint"),
         "resident": count("maximum resident set size"),
     }
@@ -66,6 +86,8 @@ def verdict(code, output):
 def alternate(programs, env, repeats):
     samples, outputs = defaultdict(list), {}
     order = list(programs)
+    for name in order:
+        measure(programs[name], env)
     for i in range(repeats):
         for name in order[i % len(order):] + order[:i % len(order)]:
             output, usage = measure(programs[name], env)
@@ -77,30 +99,61 @@ def alternate(programs, env, repeats):
 
 
 def medians(samples):
-    return {name: {k: median(s[k] for s in runs) for k in ("cpu_s", "instructions", "footprint", "resident")}
+    return {name: {k: median(s[k] for s in runs) for k in MEASURES}
             for name, runs in samples.items()}
+
+
+def header(command, source, env):
+    """The source up to its first command."""
+    p = subprocess.run(command, capture_output=True, text=True, env=env, cwd=HERE.parent.parent)
+    for line in p.stdout.splitlines():
+        row = json.loads(line)
+        if "status" in row:
+            return source[:row["start"]]
+    raise ValueError("no command: " + p.stderr[-300:])
+
+
+def own_ratio(m, lean, measure):
+    """Loeb against Lean without the imports; None when Lean's share is within the noise."""
+    ours, theirs = m["loeb_elab"][measure] - m["loeb_header"][measure], m[lean][measure] - m["lean_header"][measure]
+    return round(ours / theirs, 3) if theirs > 0.02 * m[lean][measure] else None
 
 
 def whole_file(entry, args, env, lean):
     file = args.locate(entry)
-    options = MATHLIB_OPTIONS if entry.startswith("Mathlib.") else []
-    loeb = [args.loeb, "check", str(file), "--search", args.lib]
-    programs = {"loeb": loeb, "lean": [lean, *options, str(file)],
-                "lean_reduced": [lean, *options, *REDUCED, str(file)]}
+    in_mathlib = entry.startswith("Mathlib.")
+    options, package = (MATHLIB_OPTIONS, args.mathlib) if in_mathlib else ([], None)
+    elab = frontend(args.loeb_elab, file, package)
     load = os.getloadavg()
-    samples, outputs = alternate(programs, env, args.repeats)
+    with tempfile.TemporaryDirectory() as tmp:
+        head = Path(tmp) / "Header.lean"
+        head.write_bytes(header(elab, file.read_bytes(), env))
+        programs = {"loeb_elab": elab, "loeb": [args.loeb, "check", str(file), "--search", args.lib],
+                    "lean": [lean, *options, *(MATHLIB_LINTERS if in_mathlib else []), str(file)],
+                    "lean_reduced": [lean, *options, *REDUCED, str(file)],
+                    "loeb_header": [args.loeb_elab, str(head), *elab[2:]],
+                    "lean_header": [lean, *options, *REDUCED, str(head)]}
+        if args.no_check:
+            del programs["loeb"]
+        samples, outputs = alternate(programs, env, args.repeats)
     verdicts = {k: verdict(samples[k][0]["exit"], outputs[k]) for k in programs}
     row = {"file": entry, "load": [load, os.getloadavg()], "verdicts": verdicts,
            "median": medians(samples), "samples": samples}
     # The verdict alone does not show that the terms are Lean's. Library files have a reference.
     row["same_terms"] = report(file, args.loeb_elab, args.mathlib if options else None)["all_same"] \
         if args.verify and not entry.endswith(".lean") else None
-    if verdicts["loeb"] == verdicts["lean"] != ["unfinished"]:
-        row["ratio"] = {other: {k: round(row["median"]["loeb"][k] / row["median"][other][k], 3)
-                                for k in ("cpu_s", "instructions", "footprint", "resident")}
+    m = row["median"]
+    # loeb-elab reports a rejected command in its rows, without a position in Lean's format.
+    # `loeb check` stops there as Lean does not: a rejected file compares less work.
+    same = verdicts["lean"] == verdicts.get("loeb") and verdicts["loeb_elab"] == ["rejected"]
+    if verdicts["lean"] == verdicts["loeb_elab"] == ["accepted"] or same and verdicts["lean"][0] == "rejected":
+        row["ratio"] = {other: {k: round(m["loeb_elab"][k] / m[other][k], 3) for k in MEASURES}
                         for other in ("lean", "lean_reduced")}
-    else:
-        row["first_output"] = outputs["loeb"][-400:]
+        if verdicts["loeb_header"] == verdicts["lean_header"] == ["accepted"]:
+            row["own"] = {other: {k: own_ratio(m, other, k) for k in ("cpu_s", "instructions")}
+                          for other in ("lean", "lean_reduced")}
+    if "loeb" in verdicts and verdicts["loeb"] != verdicts["lean"]:
+        row["check_output"] = outputs["loeb"][-400:]
     return row
 
 
@@ -172,10 +225,10 @@ def show(result):
     for group in ("complete", "tactics"):
         for r in result.get(group, []):
             m = r["median"]
-            cells = [f"{k} {m[k]['cpu_s']:.2f} s {m[k]['instructions']/1e9:.2f} G {m[k]['footprint']/1e6:.0f} MB "
-                     f"(resident {m[k]['resident']/1e6:.0f})"
-                     for k in ("loeb", "lean", "lean_reduced")]
-            ratio = f"cpu {r['ratio']['lean']['cpu_s']} instr {r['ratio']['lean']['instructions']}" \
+            cells = [f"{k} {m[k]['wall_s']:.2f} s, cpu {m[k]['cpu_s']:.2f} s, {m[k]['instructions']/1e9:.2f} G, "
+                     f"{m[k]['footprint']/1e6:.0f} MB"
+                     for k in ("loeb_elab", "lean", "lean_reduced")]
+            ratio = " ".join(f"{k} {v}" for k, v in r["ratio"]["lean_reduced"].items()) \
                 if "ratio" in r else f"no ratio: {r['verdicts']}"
             print(f"{group:9} {r['file']}: {' | '.join(cells)} | {ratio}")
     for r in result.get("partial", []):
@@ -192,13 +245,13 @@ def main():
     ap.add_argument("--group", choices=("complete", "tactics", "partial"), action="append")
     ap.add_argument("--only", help="part of a file name")
     ap.add_argument("--repeats", type=int, default=5)
+    ap.add_argument("--no-check", action="store_true", help="leave out `loeb check`, for slow files")
     ap.add_argument("--verify", action="store_true", help="compare the terms of library files with Lean's")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
     prefix = Path(subprocess.check_output([*TOOLCHAIN, "--print-prefix"], text=True).strip())
     lean, args.lib = str(prefix / "bin/lean"), str(prefix / "lib/lean")
-    packages = sorted((args.mathlib.parent).glob("*/.lake/build/lib/lean"))
-    env = {**os.environ, "LEAN_PATH": ":".join(map(str, packages))}
+    env = environment(args.mathlib)
 
     def locate(entry):
         if entry.endswith(".lean"):

@@ -1,0 +1,6 @@
+-- `grind` makes congruence theorems such as `List.getLast.hcongr_3` once for the file.
+theorem firstCongr (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) (h : a = b) : a.getLast ha = b.getLast hb := by grind
+theorem secondCongr (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) (h : a = b) : b.getLast hb = a.getLast ha := by grind
+theorem twice (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) (h : a = b) :
+    a.head ha = b.head hb ∧ b.head hb = a.head ha := ⟨by grind, by grind⟩
+theorem last (p : Prop) (h : p) : p := by grind

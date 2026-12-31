@@ -71,12 +71,35 @@ structure DispatchScope where
   exporting : Nat
   aux : Array AuxTheorem
 
+/-- A goal that the tactic left. -/
+structure Residual where
+  /-- Its place in the list of goals. -/
+  position : Nat
+  /-- 1 when unification may assign it. -/
+  natural : Nat
+  locals : Array Nat
+
 structure Answer where
   value : Expr
   type : Expr
-  remaining : Nat
+  remaining : Array Residual
   aux : Array AuxTheorem
   auxIdx : Nat
+
+/-- Add a declaration that the native kernel accepted. Lean makes a reserved one, as `f.hcongr_2` or
+    `f.eq_1`, on demand and registers data with it, so it has to come from Lean's own action. -/
+def addAccepted (d : Declaration) : CoreM Unit := do
+  if let [n] := d.getNames then
+    if isReservedName (← getEnv) n then
+      if (← getEnv).containsOnBranch n then return
+      executeReservedNameAction n
+      if (← getEnv).containsOnBranch n then return
+  addDecl d
+
+/-- `mkAuxLemma` may reuse this theorem for the same statement. -/
+def cacheLemma (n : Name) (levelParams : List Name) (type : Expr) : CoreM Unit := do
+  let isPrivate := !(← getEnv).header.isModule || isPrivateName n
+  modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert {type, isPrivate, defeq := false} (n, levelParams)⟩)
 
 private def optionsOf (scope : DispatchScope) : IO Options := do
   let decls ← getOptionDecls
@@ -98,10 +121,8 @@ private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM 
   ctx.runMetaM <| withCurrHeartbeats do
     for ns in scope.activeScopes do activateScoped ns
     for d in scope.aux do
-      addDecl <| .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
-      if d.cached == 1 then
-        let key := {type := d.type, isPrivate := !env.header.isModule || isPrivateName d.name, defeq := false}
-        modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert key (d.name, d.levelParams)⟩)
+      addAccepted <| .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
+      if d.cached == 1 then cacheLemma d.name d.levelParams d.type
     withTheReader Core.Context (fun c => { c with quotContext := scope.quotation, currMacroScope := scope.nextScope }) do
       modifyThe Core.State fun st => { st with
         nextMacroScope := scope.nextScope+1
@@ -113,6 +134,24 @@ private def auxOrder (n : Name) : Nat :=
   match n with
   | .str _ s => ((s.splitOn "_").getLast?.bind String.toNat?).getD 0
   | _ => 0
+
+/-- Move each theorem behind the ones that it uses. A reserved theorem has no number of the generator. -/
+private def dependencyOrder (ds : Array AuxTheorem) : Array AuxTheorem := Id.run do
+  let mut out := #[]
+  let mut done : NameSet := {}
+  let mut stack := ds.toList.map (·, false)
+  while !stack.isEmpty do
+    let (d, ready) :: rest := stack | break
+    stack := rest
+    if done.contains d.name then continue
+    if ready then
+      out := out.push d
+      done := done.insert d.name
+    else
+      let used := d.type.getUsedConstants ++ d.value.getUsedConstants
+      let deps := ds.filter fun e => e.name != d.name && used.contains e.name && !done.contains e.name
+      stack := deps.toList.map (·, false) ++ (d, true) :: rest
+  return out
 
 /-- The theorems of `ext` that `env` lacks, or none when it also has another new constant. -/
 private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := Id.run do
@@ -126,29 +165,63 @@ private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := I
       | some (m,_) => m == n
       | none => false
     out := out.push ⟨n, t.levelParams, t.type, t.value, if known true || known false then 1 else 0⟩
-  return some (out.qsort fun a b => auxOrder a.name < auxOrder b.name)
+  return some (dependencyOrder (out.qsort fun a b => auxOrder a.name < auxOrder b.name))
 
-/-- A residual goal in the original local context becomes a typed argument of
-    the closed proof. Its binder name carries Lean's goal tag. -/
+/-- The locals of a residual goal in order. An incoming local with the same declaration is its
+    index plus two. Every other local is new: zero, or one when it is an implementation detail.
+    The new ones are returned too. None when one of them is a `let`. -/
+private def residualLocals (xs : Array Expr) (g : MVarId) : MetaM (Option (Array Expr × Array Nat)) := do
+  let outer ← getLCtx
+  let mut extra : Array Expr := #[]
+  let mut order := #[]
+  for d in (← g.getDecl).lctx do
+    let kept ← do
+      let some i := xs.idxOf? d.toExpr | pure none
+      let some old := outer.find? d.fvarId | pure none
+      let news := extra
+      let same (a b : Expr) : MetaM Bool := do
+        let b ← instantiateMVars b
+        return (← instantiateMVars a) == b && !b.hasAnyFVar fun f => news.contains (.fvar f)
+      let sameValue ← match old.value? (allowNondep := true), d.value? (allowNondep := true) with
+        | some a, some b => same a b
+        | none, none => pure true
+        | _, _ => pure false
+      if old.userName == d.userName && old.kind == d.kind && old.binderInfo == d.binderInfo && sameValue
+          && (← same old.type d.type) then pure (some i) else pure none
+    if let some i := kept then order := order.push (i + 2)
+    else
+      if d.isLet then return none
+      extra := extra.push d.toExpr
+      order := order.push (if d.isImplementationDetail then 1 else 0)
+  return some (extra, order)
+
+/-- Each residual goal becomes a typed argument of the closed proof: a function of the locals that
+    the incoming goal does not have. Its binder name carries Lean's goal tag. A goal comes after the
+    goals that its statement mentions, and keeps its place in Lean's list. -/
 private def abstractRemaining (xs : Array Expr) (goal : Expr) (rest : List MVarId) :
-    MetaM (Option Expr) := do
-  let mut ds := #[]
-  let ids := xs.map Expr.fvarId!
-  for g in rest do
-    let d ← g.getDecl
-    if d.lctx.getFVarIds != ids || (← g.isAssigned) || (← g.isDelayedAssigned) then return none
-    if d.localInstances != (← getLocalInstances) then return none
-    let t ← instantiateMVars d.type
+    MetaM (Option (Expr × Array Residual)) :=
+  go rest.length (rest.toArray.zipIdx) #[] #[]
+where
+  ready (g : MVarId) : MetaM (Option (Expr × Array Expr × Array Nat)) := do
+    if (← g.isAssigned) || (← g.isDelayedAssigned) then return none
+    let some (extra, order) ← residualLocals xs g | return none
+    let t ← instantiateMVars (← g.withContext do mkForallFVars extra (← g.getType) (usedLetOnly := false))
     if t.hasMVar then return none
-    ds := ds.push (← g.getTag, t)
-  let p ← instantiateMVars goal
-  withLocalDeclsDND ds fun hs => do
-    let pairs := rest.toArray.zip hs
-    let p := p.replace fun e => do
-      let .mvar id := e | none
-      return (← pairs.find? (·.1 == id)).2
+    return some (t, extra, order)
+  go : Nat → Array (MVarId × Nat) → Array Expr → Array Residual → MetaM (Option (Expr × Array Residual))
+  | 0, _, hs, gs => do
+    let p ← instantiateMVars goal
     if p.hasMVar then return none
-    return some (← mkLambdaFVars hs p)
+    return some (← mkLambdaFVars hs p, gs)
+  | n+1, todo, hs, gs => do
+    for h : i in [0:todo.size] do
+      let (g, position) := todo[i]
+      if let some (t, extra, order) ← ready g then
+        let natural := if (← g.getKind) matches .natural then 1 else 0
+        return ← withLocalDeclD (← g.getTag) t fun h => do
+          g.assign (mkAppN h extra)
+          go n (todo.eraseIdxIfInBounds i) (hs.push h) (gs.push ⟨position, natural, order⟩)
+    return none
 
 /-- Both term and tactic calls use the active attribute table. New theorems are returned with
     Lean's names for them. Other new constants, and those of an `example`, are inlined. -/
@@ -163,30 +236,30 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
       unless !(Elab.Tactic.tacticElabAttribute.getEntries (← getEnv) stx.getKind).isEmpty do
         return none
     let (out, ext) ← withoutModifyingEnv' <| withLocals target hidden (fun xs body => do
-      let (val, count) ← if isTerm then do
+      let (val, goals) ← if isTerm then do
         let v ← Elab.Term.TermElabM.run' (Elab.Term.elabTermAndSynthesize stx (if hasExpected then some body else none))
           ctx {levelNames := scope.universes}
-        pure (v, 0)
+        pure (v, #[])
       else do
         let hole ← mkFreshExprMVar body .syntheticOpaque
         let (rest, _) ← Elab.runTactic hole.mvarId! stx ctx {levelNames := scope.universes}
-        let some p ← abstractRemaining xs hole rest | return none
-        pure (p, rest.length)
+        let some r ← abstractRemaining xs hole rest | return none
+        pure r
       let val ← instantiateMVars val
       let ty ← instantiateMVars (← inferType val)
-      if hasExpected && count == 0 then unless ← isDefEq ty body do throwError "compiled result has wrong type"
+      if hasExpected && goals.isEmpty then unless ← isDefEq ty body do throwError "compiled result has wrong type"
       let val ← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false)
       let ty ← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false)
       if val.hasMVar || ty.hasMVar || val.hasFVar || ty.hasFVar || val.hasSorry || ty.hasSorry then
         throwError "incomplete compiled result"
-      return some (val,ty,count)) #[] hidden.size
-    let some (val,ty,count) := out | return none
+      return some (val,ty,goals)) #[] hidden.size
+    let some (val,ty,goals) := out | return none
     let auxIdx := (← getDeclNGen).idx
     if !scope.declName.isAnonymous then
       if let some aux := newTheorems (← getEnv) ext then
         if aux.any fun d => d.type.hasSorry || d.value.hasSorry then throwError "incomplete compiled result"
-        return some ⟨val, ty, count, aux, auxIdx⟩
-    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, count, #[], auxIdx⟩
+        return some ⟨val, ty, goals, aux, auxIdx⟩
+    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx⟩
   let some answer := r | throw <| IO.Error.unsupportedOperation 0 s!"unhandled syntax or residual goals: {stx.getKind}"
   return answer
 

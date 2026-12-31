@@ -104,10 +104,27 @@ or another oracle are refused.
 The report states the limit. A file with a timeout at one limit and a result at
 another is not a change of the elaborator.
 
+`library.py --jobs N --memory GB` measures several files at once. It admits a
+file when the memory recorded in `library-cost.json` fits beside the running
+ones. `--cache DIR` keeps Lean's references, keyed by source, oracle, Lean
+version and search path. A file whose process is killed from outside is
+repeated once and never recorded. `library_server.sh REVISION` builds the
+driver and does all of this with 16 GB.
+
 The driver loads compiled tactics from `LOEB_RUNTIME_DIR`, by default
 `runtime/compiled` of the working directory. Run the scripts from the checkout
 that the driver was built from. The survey records the digests of these files
 and refuses to start without them.
+
+## Canary
+
+`canary.sh BASE.json` checks ten library files by declaration name in about
+half a minute with 8 GB, once Lean's references are cached. It needs a built
+`.build/loeb-elab`, `MATHLIB` and `LEAN_PATH`. Exit 1 means a lost declaration
+or a newly wrong type; exit 2 means that a file was not measured and says
+nothing about the change. It writes `.build/canary.json`, the next base. Make a
+base from a survey with `canary.py --from-survey DIR OUT.json`. The canary does
+not replace the survey of the 80 files.
 
 ## End-to-end time
 
