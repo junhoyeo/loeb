@@ -46,14 +46,20 @@ end Loeb.Runtime
 
 namespace Loeb.Runtime
 
-/-- A theorem that the current command made before this request, or made by it. -/
+/-- A theorem that the current command made before this request, or made by it, or a definition that
+    Lean makes on demand, as the splitter of a matcher. -/
 structure AuxTheorem where
   name : Name
   levelParams : List Name
   type : Expr
   value : Expr
-  /-- 1 when `mkAuxLemma` may reuse it. -/
+  /-- 1 when `mkAuxLemma` may reuse it, 2 for a definition. -/
   cached : Nat
+
+def AuxTheorem.toDeclaration (d : AuxTheorem) : Declaration :=
+  if d.cached == 2 then
+    .defnDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value, hints := .abbrev, safety := .safe}
+  else .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
 
 /-- Scope at the source position, passed independently from the command's environment. -/
 structure DispatchScope where
@@ -70,6 +76,8 @@ structure DispatchScope where
   auxIdx : Nat
   exporting : Nat
   aux : Array AuxTheorem
+  /-- 1 inside the tactic `classical`. -/
+  classical : Nat
 
 /-- A goal that the tactic left. -/
 structure Residual where
@@ -78,6 +86,9 @@ structure Residual where
   /-- 1 when unification may assign it. -/
   natural : Nat
   locals : Array Nat
+  /-- The values of its new `let` variables, each a function of the incoming locals and of the new
+      ones before it. The types of the binders have no meaning. -/
+  values : Array Expr
 
 structure Answer where
   value : Expr
@@ -86,13 +97,18 @@ structure Answer where
   aux : Array AuxTheorem
   auxIdx : Nat
 
+/-- The reserved name that Lean makes `n` for: `n` itself, or a prefix as in `m.splitter._sparseCasesOn_1`. -/
+def reservedOwner? (env : Environment) : Name → Option Name
+  | .anonymous => none
+  | n@(.str p _) | n@(.num p _) => reservedOwner? env p <|> if isReservedName env n then some n else none
+
 /-- Add a declaration that the native kernel accepted. Lean makes a reserved one, as `f.hcongr_2` or
     `f.eq_1`, on demand and registers data with it, so it has to come from Lean's own action. -/
 def addAccepted (d : Declaration) : CoreM Unit := do
   if let [n] := d.getNames then
-    if isReservedName (← getEnv) n then
+    if let some owner := reservedOwner? (← getEnv) n then
       if (← getEnv).containsOnBranch n then return
-      executeReservedNameAction n
+      executeReservedNameAction owner
       if (← getEnv).containsOnBranch n then return
   addDecl d
 
@@ -120,8 +136,9 @@ private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM 
   let ctx : PPContext := {env, currNamespace := scope.currNamespace, openDecls := scope.opens, opts := ← optionsOf scope}
   ctx.runMetaM <| withCurrHeartbeats do
     for ns in scope.activeScopes do activateScoped ns
+    if scope.classical == 1 then addInstance ``Classical.propDecidable .local 10
     for d in scope.aux do
-      addAccepted <| .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
+      addAccepted d.toDeclaration
       if d.cached == 1 then cacheLemma d.name d.levelParams d.type
     withTheReader Core.Context (fun c => { c with quotContext := scope.quotation, currMacroScope := scope.nextScope }) do
       modifyThe Core.State fun st => { st with
@@ -153,13 +170,18 @@ private def dependencyOrder (ds : Array AuxTheorem) : Array AuxTheorem := Id.run
       stack := deps.toList.map (·, false) ++ (d, true) :: rest
   return out
 
-/-- The theorems of `ext` that `env` lacks, or none when it also has another new constant. -/
+/-- The theorems of `ext` that `env` lacks and the definitions that Lean made on demand, or none when
+    it also has another new constant. -/
 private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := Id.run do
   let old := env.toKernelEnv
   let lemmas := (auxLemmasExt.getState ext).lemmas
   let mut out := #[]
   for (n,c) in ext.toKernelEnv.constants.map₂.toList do
     if (old.find? n).isSome then continue
+    if let .defnInfo d := c then
+      unless d.hints matches .abbrev && d.safety matches .safe && (reservedOwner? ext n).isSome do return none
+      out := out.push ⟨n, d.levelParams, d.type, d.value, 2⟩
+      continue
     let .thmInfo t := c | return none
     let known (isPrivate : Bool) := match lemmas.find? {type := t.type, isPrivate, defeq := false} with
       | some (m,_) => m == n
@@ -168,12 +190,14 @@ private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := I
   return some (dependencyOrder (out.qsort fun a b => auxOrder a.name < auxOrder b.name))
 
 /-- The locals of a residual goal in order. An incoming local with the same declaration is its
-    index plus two. Every other local is new: zero, or one when it is an implementation detail.
-    The new ones are returned too. None when one of them is a `let`. -/
-private def residualLocals (xs : Array Expr) (g : MVarId) : MetaM (Option (Array Expr × Array Nat)) := do
+    index plus four. Every other local is new: zero, plus one when it is an implementation detail,
+    plus two when it is a `let`. The new ones are returned too, with the values of the `let`s. -/
+private def residualLocals (xs : Array Expr) (g : MVarId) :
+    MetaM (Option (Array Expr × Array Nat × Array Expr)) := do
   let outer ← getLCtx
   let mut extra : Array Expr := #[]
   let mut order := #[]
+  let mut values := #[]
   for d in (← g.getDecl).lctx do
     let kept ← do
       let some i := xs.idxOf? d.toExpr | pure none
@@ -188,12 +212,16 @@ private def residualLocals (xs : Array Expr) (g : MVarId) : MetaM (Option (Array
         | _, _ => pure false
       if old.userName == d.userName && old.kind == d.kind && old.binderInfo == d.binderInfo && sameValue
           && (← same old.type d.type) then pure (some i) else pure none
-    if let some i := kept then order := order.push (i + 2)
+    if let some i := kept then order := order.push (i + 4)
     else
-      if d.isLet then return none
+      if let some v := d.value? then
+        let v ← instantiateMVars v
+        if v.hasMVar then return none
+        let binders := xs ++ extra
+        values := values.push <| binders.foldr (fun _ e => .lam `x (.sort .zero) e .default) (v.abstract binders)
       extra := extra.push d.toExpr
-      order := order.push (if d.isImplementationDetail then 1 else 0)
-  return some (extra, order)
+      order := order.push ((if d.isImplementationDetail then 1 else 0) + if d.isLet then 2 else 0)
+  return some (extra, order, values)
 
 /-- Each residual goal becomes a typed argument of the closed proof: a function of the locals that
     the incoming goal does not have. Its binder name carries Lean's goal tag. A goal comes after the
@@ -202,12 +230,21 @@ private def abstractRemaining (xs : Array Expr) (goal : Expr) (rest : List MVarI
     MetaM (Option (Expr × Array Residual)) :=
   go rest.length (rest.toArray.zipIdx) #[] #[]
 where
-  ready (g : MVarId) : MetaM (Option (Expr × Array Expr × Array Nat)) := do
+  /-- The statement as a function of `extra`. A `let` variable is bound like any other, so its use
+      as an argument stays the variable of the proof around it. -/
+  statement (g : MVarId) (extra : Array Expr) : MetaM Expr := g.withContext do
+    let t ← instantiateMVars (← g.getType)
+    if ← extra.allM fun x => return !(← x.fvarId!.isLetVar) then
+      return ← instantiateMVars (← mkForallFVars extra t (usedLetOnly := false))
+    extra.foldrM (init := t) fun x t => do
+      let d ← x.fvarId!.getDecl
+      return .forallE d.userName (← instantiateMVars d.type) (t.abstract #[x]) d.binderInfo
+  ready (g : MVarId) : MetaM (Option (Expr × Array Expr × Array Nat × Array Expr)) := do
     if (← g.isAssigned) || (← g.isDelayedAssigned) then return none
-    let some (extra, order) ← residualLocals xs g | return none
-    let t ← instantiateMVars (← g.withContext do mkForallFVars extra (← g.getType) (usedLetOnly := false))
+    let some (extra, order, values) ← residualLocals xs g | return none
+    let t ← statement g extra
     if t.hasMVar then return none
-    return some (t, extra, order)
+    return some (t, extra, order, values)
   go : Nat → Array (MVarId × Nat) → Array Expr → Array Residual → MetaM (Option (Expr × Array Residual))
   | 0, _, hs, gs => do
     let p ← instantiateMVars goal
@@ -216,11 +253,11 @@ where
   | n+1, todo, hs, gs => do
     for h : i in [0:todo.size] do
       let (g, position) := todo[i]
-      if let some (t, extra, order) ← ready g then
+      if let some (t, extra, order, values) ← ready g then
         let natural := if (← g.getKind) matches .natural then 1 else 0
         return ← withLocalDeclD (← g.getTag) t fun h => do
           g.assign (mkAppN h extra)
-          go n (todo.eraseIdxIfInBounds i) (hs.push h) (gs.push ⟨position, natural, order⟩)
+          go n (todo.eraseIdxIfInBounds i) (hs.push h) (gs.push ⟨position, natural, order, values⟩)
     return none
 
 /-- Both term and tactic calls use the active attribute table. New theorems are returned with
@@ -251,6 +288,9 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
       let val ← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false)
       let ty ← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false)
       if val.hasMVar || ty.hasMVar || val.hasFVar || ty.hasFVar || val.hasSorry || ty.hasSorry then
+        -- Lean's tactics log an error of a nested proof and go on with `sorry`.
+        for msg in (← Core.getMessageLog).toList do
+          if msg.severity matches .error then throwError "incomplete compiled result: {msg.data}"
         throwError "incomplete compiled result"
       return some (val,ty,goals)) #[] hidden.size
     let some (val,ty,goals) := out | return none
