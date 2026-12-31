@@ -1,32 +1,269 @@
 namespace loeb.elab
 
-/// Compare the translation of each local pair with both bodies available. Read private
-/// bodies only from the module under test, not its entire transitive import closure.
-priv fn additive_compare(mut s: State, source: u64, rule: AdditiveRule) -> str fails { ElabError } {
-    if source == rule.target { return "self" }
-    let .Some(a) = s.modules.recovery.constants.get_cloned(source) else { return "external" }
-    let .Some(b) = s.modules.recovery.constants.get_cloned(rule.target) else { return "external" }
-    let src = module_constant(mut s.modules.recovery.image,mut s.names,mut s.terms,a,source)?
-    let tgt = module_constant(mut s.modules.recovery.image,mut s.names,mut s.terms,b,rule.target)?
-    let .Some(expected) = additive_value(tgt) else { return "no-value" }
-    if additive_value(src).is_none() { return "no-value" }
-    if rule.nested || rule.unfold || !rule.universes.is_empty() { return "complex-rule" }
-    let (result,_) = additive_copy(mut s,src,rule.target,[],rule.cycles)?
-    let cache: Map<u64,u64> = Map.new()
-    if result.params != tgt.params || induct_alpha(mut s.terms,result.ty,mut cache) != induct_alpha(mut s.terms,tgt.ty,mut cache) {
-        return "type"
+/// Private auxiliary lemmas of the module under test are readable only from its own image.
+priv fn additive_load_private(mut s: State, e: u64) fails { ElabError } {
+    let todo: Vec<u64> = [e]
+    let seen: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let t = todo.pop() ?? break
+        if !seen.insert(t) { continue }
+        match s.terms.at(t) {
+            .Const { name, .. } => {
+                if find_const(mut s,name)?.is_some() { continue }
+                let .Some(addr) = s.modules.recovery.constants.get_cloned(name) else { continue }
+                let c = module_constant(mut s.modules.recovery.image,mut s.names,mut s.terms,addr,name)?
+                match c.kind {
+                    .Definition { value, .. } | .Theorem(value) | .Opaque(value) => todo.push(value),
+                    _ => {},
+                }
+                todo.push(c.ty)
+                let _ = s.add_const(move c)
+            },
+            .App { fun, arg } => { todo.push(fun); todo.push(arg) },
+            .Lam { ty, body, .. } | .Pi { ty, body, .. } => { todo.push(ty); todo.push(body) },
+            .Let { ty, value, body, .. } => { todo.push(ty); todo.push(value); todo.push(body) },
+            _ => {},
+        }
     }
-    let .Some(got) = additive_value(result) else { return "no-value" }
-    if induct_alpha(mut s.terms,got,mut cache) != induct_alpha(mut s.terms,expected,mut cache) { return "value" }
-    "match"
 }
 
-pub fn additive_corpus(roots: Vec<str>, mod: str) needs { std.sys.Fs, std.sys.Stdio } fails { ElabError } {
+/// Compare the translation of each local pair with both bodies available. Read private
+/// bodies only from the module under test, not its entire transitive import closure.
+/// Start positions (line, column) from Lean.declRangeExt of the module under test.
+priv fn additive_ranges(mut img: ModuleImage, mut ns: Names) -> Map<u64,(u64,u64)> fails { ElabError } {
+    let out: Map<u64,(u64,u64)> = Map.new()
+    let r = module_root(img)?
+    let a = module_array(img,module_child(img,r,4)?)?
+    let ranges = ns.of("Lean.declRangeExt")
+    for i in 0..module_count(img,a) {
+        let pair = module_obj(img,module_item(img,a,i)?)?
+        if module_named(mut img,mut ns,pair,0)? != ranges { continue }
+        let es = module_array(img,module_child(img,pair,1)?)?
+        for j in 0..module_count(img,es) {
+            let e = module_obj(img,module_item(img,es,j)?)?
+            let n = module_named(mut img,mut ns,e,0)?
+            let rr = module_obj(img,module_child(img,e,1)?)?
+            let r0 = module_obj(img,module_child(img,rr,0)?)?
+            let pos = module_obj(img,module_child(img,r0,0)?)?
+            out.insert(n,(module_field_nat(img,pos,0)?,module_field_nat(img,pos,1)?))
+        }
+    }
+    out
+}
+
+/// The attribute text from the declaration's range start to the end of its arguments.
+priv fn additive_attr_text(lines: Vec<str>, line: u64, col: u64) -> str {
+    if line == 0 || line > lines.len() { return "" }
+    let first = lines[line-1].clone()
+    if col >= first.len() { return "" }
+    let rest = first[col..first.len()].clone()
+    if !rest.starts_with("to_additive") { return rest }
+    let next = line+1
+    let depth0 = 1i64
+    for b in std.bytes.of_str(rest.clone()) { if b == 91 || b == 40 { depth0 += 1 } else if b == 93 || b == 41 { depth0 -= 1 } }
+    while next <= lines.len() && depth0 > 0 {
+        rest.push(" "); rest.push(lines[next-1].clone())
+        for b in std.bytes.of_str(lines[next-1]) { if b == 91 || b == 40 { depth0 += 1 } else if b == 93 || b == 41 { depth0 -= 1 } }
+        next += 1
+    }
+    let depth = 1i64
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 91 || b == 40 { depth += 1 } else if b == 93 || b == 41 { depth -= 1 }
+        if depth == 0 { end = i; break }
+    }
+    rest[0..end].clone()
+}
+
+/// Options of the source attribute, by the project parser, with the source binder names.
+priv fn additive_source_config(mut s: State, text: str, ty: u64) -> AdditiveConfig fails { ElabError } {
+    if text.is_empty() { return AdditiveConfig {} }
+    let hint_atom = if text.starts_with("to_additive existing") { "existing" } else if text.starts_with("to_additive self") { "self" } else { "" }
+    let cfg = AdditiveConfig {}
+    let names = additive_params(s.terms,ty)
+    let i = 0u64
+    while i < text.len() {
+        let open = text.find_from("(dont_translate :=",i) ?? text.len()
+        let rel = text.find_from("(relevant_arg :=",i) ?? text.len()
+        let re = text.find_from("(reorder :=",i) ?? text.len()
+        let next = std.num.min(std.num.min(open,rel),re)
+        if next >= text.len() { break }
+        let close = 0u64
+        let depth = 0i64
+        let j = next
+        while j < text.len() {
+            let b = text.byte(j)
+            if b == 40 { depth += 1 } else if b == 41 { depth -= 1; if depth == 0 { close = j; break } }
+            j += 1
+        }
+        if close == 0 { close = text.len() }
+        let body = text[next..close].clone()
+        if next == open {
+            let words = body.split(" ")
+            for tok in words.slice(2,words.len()) {
+                if tok.is_empty() { continue }
+                let n = s.name(tok)
+                let k = 0u64
+                while k < names.len() && names[k] != n { k += 1 }
+                if k < names.len() { cfg.fixed.push(k) }
+            }
+        } else if next == rel {
+            let words = body.split(" ")
+        let tok = std.text.join(words.slice(2,words.len())," ").trim()
+            if tok != "_" {
+                let n = s.name(tok)
+                let k = 0u64
+                while k < names.len() && names[k] != n { k += 1 }
+                cfg.relevant = .Some(if k < names.len() { k } else { std.num.parse_u64(tok) ?? 0 })
+                cfg.specified = true
+            }
+        } else {
+            let inner = body[12..body.len()].clone()
+            for part in inner.split(",") {
+                let cycle: Vec<u64> = []
+                for tok in part.split(" ") {
+                    if tok.is_empty() || tok == "(" { continue }
+                    let n = s.name(tok)
+                    let k = 0u64
+                    while k < names.len() && names[k] != n { k += 1 }
+                    cycle.push(if k < names.len() { k } else { (std.num.parse_u64(tok) ?? 1)-1 })
+                }
+                if cycle.len() >= 2 { cfg.cycles.push(move cycle) }
+            }
+        }
+        i = close+1
+    }
+    if hint_atom == "existing" || hint_atom == "self" { cfg.existing = true }
+    cfg
+}
+
+priv fn additive_compare(mut s: State, source: u64, rule: AdditiveRule, cfg: AdditiveConfig, existing: bool) -> str fails { ElabError } {
+    if source == rule.target { return "T=self;V=self" }
+    let .Some(a) = s.modules.recovery.constants.get_cloned(source) else { return "T=external;V=external" }
+    let .Some(b) = s.modules.recovery.constants.get_cloned(rule.target) else { return "T=external;V=external" }
+    let src = module_constant(mut s.modules.recovery.image,mut s.names,mut s.terms,a,source)?
+    let tgt = module_constant(mut s.modules.recovery.image,mut s.names,mut s.terms,b,rule.target)?
+    if rule.nested || rule.unfold || !rule.universes.is_empty() { return "T=complex-rule;V=complex-rule" }
+    let (result,_) = additive_copy(mut s,src,rule.target,cfg.fixed,cfg.cycles)?
+    let cache: Map<u64,u64> = Map.new()
+    // The type verdict is Mathlib's checkExistingType: definitional equality at the target's universes.
+    let type_verdict = "T=arity"
+    if src.params.len() == tgt.params.len() {
+        let levels: Vec<u64> = []
+        for p in tgt.params { levels.push(s.terms.level(.Param(p))) }
+        let actual = s.terms.instantiate_params(result.ty,src.params,levels)
+        let de = try is_def_eq(mut s,actual,tgt.ty,.Instances)
+        type_verdict = if de is .Ok(true) { "T=defeq" } else if de is .Ok(false) { "T=different" } else { "T=unresolved" }
+        if induct_alpha(mut s.terms,result.ty,mut cache) == induct_alpha(mut s.terms,tgt.ty,mut cache) { type_verdict = "T=alpha" }
+    }
+    let .Some(expected) = additive_value(tgt) else { return "$type_verdict;V=no-value" }
+    let .Some(got) = additive_value(result) else { return "$type_verdict;V=no-value" }
+    let v = additive_value(src) ?? fail .Message { text:"unreachable",pos:0 }
+    additive_load_private(mut s,src.ty)?
+    additive_load_private(mut s,v)?
+    if induct_alpha(mut s.terms,got,mut cache) == induct_alpha(mut s.terms,expected,mut cache) { return "$type_verdict;V=alpha" }
+    let missing: Vec<u64> = []
+    for n in module_dependencies(s.terms,result).items_view() {
+        if find_const(mut s,n)?.is_none() { missing.push(n) }
+    }
+    let b = Bridge.new(100000000)
+    let cid = s.add_const(result.clone())
+    let value_verdict = "V=different"
+    if missing.is_empty() {
+        let visiting: Set<u64> = Set.new()
+        let adm = try command_admit_tree(mut b,mut s,cid,mut visiting)
+        if adm is .Err(e) {
+            let status = command_status(e)
+            value_verdict = if status.starts_with("error: kernel") { "V=kernel:${status[14..status.len()]}" } else { "V=admit-failed:$status" }
+        }
+    }
+    if value_verdict == "V=different" {
+        let de = try is_def_eq(mut s,got,expected,.SemiReducible)
+        if de is .Ok(true) { value_verdict = "V=defeq" }
+        else if !missing.is_empty() { value_verdict = "V=unresolved:${std.text.join([s.names.show(n) for n in missing],",")}" }
+    }
+    let _ = existing
+    "$type_verdict;$value_verdict"
+}
+
+
+
+priv fn additive_level(s: State, l: u64) -> str {
+    match s.terms.level_at(l) {
+        .Zero => "0",
+        .Param { name } => s.names.show(name),
+        .MVar { .. } => "?",
+        .Succ { of } => "+1(${additive_level(s,of)})",
+        .Max { a, b } => "max(${additive_level(s,a)},${additive_level(s,b)})",
+        .IMax { a, b } => "imax(${additive_level(s,a)},${additive_level(s,b)})",
+    }
+}
+
+priv fn additive_info(info: BinderInfo) -> str {
+    match info { .Implicit => " {}", .StrictImplicit => " ⦃⦄", .InstImplicit => " []", _ => "" }
+}
+
+/// A compact printer for comparing terms by eye.
+priv fn additive_show(s: State, t: u64, depth: u64) -> str {
+    let ind = "  ".repeat(depth)
+    match s.terms.at(t) {
+        .BVar { index } => "$ind #$index",
+        .Sort { level } => "$ind Sort(${additive_level(s,level)})",
+        .Const { name, levels } => "$ind${s.names.show(name)}.{${std.text.join([additive_level(s,l) for l in s.terms.list_at(levels)],",")}}",
+        .NatLit { id } => "$ind${s.terms.nats.keys_view()[id]}",
+        .App { .. } => {
+            let args = s.terms.args(t)
+            let h = s.terms.head(t)
+            let .Const { name, .. } = s.terms.at(h) else {
+                let out = "$ind App\n${additive_show(s,h,depth+1)}"
+                for a in args { out.push("\n${additive_show(s,a,depth+1)}") }
+                return out
+            }
+            let lv = match s.terms.at(h) { .Const { levels, .. } => levels, _ => 0 }
+            let out = "$ind${s.names.show(name)}.{${std.text.join([additive_level(s,l) for l in s.terms.list_at(lv)],",")}}"
+            for a in args { out.push("\n${additive_show(s,a,depth+1)}") }
+            out
+        },
+        .Lam { name, info, ty, body, .. } => "$ind fun${additive_info(info)} ${s.names.show(name)} :\n${additive_show(s,ty,depth+1)}\n$ind =>\n${additive_show(s,body,depth+1)}",
+        .Pi { name, info, ty, body, .. } => "$ind ∀${additive_info(info)} ${s.names.show(name)} :\n${additive_show(s,ty,depth+1)}\n$ind ,\n${additive_show(s,body,depth+1)}",
+        .Let { name, ty, value, body, nondep } => "$ind let${if nondep { " nondep" } else { "" }} ${s.names.show(name)} :\n${additive_show(s,ty,depth+1)}\n$ind :=\n${additive_show(s,value,depth+1)}\n$ind ;\n${additive_show(s,body,depth+1)}",
+        .Proj { strukt, index, value } => "$ind proj ${s.names.show(strukt)} $index\n${additive_show(s,value,depth+1)}",
+        .MVar { .. } | .FVar { .. } | .StrLit { .. } => "$ind?",
+    }
+}
+
+
+/// Print the minimal subterms of a and b that differ up to binder names.
+priv fn additive_diff(mut s: State, a: u64, b: u64, path: str, mut shown: u64) needs { std.sys.Stdio } fails { ElabError } {
+    if a == b { return }
+    let cache: Map<u64,u64> = Map.new()
+    let x = induct_alpha(mut s.terms,a,mut cache)
+    let y = induct_alpha(mut s.terms,b,mut cache)
+    if x == y { return }
+    let (fa,fb,aa,ab): (u64,u64,Vec<u64>,Vec<u64>) = match (s.terms.at(a),s.terms.at(b)) {
+        (.App { fun, arg }, .App { fun: g2, arg: a2 }) => (fun,g2,[arg],[a2]),
+        (.Lam { ty, body, .. }, .Lam { ty: t2, body: b2, .. }) | (.Pi { ty, body, .. }, .Pi { ty: t2, body: b2, .. }) => (ty,t2,[body],[b2]),
+        (.Let { ty, value, body, .. }, .Let { ty: t2, value: v2, body: b2, .. }) => (ty,t2,[value,body],[v2,b2]),
+        _ => (0u64,0u64,[],[]),
+    }
+    if fa == 0 || aa.len() != ab.len() || aa.len() == 0 {
+        if shown < 6 {
+            shown += 1
+            std.sys.Stdio.eprintln("-- diff at $path\n${additive_show(s,a,0)}\n-- versus\n${additive_show(s,b,0)}")
+        }
+        return
+    }
+    additive_diff(mut s,fa,fb,"$path.f",mut shown)?
+    for i in 0..aa.len() { additive_diff(mut s,aa[i],ab[i],"$path.$i",mut shown)? }
+}
+
+pub fn additive_corpus(roots: Vec<str>, mod: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { ElabError } {
     let s = State.new()
     let name = s.name(mod)
     module_search_path(mut s,roots)
     module_prepare_recovery(mut s,name)?
-    import_module(mut s,roots,name)?
+    import_private_module(mut s,roots,name)?
     let local = AdditiveTable {}
     let r = module_root(s.modules.recovery.image)?
     let es = module_array(s.modules.recovery.image,module_child(s.modules.recovery.image,r,4)?)?
@@ -36,11 +273,54 @@ pub fn additive_corpus(roots: Vec<str>, mod: str) needs { std.sys.Fs, std.sys.St
         let entries = module_array(s.modules.recovery.image,module_child(s.modules.recovery.image,pair,1)?)?
         additive_import(mut local,mut s.names,mut s.modules.recovery.image,kind,entries)?
     }
+    let ranges = additive_ranges(mut s.modules.recovery.image,mut s.names)?
+    let lines: Vec<str> = []
+    let olean = module_file(s.names,roots,name)?
+    let lib = olean[0..olean.len()-6].clone()
+    let source_path = "${lib.replace("/.lake/build/lib/lean/","/")}.lean"
+    try { lines.append_move(std.sys.Fs.read_text(source_path)?.lines()) } catch { _ => {} }
+    let show = std.sys.Env.var("LOEB_ADDITIVE_SHOW") ?? ""
+    let targets: Set<u64> = Set.new()
+    for r in local.rules.values_view() { let _ = targets.insert(r.target) }
     for source in local.rules.keys_view() {
         s.fuel = 1000000
         let _ = s.modules.extensions.additive.rules.remove(source)
         let .Some(rule) = local.rules.get_cloned(source) else { continue }
-        let result = try { additive_compare(mut s,source,rule)? } catch {
+        let .Some(a) = s.modules.recovery.constants.get_cloned(source) else { s.modules.extensions.additive.rules.insert(source,move rule); continue }
+        let src = module_constant(mut s.modules.recovery.image,mut s.names,mut s.terms,a,source)?
+        let (l0,c0) = ranges.get_cloned(rule.target) ?? (0u64,0u64)
+        let text = additive_attr_text(lines,l0,c0)
+        let nested = ((text.find_from("to_additive",1) ?? text.len()) < text.len()) && targets.contains(source)
+        let cfg = if nested { AdditiveConfig {} } else { try { additive_source_config(mut s,text,src.ty)? } catch { _ => AdditiveConfig {} } }
+        let existing = !text.starts_with("to_additive")
+        if !show.is_empty() && show == s.names.show(source) {
+            let .Some(a) = s.modules.recovery.constants.get_cloned(source) else { continue }
+            let .Some(b) = s.modules.recovery.constants.get_cloned(rule.target) else { continue }
+            let sc = module_constant(mut s.modules.recovery.image,mut s.names,mut s.terms,a,source)?
+            let tc = module_constant(mut s.modules.recovery.image,mut s.names,mut s.terms,b,rule.target)?
+            let sv = additive_value(sc) ?? 0
+            let cache0: Map<u64,u64> = Map.new()
+            try { additive_load_private(mut s,sv)? } catch { _ => {} }
+            for n in module_dependencies(s.terms,sc).items_view() {
+                if !s.names.last(n).starts_with("_simp_") { continue }
+                let .Some(ci) = find_const(mut s,n)? else { continue }
+                let c = s.env.consts[ci]
+                let lv = additive_value(c) ?? 0
+                std.sys.Stdio.eprintln("== simp lemma ${s.names.show(n)} params=${std.text.join([s.names.show(p) for p in c.params],",")}\n${additive_show(s,c.ty,0)}\n${additive_show(s,lv,0)}")
+            }
+            let unfolded = additive_unfold_aux(mut s,sv,mut cache0)?
+            std.sys.Stdio.eprintln("== source value raw\n${additive_show(s,sv,0)}\n== source value unfolded\n${additive_show(s,unfolded,0)}")
+            let (res,_) = additive_copy(mut s,sc,rule.target,cfg.fixed,cfg.cycles)?
+            std.sys.Stdio.eprintln("== translated type\n${additive_show(s,res.ty,0)}\n== target type\n${additive_show(s,tc.ty,0)}")
+            let gv = additive_value(res) ?? 0
+            let tv = additive_value(tc) ?? 0
+            if gv != 0 && tv != 0 {
+                let shown = 0u64
+                additive_diff(mut s,gv,tv,"v",mut shown)?
+                additive_diff(mut s,res.ty,tc.ty,"t",mut shown)?
+            }
+        }
+        let result = try { additive_compare(mut s,source,rule,cfg,existing)? } catch {
             ElabError.Unsupported(what) => "unsupported:$what",
             ElabError.Message { text,.. } => "error:$text",
             ElabError.Timeout => "timeout",
