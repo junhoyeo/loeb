@@ -9,7 +9,7 @@ same command goes on where it stopped. Only the standard library of Python is ne
     python3 bench/replay/all_run.py .build/data/plan.json --engine replay --binary .build/loeb-replay-olean --out .build/data/all --jobs 4
 
 Engines:
-  replay       `loeb-replay-olean`: every declaration of the module, the theorems of imports by
+  replay       `loeb-replay-olean`: the declarations of the module, the theorems of imports by
                their types, as `leanchecker` does. Each module of the plan gets its own run, so
                together the runs check every proof.
   public       the same with `--public`, which reads only the public parts of the imports. It is
@@ -19,6 +19,9 @@ Engines:
                failure. The two above refuse a `mutual` inductive type ("cyclic declaration
                dependency"), this one does not: use it for what they leave.
   leanchecker  Lean's own checker, for modules that are no prefix of another one.
+
+No engine checks `unsafe` and `partial` declarations: they are counted and left out, and a module
+is complete when all its other declarations are accepted. See all_unsafe.lean.
 
 A limit counts CPU seconds, not wall seconds: the workers run with `nice` on a machine that others
 use. While `--quiet-file` holds a time in the future, all workers stand still (SIGSTOP).
@@ -228,6 +231,13 @@ def select(args, plan: dict) -> list[str]:
     return names[:args.limit]
 
 
+def parts(roots: list[str], name: str) -> list[str]:
+    """The files of a module; the first root on the path wins, as in Lean."""
+    bases = (f"{root}/{name.replace('.', '/')}.olean" for root in roots)
+    base = next(b for b in bases if os.path.exists(b))
+    return [base, *(base + s for s in (".server", ".private") if os.path.exists(base + s))]
+
+
 def load(path: Path) -> dict[str, dict]:
     rows = {}
     if path.is_file():
@@ -329,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--engine", choices=READERS, default="replay")
     parser.add_argument("--binary", type=Path, default=Path(".build/loeb-replay-olean"))
     parser.add_argument("--commit", default="", help="the commit of the binary; default: HEAD of this checkout")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=Path(".build/data/all"))
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--cpu", type=int, default=600, help="CPU seconds per module")
     parser.add_argument("--mib", type=int, default=3072, help="resident memory per module")
@@ -342,10 +352,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--random", type=int, help="only so many random modules")
     parser.add_argument("--seed", type=int, default=20270101)
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--files", action="store_true", help="print the .olean files of the modules, for all_unsafe.lean")
     parser.add_argument("--summary", action="store_true", help="only summarize what is there")
     args = parser.parse_args(argv)
     if args.summary:
         print(summary(load(args.out / "results.jsonl")))
+        return 0
+    if args.files:
+        plan = json.loads(args.plan.read_text())
+        for name in select(args, plan):
+            print(name, *parts(plan["roots"], name))
         return 0
     if not args.commit:
         args.commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True,

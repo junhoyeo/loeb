@@ -54,8 +54,8 @@ def row_of(title: str, names: list[str], rows: dict[str, dict]) -> list:
             f"{cpu / 3600:.2f}", f"{1000 * cpu / accepted:.1f}" if accepted else "-"]
 
 
-HEADER = ["Part", "Modules", "Run", "Complete", "Accepted", "Rejected", "Unsupported", "Out of steps",
-          "Memory / time", "Unsafe", "Partial", "CPU h", "CPU s per 1,000"]
+HEADER = ["Part", "Modules", "Run", "Complete without unsafe and partial", "Accepted", "Rejected", "Unsupported", "Out of steps",
+          "Memory / time", "Unsafe left out", "Partial left out", "CPU h", "CPU s per 1,000"]
 
 
 def part_of(name: str) -> str:
