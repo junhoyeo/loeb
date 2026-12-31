@@ -18,6 +18,7 @@ The target is to run Lean 4.35.0's frontend on `theorem Tiny.answer : 1 = 1 := r
 | Frontend execution | lean_get_stdout | The same probe with both string externs completed all 5,006 initializers and 2,375 modules, then stopped at 28,667,627 dispatches. Handed to the host IO owner. No Tiny declaration returned. |
 | Frontend execution | lean_bool_to_uint64 | VM owner reported 136,097,192 dispatches on rt/vm 1b36caa after loading Init, evaluating constants and redirecting stderr. The v4.35.0 ABI widens the unboxed byte exactly like lean_uint8_to_uint64. |
 | Frontend execution | lean_instantiate_level_mvars | Direct Tiny replay with Bool widening: 136,136,478 dispatches. All 5,006 initializers and 2,375 modules completed. Handed to the VM/meta owner; no declaration returned. |
+| Frontend execution | lean_io_set_heartbeats | Direct replay at rt/vm cefe92d with the Lean object comparison enabled: 136,785,517 dispatches after all initializers. Host runtime stop; the theorem has not yet returned. |
 
 The VM owner maintains the effectful execution entry, including initialization, and the native local/metavariable context adapter. The pure runtime lane maintains conversions between native term/name/level arenas and owned Lean objects. Neither frontend declaration equivalence nor a native-goal proof from compiled omega/grind has been established here.
 
