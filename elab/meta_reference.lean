@@ -165,3 +165,27 @@ run_meta do
         m.mvarId!.markInstanceTyped
         unless (← isDefEq m f) == ok do throwError "instance telescope transparency"
 end MetaTransparencyOracle
+
+run_meta do
+  let nat := mkConst `Nat
+  withLocalDeclD `n nat fun n => withReducible do
+    unless ← isDefEq (mkNatSucc n) (mkNatAdd n (mkNatLit 1)) do throwError "equal Nat offsets"
+
+namespace MetaClassProjectionOracle
+axiom A : Type
+axiom f : A → A
+class Op (B : Type) where
+  op : B → B
+noncomputable instance inst : Op A := Op.mk f
+
+run_meta do
+  let a := mkConst ``A
+  withLocalDeclD `x a fun x => do
+    let e := mkApp3 (mkConst ``Op.op) a (mkConst ``inst) x
+    let v := mkApp (mkConst ``f) x
+    unless (← withReducibleAndInstances <| whnfCore e) == e do throwError "class projection in whnfCore"
+    unless (← withReducibleAndInstances <| whnf e) == v do throwError "class projection at instances"
+    unless (← withReducible <| whnf e) == e do throwError "class projection at reducible"
+    unless (← withReducibleAndInstances <| isDefEq e v) do throwError "class projection equality at instances"
+    if (← withReducible <| isDefEq e v) then throwError "class projection equality at reducible"
+end MetaClassProjectionOracle

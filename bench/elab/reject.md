@@ -11,20 +11,20 @@ The runner copies the written declaration without its attributes, renames it to 
 
 This tests the verdict on these sources, not completeness of the elaborator or a proof of soundness. In particular it does not test arbitrary command attributes, module visibility, or every combination of compiler options. The standalone CLI also has regression cases for missing generated declarations and computability.
 
-Result on `f7b04fc`: 1,000 mutations, no false accept, no timeout. 91 of 92 parents are accepted. `Nat.isPowerOfTwo_one` is unsupported since `abbe45b`, which removed the native `decide` tactic.
+Result on `bd5819b`: 1,000 mutations, no false accept, no timeout. 91 of 92 parents are accepted. `Nat.isPowerOfTwo_one` is unsupported since `abbe45b`, which removed the native `decide` tactic.
 
 | Mutation | Both accept | Lean accepts, Löb rejects | Lean accepts, Löb unsupported | Both reject | Lean rejects, Löb unsupported | False accepts | Tool failures |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| name | 17 | 0 | 0 | 62 | 48 | 0 | 0 |
-| argument | 5 | 0 | 0 | 56 | 66 | 0 | 0 |
-| literal | 20 | 0 | 0 | 10 | 22 | 0 | 0 |
+| name | 17 | 0 | 0 | 79 | 31 | 0 | 0 |
+| argument | 5 | 0 | 0 | 81 | 41 | 0 | 0 |
+| literal | 20 | 0 | 0 | 14 | 18 | 0 | 0 |
 | universe | 31 | 0 | 0 | 51 | 45 | 0 | 0 |
 | binder kind | 73 | 0 | 0 | 43 | 10 | 0 | 0 |
 | drop tactic | 0 | 0 | 0 | 2 | 2 | 0 | 0 |
 | drop hypothesis | 38 | 0 | 0 | 51 | 7 | 0 | 0 |
-| wrong type | 2 | 0 | 0 | 44 | 80 | 0 | 0 |
+| wrong type | 2 | 0 | 0 | 45 | 79 | 0 | 0 |
 | duplicate name | 0 | 0 | 0 | 88 | 1 | 0 | 0 |
 | wrong end | 0 | 0 | 0 | 123 | 3 | 0 | 0 |
-| all | 186 | 0 | 0 | 530 | 284 | 0 | 0 |
+| all | 186 | 0 | 0 | 577 | 237 | 0 | 0 |
 
-Earlier bases, same 1,000 mutations: `926c454` 186 both accept, 490 both reject, 324 unsupported; `78d0302` 186, 491, 323. Neither had a false accept.
+Earlier bases, same 1,000 mutations: `926c454` 186 both accept, 490 both reject, 324 unsupported; `78d0302` 186, 491, 323; `f7b04fc` 186, 530, 284. None had a false accept.
