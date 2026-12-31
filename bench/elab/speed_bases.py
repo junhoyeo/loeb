@@ -64,7 +64,7 @@ def kind(source):
                 if c == "]" and depth == 0:
                     break
             source = source[end + 1:]
-        elif word in MODIFIERS:
+        elif word in MODIFIERS or word.startswith("scoped["):
             source = source[len(word):]
         elif word in ("set_option", "open", "universe", "variable", "include", "omit") and \
                 (scope := re.match(r"[^\n]*?\bin\b", source)):
