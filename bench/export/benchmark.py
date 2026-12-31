@@ -41,6 +41,10 @@ SELFTEST_DIR = HERE / "selftest"
 LEAN = ["elan", "run", TOOLCHAIN, "lean"]
 
 ERROR = re.compile(r"Error\.([A-Za-z0-9_]+)")
+# Löb's axiom policy is stricter than the kernel on purpose: an axiom other than propext,
+# Classical.choice and Quot.sound, and an unsafe or partial declaration, are refused by policy.
+# The kernel accepting such a file is not a verdict difference: it is the class `policy`.
+POLICY_ERRORS = ("Error.AxiomNotAllowed", "Error.Unsupported")
 VERDICT = re.compile(r"^(accept|reject: ?(?P<reason>.*))$")
 
 # file in bench/export/selftest, what Lean's kernel does, what Löb must do, the error code Löb must
@@ -258,7 +262,8 @@ def self_test(loeb: str | None, build_dir: Path, nanoda: str | None, timeout: fl
 
 
 def classify(loeb: dict | None, lean: dict | None) -> str:
-    """both-accept, both-reject, LOEB-ONLY-ACCEPT, LEAN-ONLY-ACCEPT, crash, or no-verdict."""
+    """both-accept, both-reject, LOEB-ONLY-ACCEPT, LEAN-ONLY-ACCEPT, policy (Lean accepts, Löb
+    refuses by its axiom policy), crash, or no-verdict."""
     if loeb is None or lean is None:
         return "no-verdict"
     if loeb["status"] in ("timeout", "crashed"):
@@ -268,7 +273,7 @@ def classify(loeb: dict | None, lean: dict | None) -> str:
     if loeb["status"] == "accepted":
         return "LOEB-ONLY-ACCEPT"
     if lean["verdict"] == "accept":
-        return "LEAN-ONLY-ACCEPT"
+        return "policy" if loeb["error"] in POLICY_ERRORS else "LEAN-ONLY-ACCEPT"
     return "both-reject"
 
 
@@ -297,7 +302,7 @@ def summarize(files: list[dict], selftest: list[dict], has_oracle: bool, has_loe
     classes = collections.Counter(classify(f["loeb"], f["oracle"]) for f in files if f.get("loeb") and f.get("oracle"))
 
     def stats(rows, key):
-        values = sorted((r[key], r["name"]) for r in rows)
+        values = sorted((key(r), r["name"]) for r in rows)
         return {"total_ms": round(sum(v for v, _ in values), 1),
                 "mean_ms": round(sum(v for v, _ in values) / len(values), 1) if values else 0,
                 "max_ms": values[-1][0] if values else 0, "max_file": values[-1][1] if values else None}
@@ -351,7 +356,8 @@ def print_summary(report: dict) -> None:
         print(f"  Lean's kernel: {s['classes'].get('both-accept', 0)} accepted by both, "
               f"{s['classes'].get('both-reject', 0)} rejected by both, "
               f"{s['classes'].get('LOEB-ONLY-ACCEPT', 0)} accepted by Löb only, "
-              f"{s['classes'].get('LEAN-ONLY-ACCEPT', 0)} accepted by Lean only")
+              f"{s['classes'].get('LEAN-ONLY-ACCEPT', 0)} accepted by Lean only, "
+              f"{s['classes'].get('policy', 0)} refused by Löb's axiom policy")
     if s["loeb_time"]:
         print(f"  Löb time: total {s['loeb_time']['total_ms'] / 1000:.1f} s, mean {s['loeb_time']['mean_ms']:.0f} ms, "
               f"max {s['loeb_time']['max_ms']:.0f} ms ({s['loeb_time']['max_file']}); "
@@ -452,7 +458,10 @@ def main(argv=None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
         print_summary(report)
-        return 0 if summary["self_test_ok"] and not (summary["crashes"] or any(f.get("infra") for f in files)) else 1
+        differences = [f for f in files if f["class"] in ("LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT")]
+        print(f"  verdict differences: {len(differences)}" + "".join(f"\n    {f['name']}: {f['class']}" for f in differences[:10]))
+        ok = summary["self_test_ok"] and not (summary["crashes"] or differences or any(f.get("infra") for f in files))
+        return 0 if ok else 1
     except HarnessError as e:
         print(f"INFRASTRUCTURE ERROR: {e}", file=sys.stderr)
         return 3

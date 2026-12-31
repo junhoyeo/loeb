@@ -19,8 +19,8 @@ name, a `natVal`, the hint of a `def`, `thm`↔`def`, dropping or moving a decla
 `inductive`: `numParams`, `numIndices`, a constructor type, the order of constructors, a recursor
 rule, `k`.
 
-Exit status: 0 only when no verdict differs and nothing crashed (without --loeb: when the oracle
-parsed every mutant); 1 otherwise; 3 when the harness itself failed.
+Exit status: 0 only when no verdict differs (policy cases do not count) and nothing crashed
+(without --loeb: when the oracle parsed every mutant); 1 otherwise; 3 when the harness itself failed.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from benchmark import TOOLCHAIN, HarnessError, load_corpus, run_loeb, run_nanoda, run_oracle, sha256
+from benchmark import POLICY_ERRORS, TOOLCHAIN, HarnessError, classify, load_corpus, run_loeb, run_nanoda, run_oracle, sha256
 
 HERE = Path(__file__).resolve().parent
 DECLARATIONS = ("axiom", "def", "thm", "opaque", "quot", "inductive")
@@ -57,7 +57,7 @@ KINDS = [
     "lam-forall", "proj-index", "proj-type", "natval", "hint", "thm-def", "drop-decl", "move-decl",
     "ind-num-params", "ind-num-indices", "ind-ctor-type", "ind-ctor-order", "ind-rec-rule", "ind-k",
 ]
-CLASSES = ["both-accept", "both-reject", "LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT", "crash"]
+CLASSES = ["both-accept", "both-reject", "LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT", "policy", "crash"]
 
 
 def dumps(obj) -> str:
@@ -569,21 +569,6 @@ def make_mutants(name, model, seed, count, seen):
 
 # --------------------------------------------------------------------------- main
 
-def classify(loeb, lean):
-    """Compare a Löb result (`status`) with an oracle result (`verdict`)."""
-    if loeb is None or lean is None:
-        return "crash"
-    if loeb["status"] in ("timeout", "crashed"):
-        return "crash"
-    if loeb["status"] == "accepted" and lean["verdict"] == "accept":
-        return "both-accept"
-    if loeb["status"] == "accepted":
-        return "LOEB-ONLY-ACCEPT"
-    if lean["verdict"] == "accept":
-        return "LEAN-ONLY-ACCEPT"
-    return "both-reject"
-
-
 def table(title, header, rows):
     widths = [max(len(str(x)) for x in col) for col in zip(header, *rows)] if rows else [len(h) for h in header]
     print(title)
@@ -640,8 +625,11 @@ def run(args):
     for p in parents:
         p["oracle"], p["loeb"] = oracle.get(p["path"]), loeb_results.get(p["path"])
         p["class"] = classify(p["loeb"], p["oracle"]) if loeb else ("accepted" if p["oracle"] and p["oracle"]["verdict"] == "accept" else "rejected")
-    bad_parents = [p for p in parents if (p["oracle"] is None or p["oracle"]["verdict"] != "accept") or (loeb and p["class"] != "both-accept")]
-    print(f"parents: {len(parents)} closures, {len(parents) - len(bad_parents)} accepted by both"
+    bad_parents = [p for p in parents if (p["oracle"] is None or p["oracle"]["verdict"] != "accept")
+                   or (loeb and p["class"] not in ("both-accept", "policy"))]
+    policy_parents = [p for p in parents if p["class"] == "policy"]
+    print(f"parents: {len(parents)} closures, {len(parents) - len(bad_parents) - len(policy_parents)} accepted by both, "
+          f"{len(policy_parents)} refused by Löb's axiom policy"
           + ("" if not bad_parents else f"; NOT accepted by both: {len(bad_parents)}"))
     for p in bad_parents[:10]:
         print(f"  {p['name']}: lean={p['oracle']} loeb={p['loeb']}")
@@ -703,9 +691,9 @@ def run(args):
     print("both-reject causes, top 8 (Löb error x declaration x Lean's first words):")
     for (error, decl, reason), n in causes.most_common(8):
         print(f"  {n:5d}  {error} at {decl}  |  Lean: {reason}")
-    for cls in ("LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT"):
+    for cls in ("LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT", "policy"):
         rows = [m for m in mutants if m["class"] == cls]
-        print(f"{cls}: {len(rows)}")
+        print(f"{cls}: {len(rows)}" + ("  (kinds: " + ", ".join(f"{k} {n}" for k, n in collections.Counter(m['kind'] for m in rows).most_common()) + ")" if cls == "policy" else ""))
         for m in rows[:25]:
             print(f"  {Path(m['path']).name}: Löb {m['loeb'].get('error')} at {m['loeb'].get('decl')} | Lean: {(m['oracle']['reason'] or '')[:150]}")
     crashes = [m for m in mutants if m["class"] == "crash"]
@@ -726,7 +714,8 @@ def run(args):
         "seed": args.seed, "mutants_per_file": args.mutants_per_file, "corpus_dir": str(args.corpus),
         "loeb": {"path": loeb, "sha256": sha256(Path(loeb))} if loeb else None,
         "nanoda": {"path": nanoda, "sha256": sha256(Path(nanoda))} if nanoda else None,
-        "parents": {"total": len(parents), "accepted_by_both": len(parents) - len(bad_parents),
+        "parents": {"total": len(parents), "accepted_by_both": len(parents) - len(bad_parents) - len(policy_parents),
+                    "policy": [p["name"] for p in policy_parents],
                     "not_accepted": [{"name": p["name"], "loeb": p.get("loeb"), "oracle": p["oracle"]} for p in bad_parents]},
         "mutants": {"total": total, "noop_skipped": noop, "classes": {c: counts.get(c, 0) for c in classes}, "infra": len(infra),
                     "unparseable": [{"path": m["path"], "kind": m["kind"], "reason": m["oracle"]["reason"]} for m in unparseable]},
@@ -734,6 +723,8 @@ def run(args):
         "both_reject_causes": [{"loeb_error": k[0], "decl": k[1], "lean_reason": k[2], "count": n} for k, n in causes.most_common(40)],
         "loeb_only_accept": [m for m in mutants if m["class"] == "LOEB-ONLY-ACCEPT"],
         "lean_only_accept": [m for m in mutants if m["class"] == "LEAN-ONLY-ACCEPT"],
+        "policy": [m for m in mutants if m["class"] == "policy"],
+        "policy_by_kind": dict(collections.Counter(m["kind"] for m in mutants if m["class"] == "policy")),
         "crashes": crashes,
         "infra": infra,
         "records": [{"path": m["path"], "parent": m["parent"], "kind": m["kind"], "class": m["class"],
@@ -743,7 +734,7 @@ def run(args):
     (args.out / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     if not args.keep_mutants:
         for m in mutants:
-            if m["class"] in ("both-accept", "both-reject", "accepted", "rejected") and m not in unparseable:
+            if m["class"] in ("both-accept", "both-reject", "accepted", "rejected"):
                 Path(m["path"]).unlink(missing_ok=True)
     print(f"elapsed {time.time() - started:.1f}s; report: {args.out / 'report.json'}")
     differing = [m for m in mutants if m["class"] in ("LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT")]
