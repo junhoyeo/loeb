@@ -1,0 +1,293 @@
+namespace loeb.elab
+
+// Lean.Elab.BuiltinDo.Let with Lean.Elab.Do.PatternVar.
+
+@derive(Copy, Eq)
+priv enum DoBinding { Let { mutable: bool }, Have, Reassign }
+
+// ------------------------------------------------------------ mutable variables
+
+priv fn do_name(s: State, id: u64) -> u64 { if s.stx[id].node is .Ident { name, .. } { name } else { 0 } }
+
+/// `getPatternsVarsEx`: the variables of patterns, as identifiers.
+priv fn do_pattern_vars(mut s: State, pats: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let vars: Vec<u64> = []
+    let plain = for p in pats {
+        if s.stx[p].node is .Ident { .. } { vars.push(p); continue }
+        if term_kind(s, p) != "Lean.Parser.Term.hole" { break false }
+    } else { true }
+    if plain { return vars }
+    let c = MatchCollect {}
+    for p in pats { let _ = match_collect_stx(mut s, p, mut c)? }
+    [match_name_syntax(mut s, n, pats[0], false) for n in c.names]
+}
+
+priv fn do_is_var(ctx: DoCtx, name: u64) -> bool { ctx.vars.any { v => v.name == name } }
+
+/// `checkMutVarsForShadowing`.
+priv fn do_check_shadowing(s: State, ctx: DoCtx, ids: Vec<u64>) fails { ElabError } {
+    for id in ids {
+        if do_is_var(ctx, do_name(s, id)) {
+            fail .Message { text: "mutable variable `${s.names.show(do_name(s, id))}` cannot be shadowed", pos: s.stx[id].start }
+        }
+    }
+}
+
+/// `LetOrReassign.checkMutVars`.
+priv fn do_check_vars(s: State, ctx: DoCtx, binding: DoBinding, ids: Vec<u64>) fails { ElabError } {
+    if binding != .Reassign { return do_check_shadowing(s, ctx, ids)? }
+    for id in ids {
+        if !do_is_var(ctx, do_name(s, id)) {
+            fail .Message { text: "Variable `${s.names.show(do_name(s, id))}` cannot be mutated. Only variables declared using `let mut` can be mutated.", pos: s.stx[id].start }
+        }
+    }
+}
+
+/// `elabWithReassignments letOrReassign vars dec.continueWithUnit`.
+priv fn do_with_vars(mut s: State, ctx: DoCtx, vars: Vec<u64>, mutable: bool, dec: DoCont) -> u64 fails { ElabError } {
+    if !mutable { return do_unit(mut s, ctx, dec)? }
+    let inner = ctx.clone()
+    for id in vars { inner.vars.push(DoVar { ident: id, name: do_name(s, id) }) }
+    do_unit(mut s, inner, dec)?
+}
+
+// ------------------------------------------------------------ let and reassignment
+
+/// `mkLetConfig`, through a term `let` or `have` with the same options.
+priv fn do_let_config(mut s: State, config: u64, kind: str, mutable: bool) -> TermLetConfig fails { ElabError } {
+    if mutable && s.stx_arg(s.stx_arg(config, 0), 0) != 0 {
+        fail .Message { text: "configuration options are not allowed with `let mut`", pos: s.stx[config].start }
+    }
+    for item in term_children(s, s.stx_arg(config, 0)) {
+        let option = term_kind(s, s.stx_arg(s.stx_arg(item, 1), 0))
+        if term_kind(s, item) == "Lean.Parser.Term.letPosOpt" && (option == "Lean.Parser.Term.letOptPostponeValue" || option == "Lean.Parser.Term.letOptGeneralize") {
+            fail .Message { text: "`+postponeValue` and `+generalize` are not supported in `do` blocks", pos: s.stx[item].start }
+        }
+    }
+    term_let_config(mut s, match_syntax(mut s, kind, [0, config], config))?
+}
+
+/// `getLetDeclVars`.
+priv fn do_decl_vars(mut s: State, decl: u64) -> Vec<u64> fails { ElabError } {
+    if term_kind(s, decl) == "Lean.Parser.Term.letPatDecl" { return do_pattern_vars(mut s, [s.stx_arg(decl, 0)])? }
+    let id = s.stx_arg(s.stx_arg(decl, 0), 0)
+    if s.stx[id].node is .Ident { .. } { return [id] }
+    if term_kind(s, id) == "hygieneInfo" { return [match_name_syntax(mut s, s.name("this"), decl, false)] }
+    []
+}
+
+/// The type of `x : T := v`, or 0.
+priv fn do_decl_type(s: State, decl: u64) -> u64 { s.stx_arg(s.stx_arg(s.stx_arg(decl, 2), 0), 1) }
+
+/// `pushTypeIntoReassignment`: the value of `x := v` has the type of `x`.
+priv fn do_reassigned(mut s: State, decl: u64) -> u64 fails { ElabError } {
+    let parts = term_children(s, decl)
+    let ann = do_decl_type(s, decl)
+    if term_kind(s, decl) == "Lean.Parser.Term.letPatDecl" {
+        if ann != 0 { parts[0] = parser_type_ascribe(mut s, parts[0], ann) }
+        let e = elab_term(mut s, parts[0], .None)?
+        let ty = term_ref(mut s, decl, infer_type(mut s, e)?)
+        parts[2] = match_syntax(mut s, "null", [], decl)
+        parts[4] = parser_type_ascribe(mut s, parts[4], ty)
+        return s.stx_node(s.stx_kind(decl), move parts, s.stx[decl].start, s.stx[decl].end)
+    }
+    let id = s.stx_arg(parts[0], 0)
+    let given: Option<u64> = if ann == 0 { .None } else { .Some(elab_type(mut s, ann)?) }
+    let _ = term_checked(mut s, id, given)?
+    let ty = term_ref(mut s, id, infer_type(mut s, do_local(mut s, do_name(s, id))?)?)
+    let spec = match_syntax(mut s, "Lean.Parser.Term.typeSpec", [parser_matom(mut s, ":", id), ty], id)
+    parts[2] = match_syntax(mut s, "null", [spec], id)
+    match_syntax(mut s, "Lean.Parser.Term.letIdDecl", move parts, decl)
+}
+
+/// `elabDoLetOrReassign`. `decl` is the child of a `letDecl`.
+priv fn do_bind_decl(mut s: State, ctx: DoCtx, cfg: TermLetConfig, binding: DoBinding, given: u64, at: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let vars = do_decl_vars(mut s, given)?
+    do_check_vars(s, ctx, binding, vars)?
+    do_check_unit(mut s, ctx.monad, dec, at)?
+    let decl = if binding == .Reassign { do_reassigned(mut s, given)? } else { given }
+    let body = do_embed(mut s, ctx, .Vars { vars, mutable: binding == .Let { mutable: true }, dec }, at)
+    let ann = do_decl_type(s, decl)
+    let rhs = s.stx_arg(decl, 4)
+    if term_kind(s, decl) == "Lean.Parser.Term.letPatDecl" {
+        if ann != 0 { rhs = parser_type_ascribe(mut s, rhs, ann) }
+        return do_let_pattern(mut s, ctx, cfg, s.stx_arg(decl, 0), rhs, body)?
+    }
+    if term_kind(s, decl) == "Lean.Parser.Term.letEqnsDecl" { rhs = term_let_equations(mut s, decl) }
+    let id = s.stx_arg(s.stx_arg(decl, 0), 0)
+    let name = if term_kind(s, id) == "hygieneInfo" { s.name("this") }
+        else if s.stx[id].node is .Ident { name: n, .. } { n } else { term_fresh_binder_name(mut s, "x") }
+    term_let_decl(mut s, name, term_children(s, s.stx_arg(decl, 1)), ann, rhs, body, .None, cfg)?
+}
+
+/// `match (motive := ∀ _, m γ) rhs with | pat => body`, where only the `match` waits for the type of `rhs`.
+priv fn do_let_pattern(mut s: State, ctx: DoCtx, cfg: TermLetConfig, pat: u64, rhs: u64, body: u64) -> u64 fails { ElabError } {
+    let empty = match_syntax(mut s, "null", [], rhs)
+    let e = elab_term(mut s, rhs, .None)?
+    let value = term_ref(mut s, rhs, e)
+    let ty = do_m(mut s.terms, ctx.monad, ctx.ty)
+    let equation = empty
+    let motive = empty
+    if cfg.eq != 0 {
+        equation = match_syntax(mut s, "null", [match_name_syntax(mut s, cfg.eq, rhs, false), parser_matom(mut s, ":", rhs)], rhs)
+    } else {
+        let hole = match_syntax(mut s, "null", [parser_mhole(mut s)], rhs)
+        let all = match_syntax(mut s, "Lean.Parser.Term.forall", [parser_matom(mut s, "∀", rhs), hole, empty, parser_matom(mut s, ",", rhs), term_ref(mut s, rhs, ty)], rhs)
+        let node = match_syntax(mut s, "Lean.Parser.Term.motive", [parser_matom(mut s, "(", rhs), parser_matom(mut s, "motive", rhs), parser_matom(mut s, ":=", rhs), all, parser_matom(mut s, ")", rhs)], rhs)
+        motive = match_syntax(mut s, "null", [node], rhs)
+    }
+    let discr = match_syntax(mut s, "Lean.Parser.Term.matchDiscr", [equation, value], rhs)
+    let stx = match_syntax(mut s, "Lean.Parser.Term.match", [parser_matom(mut s, "match", rhs), empty, motive,
+        match_syntax(mut s, "null", [discr], rhs), parser_matom(mut s, "with", rhs), do_alts_syntax(mut s, [(pat, body)], rhs)], rhs)
+    term_checked(mut s, do_embed(mut s, ctx, .Wait { e, stx }, rhs), .Some(ty))?
+}
+
+/// `matchAlts` with one pattern in each alternative.
+priv fn do_alts_syntax(mut s: State, alts: Vec<(u64, u64)>, at: u64) -> u64 {
+    let rows: Vec<u64> = []
+    for alt in alts {
+        let lhs = match_syntax(mut s, "null", [match_syntax(mut s, "null", [alt.0], at)], at)
+        rows.push(match_syntax(mut s, "Lean.Parser.Term.matchAlt", [parser_matom(mut s, "|", at), lhs, parser_matom(mut s, "=>", at), alt.1], at))
+    }
+    match_syntax(mut s, "Lean.Parser.Term.matchAlts", [match_syntax(mut s, "null", move rows, at)], at)
+}
+
+/// `elabDoLet`.
+priv fn do_let(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let mutable = s.stx_arg(s.stx_arg(elem, 1), 0) != 0
+    let cfg = do_let_config(mut s, s.stx_arg(elem, 2), "Lean.Parser.Term.let", mutable)?
+    do_bind_decl(mut s, ctx, cfg, .Let { mutable }, s.stx_arg(s.stx_arg(elem, 3), 0), elem, dec)?
+}
+
+/// `elabDoHave`.
+priv fn do_have(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let cfg = do_let_config(mut s, s.stx_arg(elem, 1), "Lean.Parser.Term.have", false)?
+    do_bind_decl(mut s, ctx, cfg, .Have, s.stx_arg(s.stx_arg(elem, 2), 0), elem, dec)?
+}
+
+/// `elabDoReassign`.
+priv fn do_reassign(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    do_bind_decl(mut s, ctx, TermLetConfig { nondep: false, zeta: false }, .Reassign, s.stx_arg(elem, 0), elem, dec)?
+}
+
+/// `elabDoLetRec`.
+priv fn do_let_rec(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    do_check_unit(mut s, ctx.monad, dec, elem)?
+    let body = do_embed(mut s, ctx, .Vars { vars: [], mutable: false, dec }, elem)
+    let stx = match_syntax(mut s, "Lean.Parser.Term.letrec", [s.stx_arg(elem, 0), s.stx_arg(elem, 1), parser_matom(mut s, ";", elem), body], elem)
+    elab_term(mut s, stx, .Some(do_m(mut s.terms, ctx.monad, ctx.ty)))?
+}
+
+/// `elabDoLetElse`.
+priv fn do_let_else(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let a = term_children(s, elem)
+    let mutable = s.stx_arg(a[1], 0) != 0
+    let cfg = do_let_config(mut s, a[2], "Lean.Parser.Term.let", mutable)?
+    let vars = do_pattern_vars(mut s, [a[3]])?
+    do_check_shadowing(s, ctx, vars)?
+    let body = s.stx_arg(a[8], 0)
+    if body == 0 {
+        let unit = parser_mapp(mut s, match_name_syntax(mut s, s.name("Pure.pure"), elem, true), [match_name_syntax(mut s, s.name("PUnit.unit"), elem, true)])
+        body = do_seq_syntax(mut s, [match_syntax(mut s, "Lean.Parser.Term.doExpr", [unit], elem)], elem)
+    }
+    if mutable {
+        for v in vars {
+            let nested = match_syntax(mut s, "Lean.Parser.Term.doNested", [parser_matom(mut s, "do", elem), body], elem)
+            body = do_seq_syntax(mut s, [do_let_syntax(mut s, v, v, true), nested], elem)
+        }
+    }
+    let equation = match_syntax(mut s, "null", if cfg.eq == 0 { [] } else { [match_name_syntax(mut s, cfg.eq, elem, false), parser_matom(mut s, ":", elem)] }, elem)
+    do_element(mut s, ctx, do_match_syntax(mut s, equation, a[5], [(a[3], body), (parser_mhole(mut s), a[7])], elem), dec)?
+}
+
+/// `let mut x := v`, or without `mut`.
+priv fn do_let_syntax(mut s: State, x: u64, v: u64, mutable: bool) -> u64 {
+    let empty = match_syntax(mut s, "null", [], x)
+    let id = match_syntax(mut s, "Lean.Parser.Term.letId", [x], x)
+    let decl = match_syntax(mut s, "Lean.Parser.Term.letDecl", [match_syntax(mut s, "Lean.Parser.Term.letIdDecl", [id, empty, empty, parser_matom(mut s, ":=", x), v], x)], x)
+    let token = if mutable { match_syntax(mut s, "null", [parser_matom(mut s, "mut", x)], x) } else { empty }
+    match_syntax(mut s, "Lean.Parser.Term.doLet", [parser_matom(mut s, "let", x), token, match_syntax(mut s, "Lean.Parser.Term.letConfig", [empty], x), decl], x)
+}
+
+priv fn do_seq_syntax(mut s: State, elems: Vec<u64>, at: u64) -> u64 {
+    let empty = match_syntax(mut s, "null", [], at)
+    let items = [match_syntax(mut s, "Lean.Parser.Term.doSeqItem", [e, empty], at) for e in elems]
+    match_syntax(mut s, "Lean.Parser.Term.doSeqIndent", [match_syntax(mut s, "null", move items, at)], at)
+}
+
+/// `match discr with | pat => body ..`.
+priv fn do_match_syntax(mut s: State, equation: u64, discr: u64, alts: Vec<(u64, u64)>, at: u64) -> u64 {
+    let empty = match_syntax(mut s, "null", [], at)
+    let d = match_syntax(mut s, "Lean.Parser.Term.matchDiscr", [equation, discr], at)
+    match_syntax(mut s, "Lean.Parser.Term.doMatch", [parser_matom(mut s, "match", at), empty, empty, empty,
+        match_syntax(mut s, "null", [d], at), parser_matom(mut s, "with", at), do_alts_syntax(mut s, alts, at)], at)
+}
+
+// ------------------------------------------------------------ ←
+
+/// `elabDoIdDecl`: `rhs` binds `x`, and `k` runs in the context before `rhs`.
+priv fn do_bind_action(mut s: State, ctx: DoCtx, x: u64, type_stx: u64, rhs: u64, shared: bool, move k: DoK) -> u64 fails { ElabError } {
+    let ty = if type_stx == 0 { term_fresh_type(mut s)? } else { elab_type(mut s, type_stx)? }
+    let inner = do_cont(mut s, x, ty, shared, move k)
+    let keep = do_cont(mut s, x, ty, shared, .Keep { ctx: s.ctx, vars: ctx.vars.clone(), k: inner.k })
+    do_element(mut s, ctx, rhs, keep)?
+}
+
+/// `elabDoLetArrow`.
+priv fn do_let_arrow(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let mutable = s.stx_arg(s.stx_arg(elem, 1), 0) != 0
+    let config = s.stx_arg(elem, 2)
+    let _ = do_let_config(mut s, config, "Lean.Parser.Term.let", mutable)?
+    if s.stx_arg(s.stx_arg(config, 0), 0) != 0 {
+        fail .Message { text: "configuration options are not supported with `←`", pos: s.stx[config].start }
+    }
+    let decl = s.stx_arg(elem, 3)
+    let pat = s.stx_arg(decl, 0)
+    let ann = s.stx_arg(s.stx_arg(s.stx_arg(decl, 1), 0), 1)
+    let rhs = s.stx_arg(decl, 3)
+    if term_kind(s, decl) == "Lean.Parser.Term.doIdDecl" {
+        do_check_shadowing(s, ctx, [pat])?
+        do_check_unit(mut s, ctx.monad, dec, elem)?
+        return do_bind_action(mut s, ctx, do_name(s, pat), ann, rhs, dec.shared, .Vars { vars: [pat], mutable, next: dec })?
+    }
+    let x = term_fresh_binder_name(mut s, "__x")
+    let otherwise = s.stx_arg(decl, 4)
+    if term_kind(s, pat) == "Lean.Parser.Term.hole" && s.stx_arg(otherwise, 0) == 0 {
+        do_check_unit(mut s, ctx.monad, dec, elem)?
+        return do_bind_action(mut s, ctx, x, ann, rhs, dec.shared, .Vars { vars: [], mutable: false, next: dec })?
+    }
+    let id = match_name_syntax(mut s, x, pat, false)
+    let head = [s.stx_arg(elem, 0), s.stx_arg(elem, 1), config]
+    let empty = match_syntax(mut s, "null", [], pat)
+    let next = if s.stx_arg(otherwise, 0) == 0 {
+        let pattern = match_syntax(mut s, "Lean.Parser.Term.letPatDecl", [pat, empty, empty, parser_matom(mut s, ":=", pat), id], elem)
+        match_syntax(mut s, "Lean.Parser.Term.doLet", [head[0], head[1], head[2], match_syntax(mut s, "Lean.Parser.Term.letDecl", [pattern], elem)], elem)
+    } else {
+        match_syntax(mut s, "Lean.Parser.Term.doLetElse", [head[0], head[1], head[2], pat, parser_matom(mut s, ":=", pat), id,
+            s.stx_arg(otherwise, 0), s.stx_arg(otherwise, 1), s.stx_arg(otherwise, 2)], elem)
+    }
+    do_bind_action(mut s, ctx, x, ann, rhs, false, .Elem { elem: next, next: dec })?
+}
+
+/// `elabDoReassignArrow`.
+priv fn do_reassign_arrow(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let decl = s.stx_arg(elem, 0)
+    let target = s.stx_arg(decl, 0)
+    let ann = s.stx_arg(s.stx_arg(s.stx_arg(decl, 1), 0), 1)
+    let x = term_fresh_binder_name(mut s, "__x")
+    let id = match_name_syntax(mut s, x, target, false)
+    let empty = match_syntax(mut s, "null", [], target)
+    let assign = parser_matom(mut s, ":=", target)
+    let next = if term_kind(s, decl) == "Lean.Parser.Term.doIdDecl" {
+        do_check_vars(s, ctx, .Reassign, [target])?
+        if ann == 0 { ann = term_ref(mut s, target, infer_type(mut s, do_local(mut s, do_name(s, target))?)?) }
+        match_syntax(mut s, "Lean.Parser.Term.letIdDeclNoBinders", [match_syntax(mut s, "Lean.Parser.Term.letId", [target], target), empty, empty, assign, id], elem)
+    } else {
+        if s.stx_arg(s.stx_arg(decl, 4), 0) != 0 {
+            fail .Message { text: "reassignment with `|` (i.e., \"else clause\") is not supported", pos: s.stx[elem].start }
+        }
+        match_syntax(mut s, "Lean.Parser.Term.letPatDecl", [target, empty, empty, assign, id], elem)
+    }
+    let reassign = match_syntax(mut s, "Lean.Parser.Term.doReassign", [next], elem)
+    do_bind_action(mut s, ctx, x, ann, s.stx_arg(decl, 3), dec.shared, .Elem { elem: reassign, next: dec })?
+}
