@@ -26,6 +26,26 @@ The one failure of the fourth sample, `.$(x)` in a quotation, was fixed after th
 table keeps the measured result. Rows: [third](parser_holdout_data/round3_sample100.jsonl),
 [fourth](parser_holdout_data/round4_sample100.jsonl).
 
+## 300 modules of the whole library
+
+A plain random draw from all 9,772 modules of Init, Std and Mathlib, seed 2027010205, with nothing
+excluded ([list](parser_sample_300.json), [rows](parser_holdout_data/round5_sample300.jsonl)). The
+parser is `da2eea3`, measured once. Lean gives a reference for 179 of the 300 on the shared Mathlib
+build. The other 121, all in Mathlib, were not compared.
+
+| Set | References | Exact files | Exact commands |
+| --- | ---: | ---: | ---: |
+| All | 179 | 173 (96.6%) | 10,064 / 10,070 (99.94%) |
+| Without the files of earlier samples or tuning | 154 | 148 (96.1%) | 8,156 / 8,162 (99.93%) |
+
+| First cause | Files |
+| --- | ---: |
+| The file imports a module that is not compiled in the shared build, so Löb stops at the import | 5 |
+| Computed syntax priority, `(priority := low - 1)`, in `Mathlib.Data.Set.Defs` | 1 |
+
+There are no other causes. The five import failures are files with one `deprecated_module` command;
+they count as failures here. The computed priority was fixed after the measurement.
+
 ## Files that were used for tuning
 
 | Set | Parser | References | Exact files | Exact commands |

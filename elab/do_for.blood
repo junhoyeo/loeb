@@ -1,0 +1,127 @@
+namespace loeb.elab
+
+// Lean.Elab.BuiltinDo.For and Repeat.
+
+/// The loop around a body: the type of its state tuple, the block type `ForInStep σ` of the body,
+/// and what the tuple holds.
+pub struct DoLoop { state: u64, ty: u64, returns: bool, ret: u64, vars: Vec<DoVar> }
+
+/// `useLoopMutVars`: the values of the state tuple now.
+priv fn do_loop_values(mut s: State, mi: DoMonad, l: DoLoop, value: Option<u64>) -> Vec<u64> fails { ElabError } {
+    let out: Vec<u64> = []
+    if l.returns {
+        let us: Vec<u64> = [do_level_of(mut s, l.ret)?]
+        out.push(if value is .Some(e) { s.terms.apps(term_builtin(mut s, "Option.some", us)?, [l.ret, e]) }
+            else { s.terms.apps(term_builtin(mut s, "Option.none", us)?, [l.ret]) })
+    } else if value.is_some() { fail .Unsupported("early return that the control analysis does not see") }
+    for v in l.vars {
+        let x = do_local(mut s, v.name)?
+        let u = do_level_of(mut s, infer_type(mut s, x)?)?
+        let _ = meta_eq_level(mut s, u, mi.u)?
+        out.push(x)
+    }
+    if l.returns && l.vars.is_empty() { out.push(match_const(mut s, s.name("Unit.unit"), 0)) }
+    out
+}
+
+/// The continuations of a loop body: `pure (ForInStep.yield s)` or `pure (ForInStep.done s)`.
+priv fn do_loop_exit(mut s: State, ctx: DoCtx, id: u64, jump: DoJump, value: Option<u64>) -> u64 fails { ElabError } {
+    let l = s.dos.loops[id].clone()
+    let (tuple, _) = do_tuple(mut s, do_loop_values(mut s, ctx.monad, l, value)?, ctx.monad.u)?
+    let step = if jump == .Continue { "ForInStep.yield" } else { "ForInStep.done" }
+    let e = s.terms.apps(term_builtin(mut s, step, [ctx.monad.u])?, [l.state, tuple])
+    do_pure(mut s, ctx.monad, l.ty, e)?
+}
+
+/// `elabDoFor`. The macro has reduced several collections and patterns to one variable.
+priv fn do_for(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let a = term_children(s, elem)
+    if s.stx_arg(a[2], 0) != 0 { fail .Unsupported("Lean.Parser.Term.doLoopInvariant") }
+    if s.stx_arg(a[3], 0) != 0 { fail .Unsupported("Lean.Parser.Term.doLoopDecreasing") }
+    let decl = s.stx_arg(a[1], 0)
+    let id = s.stx_arg(decl, 1)
+    let h = s.stx_arg(s.stx_arg(decl, 0), 0)
+    if term_kind(s, h) == "Lean.binderIdent" { h = s.stx_arg(h, 0) }
+    let mi = ctx.monad
+    do_check_unit(mut s, mi, dec, elem)?
+    do_check_shadowing(s, ctx, [id])?
+    let ua = mk_level_mvar(mut s)?
+    let ur = mk_level_mvar(mut s)?
+    let alpha = mk_mvar(mut s, do_type(mut s.terms, ua), .Natural, s.name("α"))?
+    let rho = mk_mvar(mut s, do_type(mut s.terms, ur), .Natural, s.name("ρ"))?
+    let xs = term_checked(mut s, s.stx_arg(decl, 3), .Some(rho))?
+    let info = do_info_seq(mut s, a[5])?
+    let vars: Vec<DoVar> = []
+    for v in ctx.vars { if info.reassigns.contains(v.name) { vars.push(v) } }
+    let returned = term_fresh_binder_name(mut s, "__r")
+    let names: Vec<u64> = if info.returns { [returned] } else { [] }
+    for v in vars { names.push(v.name) }
+    let l = DoLoop { state: 0, ty: 0, returns: info.returns, ret: ctx.ret, vars: vars.clone() }
+    let (start, state) = do_tuple(mut s, do_loop_values(mut s, mi, l, .None)?, mi.u)?
+    let levels: Vec<u64> = [ur, ua, mi.u, mi.v]
+    let member = 0u64
+    let app = if h == 0 {
+        let inst = term_instance(mut s, s.terms.apps(term_builtin(mut s, "ForIn", levels)?, [mi.m, rho, alpha]))?
+        s.terms.apps(term_builtin(mut s, "ForIn.forIn", levels)?, [mi.m, rho, alpha, inst, state, xs, start])
+    } else {
+        member = mk_mvar(mut s, s.terms.apps(term_builtin(mut s, "Membership", [ua, ur])?, [alpha, rho]), .Natural, s.name("d"))?
+        let inst = term_instance(mut s, s.terms.apps(term_builtin(mut s, "ForIn'", levels)?, [mi.m, rho, alpha, member]))?
+        s.terms.apps(term_builtin(mut s, "ForIn'.forIn'", levels)?, [mi.m, rho, alpha, member, inst, state, xs, start])
+    }
+    let step = s.terms.apps(term_builtin(mut s, "ForInStep", [mi.u])?, [state])
+    let index = s.dos.loops.len()
+    s.dos.loops.push(DoLoop { state, ty: step, ..l })
+    let tuple_name = term_fresh_binder_name(mut s, "__s")
+    // The body.
+    let binders: Vec<u64> = [do_push(mut s, do_name(s, id), alpha, .None, false)]
+    if h != 0 {
+        let holds = s.terms.apps(term_builtin(mut s, "Membership.mem", [ua, ur])?, [alpha, rho, member, xs, binders[0]])
+        binders.push(do_push(mut s, if s.stx[h].node is .Ident { name, .. } { name } else { term_fresh_binder_name(mut s, "h") }, holds, .None, false))
+    }
+    binders.push(do_push(mut s, tuple_name, state, .None, false))
+    let lets = do_open_tuple(mut s, names, binders[binders.len() - 1])?
+    let inner = DoCtx { ty: step, on_return: .Loop { id: index }, on_break: .Loop { id: index }, on_continue: .Loop { id: index }, ..ctx.clone() }
+    let next = do_cont(mut s, dec.result, dec.ty, true, .Step { id: index })
+    let body = mk_lambda(mut s, lets, do_seq(mut s, inner, a[5], next)?)?
+    body = mk_lambda(mut s, binders, body)?
+    s.ctx = old
+    // The rest of the block.
+    let x = s.push_local(LocalDecl { name: tuple_name, info: .Default, ty: state })
+    let opened = do_open_tuple(mut s, names, x)?
+    let rest = if info.returns { do_after_loop(mut s, ctx, returned, vars.is_empty(), dec)? } else { do_unit(mut s, ctx, dec)? }
+    rest = mk_lambda(mut s, opened, rest)?
+    rest = mk_lambda(mut s, [x], rest)?
+    s.ctx = old
+    do_bind(mut s, mi, state, ctx.ty, s.terms.apps(app, [body]), rest)?
+}
+
+/// Return from the block when the loop returned a value, else go on.
+priv fn do_after_loop(mut s: State, ctx: DoCtx, returned: u64, alone: bool, dec: DoCont) -> u64 fails { ElabError } {
+    let mi = ctx.monad
+    let value = do_local(mut s, returned)?
+    if alone { value = do_pair(mut s, value, instantiate_mvars(mut s, infer_type(mut s, value)?)?)?.fst }
+    let motive = s.terms.mk(.Lam { name: s.name("_"), info: .Default, ty: infer_type(mut s, value)?, body: do_m(mut s.terms, mi, ctx.ty) })
+    let app = s.terms.apps(term_builtin(mut s, "Break.runK.match_1", [mi.u, s.terms.level(.Succ { of: mi.v })])?, [ctx.ret, motive, value])
+    let none = match_thunk(mut s, do_unit(mut s, ctx, dec)?, true)
+    let old = s.ctx
+    defer s.ctx = old
+    let r = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s, "r"), info: .Default, ty: ctx.ret })
+    let some = mk_lambda(mut s, [r], do_exit(mut s, ctx, ctx.on_return, .Return, .Some(r), 0)?)?
+    s.terms.apps(app, [some, none])
+}
+
+/// `elabDoRepeat`: `for _ in Loop.mk do ..`.
+priv fn do_repeat(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let a = term_children(s, elem)
+    let empty = match_syntax(mut s, "null", [], elem)
+    let source = match_name_syntax(mut s, s.name("Lean.Loop.mk"), elem, true)
+    let decl = match_syntax(mut s, "Lean.Parser.Term.doForDecl", [empty, parser_mhole(mut s), parser_matom(mut s, "in", elem), source], elem)
+    let loop_stx = match_syntax(mut s, "Lean.Parser.Term.doFor", [parser_matom(mut s, "for", elem), match_syntax(mut s, "null", [decl], elem), a[1], a[2], parser_matom(mut s, "do", elem), a[3]], elem)
+    if !do_info_seq(mut s, a[3])?.breaks && !is_def_eq(mut s, dec.ty, do_punit(mut s, ctx.monad), .SemiReducible)? {
+        let stop = match_syntax(mut s, "Lean.Parser.Term.doExpr", [match_syntax(mut s, "Lean.Parser.Term.unreachable", [parser_matom(mut s, "unreachable!", elem)], elem)], elem)
+        loop_stx = match_syntax(mut s, "Lean.Parser.Term.doNested", [parser_matom(mut s, "do", elem), do_seq_syntax(mut s, [loop_stx, stop], elem)], elem)
+    }
+    do_element(mut s, ctx, loop_stx, dec)?
+}
