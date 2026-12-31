@@ -1,0 +1,119 @@
+namespace loeb.session_check
+
+/// `loeb.session_check.main ROOTS FILE.lean [mathlib]`: run a file as `loeb-elab` does, and ask a new
+/// kernel for each declaration that Lean's `addDecl` gave to the session of the VM. Then ask both about
+/// wrong proofs and about the environments of earlier calls. The verdicts and the reasons must be equal.
+/// `mathlib` sets the options of Mathlib's lakefile.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let args = std.os.args()
+        if args.len() < 2 { std.sys.Stdio.eprintln("usage: ROOTS FILE.lean [mathlib]"); return 2 }
+        try { loeb.elab.session_check_file(args[0].split(":"),args[1],args.len() > 2)? } catch {
+            loeb.elab.ElabError.Unsupported(w) => { std.sys.Stdio.eprintln(w); 2u8 },
+            loeb.elab.ElabError.Message { text,.. } => { std.sys.Stdio.eprintln(text); 2u8 },
+            loeb.rt.RtError.Missing(n) => { std.sys.Stdio.eprintln(n); 2u8 },
+            std.sys.IoError { path,.. } => { std.sys.Stdio.eprintln("input error $path"); 2u8 },
+            _ => { std.sys.Stdio.eprintln("the check failed"); 2u8 },
+        }
+    }
+}
+
+namespace loeb.elab
+
+pub fn session_check_file(search: Vec<str>,file: str,mathlib: bool) -> u8
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError,loeb.rt.RtError,std.sys.IoError } {
+    let source = std.sys.Fs.read_text(file) ?? (fail ElabError.Unsupported("cannot read $file"))
+    let s = State.new()
+    s.scope.main_module = s.name(module_of_file(file,search)?)
+    if mathlib { for o in [("autoImplicit","false"),("maxSynthPendingDepth","3")] { s.scope.options.insert(s.name(o.0),o.1.clone()) } }
+    s.fuel = 1000000
+    let (imports,at) = parse_header(mut s,source)?
+    let pos = parser_space(source,0)?
+    s.scope.module_mode = parser_header_kw(mut s,source,pos,"module")? != pos
+    module_search_path(mut s,search)
+    for name in imports { if s.scope.module_mode { import_module(mut s,search,name)? } else { import_private_module(mut s,search,name)? } }
+    parser_prepare_imports(mut s)?
+    prepare_known_names(mut s)?
+    let b = Bridge.new(loeb.DECLARATION_BUDGET)
+    let rt = file_runtime_new(s,source,file,search,imports)
+    rt.vm.session_log = .Some(loeb.rt.SessionLog {})
+    let totals = loeb.rt.SessionTotals {}
+    let commands = 0u64
+    let offset = at
+    while true {
+        s.start_command()
+        let .Ok(.Some((cmd,next))) = (try parse_command(mut s,source,offset)) else { break }
+        if s.stx_kind(cmd) == s.name("Lean.Parser.Command.eoi") || next <= offset { break }
+        let _ = command_run_at(mut s,mut b,mut rt,[0],cmd,0,false)?
+        rt.vm.fuel = 1000000000
+        loeb.rt.session_compare(mut rt.vm,mut totals)?
+        commands += 1
+        offset = next
+    }
+    let calls = totals.calls
+    let refused = totals.refused
+    let restarts = rt.vm.session_restarts
+    std.sys.Stdio.eprintln("$file: $commands commands, $calls addDecl, $refused refused, $restarts restarts by a different object, ${totals.retries} asked again with a private module")
+    loeb.rt.session_compare_wrong(mut rt.vm,mut totals)?
+    std.sys.Stdio.eprintln("wrong or older: ${totals.calls-calls} calls, ${totals.refused-refused} refused; kept calls ${totals.kept.len()}")
+    for d in totals.different { std.sys.Stdio.eprintln("DIFFERENT $d") }
+    if totals.different.is_empty() { std.sys.Stdio.eprintln("equal"); 0 } else { 1 }
+}
+
+namespace loeb.rt
+
+pub struct SessionTotals { calls: u64 = 0, retries: u64 = 0, refused: u64 = 0, different: Vec<str> = [], kept: Vec<SessionCall> = [] }
+
+/// The answer of a kernel that has only what this declaration needs.
+priv fn session_new_kernel(mut vm: Vm,kenv: Value,tag: u64,val: Value) fails { RtError } {
+    let s = kernel_state(vm)
+    let info = kernel_info(vm,mut s,tag,val)?
+    let name = info.name
+    let id = s.add_const(move info)
+    kernel_load_names(mut vm,kenv,mut s,[name],name)?
+    let b = kernel_bridge(vm)
+    let seen: Set<u64> = Set.new()
+    if (try loeb.elab.command_admit_tree(mut b,mut s,id,mut seen)) is .Err(e) { fail add_failed(e) }
+}
+
+pub fn session_compare(mut vm: Vm,mut t: SessionTotals) fails { RtError } {
+    let .Some(log) = std.mem.replace(mut vm.session_log,.Some(SessionLog {})) else { fail .Panic }
+    t.retries += log.retries
+    let calls = move log.calls
+    for c in move calls {
+        let result = try session_new_kernel(mut vm,c.kenv,c.tag,c.val)
+        vm.private_wanted = 0
+        let other = if result is .Err(e) { Option.Some(session_reason(e)) } else { Option<str>.None }
+        t.calls += 1
+        if c.refused.is_some() { t.refused += 1 }
+        if other != c.refused {
+            let names = loeb.elab.Names.new()
+            let n = name_from_vm(vm,mut names,vm.field(vm.field(c.val,0)?,0)?)?
+            t.different.push("${names.show(n)}: session ${c.refused ?? "accepted"}; new kernel ${other ?? "accepted"}")
+        }
+        if c.tag == 2 && c.refused.is_none() && t.kept.len() < 60 { t.kept.push(move c); continue }
+        vm.dec(c.kenv,1)?
+        vm.dec(c.val,1)?
+    }
+}
+
+/// Give both kernels a right theorem, the same statement with the proof of another one, and the right
+/// one again in the environment of an earlier call, as after a rollback.
+pub fn session_compare_wrong(mut vm: Vm,mut t: SessionTotals) fails { RtError } {
+    let n = t.kept.len()
+    let asked: Vec<SessionCall> = []
+    for i in 0..n {
+        let j = (i+n-1)%n
+        let val = t.kept[i].val
+        let wrong = vm.ctor(0,[expr_copy(mut vm,vm.field(val,0)?)?,expr_copy(mut vm,vm.field(t.kept[j].val,1)?)?,expr_copy(mut vm,vm.field(val,2)?)?],0)?
+        for (kenv,v) in [(t.kept[i].kenv,val),(t.kept[i].kenv,wrong),(t.kept[(i+n-n/2)%n].kenv,val),(t.kept[i].kenv,val)] {
+            vm.fuel = 1000000000
+            let ci = vm.ctor(2,[expr_copy(mut vm,v)?],0)?
+            let _ = try session_add(mut vm,kenv,2,v,ci)
+            vm.dec(ci,1)?
+        }
+        vm.dec(wrong,1)?
+    }
+    vm.fuel = 1000000000
+    session_compare(mut vm,mut t)?
+}

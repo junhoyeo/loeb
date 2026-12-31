@@ -5,6 +5,7 @@ public import Init.Classical
 public import Init.Grind.Lemmas
 public import Init.Grind.Tactics
 import Init.Data.Nat.Bitwise.Basic
+theorem early (h : False) : False := by omega
 -- `Nat.land` is made of a theorem with this name, which this file does not see.
 public theorem Nat.div_le_self : True := True.intro
 theorem own : True := Nat.div_le_self

@@ -46,7 +46,7 @@ def main():
     if len(module) != 5 or any(status != "ok" for _, status in module):
         sys.exit(f"Module.lean: {module}")
     clash = [(c["name"], c["status"]) for c in run(sys.argv[1], "Clash.lean")]
-    if len(clash) != 4 or any(status != "ok" for _, status in clash):
+    if len(clash) != 5 or any(status != "ok" for _, status in clash):
         sys.exit(f"Clash.lean: {clash}")
     simprocs = [(c["name"], c["status"]) for c in run(sys.argv[1], "Simprocs.lean") if c["status"] != "ok"]
     if simprocs:
