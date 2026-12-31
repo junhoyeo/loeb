@@ -666,7 +666,7 @@ def constructors(f, n):
     f.inductive([(a, f.type0, [(f.name(f"c{i}", a), t) for i in range(n)])])
 
 
-@case(100, 1000, 9000, 100000)
+@case(100, 1000, 7000, 9000, 20000, 100000)
 def fields(f, n):
     a = f.name("A")
     ty = f.const(a)
@@ -675,7 +675,7 @@ def fields(f, n):
     f.inductive([(a, f.type0, [(f.name("c", a), ty)])])
 
 
-@case(100, 1000, 9000)
+@case(100, 1000, 8000, 20000)
 def recursive_fields(f, n):
     a = f.name("A")
     t = ty = f.const(a)
