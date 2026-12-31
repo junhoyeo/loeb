@@ -776,6 +776,7 @@ def run(args):
 
 
 def main(argv=None) -> int:
+    sys.stdout.reconfigure(line_buffering=True)  # progress lines reach the log file when redirected
     args = parse_args(argv)
     try:
         return run(args)

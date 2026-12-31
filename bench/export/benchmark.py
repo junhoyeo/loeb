@@ -218,9 +218,13 @@ NANODA_CONFIG = {"permitted_axioms": ["propext", "Classical.choice", "Quot.sound
 
 def run_nanoda(nanoda: str, path: Path, timeout: float, tmp: Path) -> dict:
     """nanoda_lib's verdict: accepted when it exits with 0, rejected with its first message otherwise."""
-    config = tmp / "nanoda-config.json"
-    config.write_text(json.dumps({**NANODA_CONFIG, "export_file_path": str(path)}))
-    r = run_timed([nanoda, str(config)], timeout=timeout)
+    # One configuration file per call: the workers run at the same time.
+    with tempfile.NamedTemporaryFile("w", prefix="nanoda-", suffix=".json", dir=tmp, delete=False) as config:
+        config.write(json.dumps({**NANODA_CONFIG, "export_file_path": str(path)}))
+    try:
+        r = run_timed([nanoda, config.name], timeout=timeout)
+    finally:
+        os.unlink(config.name)
     if r["timed_out"]:
         return {"status": "timeout", "detail": "", "ms": r["ms"], "maxrss_kb": r["maxrss_kb"]}
     if r["code"] == 0:
