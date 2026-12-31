@@ -6,3 +6,5 @@ theorem twice (a b : List Nat) (ha : a ≠ []) (hb : b ≠ []) (h : a = b) :
 theorem last (p : Prop) (h : p) : p := by grind
 -- Lean makes the splitter and the equations of the matcher of `List.filter`.
 theorem filtered (l : List Nat) (p : Nat → Bool) : (l.filter p).length ≤ l.length := by induction l with grind
+-- The default value of an argument calls `omega`; the command itself has no compiled syntax.
+theorem finIndex (l : List Nat) (n : Fin l.length) : l[n.val] = l.get n := rfl
