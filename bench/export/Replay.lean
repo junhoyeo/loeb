@@ -132,7 +132,7 @@ def main (args : List String) : IO UInt32 := do
       try
         Loeb.Oracle.verdict path
       catch e =>
-        (← IO.getStderr).putStrLn s!"error: cannot replay {path}: {(e.toMessageData {}).toString}"
+        (← IO.getStderr).putStrLn s!"error: cannot replay {path}: {e}"
         return 2
     stdout.putStrLn (if args.length == 1 then line else s!"{path}: {line}")
     stdout.flush
