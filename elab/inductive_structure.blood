@@ -1,6 +1,6 @@
 namespace loeb.elab
 
-priv fn induct_fields(mut s: State, stx: u64, mut names: Vec<u64>) -> Vec<u64> fails { ElabError } {
+priv fn induct_fields(mut s: State, stx: u64, ps: Vec<u64>, mut names: Vec<u64>, mut overrides: Vec<Map<u64, BinderInfo>>, mut defaults: Vec<Option<u64>>) -> Vec<u64> fails { ElabError } {
     let xs: Vec<u64> = []
     for f in term_children(s, stx) {
         let kind = term_kind(s, f)
@@ -12,18 +12,30 @@ priv fn induct_fields(mut s: State, stx: u64, mut names: Vec<u64>) -> Vec<u64> f
         let ids: Vec<u64> = if simple { [s.stx_arg(f, 1)] } else { term_children(s, s.stx_arg(f, 2)) }
         let at: u64 = if simple { 2 } else { 3 }
         let sig = s.stx_arg(f, at)
-        if !implicit && !inst && s.stx_arg(s.stx_arg(f, at+1), 0) != 0 { fail .Unsupported("structure field default") }
+        let defn = if implicit || inst { 0 } else { s.stx_arg(s.stx_arg(f, at+1), 0) }
         let saved = s.ctx
-        let bs = induct_sig_binders(mut s, sig)?
+        let changes: Map<u64, BinderInfo> = Map.new()
+        let bs = induct_updated_binders(mut s, sig, ps, mut changes)?
         let ann = if implicit || inst { s.stx_arg(s.stx_arg(sig, 1), 1) } else { induct_sig_type(s, sig) }
         if ann == 0 { fail .Unsupported("structure field type inference") }
         let t = elab_type(mut s, ann)?
         let ty = mk_pi(mut s, bs, t)?
+        let default_value: Option<u64> = if defn == 0 { .None } else {
+            if term_kind(s, defn) != "Lean.Parser.Term.binderDefault" { fail .Unsupported("autoParam structure field") }
+            let rhs = s.stx_arg(defn, 1)
+            if s.terms.at(t) is .Pi { info, .. } && info != .Default && !term_block_implicit(s, rhs) {
+                fail .Unsupported("implicit lambda hygiene in structure default")
+            }
+            let v = term_checked(mut s, rhs, .Some(t))?
+            .Some(mk_lambda(mut s, bs, v)?)
+        }
         s.ctx = saved
         let bi = if implicit { BinderInfo.Implicit } else if inst { BinderInfo.InstImplicit } else { BinderInfo.Default }
         for id in ids {
             let name = term_id(s, id)?
             if s.names.parent(name) != 0 || names.contains(name) { fail .Message { text: "invalid or repeated field name", pos: s.stx[id].start } }
+            defaults.push(default_value)
+            overrides.push(changes.clone())
             names.push(name)
             xs.push(induct_local(mut s, name, ty, bi))
         }
@@ -33,7 +45,7 @@ priv fn induct_fields(mut s: State, stx: u64, mut names: Vec<u64>) -> Vec<u64> f
 
 /// Lean.Meta.mkProjections. The type of each later field sees the projection
 /// function for an earlier field, whereas the projection's body is a kernel Proj.
-priv fn induct_projections(mut s: State, ind: ConstInfo, ctor: ConstInfo, fields: Vec<u64>, class: bool) fails { ElabError } {
+priv fn induct_projections(mut s: State, ind: ConstInfo, ctor: ConstInfo, fields: Vec<u64>, overrides: Vec<Map<u64, BinderInfo>>, class: bool) fails { ElabError } {
     let ctx = s.ctx
     defer s.ctx = ctx
     let .Constructor { nparams, nfields, .. } = ctor.kind else { fail .Unsupported("expected structure constructor") }
@@ -62,7 +74,8 @@ priv fn induct_projections(mut s: State, ind: ConstInfo, ctor: ConstInfo, fields
         let is_proof = term_type_level(mut s, domain)? == 0
         if is_predicate && !is_proof { fail .Message { text: "field of a Prop-valued structure must be a proof", pos: 0 } }
         let original = mk_pi(mut s, args, domain)?
-        let ty = induct_infer_implicit(mut s.terms, original, nparams, false)
+        let implicit_ty = induct_infer_implicit(mut s.terms, original, nparams, false)
+        let ty = induct_overrides(mut s.terms, implicit_ty, nparams, overrides[i])
         let proj = s.terms.mk(.Proj { strukt: ind.name, index: i, value: major })
         let value = mk_lambda(mut s, args, proj)?
         let name = s.names.append(ind.name, fields[i])
@@ -121,6 +134,7 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
         vals.insert(key, v)
     }
     let t = applied
+    let values: Map<u64, u64> = Map.new()
     let ellipsis = s.stx_arg(s.stx_arg(s.stx_arg(stx, 3), 0), 0) != 0
     for f in si.fields {
         let .Pi { ty: d, body, .. } = s.terms.at(ctor_ty) else { fail .Unsupported("structure constructor field") }
@@ -133,8 +147,10 @@ priv fn induct_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fa
                 let pty = infer_type(mut s, p)?
                 if pty != d && !is_def_eq(mut s, d, pty, .SemiReducible)? { fail .Unsupported("dependent structure update") }
                 p
-            } else if ellipsis { mk_mvar(mut s, d, .Natural, 0)? }
+            } else if induct_default_at(mut s, name, f, levels, ps, values)? is .Some(v) { v }
+            else if ellipsis { mk_mvar(mut s, d, .Natural, 0)? }
             else { fail .Unsupported("missing structure field or default") }
+        values.insert(f, v)
         t = s.terms.apps(t, [v])
         ctor_ty = s.terms.instantiate(body, [v])
     }
@@ -161,4 +177,70 @@ priv fn induct_flat_ctor(mut s: State, ind: ConstInfo, ctor: ConstInfo) fails { 
     let name = s.names.str(ctor.name, "_flat_ctor")
     induct_add(mut s, ConstInfo { name, params: ind.params.clone(), ty,
         kind: .Definition { value, height: 0, abbreviation: true } })?
+}
+
+priv fn induct_set_bi(mut ts: Terms, t: u64, count: u64, pi: bool, bi: BinderInfo) -> u64 {
+    if count == 0 { return t }
+    match ts.at(t) {
+        .Lam { name, ty, body, .. } | .Pi { name, ty, body, .. } => {
+            let b = induct_set_bi(mut ts, body, count-1, pi, bi)
+            if pi { ts.mk(.Pi { name, info: bi, ty, body: b }) } else { ts.mk(.Lam { name, info: bi, ty, body: b }) }
+        },
+        _ => t,
+    }
+}
+
+/// Lean's addDefaults wraps the value in id and abstracts exactly the field
+/// dependencies (including dependencies in a later lambda's domain).
+priv fn induct_defaults(mut s: State, name: u64, us: Vec<u64>, ps: Vec<u64>, fields: Vec<u64>, xs: Vec<u64>,
+                         values: Vec<Option<u64>>, mut added: Set<u64>) fails { ElabError } {
+    for i in 0..values.len() {
+        let .Some(raw) = values[i] else { continue }
+        let v = instantiate_mvars(mut s, raw)?
+        let ty = infer_type(mut s, v)?
+        let u = term_type_level(mut s, ty)?
+        let marker = term_builtin(mut s, "id", [u])?
+        let body = s.terms.apps(marker, [ty, v])
+        let j = i
+        while j > 0 {
+            j -= 1
+            let open = s.terms.abstract_over(body, [xs[j]])
+            if open == body { continue }
+            let d = induct_decl(s, xs[j])?
+            body = s.terms.mk(.Lam { name: d.name, ty: d.ty, info: .Default, body: open })
+        }
+        let lam = mk_lambda(mut s, ps, body)?
+        let value = induct_set_bi(mut s.terms, lam, ps.len(), false, .Implicit)
+        if s.terms.facts[value].mvar || s.terms.facts[value].fvar || s.terms.facts[value].level_mvar {
+            fail .Unsupported("unclosed structure default")
+        }
+        let final_ty = infer_type(mut s, value)?
+        let proj = s.names.append(name, fields[i])
+        let def_name = s.names.str(proj, "_default")
+        induct_add(mut s, ConstInfo { name: def_name, params: us.clone(), ty: final_ty,
+            kind: .Definition { value, height: 0, abbreviation: true } })?
+        let _ = added.insert(def_name)
+    }
+}
+
+priv fn induct_default_at(mut s: State, name: u64, field: u64, levels: u64, ps: Vec<u64>, values: Map<u64, u64>)
+    -> Option<u64> fails { ElabError } {
+    let proj = s.names.append(name, field)
+    let n = s.names.str(proj, "_default")
+    let .Some(id) = find_const(mut s, n)? else { return .None }
+    let d = s.env.consts[id]
+    let .Definition { value, .. } = d.kind else { fail .Unsupported("opaque structure default") }
+    let body = s.terms.instantiate_params(value, d.params, s.terms.list_at(levels))
+    for p in ps {
+        let .Lam { body: b, .. } = s.terms.at(body) else { fail .Unsupported("structure default parameter telescope") }
+        body = s.terms.instantiate(b, [p])
+    }
+    while s.terms.at(body) is .Lam { name: f, body: b, .. } {
+        let .Some(v) = values.get_cloned(f) else { fail .Unsupported("forward structure default dependency") }
+        body = s.terms.instantiate(b, [v])
+    }
+    let ident = s.name("id")
+    if s.terms.at(body) is .App { fun, arg } && s.terms.at(fun) is .App { fun: h, .. } &&
+        s.terms.at(h) is .Const { name: marker, .. } && marker == ident { return .Some(arg) }
+    fail .Unsupported("structure default marker")
 }

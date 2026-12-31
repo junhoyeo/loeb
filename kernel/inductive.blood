@@ -40,17 +40,55 @@ priv struct Block {
     result_level: u64 = 0,
 }
 
+/// A constructor that the declaration adds. `decl` is its id while the declaration is checked.
+priv struct NewCtor { decl: u64, name: str, ty: u64, info: ConstructorInfo }
+
+/// A recursor that the declaration adds.
+priv struct NewRecursor { decl: u64, name: str, ty: u64, info: RecursorInfo }
+
 /// The first half of Lean's `add_inductive`: check the types of a (mutual) inductive declaration
 /// with `arity` universe parameters and `nparams` parameters, and declare them, so that the
 /// caller can write the types of the constructors. `Kernel.finish_inductive` must follow; any
 /// other admission takes the types back.
 pub fn Kernel.begin_inductive(mut k: Kernel, arity: u64, nparams: u64, types: Vec<TypeSpec>) -> Vec<u64> fails { Error } {
     abort_pending(mut k)
-    let start = mark(k)
-    errdefer rollback(mut k, start)
+    clear_caches(mut k)
     k.remaining = k.budget
+    let before = mark(k)
+    let own: Vec<TypeSpec> = []
+    for t in types {
+        let _ = k.expr(t.ty)?
+        own.push(TypeSpec { name: t.name.clone(), ty: canon(mut k, t.ty) })
+    }
+    let start = mark(k)
     k.arity = .Some(arity)
-    defer clear_arity(mut k)
+    let checked = try check_types(mut k, arity, nparams, own)
+    k.arity = .None
+    rollback(mut k, start)
+    if checked.is_err() { rollback(mut k, before) }
+    checked?
+    let ids: Vec<u64> = []
+    for t in own { ids.push(declare_type(mut k, t.name, arity, t.ty)) }
+    k.pending = .Some(Pending { mark: move before, types: ids.clone(), nparams })
+    ids
+}
+
+/// The second half of Lean's `add_inductive`: check the constructors, `ctors[i]` for type `i`,
+/// and declare them and the recursors. `elim_rank` is the rank of the universe parameter of the
+/// motive among the `arity + 1` parameters of a recursor; it has no meaning when the type
+/// eliminates only into `Prop`.
+pub fn Kernel.finish_inductive(mut k: Kernel, ctors: Vec<Vec<CtorSpec>>, elim_rank: u64) -> InductiveResult fails { Error } {
+    clear_caches(mut k)
+    k.remaining = k.budget
+    let result = try finish_pending(mut k, ctors, elim_rank)
+    k.arity = .None
+    if result.is_err() { abort_pending(mut k) }
+    k.pending = .None
+    result?
+}
+
+/// `check_inductive_types` of the first half, without the types that a nested declaration adds.
+priv fn check_types(mut k: Kernel, arity: u64, nparams: u64, types: Vec<TypeSpec>) fails { Error } {
     if types.is_empty() { fail .BadInductive }
     let block = Block { nparams, levels: parameters(mut k, arity), types: [], consts: [] }
     let names = Set.new<str>()
@@ -60,53 +98,133 @@ pub fn Kernel.begin_inductive(mut k: Kernel, arity: u64, nparams: u64, types: Ve
         check_closed(k, t.ty)?
         check_inductive_type(mut k, mut block, t.ty)?
     }
-    let ids: Vec<u64> = []
-    for t in types { ids.push(declare_type(mut k, t.name, arity, t.ty)) }
-    k.pending = .Some(Pending { mark: start, types: ids.clone(), nparams })
-    ids
 }
 
-/// The second half of Lean's `add_inductive`: check the constructors, `ctors[i]` for type `i`,
-/// and declare them and the recursors. `elim_rank` is the rank of the universe parameter of the
-/// motive among the `arity + 1` parameters of a recursor; it has no meaning when the type
-/// eliminates only into `Prop`.
-pub fn Kernel.finish_inductive(mut k: Kernel, ctors: Vec<Vec<CtorSpec>>, elim_rank: u64) -> InductiveResult fails { Error } {
+priv fn finish_pending(mut k: Kernel, specs: Vec<Vec<CtorSpec>>, elim_rank: u64) -> InductiveResult fails { Error } {
     let .Some(p) = k.pending else { fail .BadInductive }
     let types = p.types.clone()
     let nparams = p.nparams
-    errdefer abort_pending(mut k)
     let arity = k.env[types[0]].arity
-    k.remaining = k.budget
     k.arity = .Some(arity)
-    defer clear_arity(mut k)
-    if ctors.len() != types.len() { fail .BadInductive }
+    if specs.len() != types.len() { fail .BadInductive }
     if elim_rank > arity { fail .BadLevel }
 
     let block = Block { nparams, levels: parameters(mut k, arity), types: [], consts: [] }
     for i in 0..types.len() {
         let decl = types[i]
         let ty = k.env[decl].ty
-        let own: Vec<BlockCtor> = []
-        for c in ctors[i] {
-            check_closed(k, c.ty)?
-            check_no_nested_aux(k, c.ty)?
-            own.push(BlockCtor { name: c.name.clone(), ty: c.ty })
+        let ctors: Vec<BlockCtor> = []
+        for c in specs[i] {
+            let _ = k.expr(c.ty)?
+            let own = canon(mut k, c.ty)
+            check_closed(k, own)?
+            check_no_nested_aux(k, own)?
+            ctors.push(BlockCtor { name: c.name.clone(), ty: own })
         }
         check_no_nested_aux(k, ty)?
-        add_block_type(mut k, mut block, k.env[decl].name.clone(), ty, decl, move own)
+        add_block_type(mut k, mut block, k.env[decl].name.clone(), ty, decl, move ctors)
     }
     check_uniform_ind_occs(k, block)?
+
+    // What follows makes many terms, and for a nested declaration auxiliary declarations. Only
+    // the new constructors and recursors stay.
+    let start = mark(k)
     let nested = elim_nested_inductive(mut k, mut block)?
     claim_block_names(k, block, types.len())?
-    let result = if nested.aux.is_empty() {
-        let recursors = add_inductive(mut k, mut block, elim_rank, 0)?
-        InductiveResult { types: move types, ctors: [[c.decl for c in t.ctors] for t in block.types], recursors: move recursors }
-    } else {
-        let auxiliary = add_inductive(mut k, mut block, elim_rank, nested.aux.len())?
-        restore_block(mut k, block, nested, auxiliary, types, elim_rank)?
+    let recs = add_inductive(mut k, mut block, elim_rank, nested.aux.len())?
+    let ctors = new_ctors(k, block, types.len())
+    let recursors = new_recursors(k, block, recs, types)
+    // Lean checks the nested types `J Ds` at the end, because `Ds` is not in the auxiliary
+    // declaration. They are closed here, to keep them over the rollback.
+    let nested_types: Vec<u64> = []
+    if !nested.aux.is_empty() {
+        restore_new(mut k, block, nested, mut ctors, mut recursors, types.len(), elim_rank)?
+        for a in nested.aux { nested_types.push(lam_over(mut k, nested.params, a.nested)) }
     }
-    k.pending = .None
+    let nnested = nested_types.len()
+    let result = install_new(mut k, start, types, mut ctors, mut recursors, mut nested_types)?
+    if nnested > 0 { check_restored(mut k, arity, ctors, recursors, nested_types)? }
     result
+}
+
+/// The constructors of the first `ntypes` types of the checked block.
+priv fn new_ctors(k: Kernel, b: Block, ntypes: u64) -> Vec<NewCtor> {
+    let out: Vec<NewCtor> = []
+    for i in 0..ntypes {
+        for c in b.types[i].ctors {
+            if k.env[c.decl].kind is .Constructor(info) {
+                out.push(NewCtor { decl: c.decl, name: c.name.clone(), ty: c.ty, info: k.constructors[info] })
+            }
+        }
+    }
+    out
+}
+
+/// The recursors `recs` of the checked block. The types after `types` are auxiliary, see Lean's
+/// `mk_aux_rec_name_map` for the names of their recursors.
+priv fn new_recursors(k: Kernel, b: Block, recs: Vec<u64>, types: Vec<u64>) -> Vec<NewRecursor> {
+    let out: Vec<NewRecursor> = []
+    for i in 0..recs.len() {
+        let name = if i < types.len() { recursor_name(b.types[i].name) } else { aux_recursor_name(b.types[0].name, i - types.len()) }
+        if k.env[recs[i]].kind is .Recursor(info) {
+            let data = RecursorInfo { all: types.clone(), ..k.recursors[info].clone() }
+            out.push(NewRecursor { decl: recs[i], name, ty: k.env[recs[i]].ty, info: move data })
+        }
+    }
+    out
+}
+
+/// Go back to `start` and declare the new constructors and recursors. Their terms, and `others`,
+/// become the same terms after the rollback.
+priv fn install_new(
+    mut k: Kernel, start: Mark, types: Vec<u64>, mut ctors: Vec<NewCtor>, mut recs: Vec<NewRecursor>, mut others: Vec<u64>,
+) -> InductiveResult fails { Error } {
+    let arity = k.env[types[0]].arity
+    let rec_arity = k.env[recs[0].decl].arity
+    let kept = new_kept(start)
+    for c in mut ctors { c.ty = keep_term(k, mut kept, c.ty) }
+    for r in mut recs {
+        r.ty = keep_term(k, mut kept, r.ty)
+        for rule in mut r.info.rules { rule.rhs = keep_term(k, mut kept, rule.rhs) }
+    }
+    for t in mut others { t = keep_term(k, mut kept, t) }
+    let infos = [type_info(k, t) for t in types]
+    rollback(mut k, start)
+
+    let ids = Map.new<u64, u64>()
+    for c in mut ctors {
+        let new = declare_constructor(mut k, c.name, arity, 0, c.info)
+        ids.insert(c.decl, new)
+        c.decl = new
+    }
+    for r in mut recs {
+        let new = declare_recursor(mut k, r.name, rec_arity, 0, r.info.clone())
+        ids.insert(r.decl, new)
+        r.decl = new
+    }
+    restore_kept(mut k, mut kept, ids)?
+    for c in mut ctors {
+        c.ty = kept_term(kept, c.ty)
+        k.env[c.decl].ty = c.ty
+    }
+    for r in mut recs {
+        r.ty = kept_term(kept, r.ty)
+        k.env[r.decl].ty = r.ty
+        for rule in mut r.info.rules {
+            rule.ctor = ids.lookup(rule.ctor) ?? rule.ctor
+            rule.rhs = kept_term(kept, rule.rhs)
+        }
+        set_rules(mut k, r.decl, r.info.rules.clone())
+    }
+    for t in mut others { t = kept_term(kept, t) }
+
+    let rows: Vec<Vec<u64>> = []
+    for i in 0..types.len() {
+        let row = [c.decl for c in ctors if c.info.induct == types[i]]
+        set_type_info(mut k, types[i], InductiveInfo { all: types.clone(), ctors: row.clone(), ..infos[i].clone() })
+        rows.push(move row)
+    }
+    InductiveResult { types: types.clone(), ctors: move rows, recursors: [r.decl for r in recs] }
 }
 
 priv fn add_block_type(mut k: Kernel, mut b: Block, name: str, ty: u64, decl: u64, move ctors: Vec<BlockCtor>) {
@@ -146,16 +264,15 @@ priv fn claim_block_names(k: Kernel, b: Block, ntypes: u64) fails { Error } {
 }
 
 /// Lean's `add_inductive_fn::operator()`, after `check_inductive_types` of the first half. The
-/// result is the recursor of each type. The declarations that a nested declaration makes for the
-/// time being get no names.
+/// result is the recursor of each type. The constructors and recursors get no names yet.
 priv fn add_inductive(mut k: Kernel, mut b: Block, elim_rank: u64, nnested: u64) -> Vec<u64> fails { Error } {
     for i in 0..b.types.len() { check_inductive_type(mut k, mut b, b.types[i].ty)? }
     declare_inductive_types(mut k, b, nnested)
     check_constructors(mut k, b)?
-    declare_constructors(mut k, mut b, nnested == 0)
+    declare_constructors(mut k, mut b)
     let large = !elim_only_at_universe_zero(mut k, b)?
     let k_target = is_K_target(k, b)
-    declare_recursors(mut k, b, if large { .Some(elim_rank) } else { .None }, k_target, nnested == 0)?
+    declare_recursors(mut k, b, if large { .Some(elim_rank) } else { .None }, k_target)?
 }
 
 /// The body of the loop in Lean's `check_inductive_types`: check the type `ty` of the next
@@ -200,11 +317,9 @@ priv fn declare_inductive_types(mut k: Kernel, b: Block, nnested: u64) {
     let is_reflexive = is_reflexive(k, b)
     let all = [t.decl for t in b.types]
     for i in 0..b.types.len() {
-        if k.env[b.types[i].decl].kind is .Inductive(info) {
-            k.inductives[info] = InductiveInfo {
-                nparams: b.nparams, nindices: b.nindices[i], all: all.clone(), ctors: [], nnested, is_rec, is_reflexive,
-            }
-        }
+        set_type_info(mut k, b.types[i].decl, InductiveInfo {
+            nparams: b.nparams, nindices: b.nindices[i], all: all.clone(), ctors: [], nnested, is_rec, is_reflexive,
+        })
     }
 }
 
@@ -315,18 +430,20 @@ priv fn type_level(mut k: Kernel, ty: u64) -> u64 fails { Error } {
 }
 
 /// Lean's `declare_constructors`.
-priv fn declare_constructors(mut k: Kernel, mut b: Block, named: bool) {
+priv fn declare_constructors(mut k: Kernel, mut b: Block) {
     let arity = b.levels.len()
     for t in mut b.types {
         let ids: Vec<u64> = []
         for c in mut t.ctors {
-            c.decl = declare_constructor(mut k, if named { c.name } else { "" }, arity, c.ty, ConstructorInfo {
+            c.decl = declare_constructor(mut k, "", arity, c.ty, ConstructorInfo {
                 induct: t.decl, cidx: ids.len(), nparams: b.nparams, nfields: pi_count(k, c.ty) - b.nparams,
             })
             ids.push(c.decl)
         }
         if k.env[t.decl].kind is .Inductive(info) { k.inductives[info].ctors = move ids }
     }
+    // A type can be a structure from here on.
+    clear_caches(mut k)
 }
 
 /// The number of leading products of `ty` as written.
@@ -412,10 +529,21 @@ priv fn check_uniform_at(k: Kernel, b: Block, t: u64, depth: u64, mut seen: Set<
 /// Declare an inductive type without its data, which `declare_inductive_types` fills in.
 priv fn declare_type(mut k: Kernel, name: str, arity: u64, ty: u64) -> u64 {
     let info = k.inductives.len()
-    k.inductives.push(InductiveInfo {
-        nparams: 0, nindices: 0, all: [], ctors: [], nnested: 0, is_rec: false, is_reflexive: false,
-    })
+    k.inductives.push(no_type_info())
     install(mut k, Declaration { name: name.clone(), arity, ty, kind: .Inductive(info) })
+}
+
+priv fn set_type_info(mut k: Kernel, decl: u64, move data: InductiveInfo) {
+    if k.env[decl].kind is .Inductive(info) { k.inductives[info] = move data }
+}
+
+priv fn type_info(k: Kernel, decl: u64) -> InductiveInfo {
+    if k.env[decl].kind is .Inductive(info) { return k.inductives[info].clone() }
+    no_type_info()
+}
+
+priv fn no_type_info() -> InductiveInfo {
+    InductiveInfo { nparams: 0, nindices: 0, all: [], ctors: [], nnested: 0, is_rec: false, is_reflexive: false }
 }
 
 priv fn declare_constructor(mut k: Kernel, name: str, arity: u64, ty: u64, data: ConstructorInfo) -> u64 {

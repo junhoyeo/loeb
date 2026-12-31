@@ -99,7 +99,8 @@ def positive : List Name :=
   , ``Cases.WType, ``Cases.Vect, ``Cases.NestedVect, ``Cases.NestedExists, ``Cases.NestedAnd
   , ``Cases.NestedLeft, ``Cases.TwoInProp, ``Cases.RecInProp, ``Cases.FieldInIndex
   , ``Cases.FieldHidden, ``Cases.ProofField, ``Cases.SortMax, ``Cases.Unsorted
-  , ``Cases.Dependent, ``Cases.ByDef, ``Cases.FieldByDef, ``Cases.WithLet, ``Cases.Annotated ]
+  , ``Cases.Dependent, ``Cases.ByDef, ``Cases.FieldByDef, ``Cases.WithLet, ``Cases.Annotated
+  , ``Cases.ProjIndex ]
 
 /-! ## Declarations that no elaborator writes -/
 

@@ -1,0 +1,159 @@
+namespace loeb.elab
+
+priv struct TacticAlt { names: Vec<u64>, body: u64 }
+priv fn tactic_alts(s: State, opt: u64) -> Map<u64, TacticAlt> fails { ElabError } {
+    let table: Map<u64, TacticAlt> = Map.new()
+    let alts = s.stx_arg(opt, 0)
+    if alts == 0 { return table }
+    if tactic_arity(s, s.stx_arg(alts, 1)) != 0 { fail .Unsupported("elimination pre-tactic") }
+    let items = s.stx_arg(alts, 2)
+    for i in 0..tactic_arity(s, items) {
+        let item = s.stx_arg(items, i)
+        let heads = s.stx_arg(item, 0)
+        let lhs = s.stx_arg(heads, 0)
+        let ctor = s.stx_arg(lhs, 1)
+        let rhs = s.stx_arg(item, 1)
+        if tactic_arity(s, heads) != 1 || tactic_arity(s, s.stx_arg(ctor, 0)) != 0 || tactic_arity(s, rhs) != 2 {
+            fail .Unsupported("elimination alternative syntax")
+        }
+        let id = s.stx_arg(ctor, 1)
+        let .Ident { name, .. } = s.stx[id].node else { fail .Unsupported("wildcard elimination alternative") }
+        if table.contains(name) { fail tactic_err(s, lhs, "duplicate alternative") }
+        let names: Vec<u64> = []
+        let vars = s.stx_arg(lhs, 2)
+        for j in 0..tactic_arity(s, vars) { names.push(term_id(s, s.stx_arg(vars, j))?) }
+        table.insert(name, TacticAlt { names: move names, body: s.stx_arg(rhs, 1) })
+    }
+    table
+}
+
+priv fn tactic_minor(mut s: State, mut f: TacticFrame, ctx: u64, parent: u64, ty: u64, count: u64,
+    ctor: u64, alt: Option<TacticAlt>, cases: bool, stx: u64) -> (u64, u64) fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let tag = s.names.str(parent, s.names.last(ctor))
+    let minor = mk_mvar(mut s, ty, .SyntheticOpaque, tag)?
+    s.ctx = ctx
+    let xs: Vec<u64> = []
+    let t = ty
+    let names = if alt is .Some(a) { a.names.clone() } else { Vec.new<u64>() }
+    if names.len() > count { fail tactic_err(s, stx, "too many alternative parameters") }
+    let body_ctx = ctx
+    for i in 0..(count + if cases { 1u64 } else { 0u64 }) {
+        let w = whnf(mut s, t, .SemiReducible)?
+        let .Pi { name, info, ty: dom, body } = s.terms.at(w) else { fail .Unsupported("eliminator minor telescope") }
+        if info != .Default { fail .Unsupported("implicit eliminator minor field") }
+        let user = if i < names.len() { names[i] } else { s.names.num(name, s.fvars.len()) }
+        let x = s.push_local(LocalDecl { name: user, ty: dom, info })
+        xs.push(x)
+        t = s.terms.instantiate(body, [x])
+        if i < count { body_ctx = s.ctx }
+    }
+    if cases { s.ctx = body_ctx }
+    t = instantiate_mvars(mut s, t)?
+    if s.terms.at(s.terms.head(t)) is .Lam {
+        t = meta_beta_apps(mut s.terms, s.terms.head(t), s.terms.args(t))
+    }
+    let sub = mk_mvar(mut s, t, .SyntheticOpaque, tag)?
+    f.binders.push(TacticBinder { goal: minor, body: sub, locals: move xs })
+    (minor, sub)
+}
+
+priv fn tactic_elim(mut s: State, mut f: TacticFrame, g: u64, d: MVarDecl, stx: u64, cases: bool) fails { ElabError } {
+    let targets = s.stx_arg(stx, 1)
+    let arg = s.stx_arg(targets, 0)
+    if tactic_arity(s, targets) != 1 || tactic_arity(s, s.stx_arg(arg, 0)) != 0 { fail .Unsupported("elimination targets") }
+    if !cases && tactic_arity(s, s.stx_arg(stx, 3)) != 0 { fail .Unsupported("induction generalizing") }
+    let major = term_head(mut s, s.stx_arg(arg, 1))?
+    let .FVar { id: fid } = s.terms.at(major) else { fail .Unsupported("generalizing elimination target") }
+    let var = s.fvars[fid]
+    if var.value.is_some() { fail .Unsupported("eliminating a let binding") }
+    let major_ty = whnf(mut s, var.ty, .SemiReducible)?
+    let .Const { name, levels } = s.terms.at(s.terms.head(major_ty)) else { fail .Unsupported("eliminator target type") }
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("missing inductive metadata") }
+    let (np, ctors) = if s.env.consts[id].kind is .Inductive { nparams, nindices, all, ctors, nested, .. } &&
+        nindices == 0 && all.len() == 1 && !nested { (nparams, ctors.clone()) }
+        else { fail .Unsupported("indexed, nested or mutual elimination") }
+    let cname = s.names.str(name, if cases { "casesOn" } else { "rec" })
+    let using = s.stx_arg(stx, 2)
+    if tactic_arity(s, using) == 0 && !s.modules.images.is_empty() {
+        fail .Unsupported("imported custom eliminator selection")
+    }
+    if tactic_arity(s, using) != 0 {
+        let rec = term_head(mut s, s.stx_arg(using, 1))?
+        if !(s.terms.at(rec) is .Const { name: rn, .. } && rn == cname) { fail .Unsupported("custom eliminator layout") }
+    }
+    let .Some(ri) = find_const(mut s, cname)? else { fail .Unsupported("generated eliminator not available") }
+    let us = s.terms.list_at(levels)
+    if s.env.consts[ri].params.len() == us.len() + 1 {
+        let all: Vec<u64> = [term_type_level(mut s, d.ty)?]
+        all.append_move(move us)
+        us = move all
+    } else if s.env.consts[ri].params.len() != us.len() { fail .Unsupported("eliminator universes") }
+    let rec = s.terms.mk(.Const { name: cname, levels: s.terms.list(move us) })
+    let params = s.terms.args(major_ty)
+    if params.len() != np { fail .Unsupported("eliminator parameters") }
+    let app = s.terms.apps(rec, params)
+    let ctx = 0u64
+    for local in s.locals(d.ctx) {
+        if local == fid { continue }
+        let decl = s.fvars[local]
+        if tactic_depends(mut s, decl.ty, [major])? || (decl.value is .Some(v) && tactic_depends(mut s, v, [major])?) {
+            fail .Unsupported("forward-dependent elimination")
+        }
+        s.contexts.push(Context { parent: ctx, fvar: local })
+        ctx = s.contexts.len() - 1
+    }
+    let motive = if !cases { mk_lambda(mut s, [major], d.ty)? } else {
+        if term_type_level(mut s, var.ty)? != 0 || tactic_depends(mut s, d.ty, [major])? {
+            fail .Unsupported("dependent cases substitution")
+        }
+        let b0 = s.terms.mk(.BVar { index: 0 })
+        let eq = tactic_constant_app(mut s, "Eq", [0], [var.ty, major, b0])?
+        let body = s.terms.mk(.Pi { name: s.name("h"), info: .Default, ty: eq, body: d.ty })
+        s.terms.mk(.Lam { name: s.name("t"), info: .Default, ty: var.ty, body })
+    }
+    app = s.terms.apps(app, [motive])
+    if cases { app = s.terms.apps(app, [major]) }
+    let alts_node = s.stx_arg(stx, if cases { 3 } else { 4 })
+    let alts = tactic_alts(s, alts_node)?
+    let has_alts = tactic_arity(s, alts_node) != 0
+    let goals: Vec<u64> = []
+    let bodies: Vec<u64> = []
+    for ctor in ctors {
+        let .Some(ci) = find_const(mut s, ctor)? else { fail .Unsupported("missing constructor") }
+        let .Constructor { nfields, .. } = s.env.consts[ci].kind else { fail .Unsupported("constructor metadata") }
+        let arg_ty = whnf(mut s, infer_type(mut s, app)?, .SemiReducible)?
+        let .Pi { ty: minor_ty, .. } = s.terms.at(arg_ty) else { fail .Unsupported("eliminator minor type") }
+        let alt = alts.remove(s.names.str(0, s.names.last(ctor)))
+        if has_alts && alt.is_none() { fail tactic_err(s, stx, "missing alternative") }
+        let count = nfields
+        // Recursive minors add induction hypotheses; stop at the motive application
+        // before it reduces to a target which might itself be a forall.
+        if !cases {
+            let t = minor_ty
+            count = 0
+            while s.terms.at(t) is .Pi { body, .. } { count += 1; t = body }
+            if count < nfields { fail .Unsupported("eliminator field count") }
+        }
+        let pair = tactic_minor(mut s, mut f, ctx, d.user, minor_ty, count, ctor, alt, cases, stx)?
+        app = s.terms.apps(app, [pair.0])
+        goals.push(pair.1)
+        if alt is .Some(a) { bodies.push(a.body) }
+    }
+    if !alts.is_empty() { fail tactic_err(s, stx, "unknown alternative") }
+    if cases {
+        let refl = tactic_constant_app(mut s, "Eq.refl", [0], [var.ty, major])?
+        app = s.terms.apps(app, [refl])
+    } else { app = s.terms.apps(app, [major]) }
+    tactic_assign(mut s, g, app, stx)?
+    if !has_alts { tactic_replace(mut f, move goals); return }
+    let tail = f.goals.slice(1, f.goals.len())
+    for i in 0..goals.len() {
+        f.goals = [goals[i]]
+        tactic_eval(mut s, mut f, bodies[i])?
+        tactic_prune(s, mut f)?
+        tactic_done(s, f, bodies[i])?
+    }
+    f.goals = move tail
+}

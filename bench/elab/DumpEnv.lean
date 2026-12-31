@@ -1,0 +1,210 @@
+import Lean
+
+/-! Differential oracle for Lean 4.35.0. See harness.md for the JSONL protocol. -/
+open Lean
+
+namespace Harness
+
+def nameParts (n : Name) : Array Json :=
+  match n with
+  | .anonymous => #[]
+  | .str p s => (nameParts p).push (.str s)
+  | .num p i => (nameParts p).push (toJson i)
+
+def names (ns : List Name) := toJson (ns.map nameParts)
+
+def binder : BinderInfo → String
+  | .default => "default" | .implicit => "implicit"
+  | .strictImplicit => "strictImplicit" | .instImplicit => "instImplicit"
+
+structure Arena where
+  exprs : ExprStructMap Nat := {}
+  levels : Std.HashMap Level Nat := {}
+  nodes : Array Json := #[]
+
+abbrev Emit := StateT Arena (Except String)
+
+def emit (fields : Array Json) : Emit Nat := do
+  let i := (← get).nodes.size
+  modify fun a => { a with nodes := a.nodes.push (.arr fields) }
+  return i
+
+partial def level (l : Level) : Emit Nat := do
+  if let some i := (← get).levels[l]? then return i
+  let row : Array Json ← match l with
+    | .zero => pure #["zero"]
+    | .succ v => pure #["succ", toJson (← level v)]
+    | .max x y => pure #["max", toJson (← level x), toJson (← level y)]
+    | .imax x y => pure #["imax", toJson (← level x), toJson (← level y)]
+    | .param n => pure #["param", .arr (nameParts n)]
+    | .mvar _ => throw "unassigned universe metavariable"
+  let i ← emit row
+  modify fun a => { a with levels := a.levels.insert l i }
+  return i
+
+partial def expr (e : Expr) : Emit Nat := do
+  if let some i := (← get).exprs[(⟨e⟩ : ExprStructEq)]? then return i
+  let row : Array Json ← match e with
+    | .sort l => pure #["sort", toJson (← level l)]
+    | .bvar i => pure #["bvar", toJson i]
+    | .const n ls => pure #["const", .arr (nameParts n), toJson (← ls.mapM level)]
+    | .app f x => pure #["app", toJson (← expr f), toJson (← expr x)]
+    | .lam n d b bi => pure #["lam", .arr (nameParts n), binder bi, toJson (← expr d), toJson (← expr b)]
+    | .forallE n d b bi => pure #["pi", .arr (nameParts n), binder bi, toJson (← expr d), toJson (← expr b)]
+    | .letE n d v b nd => pure #["let", .arr (nameParts n), toJson (← expr d), toJson (← expr v), toJson (← expr b), toJson nd]
+    | .proj n i x => pure #["proj", .arr (nameParts n), toJson i, toJson (← expr x)]
+    | .lit (.natVal i) => pure #["nat", toJson i]
+    | .lit (.strVal s) => pure #["str", .str s]
+    | .mdata _ b => return ← expr b
+    | .fvar _ | .mvar _ => throw "open expression"
+  let i ← emit row
+  modify fun a => { a with exprs := a.exprs.insert e i }
+  return i
+
+def describe (c : ConstantInfo) : Emit Json := do
+  let t ← expr c.type
+  let v ← (c.value? true).mapM expr
+  let info : Array Json ← match c with
+    | .axiomInfo a => pure #["axiom", toJson a.isUnsafe]
+    | .thmInfo _ => pure #["theorem"]
+    | .opaqueInfo a => pure #["opaque", toJson a.isUnsafe]
+    | .defnInfo a =>
+      let hint : Json := match a.hints with
+        | .opaque => "opaque" | .abbrev => "abbrev" | .regular h => toJson h.toNat
+      pure #["def", .str (reprStr a.safety), hint]
+    | .quotInfo a => pure #["quot", .str (match a.kind with
+        | .type => "type" | .ctor => "ctor" | .lift => "lift" | .ind => "ind")]
+    | .ctorInfo a => pure #["ctor", .arr (nameParts a.induct), toJson a.cidx, toJson a.numParams,
+        toJson a.numFields, toJson a.isUnsafe]
+    | .inductInfo a => pure #["induct", names a.all, names a.ctors, toJson a.numParams,
+        toJson a.numIndices, toJson a.numNested, toJson a.isRec, toJson a.isUnsafe, toJson a.isReflexive]
+    | .recInfo a =>
+      let rules ← a.rules.mapM fun r => do pure <| Json.arr #[.arr (nameParts r.ctor), toJson r.nfields, toJson (← expr r.rhs)]
+      pure #["rec", names a.all, toJson a.numParams, toJson a.numIndices, toJson a.numMotives,
+        toJson a.numMinors, toJson a.k, toJson a.isUnsafe, toJson rules]
+  return Json.mkObj [("name", toJson c.name), ("id", .arr (nameParts c.name)), ("params", names c.levelParams),
+    ("meta", .arr info), ("type", toJson t), ("value", toJson v), ("nodes", .arr (← get).nodes)]
+
+def dump (cs : Array ConstantInfo) : IO Unit := do
+  let out ← IO.getStdout
+  for c in cs.qsort (fun a b => Name.lt a.name b.name) do
+    match (describe c).run' {} with
+    | .ok j => out.putStrLn j.compress
+    | .error err => throw <| IO.userError s!"{c.name}: {err}"
+
+unsafe def fileEnv (path : String) (moduleName? : Option String) : IO Environment := do
+  let src := System.FilePath.mk path
+  let mod ← match moduleName? with
+    | some n => pure n.toName
+    | none => do
+      let roots := (← getSrcSearchPath) ++ [← IO.currentDir, src.parent.getD "."]
+      let some n ← searchModuleNameOfFileName src roots | throw <| IO.userError "no module root"
+      pure n
+  let some env ← IO.withStdout (← IO.getStderr) <|
+      Elab.runFrontend (← IO.FS.readFile src) {} path mod
+    | throw <| IO.userError s!"Lean rejected {path}"
+  return env
+
+def moduleConstants (mod : String) : IO (Array ConstantInfo) := do
+  let path ← findOLean mod.toName
+  let (data, _) ← readModuleData path
+  if !data.isModule then return data.constants
+  let parts ← readModuleDataParts #[path, OLeanLevel.server.adjustFileName path,
+    OLeanLevel.private.adjustFileName path]
+  let some part := parts.back? | throw <| IO.userError "missing private module data"
+  return part.1.constants
+
+def readName (j : Json) : Except String Name := do
+  let mut n := Name.anonymous
+  for limb in ← j.getArr? do
+    n ← match limb with
+      | .str s => pure (n.str s)
+      | i => pure (n.num (← i.getNat?))
+  return n
+
+def readBinder (j : Json) : Except String BinderInfo := do
+  match ← j.getStr? with
+  | "default" => pure .default | "implicit" => pure .implicit
+  | "strictImplicit" => pure .strictImplicit | "instImplicit" => pure .instImplicit
+  | _ => throw "unknown binder info"
+
+inductive Cell where
+  | level (l : Level)
+  | expr (e : Expr)
+
+def decodeValue (j : Json) : Except String Expr := do
+  let rows ← (← j.getObjVal? "nodes").getArr?
+  let mut cells : Array Cell := #[]
+  let lookup (cs : Array Cell) (v : Json) := do
+    let some x := cs[← v.getNat?]? | throw "unknown node"
+    pure x
+  for r in rows do
+    let a := r.getArrVal?
+    let l (v : Json) : Except String Level := do
+      let .level val ← lookup cells v | throw "expected level"
+      pure val
+    let e (i : Nat) : Except String Expr := do
+      let .expr val ← lookup cells (← a i) | throw "expected expr"
+      pure val
+    let n (i : Nat) : Except String Name := do readName (← a i)
+    let c ← match ← (← a 0).getStr? with
+      | "zero" => pure <| Cell.level .zero
+      | "succ" => pure <| .level (.succ (← l (← a 1)))
+      | "max" => pure <| .level (.max (← l (← a 1)) (← l (← a 2)))
+      | "imax" => pure <| .level (.imax (← l (← a 1)) (← l (← a 2)))
+      | "param" => pure <| .level (.param (← n 1))
+      | "sort" => pure <| .expr (.sort (← l (← a 1)))
+      | "bvar" => pure <| .expr (.bvar (← (← a 1).getNat?))
+      | "const" => pure <| .expr (.const (← n 1) (← (← (← a 2).getArr?).toList.mapM l))
+      | "app" => pure <| .expr (.app (← e 1) (← e 2))
+      | "lam" => pure <| .expr (.lam (← n 1) (← e 3) (← e 4) (← readBinder (← a 2)))
+      | "pi" => pure <| .expr (.forallE (← n 1) (← e 3) (← e 4) (← readBinder (← a 2)))
+      | "let" => pure <| .expr (.letE (← n 1) (← e 2) (← e 3) (← e 4) (← (← a 5).getBool?))
+      | "proj" => pure <| .expr (.proj (← n 1) (← (← a 2).getNat?) (← e 3))
+      | "nat" => pure <| .expr (.lit (.natVal (← (← a 1).getNat?)))
+      | "str" => pure <| .expr (.lit (.strVal (← (← a 1).getStr?)))
+      | k => throw s!"unknown node kind {k}"
+    cells := cells.push c
+  let .expr v ← lookup cells (← j.getObjVal? "value") | throw "expected value"
+  return v
+
+/-- Recheck with the original type. Only original direct local dependencies may occur:
+a later theorem (or the very theorem under test) cannot supply its own proof. -/
+def recheck (env : Environment) (j : Json) : Except String Unit := do
+  let n ← readName (← j.getObjVal? "id")
+  let some c := env.find? n | throw "no reference declaration"
+  let v ← decodeValue j
+  let deps := c.getUsedConstantsAsSet
+  for d in v.getUsedConstants do
+    if d == n || d == `sorryAx || (!env.isImportedConst d && !deps.contains d) then
+      throw s!"unavailable local dependency or sorry: {d}"
+  let fresh := Name.str n "_harnessCheck"
+  let decl ← match c with
+    | .thmInfo a => pure <| Declaration.thmDecl { a with name := fresh, value := v }
+    | .defnInfo a => pure <| Declaration.defnDecl { a with name := fresh, value := v }
+    | .opaqueInfo a => pure <| Declaration.opaqueDecl { a with name := fresh, value := v }
+    | _ => throw "declaration has no value"
+  match env.addDeclCore 10000000 10000 decl none (doCheck := true) with
+  | .ok _ => pure ()
+  | .error _ => throw "Lean kernel rejected candidate value"
+
+end Harness
+
+unsafe def main (args : List String) : IO Unit := do
+  enableInitializersExecution
+  initSearchPath (← findSysroot)
+  match args with
+  | ["--check", path, mod, candidates] =>
+    let env ← Harness.fileEnv path (some mod)
+    for line in (← IO.FS.readFile candidates).splitOn "\n" do
+      unless line.isEmpty do
+        let j ← IO.ofExcept (Json.parse line)
+        let check := Harness.recheck env j
+        IO.println <| (Json.mkObj [("id", ← IO.ofExcept (j.getObjVal? "id")),
+          ("accepted", toJson check.isOk), ("reason", (match check with | .ok _ => Json.null | .error e => .str e))]).compress
+  | [arg] | [arg, _] =>
+    if arg.endsWith ".lean" then
+      let env ← Harness.fileEnv arg args[1]?
+      Harness.dump <| env.toKernelEnv.constants.foldStage2 (fun cs _ c => cs.push c) #[]
+    else Harness.dump (← Harness.moduleConstants arg)
+  | _ => throw <| IO.userError "usage: DumpEnv.lean FILE.lean [MODULE] | MODULE"
