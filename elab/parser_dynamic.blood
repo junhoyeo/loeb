@@ -87,6 +87,7 @@ priv fn parser_candidate(mut s: State, src: str, mut c: ParserCursor, mut out: V
     for j in skip..length {
         let part = s.parser.registry.rules[i].parts[j].clone()
         let ok = match part {
+            .Program {pc,..} => parser_attempt(mut s,src,mut c,mut out,pc)?,
             .Token { sym, alias, .. } => {
                 let raw = src[c.tk.start..c.tk.end]
                 if raw == sym || (!alias.is_empty() && raw == alias) {
@@ -143,10 +144,14 @@ priv fn parser_antiquot(mut s: State, src: str, mut c: ParserCursor, mut out: Ve
     let saved = c
     let args: Vec<u64> = [parser_leaf(mut s, src, c.tk, true)]
     parser_advance(mut s, src, mut c, c.tk.end)?
+    let escapes: Vec<u64> = []
+    while c.tk.start == c.prev && src[c.tk.start..c.tk.end] == "$$" {
+        escapes.push(parser_leaf(mut s,src,c.tk,true)); parser_advance(mut s,src,mut c,c.tk.end)?
+    }
     if c.tk.start != c.prev || (c.tk.tag != .Ident && src[c.tk.start..c.tk.end] != "(") { c = saved
         return false }
     let null_kind = s.name("null")
-    args.push(parser_node(mut s, null_kind, []))
+    args.push(parser_node(mut s, null_kind, move escapes))
     if c.tk.tag == .Ident {
         args.push(parser_leaf(mut s,src,c.tk,false))
         parser_advance(mut s,src,mut c,c.tk.end)?
@@ -194,26 +199,8 @@ priv fn parser_expand(mut s: State, stx: u64) -> Option<u64> fails { ElabError }
             }
         }
     }
-    if k == s.name("Lean.Parser.Term.fun") || k == s.name("Lean.Parser.Term.forall") {
-        return parser_expand_binders(mut s,stx,k == s.name("Lean.Parser.Term.forall"))?
-    }
-    if k == s.name("Lean.Parser.Command.in") { return .Some(parser_min_command(mut s,stx)) }
-    if k == s.name("Lean.Parser.Command.declaration") { return parser_decl_namespace(mut s,stx)? }
-    if k == s.name("Lean.Parser.Term.termReturn") {
-        let elem = parser_mnode(mut s,"Lean.Parser.Term.doReturn",parser_args(s,stx))
-        let item = parser_mnode(mut s,"Lean.Parser.Term.doSeqItem",[elem,parser_mnode(mut s,"null",[])])
-        let seq = parser_mnode(mut s,"Lean.Parser.Term.doSeqIndent",[parser_mnode(mut s,"null",[item])])
-        return .Some(parser_mnode(mut s,"Lean.Parser.Term.do",[parser_matom(mut s,"do",0),seq]))
-    }
-    if k == s.name("Lean.Parser.Term.paren") {
-        let h = s.stx_arg(s.stx_arg(s.stx_arg(stx,0),1),0)
-        s.parser.registry.scope += 1
-        return .Some(parser_cdot_expand(mut s,s.stx_arg(stx,1),h)?)
-    }
-    if k == s.name("Lean.Parser.Term.tuple") {
-        s.parser.registry.scope += 1
-        return .Some(parser_tuple_macro(mut s,stx)?)
-    }
+    parser_register_natives(mut s)
+    if s.parser.registry.builtin_macro.get_cloned(k) is .Some(op) { return parser_apply_native(mut s,stx,op)? }
     let .Some(i) = s.parser.registry.kinds.get_cloned(k) else { return .None }
     let rule = s.parser.registry.rules[i].clone()
     if rule.rhs == 0 { return .None }
@@ -224,7 +211,7 @@ priv fn parser_expand(mut s: State, stx: u64) -> Option<u64> fails { ElabError }
     let bindings: Map<u64,u64> = Map.new()
     let inputs: Vec<u64> = []
     for j in 0..args.len() {
-        if rule.parts[j] is .Slot { binder, .. } | .Sep { binder, .. } {
+        if rule.parts[j] is .Program { binder,.. } | .Slot { binder, .. } | .Sep { binder, .. } {
             inputs.push(args[j])
             if binder != 0 { bindings.insert(binder, args[j]) }
         }
@@ -247,12 +234,20 @@ priv fn parser_subst_syntax(mut s: State, id: u64, bindings: Map<u64,u64>, scope
             fresh.push(scope)
             s.stx.push(SyntaxNode { node: .Ident { name: parser_scoped_name(mut s.names,s.parser.registry.quot_context ?? s.scope.main_module,name,scope), raw: move raw, scopes: move fresh }, start: n.start, end: n.end })
             let result = s.stx.len() - 1
-            if s.parser.registry.notation_targets.get_cloned(id) is .Some(target) { s.terms_elab.preresolved.insert(result,target) }
+            if s.parser.registry.notation_targets.get_cloned(id) is .Some(target) { parser_record_resolutions(mut s,result,[.Decl {name:target,fields:[]}]) }
             result
         },
         .Node { kind, args } => {
             if quote && s.names.last(kind) == "antiquot" {
                 if args.len() != 4 { fail .Unsupported("antiquotation shape") }
+                let escaped = parser_args(s,args[1])
+                if !escaped.is_empty() {
+                    escaped.truncate(escaped.len()-1)
+                    args[1] = parser_mnode(mut s,"null",move escaped)
+                    let xs: Vec<u64> = []
+                    for a in args { xs.push(parser_subst_syntax(mut s,a,bindings,scope,true)?) }
+                    return parser_node(mut s,kind,move xs)
+                }
                 let binder = parser_ident_id(s, args[2])?
                 let .Some(arg) = bindings.get_cloned(binder) else { fail .Unsupported("unbound macro antiquotation") }
                 return arg
@@ -260,7 +255,10 @@ priv fn parser_subst_syntax(mut s: State, id: u64, bindings: Map<u64,u64>, scope
             let children: Vec<u64> = []
             for child in args {
                 let ck = s.stx_kind(child)
-                if quote && s.names.last(ck) == "antiquot_suffix_splice" {
+                if quote && s.names.last(ck) == "antiquot_scope" {
+                    if kind != s.name("null") { fail .Unsupported("bracket splice outside repetition") }
+                    parser_emit_splice(mut s,child,bindings,scope,mut children)?
+                } else if quote && s.names.last(ck) == "antiquot_suffix_splice" {
                     if kind != s.name("null") { fail .Unsupported("splice outside repetition") }
                     let variable = s.stx_arg(s.stx_arg(child, 0), 2)
                     let binder = parser_ident_id(s, variable)?
