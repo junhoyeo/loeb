@@ -261,6 +261,7 @@ def render(results, manifest, sig):
         "430cb8c": ("41fb32a", 473, 69, 5337),
         "73a531f": ("430cb8c", 714, 92, 4684),
         "64b6ec8": ("73a531f", 793, 114, 4487),
+        "90d6d05": ("64b6ec8", 2105, 60, 3446),
     }.get(sig.get("base", "")[:7])
     if previous and manifest["modules"] == discovery_modules():
         rev, matched, wrong, unreached = previous
