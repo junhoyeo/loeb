@@ -4,10 +4,13 @@ priv struct LetRecView {
     name: u64, short: u64, ty: u64, body: u64, attrs: Vec<u64>, raw_attrs: u64, typed: bool,
     /// Arguments of an application that gave an untyped helper its type.
     args: Vec<u64> = [],
+    /// The context around the `let rec`, the variables that stand for the helper inside and around it,
+    /// and its value.
+    outer: u64 = 0, fun: u64 = 0, handle: u64 = 0, value: u64 = 0,
 }
 
-/// Lean.Elab.Term.elabLetRec, together with the closures that Lean.Elab.MutualClosure computes
-/// at the end of the command: all headers, then all values, then the body.
+/// Lean.Elab.Term.elabLetRec: all headers, then all values, then the body. Goals that the values
+/// postpone wait until the enclosing term is finished, and term_letrec_finish lifts the helpers.
 priv fn term_letrec(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
     let outer = s.ctx
     defer s.ctx = outer
@@ -17,38 +20,54 @@ priv fn term_letrec(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails 
     for entry in entries {
         let view = term_letrec_view(mut s,entry,s.stx_arg(stx,3),expected,entries.len() == 1)?
         for old in views { if old.name == view.name { fail .Message {text:"local recursive name already declared",pos:s.stx[entry].start} } }
+        view.outer = outer
         views.push(move view)
         s.ctx = outer
     }
-    let funs: Vec<u64> = []
-    for v in views { funs.push(s.push_local(LocalDecl {name:v.short,info:.Default,ty:v.ty})) }
-    let inner = s.ctx
-    let values: Vec<u64> = []
-    for v in views {
+    for i in 0..views.len() { views[i].handle = s.push_local(LocalDecl {name:views[i].short,info:.Default,ty:views[i].ty,lifted:true}) }
+    s.ctx = outer
+    for i in 0..views.len() { views[i].fun = s.push_local(LocalDecl {name:views[i].short,info:.Default,ty:views[i].ty}) }
+    for i in 0..views.len() {
         // Without a type Lean postpones the alternatives, and they run after withDeclName has ended.
-        let value = if v.typed { term_local_rec_value(mut s,v.name,v.body,v.ty)? } else { elab_term_and_synthesize(mut s,v.body,.Some(v.ty))? }
-        value = term_letrec_calls(mut s,value,0)?
-        if !v.typed && s.terms.abstract_over(value,funs) == value { fail .Unsupported("nonrecursive local equation helper") }
-        values.push(value)
+        let v = views[i].clone()
+        views[i].value = if v.typed { term_letrec_value(mut s,v.name,v.body,v.ty)? } else { term_checked(mut s,v.body,.Some(v.ty))? }
     }
-    let closed = term_letrec_lift(mut s,outer,views,funs,values)?
-    s.ctx = inner
-    // Tactics of the body can run later, so the end of the command replaces the variables again.
-    for i in 0..funs.len() { s.scope.local_calls.push((funs[i],closed[i])) }
-    if !views[0].args.is_empty() { return s.terms.apps(closed[0],views[0].args) }
-    let result = term_checked(mut s,s.stx_arg(stx,3),expected)?
-    match_replace_vars(mut s,instantiate_mvars(mut s,result)?,funs,closed)
+    let result = if views[0].args.is_empty() { term_checked(mut s,s.stx_arg(stx,3),expected)? } else { s.terms.apps(views[0].fun,views[0].args) }
+    result = match_replace_vars(mut s,instantiate_mvars(mut s,result)?,[v.fun for v in views],[v.handle for v in views])
+    for old in s.scope.letrecs { views.push(old.clone()) }
+    s.scope.letrecs = move views
+    result
 }
 
-/// Lean.Elab.MutualClosure.Replacement.apply for the helpers recorded from `first` on.
-priv fn term_letrec_calls(mut s: State, t: u64, first: u64) -> u64 fails { ElabError } {
-    let e = instantiate_mvars(mut s,t)?
-    let i = s.scope.local_calls.len()
-    while i > first {
-        i -= 1
-        e = match_replace_vars(mut s,e,[s.scope.local_calls[i].0],[s.scope.local_calls[i].1])
+/// Lean.Elab.MutualClosure: declare the helpers of a finished declaration, and replace their
+/// variables in its value.
+priv fn term_letrec_finish(mut s: State, t: u64) -> u64 fails { ElabError } {
+    let found = std.mem.replace(mut s.scope.letrecs,[])
+    if found.is_empty() { return t }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let views: Vec<LetRecView> = []
+    for old in found {
+        let v = old.clone()
+        // A failed attempt of an overloaded or postponed term leaves its helpers behind.
+        if views.any({ w => w.name == v.name }) { continue }
+        v.ty = instantiate_mvars(mut s,v.ty)?
+        v.value = instantiate_mvars(mut s,v.value)?
+        if s.terms.facts[v.value].mvar || s.terms.facts[v.ty].mvar { fail .Message { text: "unsolved metavariable", pos: s.stx[v.body].start } }
+        views.push(move v)
     }
-    e
+    let funs = [v.fun for v in views]
+    let handles = [v.handle for v in views]
+    for i in 0..views.len() {
+        views[i].ty = match_replace_vars(mut s,views[i].ty,handles,funs)
+        views[i].value = match_replace_vars(mut s,views[i].value,handles,funs)
+    }
+    let values = [v.value for v in views]
+    for i in 0..views.len() {
+        if !views[i].typed && s.terms.abstract_over(values[i],funs) == values[i] { fail .Unsupported("nonrecursive local equation helper") }
+    }
+    let closed = term_letrec_lift(mut s,views,funs,values)?
+    match_replace_vars(mut s,match_replace_vars(mut s,t,handles,funs),funs,closed)
 }
 
 priv fn term_letrec_view(mut s: State, entry: u64, cont: u64, expected: Option<u64>, single: bool) -> LetRecView fails { ElabError } {
@@ -120,7 +139,7 @@ priv fn term_letrec_infer(mut s: State, alts: u64, short: u64, cont: u64, expect
 
 /// Declare the helpers. A helper takes the variables that it uses, and those of every helper
 /// that it can reach. The results replace `funs` where they are used.
-priv fn term_letrec_lift(mut s: State, outer: u64, views: Vec<LetRecView>, funs: Vec<u64>, values: Vec<u64>) -> Vec<u64> fails { ElabError } {
+priv fn term_letrec_lift(mut s: State, views: Vec<LetRecView>, funs: Vec<u64>, values: Vec<u64>) -> Vec<u64> fails { ElabError } {
     let n = views.len()
     let reach = Vec.filled(n*n,false)
     for i in 0..n { for j in 0..n { reach[i*n+j] = i == j || s.terms.abstract_over(values[i],[funs[j]]) != values[i] } }
@@ -129,7 +148,7 @@ priv fn term_letrec_lift(mut s: State, outer: u64, views: Vec<LetRecView>, funs:
     for i in 0..n {
         let used = values[i]
         for j in 0..n { if reach[i*n+j] { used = s.terms.apps(used,[views[j].ty,values[j]]) } }
-        let xs = command_section_vars(mut s,outer,views[i].ty,.Some(used),false)?
+        let xs = [x for x in command_section_vars(mut s,views[i].outer,views[i].ty,.Some(used),false)? if !funs.contains(x)]
         for x in xs {
             let d = induct_decl(s,x)?
             if d.hidden { fail .Unsupported("local recursion uses its enclosing declaration") }
@@ -137,7 +156,7 @@ priv fn term_letrec_lift(mut s: State, outer: u64, views: Vec<LetRecView>, funs:
         }
         captures.push(move xs)
     }
-    s.ctx = outer
+    s.ctx = views[0].outer
     let types: Vec<u64> = []
     let lifted: Vec<u64> = []
     let calls: Vec<u64> = []
@@ -208,7 +227,7 @@ priv fn term_letrec_declare(mut s: State, names: Vec<u64>, funs: Vec<u64>, types
     }
 }
 
-priv fn term_local_rec_value(mut s: State, name: u64, rhs: u64, ty: u64) -> u64 fails { ElabError } {
+priv fn term_letrec_value(mut s: State, name: u64, rhs: u64, ty: u64) -> u64 fails { ElabError } {
     // withDeclName starts a new name generator for the helper.
     let owner = s.matching.decl_name
     let parents = std.mem.replace(mut s.matching.parent_indices,[])
@@ -216,5 +235,5 @@ priv fn term_local_rec_value(mut s: State, name: u64, rhs: u64, ty: u64) -> u64 
     defer { s.matching.decl_name = owner; s.matching.parent_indices = parents; s.scope.proof_owner = proofs }
     s.matching.decl_name = name
     if proofs != 0 { s.scope.proof_owner = name }
-    elab_term_and_synthesize(mut s,rhs,.Some(ty))?
+    term_checked(mut s,rhs,.Some(ty))?
 }
