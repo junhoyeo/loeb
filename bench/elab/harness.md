@@ -36,6 +36,15 @@ this format. It may contain any number of generated constants. A successful
 named row without evidence is an error, even if it claims kernel acceptance.
 Unsupported or failed rows should include a name and reason; a failure that
 cannot be attributed to a particular declaration is reported separately.
+A command may separately report `missing_generated` entries, each with
+`declaration` (source name), `attribute`, `name` (exact generated name or
+null), and `status` (`unsupported: REASON`). The source keeps its own
+verdict. A named entry matching Lean is unsupported and counted once; if the
+driver also emits it, the contradiction is an error. Null or unknown names
+remain diagnostics and do not add to the denominator. The JSON report retains
+all entries, including their source and attribute. Any missing generation
+precludes a complete run. Omitting the field is equivalent to an empty array.
+
 The JSON `declaration_causes` ranks all named declaration failures by count;
 the report shows the first 20 per file. A failed command naming several
 constants counts once per distinct Lean constant. Unattributed commands
