@@ -4,13 +4,15 @@
     python3 bench/elab/speed_commands.py find --mathlib MATHLIB --loeb-elab .build/loeb-elab --out .build/speed-commands
     python3 bench/elab/speed_commands.py time ... --out .build/speed-commands
 
+    python3 bench/elab/speed_commands.py retime ... --out .build/speed-commands
     python3 bench/elab/speed_commands.py causes ... --out .build/speed-commands --trace .build/loeb-elab-trace
 
 `find` runs every file of library-sample.json and speed-sample.json and the six target files once, in
 parallel, and keeps the commands whose declarations are all Lean's own terms. `time` repeats the
 files of the commands that lost most, alone, and prints the list. Both keep one result per file, so
 an interrupted run continues. `causes` groups all commands on which Loeb is slower by the part that
-takes most of their time, with a driver built as speed_trace.py describes. Lean's times come from its profiler,
+takes most of their time, with a driver built as speed_trace.py describes. `retime` runs the files that
+`find` kept once more, for a quiet period, and all actions then use these times. Lean's times come from its profiler,
 without parsing, compilation and linters; Loeb's are elaboration and kernel, without parsing. The
 least time of the runs counts, because other load only adds time.
 """
@@ -25,7 +27,7 @@ import tempfile
 from compare import HERE, LEAN, MATHLIB_OPTIONS, SAME_TERMS, absolute, frontend, report
 from measure import MODULES
 from speed import lean_commands
-from speed_sample import LIMIT
+from speed_sample import LONG_LIMIT
 
 
 class Bench:
@@ -59,7 +61,7 @@ class Bench:
         try:
             with tempfile.NamedTemporaryFile(suffix=".jsonl") as evidence:
                 subprocess.run(frontend(self.args.loeb_elab, file, package), stdout=evidence,
-                               stderr=subprocess.DEVNULL, timeout=LIMIT)
+                               stderr=subprocess.DEVNULL, timeout=LONG_LIMIT)
                 r = report(file, self.args.loeb_elab, package, Path(evidence.name), command_log=commands)
         except (subprocess.TimeoutExpired, ValueError) as e:
             print(f"{module}: skipped: {str(e)[-200:]}", flush=True)
@@ -77,15 +79,32 @@ class Bench:
 
     def all(self):
         for p in sorted(self.args.out.glob("*.*.json")):
+            module, quiet = p.name.removesuffix(".json"), self.args.out / "retimed" / p.name
+            times = json.loads(quiet.read_text()) if quiet.exists() else {}
             for c in json.loads(p.read_text()):
-                yield {"module": p.name.removesuffix(".json"), **c}
+                yield {"module": module, **c, **times.get(str(c["start"]), {})}
 
+    def retime(self, module):
+        saved = self.args.out / "retimed" / f"{module}.json"
+        if not saved.exists():
+            saved.write_text(json.dumps(self.times(module)) + "\n")
 
     def trace(self, module):
-        file, package = self.paths(module)
-        p = subprocess.run(frontend(self.args.trace, file, package), capture_output=True, text=True, timeout=2 * LIMIT)
-        rows = (line.split(" ", 2) for line in p.stderr.splitlines() if line.startswith("TRACE "))
-        return module, {int(at): {k: ns / 1e6 for k, ns in json.loads(parts).items()} for _, at, parts in rows}
+        """The parts of every command in milliseconds, kept beside the driver: two lists can share them."""
+        saved = Path(self.args.trace + ".results") / f"{module}.json"
+        if not saved.exists():
+            saved.parent.mkdir(exist_ok=True)
+            file, package = self.paths(module)
+            try:
+                p = subprocess.run(frontend(self.args.trace, file, package), capture_output=True, text=True,
+                                   timeout=2 * LONG_LIMIT)
+            except subprocess.TimeoutExpired:
+                print(f"{module}: no trace: time limit", flush=True)
+                return module, {}
+            rows = (line.split(" ", 2) for line in p.stderr.splitlines() if line.startswith("TRACE "))
+            saved.write_text(json.dumps({at: json.loads(parts) for _, at, parts in rows}) + "\n")
+        return module, {int(at): {k: ns / 1e6 for k, ns in parts.items()}
+                        for at, parts in json.loads(saved.read_text()).items()}
 
 
 def by_cause(slow, traces):
@@ -116,7 +135,7 @@ def lost(c):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("action", choices=("find", "time", "causes"))
+    ap.add_argument("action", choices=("find", "retime", "time", "causes"))
     ap.add_argument("--mathlib", required=True, type=absolute)
     ap.add_argument("--loeb-elab", required=True, type=lambda s: str(Path(s).resolve()))
     ap.add_argument("--out", required=True, type=Path)
@@ -135,6 +154,11 @@ def main():
             list(pool.map(bench.find, modules))
         return
     commands = list(bench.all())
+    if args.action == "retime":
+        (args.out / "retimed").mkdir(exist_ok=True)
+        with ThreadPoolExecutor(args.jobs) as pool:
+            list(pool.map(bench.retime, sorted({c["module"] for c in commands})))
+        return
     if args.action == "causes":
         slow = [c for c in commands if lost(c) > 0]
         with ThreadPoolExecutor(args.jobs) as pool:
