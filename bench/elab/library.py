@@ -173,10 +173,10 @@ def worker(task, stage):
                 complete=r["all_same"] and code==0, unnamed=r["unmatched_commands"][:1])
 
 
-def run_one(task, directory):
-    """Repeat a killed file once. It never becomes a checkpoint, so the next run measures it again."""
-    row = attempt(task, directory)
-    return attempt(task, directory) if row["status"] == "killed" else row
+def run_one(task, directory, budget, need):
+    """Repeat a killed file with nothing beside it. It never becomes a checkpoint, so the next run measures it again."""
+    row = budget(need, lambda: attempt(task, directory))
+    return budget(budget.limit, lambda: attempt(task, directory)) if row["status"] == "killed" else row
 
 
 def attempt(task, directory):
@@ -355,8 +355,7 @@ def main():
     begin=time.monotonic()
     try:
         # Long files first, so that none of them runs alone at the end.
-        futures={t["module"]:pool.submit(budget,max(MIN_MB,costs.get(t["module"],[MIN_MB])[0]),
-                                         lambda t=t:run_one(t,directory))
+        futures={t["module"]:pool.submit(run_one,t,directory,budget,max(MIN_MB,costs.get(t["module"],[MIN_MB])[0]))
                  for t in sorted(tasks,key=lambda t:-costs.get(t["module"],[0,0])[1])}
         results=[futures[m].result() for m in mods]
     except KeyboardInterrupt:
