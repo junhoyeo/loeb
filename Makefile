@@ -5,7 +5,7 @@ MATHLIB_REV := 56a005855ea17e0b0958f73ec801ae140b0a1679
 MATHLIB_PROOFS := reference/mathlib/Mathlib.Tactic.GCongr.imp_mono.proof \
                   reference/mathlib/BAll.imp_left.proof reference/mathlib/BAll.imp_right.proof
 
-.PHONY: build test verify verify-mathlib check-fixtures benchmark
+.PHONY: build test verify verify-mathlib check-fixtures benchmark differential
 
 build:
 	mkdir -p .build
@@ -67,3 +67,7 @@ verify-mathlib: check-fixtures
 benchmark: build
 	test -n "$(MATHLIB)"
 	python3 bench/mathlib/benchmark.py --mathlib "$(MATHLIB)" --output .build/report.json
+
+differential: benchmark
+	python3 bench/differential/fuzz.py --loeb .build/loeb --corpus .build/report.bundles \
+		--out .build/differential --seed 1 --mutants-per-bundle 20

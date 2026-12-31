@@ -17,6 +17,7 @@ what is missing. Each verified entry has a command below that reproduces it.
 | Lean primitives | 37 constants of `Eq`, `And`, `Or`, `Iff`, `Exists`, `True`, `False`, `Nat`, `Bool` and `List`. Lean 4.35.0 supplies each type and the kernel checks that its own type is the same. | Arbitrary `inductive` declarations, structures and classes, quotients, the axioms `propext`, `Classical.choice` and `Quot.sound` |
 | Proofs exported by Lean | A declaration with all its dependencies, at any universe levels | `.olean` files and the `lean4export` format |
 | Mathlib v4.35.0 | 181 of the 1,139 public theorems in 12 modules. The kernel accepted every theorem that Lean could export. | The other 958 need a missing feature and are not exported. See [Mathlib benchmark](#mathlib-benchmark). |
+| Agreement with Lean's kernel | 181 Mathlib proofs and 10,860 mutated proofs were replayed in the kernel of Lean 4.35.0. Lean accepted nothing that Löb rejected. | Löb accepted 19 mutants that Lean rejects. All have one cause in universe levels ([#9](https://github.com/junhoyeo/loeb/issues/9)). See [Differential test](#differential-test). |
 | `.lean` source | One `theorem` per file: typed and implicit binders, `@`, `_` arguments, four tactics | Imports, definitions, constants, notation, type classes, pattern matching, the tactic framework |
 
 Löb is a research prototype. Do not use it as a trusted proof checker.
@@ -43,6 +44,7 @@ declaration. A rejected file prints the kernel error and exits with 1.
 | `make verify` | `make test`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. | Lean 4.35.0 through `elan`, Python 3 |
 | `make verify-mathlib MATHLIB=DIR` | Lean regenerates the three [Mathlib fixtures](reference/Mathlib.md) from a built checkout. | A built Mathlib v4.35.0 checkout |
 | `make benchmark MATHLIB=DIR` | The [Mathlib benchmark](#mathlib-benchmark) | A built Mathlib v4.35.0 checkout |
+| `make differential MATHLIB=DIR` | The [differential test](#differential-test) against Lean's kernel. It exits with 2 while [#9](https://github.com/junhoyeo/loeb/issues/9) is open. | A built Mathlib v4.35.0 checkout |
 
 ## Project layout
 
@@ -58,7 +60,7 @@ entry, and `make build` writes a standalone binary to `.build/loeb`.
 | `interchange/` | Proofs that Lean exported: single terms and dependency bundles |
 | `examples/` | Lean files that both Lean and Löb check, and a Blood demo |
 | `reference/` | Lean exporters, proof fixtures and comparisons with Lean |
-| `bench/` | The Mathlib benchmark |
+| `bench/` | The Mathlib benchmark, the differential test and a timing comparison with Lean |
 
 The layout follows [Blood's style guide](https://github.com/anomalyco/blood/blob/v0.0.28/docs/style.md)
 and its first-party apps: the manifest and `main.blood` are in the package
@@ -178,6 +180,39 @@ first such declaration decides the group:
 These numbers are for 12 modules of basic logic and functions. They are not
 an estimate for all of Mathlib.
 
+## Differential test
+
+`make differential MATHLIB=DIR` replays proof bundles in the kernel of Lean
+4.35.0 and compares the two verdicts.
+[Replay.lean](bench/differential/Replay.lean) adds each declaration of a
+bundle through Lean's kernel API, without the elaborator.
+[fuzz.py](bench/differential/fuzz.py) first runs the 181 bundles of the
+Mathlib benchmark. Then it mutates them: it changes variable indices, swaps
+subterms, constants and universe levels, exchanges `lam` and `pi`, drops or
+moves declarations, and replaces statements.
+
+Results for seeds 1 to 3 with 20 mutants for each bundle:
+
+| Class | Bundles |
+| --- | --- |
+| Mathlib bundles accepted by both | 181 of 181 |
+| Mutants rejected by both | 9,347 |
+| Mutants accepted by both | 1,494 |
+| Mutants accepted by Lean and rejected by Löb | 0 |
+| Mutants accepted by Löb and rejected by Lean | 19 |
+| Crashes | 0 |
+
+The 19 mutants have one cause. Löb treats two universe levels as equal when
+they are equal for all values of their parameters, for example `imax u 1` and
+`max u 1`. Lean's kernel compares normal forms that keep these two apart.
+Nothing false is proved, and Lean cannot export such a declaration. It is
+still a difference from Lean, tracked in
+[#9](https://github.com/junhoyeo/loeb/issues/9).
+
+The Mathlib bundles do not use `List`, `And.rec`, `True.rec`, `False.rec` or
+`Iff.rec`. For those, the comparison covers only the 20 hand-written cases
+that the test runs first.
+
 ## Limits
 
 - Each kernel query has a step budget. `OutOfFuel` means the check is not
@@ -189,7 +224,8 @@ an estimate for all of Mathlib.
   from a source you trust.
 - Theorems never unfold. Lean can unfold a theorem when a recursor needs a
   constructor. This matters only for elimination into a type, not for proofs.
-- Equality of universe levels with an unresolved `imax` is conservative. It
-  can miss levels that are equal.
+- Löb compares universe levels by their values. It accepts some equalities
+  that Lean's kernel rejects ([#9](https://github.com/junhoyeo/loeb/issues/9)).
+  Under a nested `imax` it can also miss an equality.
 - Term, level and declaration IDs are `u64` values of one `Kernel`. Do not mix
   them between kernels.
