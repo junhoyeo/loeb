@@ -20,38 +20,60 @@ priv fn command_aux_added(mut s: State,n: u64,index: u64,compile: bool) {
     } else { s.scope.proof_index = index+1 }
 }
 
-/// Closure.collectLevel makes a parameter of a universe metavariable too, and the use of the
-/// lemma applies it to the metavariable. Names stand for them while the lemma is built.
-priv fn command_proof_aux(mut s: State, owner: u64, ty: u64, value: u64, definition: u64 = 0, def_index: u64 = 0) -> u64 fails { ElabError } {
-    let open = s.terms.facts[ty].level_mvar || s.terms.facts[value].level_mvar
-    let locals = s.locals(s.ctx)
-    for id in locals { open = open || s.terms.facts[s.fvars[id].ty].level_mvar }
-    if !open { return command_proof_close(mut s,owner,ty,value,definition,def_index)? }
-    let saved = [s.fvars[id].ty for id in locals]
+/// Lean.Meta.Closure processes the type and value before the types of captured locals.
+priv fn command_proof_aux(mut s: State, owner: u64, type: u64, proof: u64, definition: u64 = 0, def_index: u64 = 0) -> u64 fails { ElabError } {
+    let ty = command_zeta_delta(mut s,type)?
+    let value = command_zeta_delta(mut s,proof)?
+    let holes = MatchClosure {}
+    if s.terms.facts[ty].mvar || s.terms.facts[value].mvar { fail .Unsupported("abstracting a proof with metavariables") }
+    match_collect(s.terms,ty,mut holes)?
+    match_collect(s.terms,value,mut holes)?
+    for id in s.locals(s.ctx) {
+        if holes.free.contains(id) { match_collect(s.terms,instantiate_mvars(mut s,s.fvars[id].ty)?,mut holes)? }
+    }
+    let levels = [u for u in holes.universe_args if s.terms.level_at(u) is .MVar(_)]
+    if levels.is_empty() { return command_proof_closed(mut s,owner,ty,value,definition,def_index)? }
+    // Closure.collectLevelAux: an unassigned universe becomes a parameter like the named ones.
     let point = save(mut s)?
     let names: Vec<u64> = []
-    let holes: Vec<u64> = []
-    for i in 0..s.level_mvars.len() {
-        if s.level_mvars[i].is_some() { continue }
-        let n = s.names.num(s.name("_closureLevel"),i)
+    for u in levels {
+        let .MVar(id) = s.terms.level_at(u) else { continue }
+        let n = s.names.num(s.name("_closure"),id)
         names.push(n)
-        holes.push(s.terms.level(.MVar { id: i }))
-        meta_set_level(mut s,i,s.terms.level(.Param { name: n }))
+        meta_set_level(mut s,id,s.terms.level(.Param(n)))
     }
     let t = instantiate_mvars(mut s,ty)?
     let v = instantiate_mvars(mut s,value)?
-    let made = try command_proof_close(mut s,owner,t,v,definition,def_index)
-    meta_rollback(mut s,point)
-    for i in 0..locals.len() { s.fvars[locals[i]].ty = saved[i] }
-    s.terms.instantiate_params(made?,names,holes)
+    let app = try command_proof_closed(mut s,owner,t,v,definition,def_index)
+    restore(mut s,point)?
+    match app { .Ok(e) => s.terms.instantiate_params(e,names,levels), .Err(e) => fail e.clone() }
 }
 
-/// Lean.Meta.Closure processes the type and value before the types of captured locals.
-priv fn command_proof_close(mut s: State, owner: u64, ty: u64, value: u64, definition: u64, def_index: u64) -> u64 fails { ElabError } {
+/// mkAuxTheorem (zetaDelta := true): local definitions are replaced by their values. The value
+/// of a `have` is not visible, so it is captured like a variable.
+priv fn command_zeta_delta(mut s: State, t: u64) -> u64 fails { ElabError } {
+    let e = instantiate_mvars(mut s,t)?
+    if !s.terms.facts[e].fvar { return e }
+    let locals = s.locals(s.ctx)
+    let i = locals.len()
+    while i != 0 {
+        i -= 1
+        let d = s.fvars[locals[i]]
+        if d.nondep { continue }
+        let .Some(v) = d.value else { continue }
+        let open = s.terms.abstract_over(e,[s.terms.mk(.FVar(locals[i]))])
+        if open != e { e = s.terms.instantiate(open,[instantiate_mvars(mut s,v)?]) }
+    }
+    e
+}
+
+priv fn command_proof_closed(mut s: State, owner: u64, ty: u64, value: u64, definition: u64, def_index: u64) -> u64 fails { ElabError } {
     let use = CommandUses {locals_only:true}
     command_uses(s.terms,mut use,ty)?
     command_uses(s.terms,mut use,value)?
     let xs: Vec<u64> = []
+    let bound: Vec<(u64,LocalDecl)> = []
+    defer { for j in 0..bound.len() { s.fvars[bound[j].0] = bound[j].1 } }
     let order = InductLevelOrder {}
     induct_visit_levels(s.terms,ty,mut order)
     induct_visit_levels(s.terms,value,mut order)
@@ -62,9 +84,12 @@ priv fn command_proof_close(mut s: State, owner: u64, ty: u64, value: u64, defin
         let id = locals[i]
         if !use.fvars.contains(id) { continue }
         let x = s.terms.mk(.FVar(id))
-        let dt = instantiate_mvars(mut s,s.fvars[id].ty)?
-        s.fvars[id].ty = dt
-        if s.fvars[id].value.is_some() { fail .Unsupported("nested proof capturing a local let") }
+        let dt = command_zeta_delta(mut s,s.fvars[id].ty)?
+        if s.fvars[id].value.is_some() || dt != s.fvars[id].ty {
+            bound.push((id,s.fvars[id]))
+            s.fvars[id].value = .None
+            s.fvars[id].ty = dt
+        }
         command_uses(s.terms,mut use,dt)?
         induct_visit_levels(s.terms,dt,mut order)
         xs.push(x)
@@ -98,6 +123,22 @@ priv fn command_abstract_tactic(mut s: State, goal: u64) fails { ElabError } {
 
 priv fn command_proof_atomic(ts: Terms, t: u64) -> bool {
     match ts.at(t) { .App {..} | .Pi {..} | .Lam {..} | .Let {..} | .Proj {..} => false, _ => true }
+}
+
+/// mkLambdaFVars (usedLetOnly := false): local definitions stay also when nothing uses them.
+priv fn command_bind_all(mut s: State, xs: Vec<u64>, body: u64, pi: bool) -> u64 fails { ElabError } {
+    let e = instantiate_mvars(mut s,body)?
+    let i = xs.len()
+    while i != 0 {
+        i -= 1
+        let .FVar(id) = s.terms.at(xs[i]) else { fail .Unsupported("proof traversal binder") }
+        let d = s.fvars[id]
+        let b = s.terms.abstract_over(e,[xs[i]])
+        e = if d.value is .Some(v) { s.terms.mk(.Let {name:d.name,ty:d.ty,value:v,body:b,nondep:d.nondep}) }
+            else if pi { s.terms.mk(.Pi {name:d.name,info:d.info,ty:d.ty,body:b}) }
+            else { s.terms.mk(.Lam {name:d.name,info:d.info,ty:d.ty,body:b}) }
+    }
+    e
 }
 
 priv fn command_proof_visit(mut s: State, owner: u64, t: u64, mut memo: Map<u64,u64>) -> u64 fails { ElabError } {
@@ -151,7 +192,7 @@ priv fn command_proof_visit(mut s: State, owner: u64, t: u64, mut memo: Map<u64,
                     xs.push(x)
                 }
                 let b = command_proof_visit(mut s,owner,body,mut memo)?
-                if pi { mk_pi(mut s,xs,b)? } else { mk_lambda(mut s,xs,b)? }
+                command_bind_all(mut s,xs,b,pi)?
             },
             _ => t,
         }
