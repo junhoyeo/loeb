@@ -39,30 +39,86 @@ priv fn meta_iota(mut s: State, i: u64, ls: u64, args: Vec<u64>, t: Reducibility
             v = s.terms.apps(succ, [pred])
         }
     }
-    let h = s.terms.at(s.terms.head(v))
-    if h is .Const { name, .. } {
-        for rule in s.env.consts[i].kind_rules() {
-            if rule.ctor != name { continue }
-            let fields = s.terms.args(v)
-            if fields.len() < rule.nfields { return .None }
-            let rhs = meta_const_inst(mut s, i, rule.rhs, ls)?
-            rhs = s.terms.apps(rhs, args.slice(0, prefix))
-            rhs = s.terms.apps(rhs, fields.slice(fields.len() - rule.nfields, fields.len()))
-            return .Some(s.terms.apps(rhs, args.slice(major + 1, args.len())))
+    let ty = s.env.consts[i].ty
+    for _ in 0..major {
+        let .Pi { body, .. } = s.terms.at(ty) else { fail .Unsupported("invalid recursor telescope") }
+        ty = body
+    }
+    let .Pi { ty: domain, .. } = s.terms.at(ty) else { fail .Unsupported("invalid recursor major premise") }
+    let .Const { name: induct, .. } = s.terms.at(s.terms.head(domain)) else { fail .Unsupported("invalid recursor major type") }
+    let .Some(ii) = find_const(mut s, induct)? else { fail .Unsupported("missing recursor inductive") }
+    if s.env.consts[ii].kind is .Inductive { recursive, ctors, nindices: indices, .. } && ctors.len() == 1 {
+        let cname = ctors[0]
+        if !(s.terms.at(s.terms.head(v)) is .Const { name, .. } && name == cname) && (k || (!recursive && indices == 0)) {
+            let vty = infer_type(mut s, v)?
+            let w = whnf(mut s, vty, t)?
+            let w = instantiate_mvars(mut s, w)?
+            let as_ = s.terms.args(w)
+            if s.terms.at(s.terms.head(w)) is .Const { name, levels } && name == induct && as_.len() >= nparams {
+                let params = as_.slice(0, nparams)
+                let ctor = s.terms.mk(.Const { name: cname, levels })
+                let app = s.terms.apps(ctor, params)
+                if k {
+                    let blocked = false
+                    for j in nparams..as_.len() { if s.terms.facts[as_[j]].mvar { blocked = true } }
+                    if !blocked {
+                        let target = infer_type(mut s, app)?
+                        let old = s.depth
+                        s.depth += 1
+                        defer { s.depth = old }
+                        let mode = if t == .Irreducible { t } else { Reducibility.SemiReducible }
+                        if is_def_eq(mut s, w, target, mode)? { v = app }
+                    }
+                } else if meta_get_level(mut s, w)? != 0 {
+                    let .Some(ci) = find_const(mut s, cname)? else { fail .Unsupported("missing structure constructor") }
+                    let .Constructor { nfields, .. } = s.env.consts[ci].kind else { fail .Unsupported("invalid structure constructor") }
+                    for j in 0..nfields {
+                        let field = s.terms.mk(.Proj { strukt: induct, index: j, value: v })
+                        if s.env.structures.get_view(induct) is .Some(si) && j < si.fields.len() {
+                            let pname = si.fields[j]
+                            if s.env.projections.contains(pname) {
+                                let pf = s.terms.mk(.Const { name: pname, levels })
+                                let applied = s.terms.apps(pf, params)
+                                field = s.terms.mk(.App { fun: applied, arg: v })
+                            }
+                        }
+                        app = s.terms.mk(.App { fun: app, arg: field })
+                    }
+                    v = app
+                }
+            }
         }
     }
-    if k { fail .Unsupported("recursor K reduction") }
-    let induct = s.names.parent(s.env.consts[i].name)
-    if find_const(mut s, induct)? is .Some(ii) && s.env.consts[ii].kind is .Inductive { nindices: ni, ctors, recursive, .. }
-        && ni == 0 && !recursive && ctors.len() == 1 { fail .Unsupported("recursor structure eta") }
+    let .Const { name, .. } = s.terms.at(s.terms.head(v)) else { return .None }
+    let rule = meta_find_rule(s.env.consts[i], name)
+    let .Some(rule) = rule else { return .None }
+    let fields = s.terms.args(v)
+    if fields.len() < rule.nfields { return .None }
+    let rhs = meta_const_inst(mut s, i, rule.rhs, ls)?
+    rhs = s.terms.apps(rhs, args.slice(0, prefix))
+    rhs = s.terms.apps(rhs, fields.slice(fields.len() - rule.nfields, fields.len()))
+    .Some(s.terms.apps(rhs, args.slice(major + 1, args.len())))
+}
+
+priv fn meta_find_rule(info: ConstInfo, name: u64) -> Option<RecRule> {
+    if info.kind is .Recursor { rules, .. } {
+        for rule in rules { if rule.ctor == name { return .Some(rule) } }
+    }
     .None
 }
 
-priv fn ConstInfo.kind_rules(d: ConstInfo) -> Vec<RecRule> {
-    if d.kind is .Recursor { rules, .. } { rules.clone() } else { [] }
+pub fn whnf(mut s: State, term: u64, t: Reducibility) -> u64 fails { ElabError } {
+    meta_begin(mut s)
+    defer { meta_end(mut s) }
+    let cache = meta_closed(s.terms, term)
+    let key = (term, meta_rank(t))
+    if cache && s.meta.reductions.get_cloned(key) is .Some(r) { return r }
+    let r = meta_whnf_core(mut s, term, t, true)?
+    if cache && meta_closed(s.terms, r) { s.meta.reductions.insert(key, r) }
+    r
 }
 
-pub fn whnf(mut s: State, term: u64, t: Reducibility) -> u64 fails { ElabError } {
+priv fn meta_whnf_core(mut s: State, term: u64, t: Reducibility, delta: bool) -> u64 fails { ElabError } {
     let e = term
     while true {
         let h = s.terms.head(e)
@@ -100,8 +156,23 @@ pub fn whnf(mut s: State, term: u64, t: Reducibility) -> u64 fails { ElabError }
                         let .Some(v) = meta_iota(mut s, i, levels, args, t)? else { return e }
                         v
                     },
-                    .Definition { value, abbreviation, .. } => {
-                        let status = s.env.reducibility.get_cloned(name) ?? (if abbreviation { .Reducible } else { .SemiReducible })
+                    .Definition { value, .. } => {
+                        if !args.is_empty() && (s.modules.extensions.matchers.contains(name) || s.matching.rec_info.contains(name)) {
+                            let .Some(v) = meta_matcher(mut s, i, value, levels, args, t)? else { return e }
+                            e = v
+                            s.tick()?
+                            continue
+                        }
+                        let status = s.env.reducibility.get_cloned(name) ?? Reducibility.SemiReducible
+                        if s.env.projections.get_cloned(name) is .Some(p) && p.from_class && args.len() > p.nparams
+                            && ((t == .Instances && status != .Irreducible) || (t == .Reducible && status == .Reducible)) {
+                            if meta_project(mut s, p.strukt, p.index, args[p.nparams], .Instances)? is .Some(v) {
+                                e = meta_beta_apps(mut s.terms, v, args.slice(p.nparams + 1, args.len()))
+                                s.tick()?
+                                continue
+                            }
+                        }
+                        if !delta { return e }
                         if meta_rank(status) > meta_rank(t) { return e }
                         let smart = s.names.str(name, "_sunfold")
                         if find_const(mut s, smart)?.is_some() {
@@ -136,4 +207,38 @@ pub fn whnf(mut s: State, term: u64, t: Reducibility) -> u64 fails { ElabError }
         e = next
     }
     e
+}
+
+priv fn meta_matcher(mut s: State, i: u64, value: u64, levels: u64, args: Vec<u64>, mode: Reducibility) -> Option<u64> fails { ElabError } {
+    let name = s.env.consts[i].name
+    let (prefix, n) = if s.matching.rec_info.get_view(name) is .Some(info) {
+        (info.captures + 1 + info.discrs, info.alt_arity.len())
+    } else if s.modules.extensions.matchers.get_view(name) is .Some(info) {
+        (info.params + 1 + info.discrs, info.alternatives.len())
+    } else { return .None }
+    if args.len() < prefix + n { return .None }
+    let f = meta_const_inst(mut s, i, value, levels)?
+    let aux = meta_beta_apps(mut s.terms, f, args.slice(0, prefix))
+    let ty = infer_type(mut s, aux)?
+    let old = s.ctx
+    defer { s.ctx = old }
+    let alts: Vec<u64> = []
+    for _ in 0..n {
+        let w = whnf(mut s, ty, mode)?
+        let .Pi { name: nm, info: bi, ty: dom, body } = s.terms.at(w) else { fail .Unsupported("matcher alternative telescope") }
+        let x = s.push_local(LocalDecl { name: nm, info: bi, ty: dom })
+        alts.push(x)
+        ty = s.terms.instantiate(body, [x])
+    }
+    let app = meta_beta_apps(mut s.terms, aux, alts)
+    let w = whnf(mut s, app, mode)?
+    let h = s.terms.head(w)
+    for j in 0..n {
+        if alts[j] == h {
+            let vs = s.terms.args(w)
+            let v = meta_beta_apps(mut s.terms, args[prefix + j], vs)
+            return .Some(meta_beta_apps(mut s.terms, v, args.slice(prefix + n, args.len())))
+        }
+    }
+    .None
 }
