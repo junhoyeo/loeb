@@ -17,9 +17,10 @@ DECL = re.compile(r"\b(?:theorem|lemma|def|abbrev|inductive|structure|class|inst
 TOKEN = re.compile(r"[A-Za-z_][\w'.!?₁₂₃]*")
 
 
-def failures(source, rows):
+def failures(source, rows, origin_names=None):
     """Failed strict rows, extracted names and root ancestor indices (source-name heuristic)."""
-    failed, first = [], {}
+    failed, first, exact, explicit = [], {}, {}, []
+    origin_names = origin_names or {}
     for row in rows:
         if "status" not in row or row["status"] == "ok":
             continue
@@ -27,6 +28,10 @@ def failures(source, rows):
         match = DECL.search(text)
         name = match.group(1) if match else None
         failed.append((row, name, set(TOKEN.findall(text))))
+        reported = re.fullmatch(r"unsupported: depends on failed (.+)", row["status"])
+        explicit.append(exact.get(reported[1]) if reported else None)
+        for declared in filter(None, [row.get("name"), *row.get("names", []), *origin_names.get(id(row), ())]):
+            exact[declared] = len(failed)-1
         for declared in filter(None, [name, *row.get("names", [])]):
             first.setdefault(declared, len(failed) - 1)
 
@@ -34,7 +39,7 @@ def failures(source, rows):
     for i, (_, name, tokens) in enumerate(failed):
         used = {at for declared, at in first.items() if at < i and declared != name
                 and (declared in tokens or (len(declared.split(".")[-1]) > 3 and declared.split(".")[-1] in tokens))}
-        parents.append(used)
+        parents.append({explicit[i]} if explicit[i] is not None else used)
     above = []
     for used in parents:
         above.append(used.union(*(above[at] for at in used)))
