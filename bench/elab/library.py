@@ -172,6 +172,10 @@ def run_one(task, directory):
     return row
 
 
+def interrupt(*_):
+    raise KeyboardInterrupt
+
+
 def main():
     if sys.argv[1:2] == ["--worker"]:
         try:
@@ -254,6 +258,8 @@ def main():
         atomic(manifest_path,dict(inputs=sig,counts=sizes))
     for t in tasks:
         t["built_count"]=sizes[t["module"]]
+    # Workers have their own process groups, so a plain SIGTERM would orphan them.
+    signal.signal(signal.SIGTERM, interrupt)
     pool=ThreadPoolExecutor(max_workers=args.jobs)
     try:
         results=list(pool.map(lambda t:run_one(t,directory),tasks))
