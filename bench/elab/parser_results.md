@@ -46,3 +46,5 @@ LOEB_PARSER_SKIPPED=/tmp/skipped.tsv LOEB_PARSER_TIME=/tmp/parser-time.txt \
 ```
 
 The timing file contains the number of completed commands and elapsed nanoseconds. A comparison that falls back to reference offsets labels those results as isolated, not contiguous.
+
+**Function.Basic timing follow-up.** To test whether the 201 ms figure was repeatable, seven fresh executions of the same development binary measured 144, 130, 167, 125, 217, 134 and 92 ms. A subsequent five-pair alternating comparison on the same file measured 66, 69, 99, 205 and 63 ms before caching candidate selection; with the cache it measured 68, 75, 127, 64 and 63 ms. Both binaries performed a full contiguous parse, with the initial import outside the timer. The medians were 69.3 and 67.9 ms. The cache avoids repeated scoped-table searches in speculative parses; its measured median improvement was small compared with run-to-run variability. The original 201 vs 80 ms single-sample result does not establish a persistent 2.5× gap.
