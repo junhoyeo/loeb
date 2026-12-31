@@ -52,3 +52,16 @@ for (const stepper of document.querySelectorAll('.stepper')) {
   steps.forEach((step, i) => step.addEventListener('click', () => go(i)));
   go(1);
 }
+
+for (const box of document.querySelectorAll('.command')) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'copy';
+  button.textContent = 'copy';
+  button.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(box.querySelector('code').textContent.trim());
+    button.innerHTML = '<span class="stamp">copied</span>';
+    setTimeout(() => { button.textContent = 'copy'; }, 1400);
+  });
+  box.append(button);
+}
