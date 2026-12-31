@@ -378,8 +378,9 @@ Results for seed 1, with 20 mutants for each file:
 
 The 31 are mutants that Lean's kernel accepts and that Löb refuses by a rule
 of its own (see [Limits](#limits)): 30 change a universe level or a numeral
-inside `Nat`, `Nat.div`, `Bool`, `List`, `Char` or `String`, and one changes
-the axiom `Classical.choice`. They are not counted as different verdicts.
+inside `Nat`, `Nat.div`, `Bool`, `List`, `Char` or `String`, or inside what
+they depend on (mostly `String.utf8EncodeChar` and `Nat.isValidChar`), and one
+changes the axiom `Classical.choice`. They are not counted as different verdicts.
 
 [oracle.py](bench/inductive/oracle.py) asks Lean's kernel about 133
 hand-written inductive declarations, 46 of which it rejects. Löb gives the
