@@ -1,0 +1,178 @@
+namespace loeb.elab
+
+/// Saved addresses are local to a module's chain of parts. Different modules can have
+/// overlapping addresses; no saved address is ever dereferenced as a machine pointer.
+pub struct ModulePart {
+    data: Vec<u8>, starts: Vec<u8>, base: u64, root: u64, gmp: bool,
+}
+
+pub struct ModuleImage {
+    parts: Vec<ModulePart> = [],
+    names: Map<u64, u64> = Map.new(),
+    levels: Map<u64, u64> = Map.new(),
+    exprs: Map<u64, u64> = Map.new(),
+}
+
+@derive(Copy)
+priv struct ModuleObj { part: u64, at: u64, addr: u64, tag: u8, slots: u64, size: u64 }
+
+priv fn module_bad(at: u64) -> ElabError { .Message { text: "malformed compacted Lean object", pos: at } }
+
+priv fn module_span(at: u64, size: u64, end: u64) fails { ElabError } {
+    if at > end || size > end - at { fail module_bad(at) }
+}
+
+priv fn module_word(b: Vec<u8>, at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+/// Returns the unpadded size. Big objects use 1 in the size field.
+priv fn module_size(b: Vec<u8>, p: u64) -> u64 fails { ElabError } {
+    let end = b.len()
+    module_span(p, 8, end)?
+    let size = std.bytes.load_u16_le(b, p+4).to_u64()
+    let n = b[p+6].to_u64()
+    let tag = b[p+7]
+    if std.bytes.load_u32_le(b, p) != 0 { fail module_bad(p) }
+    if tag == 246 || tag == 248 || tag == 249 {
+        let h = if tag == 249 { 32u64 } else { 24u64 }
+        module_span(p, h, end)?
+        let count = module_word(b, p+8)
+        let width = if tag == 246 { 8u64 } else if tag == 249 { 1u64 } else { n }
+        if size != 1 || width == 0 || count > (end-p-h)/width || module_word(b, p+16) != count { fail module_bad(p) }
+        if tag == 249 && (count == 0 || b[p+h+count-1] != 0) { fail module_bad(p) }
+        return h + count * width
+    }
+    module_span(p, size, end)?
+    if tag <= 243 && size >= 8+8*n { return size }
+    if tag == 250 && size >= 24 { return size }
+    if (tag == 251 || tag == 252) && size == 24 && module_word(b, p+16) == 0 { return size }
+    if (tag == 244 || tag == 253) && size == 16 { return size }
+    fail module_bad(p)
+}
+
+pub fn ModuleImage.add_part(mut img: ModuleImage, move bytes: Vec<u8>) fails { ElabError } {
+    let end = bytes.len()
+    if end < 96 || end % 8 != 0 { fail module_bad(0) }
+    for i in 0..5 { if bytes[i] != "olean".byte(i) { fail module_bad(i) } }
+    if bytes[5] != 2 { fail .Unsupported("compacted region format other than .olean v2") }
+    let version = "4.35.0"
+    let release = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc"
+    for i in 0..33 {
+        let expected = if i < version.len() { version.byte(i) } else { 0u8 }
+        if bytes[7+i] != expected { fail .Unsupported("Lean version other than 4.35.0") }
+    }
+    for i in 0..40 { if bytes[40+i] != release.byte(i) { fail .Unsupported("Lean build other than 4.35.0 release") } }
+    if bytes[6] > 1 { fail module_bad(6) }
+    let gmp = bytes[6] == 1
+    let base = module_word(bytes, 80)
+    let root = module_word(bytes, 88)
+    if base % 8 != 0 || base > std.u64.MAX-end { fail module_bad(80) }
+    if !img.parts.is_empty() {
+        let prev = img.parts.len()-1
+        if base < img.parts[prev].base + img.parts[prev].data.len() || gmp != img.parts[prev].gmp { fail module_bad(80) }
+    }
+    let starts = Vec.zeroed_u8(end/64+1)
+    let p: u64 = 96
+    while p < end {
+        let size = module_size(bytes, p)?
+        let pad = (8-size%8)%8
+        module_span(p+size, pad, end)?
+        starts[p/64] = starts[p/64] | (1u8 << ((p/8)%8).to_u8())
+        p += size + pad
+    }
+    img.parts.push(ModulePart { data: move bytes, starts: move starts, base, root, gmp })
+    errdefer { img.parts.truncate(img.parts.len()-1) }
+    let _ = module_obj(img, root)?
+}
+
+priv fn module_obj(img: ModuleImage, addr: u64) -> ModuleObj fails { ElabError } {
+    if addr % 8 != 0 { fail module_bad(addr) }
+    for i in 0..img.parts.len() {
+        let part = img.parts[i]
+        if addr < part.base { break }
+        let at = addr-part.base
+        if at >= part.data.len() { continue }
+        if part.starts[at/64] & (1u8 << ((at/8)%8).to_u8()) == 0 { fail module_bad(at) }
+        let tag = part.data[at+7]
+        let slots = part.data[at+6].to_u64()
+        let size = std.bytes.load_u16_le(part.data, at+4).to_u64()
+        return ModuleObj { part: i, at, addr, tag, slots, size }
+    }
+    fail module_bad(addr)
+}
+
+priv fn module_shape(o: ModuleObj, tag: u8, slots: u64) fails { ElabError } {
+    if o.tag != tag || o.slots != slots { fail module_bad(o.at) }
+}
+
+priv fn module_child(img: ModuleImage, o: ModuleObj, i: u64) -> u64 fails { ElabError } {
+    if o.tag > 243 || i >= o.slots { fail module_bad(o.at) }
+    let p = module_word(img.parts[o.part].data, o.at+8+8*i)
+    if p % 2 == 0 && p >= o.addr { fail module_bad(o.at) }
+    p
+}
+
+priv fn module_byte(img: ModuleImage, o: ModuleObj, i: u64) -> u8 fails { ElabError } {
+    let off = 8 + 8*o.slots + i
+    if off >= o.size { fail module_bad(o.at) }
+    img.parts[o.part].data[o.at+off]
+}
+
+priv fn module_array(img: ModuleImage, addr: u64) -> ModuleObj fails { ElabError } {
+    let o = module_obj(img, addr)?
+    module_shape(o, 246, 0)?
+    o
+}
+
+priv fn module_count(img: ModuleImage, a: ModuleObj) -> u64 { module_word(img.parts[a.part].data, a.at+8) }
+
+priv fn module_item(img: ModuleImage, a: ModuleObj, i: u64) -> u64 fails { ElabError } {
+    if i >= module_count(img, a) { fail module_bad(a.at) }
+    let p = module_word(img.parts[a.part].data, a.at+24+8*i)
+    if p % 2 == 0 && p >= a.addr { fail module_bad(a.at) }
+    p
+}
+
+priv fn module_string(img: ModuleImage, addr: u64) -> str fails { ElabError } {
+    let o = module_obj(img, addr)?
+    module_shape(o, 249, 0)?
+    let b = img.parts[o.part].data
+    let len = module_word(b, o.at+8)-1
+    try { b.to_str_range(o.at+32, o.at+32+len)? } catch { _ => fail module_bad(o.at) }
+}
+
+priv fn module_small(p: u64) -> u64 fails { ElabError } {
+    if p%2 == 0 { fail module_bad(p) }
+    p/2
+}
+
+priv fn module_name(mut img: ModuleImage, mut ns: Names, addr: u64) -> u64 fails { ElabError } {
+    let prefix: Vec<ModuleObj> = []
+    let p = addr
+    let id: u64 = 0
+    while p != 1 {
+        if img.names.get_cloned(p) is .Some(n) { id = n; break }
+        let o = module_obj(img, p)?
+        if (o.tag != 1 && o.tag != 2) || o.slots != 2 { fail module_bad(o.at) }
+        prefix.push(o)
+        p = module_child(img, o, 0)?
+    }
+    prefix.reverse()
+    for o in prefix {
+        let limb = module_child(img, o, 1)?
+        id = if o.tag == 1 { ns.str(id, module_string(img, limb)?) } else { ns.num(id, module_small(limb)?) }
+        img.names.insert(o.addr, id)
+    }
+    id
+}
+
+priv fn module_list(img: ModuleImage, ptr: u64) -> Vec<u64> fails { ElabError } {
+    let p = ptr
+    let items: Vec<u64> = []
+    while p != 1 {
+        let cons = module_obj(img, p)?
+        module_shape(cons, 1, 2)?
+        items.push(module_child(img, cons, 0)?)
+        p = module_child(img, cons, 1)?
+    }
+    items
+}
