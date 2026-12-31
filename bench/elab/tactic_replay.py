@@ -27,15 +27,22 @@ def compare(ref, result):
         if state_key(ref["before"], pool, aa) != state_key(result["before"], pool, bb):
             return "unavailable", "restored input differs"
         if ref.get("rejected"):
-            expected = {"rewrite-no-match": ("rewrite pattern not found", "rewrite found no occurrence"),
+            expected = {"other": (), "rewrite-no-match": ("rewrite pattern not found", "rewrite found no occurrence"),
                         "simp-unchanged": ("simp made no progress",),
                         "reflexivity": ("sides are not definitionally equal", "relation endpoints differ",
                                         "reflexivity needs a binary relation", "no reflexivity theorem"),
                         "reflexivity-not-binary": ("reflexivity needs a binary relation",),
                         "reflexivity-no-lemma": ("no reflexivity theorem",),
-                        "assumption": ("assumption failed",)}[ref["rejected"]]
+                        "assumption": ("assumption failed",),
+                        "apply-no-unifier": ("application conclusion does not unify with target",),
+                        "type-mismatch": ("type mismatch",),
+                        "guard-target": ("guard_target mismatch",),
+                        "unsolved-goals": ("unsolved goals",),
+                        "motive": ("ill-typed rewrite motive",),
+                        "instance": (), "omega": ("omega could not prove the goal",)}[ref["rejected"]]
             status = result["status"]
-            if status.startswith("error:") and any(status.endswith(s) for s in expected):
+            if status.startswith("error:") and (any(status.endswith(s) for s in expected) or
+                    ref["rejected"] == "instance" and "failed to synthesize instance" in status):
                 return "equal", "same rejection: " + ref["rejected"]
             if status.startswith("unsupported:"):
                 return "unsupported", status
