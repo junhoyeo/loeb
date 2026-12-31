@@ -1,0 +1,225 @@
+namespace loeb.elab
+
+/// Mathlib.Elab.FastInstance.elabFastInstance. Lean logs a failure and keeps the slow instance,
+/// which is an error of the command too.
+priv fn term_fast_instance(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let start = s.terms_elab.pending.len()
+    let floor = s.terms_elab.synth_floor
+    let inst = {
+        s.terms_elab.synth_floor = start
+        defer s.terms_elab.synth_floor = floor
+        let t = elab_term(mut s, s.stx_arg(stx, 1), expected)?
+        term_synth(mut s, start, .Full)?
+        instantiate_mvars(mut s, t)?
+    }
+    let ty = instantiate_mvars(mut s, if expected is .Some(e) { e } else { infer_type(mut s, inst)? })?
+    let depth = meta_enter_depth(mut s, false)
+    defer meta_leave_depth(mut s, depth)
+    term_make_fast(mut s, inst, ty, stx)?
+}
+
+/// makeFastInstance: an existing instance, or a constructor of instances.
+priv fn term_make_fast(mut s: State, value: u64, target: u64, stx: u64) -> u64 fails { ElabError } {
+    s.tick()?
+    let old = s.ctx
+    defer instance_restore_ctx(mut s, old)
+    let (xs, ty) = term_reducible_telescope(mut s, target)?
+    let inst = whnf(mut s, s.terms.apps(value, xs), .Instances)?
+    let r = term_make_fast_body(mut s, inst, ty, stx)?
+    mk_lambda(mut s, xs, r)?
+}
+
+priv fn term_make_fast_body(mut s: State, inst: u64, ty: u64, stx: u64) -> u64 fails { ElabError } {
+    if class_of(mut s, ty)?.is_none() { fail tactic_err(s, stx, "fast_instance% can only be used for classes") }
+    if meta_get_level(mut s, ty)? == 0 { return inst }
+    if term_attempt_instance(mut s, ty)? is .Some(known) {
+        if is_def_eq(mut s, inst, known, .SemiReducible)? { return known }
+        fail tactic_err(s, stx, "fast_instance%: the instance is not defeq to the inferred instance")
+    }
+    let f = s.terms.head(inst)
+    let args = s.terms.args(inst)
+    let ctor: Option<u64> = if s.terms.at(f) is .Const { name, .. } { find_const(mut s, name)? } else { .None }
+    let .Some(ci) = ctor else { fail tactic_err(s, stx, "fast_instance%: the instance does not reduce to a constructor application") }
+    let .Constructor { nparams, .. } = s.env.consts[ci].kind else {
+        fail tactic_err(s, stx, "fast_instance%: the instance does not reduce to a constructor application")
+    }
+    let vars: Vec<u64> = []
+    let infos: Vec<BinderInfo> = []
+    let result = infer_type(mut s, f)?
+    while s.terms.at(result) is .Pi { info, ty: dom, body, .. } {
+        let m = mk_mvar(mut s, dom, if info == .InstImplicit { MVarKind.Synthetic } else { MVarKind.Natural }, 0)?
+        vars.push(m)
+        infos.push(info)
+        result = s.terms.instantiate(body, [m])
+    }
+    if vars.len() != args.len() { fail tactic_err(s, stx, "fast_instance%: wrong number of constructor arguments") }
+    if !is_def_eq(mut s, ty, result, .Reducible)? { fail tactic_err(s, stx, "fast_instance%: the type does not unify with the constructor") }
+    for i in nparams..args.len() {
+        let .MVar { id } = s.terms.at(vars[i]) else { fail .Unsupported("fast_instance% field") }
+        let dom = instantiate_mvars(mut s, s.mvars[id].ty)?
+        let v = if meta_get_level(mut s, dom)? == 0 {
+            if !is_def_eq(mut s, dom, infer_type(mut s, args[i])?, .SemiReducible)? { fail tactic_err(s, stx, "fast_instance%: proof of another type") }
+            instance_aux(mut s, dom, args[i], false)?
+        } else if infos[i] == .InstImplicit { term_make_fast(mut s, args[i], dom, stx)? }
+        else {
+            let ctx = s.ctx
+            defer instance_restore_ctx(mut s, ctx)
+            let (xs, _) = term_reducible_telescope(mut s, dom)?
+            let body = whnf(mut s, s.terms.apps(args[i], xs), .Instances)?
+            mk_lambda(mut s, xs, body)?
+        }
+        meta_set_expr(mut s, id, v)
+    }
+    instantiate_mvars(mut s, s.terms.apps(f, vars))?
+}
+
+/// forallTelescopeReducing at reducible transparency.
+priv fn term_reducible_telescope(mut s: State, ty: u64) -> (Vec<u64>, u64) fails { ElabError } {
+    let xs: Vec<u64> = []
+    let t = ty
+    loop {
+        let .Pi { name, info, ty: dom, body } = s.terms.at(whnf(mut s, t, .Reducible)?) else { break }
+        let x = s.push_local(LocalDecl { name, info, ty: dom })
+        xs.push(x)
+        t = s.terms.instantiate(body, [x])
+    }
+    (move xs, t)
+}
+
+// FBinopElab: like `binop%`, but the coercion is between "functors" as `Set` and `Finset`.
+
+/// SRec: a constant and all its explicit arguments but the last.
+priv struct TermFunctor { name: u64, args: Vec<u64> }
+
+priv struct TermFunctors { max: Option<TermFunctor>, incomparable: bool = false }
+
+priv fn term_fbinop(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let tree = TermOpTree {}
+    let root = term_fbinop_tree(mut s, mut tree, stx, 0)?
+    term_synth(mut s, std.num.min(s.terms_elab.synth_floor, s.terms_elab.pending.len()), .Light)?
+    let state = TermFunctors { max: .None }
+    if expected is .Some(e) {
+        if term_functor(mut s, instantiate_mvars(mut s, e)?)? is .Some((f, _)) { state.max = .Some(f.clone()) }
+    }
+    term_fbinop_analyze(mut s, tree, root, mut state)?
+    if !state.incomparable && state.max is .Some(f) { root = term_fbinop_coe(mut s, mut tree, root, f)? }
+    let r = term_op_core(mut s, tree, root)?
+    if expected is .Some(e) { ensure_has_type(mut s, e, r, stx)? } else { r }
+}
+
+priv fn term_fbinop_tree(mut s: State, mut tree: TermOpTree, stx: u64, depth: u64) -> u64 fails { ElabError } {
+    if depth > 256 { fail .Unsupported("deep operator tree") }
+    let k = term_kind(s, stx)
+    let node = if k == "FBinopElab.prodSyntax" {
+        let f = term_op_head(mut s, s.stx_arg(stx, 1))?
+        let left = term_fbinop_tree(mut s, mut tree, s.stx_arg(stx, 2), depth+1)?
+        let right = term_fbinop_tree(mut s, mut tree, s.stx_arg(stx, 3), depth+1)?
+        TermOp.Binary { f, left, right, lazy: false, action: 0 }
+    } else if k == "Lean.Parser.Term.paren" {
+        let inner = s.stx_arg(stx, 1)
+        let dots: Vec<u64> = []
+        let info = s.stx_arg(s.stx_arg(s.stx_arg(stx, 0), 1), 0)
+        if s.stx[info].node is .Ident { name: hygiene, .. } { term_collect_cdots(s, inner, hygiene, mut dots)? }
+        if dots.is_empty() { return term_fbinop_tree(mut s, mut tree, inner, depth+1)? }
+        TermOp.Value(elab_term(mut s, stx, .None)?)
+    } else if k != "" && expand_macro(mut s, stx)? is .Some(next) {
+        return term_fbinop_tree(mut s, mut tree, next, depth+1)?
+    } else { TermOp.Value(elab_term(mut s, stx, .None)?) }
+    tree.nodes.push(node)
+    tree.source.push(stx)
+    tree.nodes.len()-1
+}
+
+/// extractS: `c a1 .. an x` with instance arguments after the type `x` dropped.
+priv fn term_functor(mut s: State, ty: u64) -> Option<(TermFunctor, u64)> fails { ElabError } {
+    let e = ty
+    while s.terms.at(e) is .Let { value, body, .. } { e = s.terms.instantiate(body, [value]) }
+    let head = s.terms.head(e)
+    let .Const { name, .. } = s.terms.at(head) else { return .None }
+    let args = s.terms.args(e)
+    if args.is_empty() { return .None }
+    let infos: Vec<BinderInfo> = []
+    let t = infer_type(mut s, head)?
+    for a in args {
+        let .Pi { info, body, .. } = s.terms.at(whnf(mut s, t, .SemiReducible)?) else { return .None }
+        infos.push(info)
+        t = s.terms.instantiate(body, [a])
+    }
+    let n = args.len()
+    while n > 1 && infos[n-1] == .InstImplicit { n -= 1 }
+    let x = args[n-1]
+    if !(s.terms.at(whnf(mut s, infer_type(mut s, x)?, .SemiReducible)?) is .Sort) { return .None }
+    .Some((TermFunctor { name, args: args.slice(0, n-1) }, x))
+}
+
+/// applyS: the functor at `x`, with its instance arguments, if that is type correct.
+priv fn term_functor_apply(mut s: State, f: TermFunctor, x: u64, stx: u64) -> Option<u64> fails { ElabError } {
+    let mark = save(mut s)?
+    let pending = s.terms_elab.pending.len()
+    try {
+        let c = term_const(mut s, f.name, [], stx)?
+        let refs: Vec<u64> = []
+        for a in f.args { refs.push(term_ref(mut s, stx, a)) }
+        refs.push(term_ref(mut s, stx, x))
+        let v = term_app_args(mut s, c, refs, .None, true, false)?
+        Option.Some(term_app_args(mut s, v, [], .None, false, false)?)
+    } catch {
+        ElabError.Message { .. } | ElabError.Postpone => {
+            restore(mut s, mark)?
+            s.terms_elab.pending.truncate(pending)
+            Option.None
+        },
+        _ => ?,
+    }
+}
+
+priv fn term_functor_coe(mut s: State, from: TermFunctor, to: TermFunctor, x: u64, stx: u64) -> bool fails { ElabError } {
+    let .Some(a) = term_functor_apply(mut s, from, x, stx)? else { return false }
+    let .Some(b) = term_functor_apply(mut s, to, x, stx)? else { return false }
+    term_coe_exists(mut s, a, b)?
+}
+
+priv fn term_fbinop_analyze(mut s: State, tree: TermOpTree, i: u64, mut state: TermFunctors) fails { ElabError } {
+    if state.incomparable { return }
+    match tree.nodes[i] {
+        .Unary { child, .. } => term_fbinop_analyze(mut s, tree, child, mut state)?,
+        .Binary { left, right, .. } => {
+            term_fbinop_analyze(mut s, tree, left, mut state)?
+            term_fbinop_analyze(mut s, tree, right, mut state)?
+        },
+        .Value(e) => {
+            let ty = instantiate_mvars(mut s, infer_type(mut s, e)?)?
+            let .Some((f, x)) = term_functor(mut s, ty)? else { return }
+            let .Some(max) = state.max.clone() else { state.max = .Some(f.clone()); return }
+            let src = tree.source[i]
+            let .Some(top) = term_functor_apply(mut s, max, x, src)? else { return }
+            if term_op_rigid_eq(mut s, top, ty)? || term_functor_coe(mut s, f, max, x, src)? { return }
+            if term_functor_coe(mut s, max, f, x, src)? { state.max = .Some(f.clone()) } else { state.incomparable = true }
+        },
+    }
+}
+
+/// applyCoe of FBinopElab: every leaf gets the functor `max` at its own type argument.
+priv fn term_fbinop_coe(mut s: State, mut tree: TermOpTree, i: u64, max: TermFunctor) -> u64 fails { ElabError } {
+    let src = tree.source[i]
+    let node = match tree.nodes[i] {
+        .Unary { f, child } => TermOp.Unary { f, child: term_fbinop_coe(mut s, mut tree, child, max)? },
+        .Binary { f, left, right, lazy, action } => {
+            let a = term_fbinop_coe(mut s, mut tree, left, max)?
+            let b = term_fbinop_coe(mut s, mut tree, right, max)?
+            TermOp.Binary { f, left: a, right: b, lazy, action }
+        },
+        .Value(e) => {
+            let ty = instantiate_mvars(mut s, infer_type(mut s, e)?)?
+            let found = term_functor(mut s, ty)?
+            let x = if found is .Some(p) { p.1 } else { mk_mvar(mut s, term_fresh_type(mut s)?, .Natural, 0)? }
+            let .Some(top) = term_functor_apply(mut s, max, x, src)? else { return i }
+            let same = try { is_def_eq(mut s, top, ty, .SemiReducible)? } catch { ElabError.Postpone | ElabError.Message { .. } => false, _ => ? }
+            if same || found.is_none() { return i }
+            TermOp.Value(term_mk_coe(mut s, top, e, src)?)
+        },
+    }
+    tree.nodes.push(node)
+    tree.source.push(src)
+    tree.nodes.len()-1
+}
