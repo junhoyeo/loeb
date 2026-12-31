@@ -1,0 +1,115 @@
+namespace loeb.elab
+
+priv struct TacticCongrRule { name: u64, scope: u64, priority: u64, hyps: Vec<u64> }
+
+priv fn tactic_eq_proof(mut s: State, orig: u64, step: TacticSimpStep) -> u64 fails { ElabError } {
+    if step.proof is .Some(pr) { return pr }
+    let alpha = infer_type(mut s,orig)?
+    tactic_constant_app(mut s,"Eq.refl",[term_type_level(mut s,alpha)?],[alpha,orig])?
+}
+
+priv fn tactic_congr_hyp(mut s: State, hole: u64, mut set: TacticSimpSet) -> Option<bool> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let ty = instantiate_mvars(mut s,infer_type(mut s,hole)?)?
+    let xs: Vec<u64> = []
+    while s.terms.at(ty) is .Pi { name,info,ty: dom,body } {
+        let x = s.push_local(LocalDecl { name, info, ty: dom })
+        xs.push(x)
+        ty = s.terms.instantiate(body,[x])
+    }
+    let .Some((rel,lhs,rhs)) = tactic_relation(s,ty) else { fail .Unsupported("congruence hypothesis relation") }
+    let .Const { name, .. } = s.terms.at(s.terms.head(rel)) else { fail .Unsupported("congruence hypothesis head") }
+    let result = tactic_simp_expr(mut s,lhs,mut set)?
+    let fn_term = s.terms.head(rhs)
+    let zs = s.terms.args(rhs)
+    let val = mk_lambda(mut s,zs,result.expr)?
+    if !is_def_eq(mut s,fn_term,val,.Reducible)? { return .None }
+    let pr = tactic_eq_proof(mut s,lhs,result)?
+    if name == s.name("Iff") { pr = tactic_constant_app(mut s,"Iff.of_eq",[],[lhs,result.expr,pr])? }
+    else if name != s.name("Eq") { fail .Unsupported("congruence proof relation") }
+    let closed = mk_lambda(mut s,xs,pr)?
+    if !is_def_eq(mut s,hole,closed,.Reducible)? { return .None }
+    .Some(result.proof.is_some() || (!xs.is_empty() && lhs != result.expr))
+}
+
+priv fn tactic_congr_one(mut s: State, e: u64, rule: TacticCongrRule, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    let thm = term_const(mut s,rule.name,[],0)?
+    let xs: Vec<u64> = []
+    let ty = infer_type(mut s,thm)?
+    while s.terms.at(ty) is .Pi { name,ty: dom,body, .. } {
+        let m = mk_mvar(mut s,dom,.Natural,name)?
+        xs.push(m)
+        ty = s.terms.instantiate(body,[m])
+    }
+    let .Some((rel,lhs,rhs)) = tactic_relation(s,ty) else { fail .Unsupported("congruence theorem relation") }
+    if s.terms.args(e).len() > s.terms.args(lhs).len() { fail .Unsupported("congruence extra arguments") }
+    if !is_def_eq(mut s,lhs,e,.Reducible)? { return .None }
+    let modified = false
+    for i in rule.hyps {
+        if i >= xs.len() { fail .Unsupported("congruence hypothesis index") }
+        let .Some(changed) = tactic_congr_hyp(mut s,xs[i],mut set)? else { return .None }
+        modified = modified || changed
+    }
+    if !modified { return .None }
+    for x in xs { if s.mvars[tactic_id(s,x)?].value.is_none() { fail .Unsupported("extra congruence premise") } }
+    let result = instantiate_mvars(mut s,rhs)?
+    let h = instantiate_mvars(mut s,s.terms.apps(thm,xs))?
+    if s.terms.at(s.terms.head(rel)) is .Const { name, .. } && name == s.name("Iff") {
+        h = tactic_constant_app(mut s,"propext",[],[e,result,h])?
+    }
+    .Some(TacticSimpStep { expr: result,proof: .Some(h) })
+}
+
+priv fn tactic_special_congr(mut s: State, e: u64, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return .None }
+    let rules = s.tactics.simp.congr.get_cloned(name) ?? []
+    for rule in rules {
+        if rule.scope != 0 && !s.scope.scoped.contains(rule.scope) { continue }
+        let point = save(mut s)?
+        let depth = s.depth
+        defer s.depth = depth
+        s.depth += 1
+        if tactic_congr_one(mut s,e,rule,mut set)? is .Some(r) { return .Some(r) }
+        restore(mut s,point)?
+    }
+    .None
+}
+
+priv fn tactic_simp_binding(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticSimpStep fails { ElabError } {
+    let (name,info,dom,body,lambda) = match s.terms.at(e) {
+        .Pi { name,info,ty,body } => (name,info,ty,body,false),
+        .Lam { name,info,ty,body } => (name,info,ty,body,true),
+        _ => fail .Unsupported("simp binding"),
+    }
+    if !lambda && s.terms.facts[body].loose == 0 {
+        let a = tactic_simp_expr(mut s,dom,mut set)?
+        let b = tactic_simp_expr(mut s,body,mut set)?
+        let dst = s.terms.mk(.Pi { name,info,ty: a.expr, body: b.expr })
+        if a.proof.is_none() && b.proof.is_none() { return TacticSimpStep { expr: dst } }
+        let us: Vec<u64> = [term_type_level(mut s,dom)?,term_type_level(mut s,body)?]
+        let p = tactic_constant_app(mut s,"implies_congr",us,[dom,a.expr,body,b.expr,tactic_eq_proof(mut s,dom,a)?,tactic_eq_proof(mut s,body,b)?])?
+        return TacticSimpStep { expr: dst, proof: .Some(p) }
+    }
+    let rd = tactic_simp_expr(mut s,dom,mut set)?
+    if rd.expr != dom { fail .Unsupported("dependent simp binder domain transport") }
+    let old = s.ctx
+    defer s.ctx = old
+    let x = s.push_local(LocalDecl { name,info,ty: dom })
+    let b = s.terms.instantiate(body,[x])
+    let rb = tactic_simp_expr(mut s,b,mut set)?
+    if rb.expr == b { return TacticSimpStep { expr: e } }
+    let dst = if lambda { mk_lambda(mut s,[x],rb.expr)? } else { mk_pi(mut s,[x],rb.expr)? }
+    let .Some(proof) = rb.proof else { return TacticSimpStep { expr: dst } }
+    let h = mk_lambda(mut s,[x],proof)?
+    let u = term_type_level(mut s,dom)?
+    let v = term_type_level(mut s,infer_type(mut s,b)?)?
+    let p = if lambda {
+        let codomain = mk_lambda(mut s,[x],infer_type(mut s,b)?)?
+        tactic_constant_app(mut s,"funext",[u,v],[dom,codomain,e,dst,h])?
+    } else {
+        if term_type_level(mut s,b)? != 0 { fail .Unsupported("simp dependent non-proposition") }
+        tactic_constant_app(mut s,"forall_congr",[u],[dom,mk_lambda(mut s,[x],b)?,mk_lambda(mut s,[x],rb.expr)?,h])?
+    }
+    TacticSimpStep { expr: dst,proof: .Some(p) }
+}
