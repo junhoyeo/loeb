@@ -9,8 +9,8 @@ finishes every command and compare.py finds only Lean's own terms. `vm` tells wh
 the machine for Lean's compiled tactics: such a file does not finish without the runtime bundle.
 
 With --long N, the candidates are instead all files of Init, Std, Lean and Mathlib with over 500 lines,
-in a random order that the seed fixes, one library after the other in turns, until N of them qualify. The driver is stopped at the first
-command that it cannot finish, so most files cost a few seconds.
+in a random order that the seed fixes, one library after the other in turns, until N of them qualify.
+The driver is stopped at the first command that it cannot finish, so most files cost a few seconds.
 
 --out keeps one result per file, so an interrupted run continues. Use a new directory per binary.
 """
