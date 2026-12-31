@@ -1,18 +1,14 @@
 namespace loeb.replay
 
-/// Fuel for the kernel's check of one declaration: its steps and its new terms. The most that
-/// a declaration of `Init`, `Std` or Mathlib was seen to need is about 2,000,000, and all of
-/// this fuel makes about 1 GB of terms (`interchange/export_load.blood` has the same number).
-pub const DEFAULT_BUDGET: u64 = 6000000
-
-priv struct Options { module: str = "", search: Vec<str> = [], deep: bool = false, public_view: bool = false, budget: u64 = DEFAULT_BUDGET }
+priv struct Options { module: str = "", search: Vec<str> = [], deep: bool = false, public_view: bool = false, budget: u64 = loeb.DECLARATION_BUDGET }
 
 priv fn usage() -> str {
     std.text.join([
         "usage: loeb-replay-olean MODULE [--search DIR]... [--deep] [--public] [--budget N]",
         "Checks every declaration of the compiled module MODULE with Löb's kernel, as leanchecker does.",
         "Search DIR comes before LEAN_PATH and the library of Lean 4.35.0. Without --deep, a theorem or",
-        "opaque declaration of an import is admitted as an axiom of its type, not checked. --public reads",
+        "opaque declaration of an import is admitted as an axiom of its type, not checked, except where",
+        "a name that the kernel knows, such as Nat.gcd, depends on it. --public reads",
         "the public parts of the imports only, which is faster: an axiom of an import is then not told",
         "from a theorem, so only the axioms of the module and sorryAx are reported.",
         "LOEB_REPLAY_DEBUG=1 lists the constants that could not be read on stderr.",
@@ -88,7 +84,13 @@ pub fn replay(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
     // The public parts of the imports hold every type and every public definition body. The
     // proof bodies of the imports say which axioms a proof relies on, and `--deep` checks them.
     s.modules.private_root_only = opts.public_view
-    let loaded = try { loeb.elab.import_private_module(mut s, search, s.name(opts.module))? }
+    let b = loeb.elab.Bridge.new(opts.budget)
+    let loaded = try {
+        loeb.elab.import_private_module(mut s, search, s.name(opts.module))?
+        loeb.elab.prepare_known_names(mut s)?
+        // The public view of an import has no value for some of them; the images still do.
+        b.admit_known(mut s)?
+    }
     if loaded is .Err(e) {
         std.sys.Stdio.eprintln("{\"module\":${std.json.encode(opts.module)},\"error\":${std.json.encode("import: ${describe(e)}")}}")
         return 2
@@ -97,6 +99,18 @@ pub fn replay(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
     let g = Graph.build(mut s, s.modules.images.len()-1, !opts.public_view)
     if std.sys.Env.var("LOEB_REPLAY_DEBUG") is .Some(_) {
         for n in g.unreadable.keys_view() { std.sys.Stdio.eprintln("unreadable ${s.names.show(n)}: ${g.unreadable.get_view(n) ?? "-"}") }
+    }
+    // The public view takes an exported axiom as it is. The private part must agree that it is one.
+    if opts.public_view {
+        for n in g.order {
+            if g.own_set.contains(n) { continue }
+            let .Some(id) = s.env.by_name.get_cloned(n) else { continue }
+            if !is_trusted(s, id) { continue }
+            if (try loeb.elab.module_check_parts(mut s, id)) is .Err(e) {
+                std.sys.Stdio.eprintln("{\"module\":${std.json.encode(opts.module)},\"error\":${std.json.encode("import: ${describe(e)}")}}")
+                return 2
+            }
+        }
     }
     let graph_ms = (std.sys.Clock.now() - start)/1000000 - import_ms
     // Nothing is decoded after this point: the module bytes and the syntax extensions are not needed.
@@ -108,18 +122,19 @@ pub fn replay(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
         s.modules.images[i].private_values = Map.new()
     }
     s.modules.extensions = loeb.elab.ModuleExtensions {}
-    let b = loeb.elab.Bridge.new(opts.budget)
     let failed: Map<u64,str> = Map.new()
     let own = Totals {}
     let imports = Totals {}
     let uses: Vec<u64> = Vec.filled(g.axioms.len(), 0u64)
+    let unchecked: Vec<str> = []
     let check_start = std.sys.Clock.now()
     for n in g.order {
         let is_own = g.own_set.contains(n)
         let before = std.sys.Clock.now()
-        let v = admit(mut b, mut s, g, failed, n, is_own, opts.deep)
+        let trusted = !is_own && !opts.deep && s.env.by_name.get_cloned(n) is .Some(id) && is_trusted(s, id)
+        let v = admit(mut b, mut s, g, failed, n, trusted)
         let ms = (std.sys.Clock.now() - before)/1000000
-        if !is_own && v is .Accepted && !opts.deep && s.env.consts[s.env.by_name.get(n) ?? 0].kind is .Theorem { .. } | .Opaque { .. } { imports.trusted += 1 }
+        if trusted && v is .Accepted { imports.trusted += 1; unchecked.push(s.names.show(n)) }
         if is_own && v is .Accepted && g.axioms_used.get_view(n) is .Some(bits) { for i in 0..g.axioms.len() { if bits[i/64] & (1u64 << (i%64)) != 0 { uses[i] += 1 } } }
         if is_own { count(mut own, v) } else { count(mut imports, v) }
         if v is .Rejected { .. } | .Unsupported { .. } { failed.insert(n, failure_text(v)) }
@@ -141,6 +156,7 @@ pub fn replay(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
         count(mut own, v)
         report(s, g, n, v, 0, false, false)?
     }
+    if !unchecked.is_empty() { std.sys.Stdio.write_out("{\"trusted_imports\":${std.json.encode(unchecked)}}\n")? }
     let totals = "{\"totals\":{\"module\":${std.json.encode(opts.module)},\"own\":${g.own.len()},\"accepted\":${own.accepted},\"rejected\":${own.rejected},\"unsupported\":${own.unsupported},\"skipped_unsafe\":${own.skipped_unsafe},\"skipped_partial\":${own.skipped_partial},\"imports\":{\"accepted\":${imports.accepted},\"trusted\":${imports.trusted},\"failed\":${imports.failed},\"skipped_unsafe\":${imports.skipped_unsafe},\"skipped_partial\":${imports.skipped_partial}},\"axioms\":{${std.text.join(axioms, ",")}},\"deep\":${opts.deep},\"public\":${opts.public_view},\"budget\":${opts.budget},\"import_ms\":$import_ms,\"graph_ms\":$graph_ms,\"check_ms\":$check_ms}}"
     std.sys.Stdio.write_out("$totals\n")?
     if own.rejected + own.unsupported + imports.rejected + imports.unsupported == 0 { 0 } else { 1 }
