@@ -4,13 +4,14 @@ import re
 
 from compare import SAME_TERMS, CHECKED, CLASSES
 from render_report import table
+from type_audit import ALARM, EQUAL, CASCADE, UNKNOWN
 
 
 def classify(result, reason):
     reason = re.sub(r" at [0-9]+:", ":", reason).strip()
     text = reason.lower()
     if result == "different type":
-        return "meta", "different kernel type (investigate first divergence)"
+        return "meta", "structural type difference (see kernel audit)"
     if text.startswith("runtime macro ") or text.startswith("runtime tactic "):
         return "olean", "runtime: " + reason.rsplit(": ",1)[-1]
     if text.startswith("unavailable field:"):
@@ -21,7 +22,7 @@ def classify(result, reason):
         return "commands", reason
     if text=="unknown syntax category":
         return "parser", reason
-    if text=="too many alternative parameters":
+    if text in {"too many alternative parameters", "dependent congruence cast"}:
         return "tactics", reason
     if text=="nat.casesauxon":
         return "tactics", reason
@@ -150,6 +151,9 @@ def root_sections(results):
                    "complete match" if r["complete"] else "no failing command observed")
             rows.append([r["module"],"—","—",why,"—"])
     yield table(rows)
+    for r in results:
+        if r.get("root_note"):
+            yield f"{r['module']}: {r['root_note']}"
 
 
 def discovery_modules():
@@ -158,12 +162,49 @@ def discovery_modules():
     return json.loads(Path(__file__).with_name("library-sample.json").read_text())["modules"]
 
 
+def type_rows(result):
+    """Old checkpoints have structural mismatches but no independent type recheck."""
+    checked = {x["name"]:x for x in result.get("type_audit", [])}
+    return [checked.get(n, dict(name=n, category=UNKNOWN, kernel="not checked", detail=""))
+            for n in result["wrong_types"]]
+
+
+def type_sections(results):
+    rows = [(r["module"],x) for r in results for x in type_rows(r)]
+    yield "## Kernel audit of different types"
+    yield ("The original `different type` verdict is a **structural** difference in the type or universe signature. "
+           "It remains outside strict coverage. This audit checks that the candidate denotes a type, aligns "
+           "universe parameters by position, and asks Lean 4.35's `Kernel.isDefEq` in the source environment. "
+           "Category (b) establishes type equality only; it does not validate the body or grant a match. "
+           "A resource or lookup exception is not a negative equality decision.")
+    counts = Counter(x["category"] for _,x in rows)
+    yield table([["Category","Declarations"], *[[k,counts[k]] for k in (ALARM,EQUAL,CASCADE,UNKNOWN)]])
+    if counts[ALARM]:
+        alarm_outcomes = Counter(x["kernel"] for _,x in rows if x["category"]==ALARM)
+        yield "Alarm outcomes: " + "; ".join(f"{state}: {n}" for state,n in sorted(alarm_outcomes.items())) + ". An ill-typed expression was rejected before conversion; it is not an isDefEq false."
+    for k in (ALARM,CASCADE,EQUAL,UNKNOWN):
+        members=[(mod,x) for mod,x in rows if x["category"]==k]
+        if not members:
+            continue
+        yield "**"+k+"**"
+        yield table([["Module","Declaration","Kernel outcome","Evidence"],
+                     *[[m,x["name"],x["kernel"],x.get("witness","")+
+                        (" ("+x["via"]+")" if "via" in x else
+                         (x["detail"].splitlines()[0] if x.get("detail") else "—"))] for m,x in members]])
+    yield ("For category (c) the strict driver must have reported an earlier failed declaration, and its "
+           "reference constant must be absent from the candidate type and replaced by a same-named implicit binder. "
+           "Generated siblings inherit that witness only across explicit type or inductive-family links in the "
+           "same source command. A generated name or an earlier error by itself does not suppress an alarm. "
+           "A future `depends on failed NAME` command status is a failure with no type credit; it is not a kernel mismatch.")
+
+
 def render(results, manifest, sig):
     def tally(rs):
         denom = sum(r["total"] for r in rs)
         same = sum(r["counts"][k] for r in rs for k in SAME_TERMS)
         return [len(rs), denom, same, f"{100*same/denom:.1f}%" if denom else "—",
-                sum(r["complete"] for r in rs), sum(len(r["wrong_types"]) for r in rs)]
+                sum(r["complete"] for r in rs), sum(len(r["wrong_types"]) for r in rs),
+                sum(x["category"]==ALARM for r in rs for x in type_rows(r))]
     groups = defaultdict(list)
     for r in results:
         groups[r["module"].split(".")[0]].append(r)
@@ -172,7 +213,7 @@ def render(results, manifest, sig):
              f"{totals[4]} / {totals[0]} files matched completely.** No recovery or reference parser boundaries. "
              "The denominator includes local private and generated constants. A checked alternative body and a recovered name earn no credit. "
              "Empty modules do not earn a complete-file pass.",
-             table([["Group","Files","Lean constants","Matched","Share","Complete files","Wrong types"],
+             table([["Group","Files","Lean constants","Matched","Share","Complete files","Structural type differences","Alarms (a)"],
                     *[[k,*tally(groups[k])] for k in ("Init","Std","Lean","Mathlib")],
                     ["Init + Std",*tally(groups["Init"]+groups["Std"])],["All",*totals]])]
     folders = {r["module"].split(".")[1] for r in groups["Mathlib"]}
@@ -182,16 +223,20 @@ def render(results, manifest, sig):
                  "The six targets and previously catalogued benchmark/parser samples were excluded. "
                  "Folder-balanced discovery coverage is not an estimate of uniform whole-library coverage. "
                  "This public list is a regression set once used for engineering; the final check uses an independent private draw.")
-    parts.append("Named verdict totals: " + "; ".join(
+    parts.append("Structural verdict totals (before kernel type audit): " + "; ".join(
         f"{k}: {sum(r['counts'][k] for r in results):,}" for k in CLASSES) + ".")
-    if sig.get("base", "").startswith("430cb8c") and manifest["modules"] == discovery_modules():
-        parts.append("Previous frozen run (41fb32a): 473 / 6,979 (6.8%), 69 wrong types and 5,337 not reached. "
-                     f"Change on 430cb8c: {totals[2]-473:+,} matches, {totals[-1]-69:+,} wrong types, "
-                     f"{sum(r['counts']['not reached'] for r in results)-5337:+,} not reached.")
+    previous = {
+        "430cb8c": ("41fb32a", 473, 69, 5337),
+        "73a531f": ("430cb8c", 714, 92, 4684),
+    }.get(sig.get("base", "")[:7])
+    if previous and manifest["modules"] == discovery_modules():
+        rev, matched, wrong, unreached = previous
+        current_unreached = sum(r["counts"]["not reached"] for r in results)
+        parts.append(f"Previous frozen run ({rev}): {matched:,} matches, {wrong:,} structural type differences and "
+                     f"{unreached:,} not reached. Change on {sig['base'][:7]}: {totals[2]-matched:+,} matches, "
+                     f"{totals[-1]-wrong:+,} structural type differences, {current_unreached-unreached:+,} not reached.")
+    parts.extend(type_sections(results))
     parts.extend(root_sections(results))
-    parts += ["## Wrong types (highest priority)",
-              table([["Module","Declaration"], *[[r["module"],n] for r in results for n in r["wrong_types"]]])
-              if totals[-1] else "No different types observed; unreached or unverified declarations are not evidence of type agreement."]
     exceptions = [r for r in results if r["status"] != "ok"]
     parts += ["## Crashes, timeouts and measurement failures",
               f"{statuses['crash']} crashes; {statuses['timeout']} timeouts (120 s per file, including the reference check); "
@@ -205,18 +250,25 @@ def render(results, manifest, sig):
     buckets=Counter()
     examples={}
     for r in results:
+        for x in type_rows(r):
+            if x["category"]==ALARM:
+                key=("meta","confirmed kernel type alarm (a)")
+                buckets[key]+=1
+                examples.setdefault(key,(r["module"],x["name"]))
         for c in r["causes"]:
+            if c["result"]=="different type":
+                continue  # Non-alarms are listed in the independent audit.
             key=classify(c["result"],c["reason"])
             buckets[key]+=c["declarations"]
             examples.setdefault(key,(r["module"],c["reason"] or c["result"]))
     parts += ["## Reached declaration symptoms (separate from root impact)",
-              "Every named declaration failure is assigned once. Wrong kernel types are listed first regardless of frequency, "
+              "Only independently confirmed type alarms (a) are included here. These are listed first; "
               "then observed causes are grouped by symptom and ordered by affected declarations. Owners are the proposed first investigators. "
               "The olean owner handles imported extension/runtime failures, including tactics implemented in Lean code. "
               "Unreached constants and unattributed file-level stops are not charged to guessed causes.",
               table([["Owner","Cause","Declarations","Example module / emitted reason"],
                      *[[k[0],k[1],v,examples[k][0]+": "+examples[k][1]] for k,v in sorted(buckets.items(),
-                        key=lambda item:(not item[0][1].startswith("different kernel type"),-item[1],item[0]))]])]
+                        key=lambda item:(not item[0][1].startswith("confirmed kernel type"),-item[1],item[0]))]])]
     not_reached=sum(r["counts"]["not reached"] for r in results)
     unknown=sum(r.get("unverified",0) for r in results)
     parts.append(f"{not_reached:,} reference declarations were not reached; {unknown:,} were unverified because a comparison did not finish. "
