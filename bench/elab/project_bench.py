@@ -36,7 +36,13 @@ def timed(run):
     result = run()
     wall, after = time.perf_counter() - start, resource.getrusage(resource.RUSAGE_CHILDREN)
     cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
-    return result, {"wall_s": round(wall, 2), "cpu_s": round(cpu, 2), "load": os.getloadavg()[0]}
+    return result, {"wall_s": round(wall, 2), "cpu_s": round(cpu, 2), "load": round(os.getloadavg()[0], 1)}
+
+
+def largest_mb():
+    """The resident memory of the largest process so far, mapped files included."""
+    size = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    return size // (1 << 20 if sys.platform == "darwin" else 1 << 10)
 
 
 def loeb(args, files, jobs):
@@ -51,7 +57,7 @@ def accept(args, files):
     """The files that Loeb accepts. A file blocked by another one of the list gets a run without it."""
     left, first = files, None
     while True:
-        (code, out, err), usage = timed(lambda: loeb(args, left, max(args.jobs)))
+        (code, out, err), usage = timed(lambda: loeb(args, left, args.find_jobs))
         first = first or {**usage, "exit": code, "stderr": err}
         good = [f for f in left if f"checked: {f}\n" in out]
         blocked = [f for f in left if f"not checked: {f} depends on " in err]
@@ -66,12 +72,21 @@ def accept(args, files):
         left = [f for f in left if f in keep]
 
 
+def writable(folder):
+    """The sources can be read only, and a copy has the same modes."""
+    for path in [folder, *folder.rglob("*")]:
+        if path.exists() and not path.is_symlink():
+            path.chmod(path.stat().st_mode | 0o200)
+
+
 def package(args):
     """A copy of the package, built by Lake, and its modules."""
     source = args.mathlib / ".lake/packages" / args.package
     copy = HERE.parent.parent / ".build/package" / args.package
+    writable(copy)
     shutil.rmtree(copy, ignore_errors=True)
     shutil.copytree(source, copy, ignore=shutil.ignore_patterns(".lake", ".git"))
+    writable(copy)
     library = args.package.capitalize()
     failed, usage = timed(lambda: lake(copy, [library], max(args.jobs)))
     if failed:
@@ -84,7 +99,9 @@ def lake(copy, targets, jobs):
     # Lake 4.35.0 has no option for the number of processes. It uses Lean's thread pool.
     env = {k: v for k, v in os.environ.items() if k != "LEAN_PATH"} | {"LEAN_NUM_THREADS": str(jobs)}
     p = subprocess.run(["lake", "build", *targets], cwd=copy, env=env, capture_output=True, text=True)
-    return (p.stdout + p.stderr)[-1500:] if p.returncode else ""
+    text = p.stdout + p.stderr
+    # The first error is the cause; the end only lists the modules.
+    return text[max(text.find("error:") - 200, 0):][:1500] if p.returncode else ""
 
 
 def rebuild(copy, files, jobs):
@@ -154,6 +171,8 @@ def main():
     ap.add_argument("--sample", type=int, default=0, help="files of Mathlib, drawn with a fixed seed")
     ap.add_argument("--package", default="", help="a package of Mathlib with a lakefile.toml, like batteries")
     ap.add_argument("--survey", action="store_true", help="the files of library-sample.json")
+    ap.add_argument("--find-jobs", type=int, default=3, help="processes of the runs that find the accepted files: a "
+                    "file that Loeb does not finish can need 5 GB")
     ap.add_argument("--jobs", type=int, nargs="+", default=[1, 4, 8, 16, 24])
     args = ap.parse_args()
     mathlib = args.mathlib.resolve()
@@ -171,6 +190,7 @@ def main():
         copy, files, whole = package(args)
     files = list(dict.fromkeys(files))
     accepted, first = accept(args, files)
+    print(f"largest process: {largest_mb()} MB", flush=True)
     needs = None if copy else order(accepted, roots)
     rows, outputs = [], []
     for jobs in args.jobs:
