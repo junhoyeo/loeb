@@ -1,0 +1,147 @@
+namespace loeb.elab
+
+// Several files at the same time, each in a process of its own: `loeb check` starts itself again for
+// one file. The processes share the mapped module files through the system, and nothing else, so the
+// output of a file is that of a check of the file alone. It is printed in the order of the plan,
+// whatever finishes first.
+
+/// The result of a step: its exit code and what it wrote.
+priv struct RunResult { code: u8, out: Vec<u8> = [], err: Vec<u8> = [] }
+
+priv struct RunState {
+    /// How many imports of each step are not finished, and the steps that import it.
+    waiting: Vec<u64>, users: Vec<Vec<u64>>,
+    results: Vec<Option<RunResult>>,
+    /// Steps that failed or depend on one that did, also through a module that is not checked.
+    failed: Vec<bool>,
+    finished: u64 = 0, printed: u64 = 0, code: u8 = 0,
+}
+
+/// The exit code of two results: an error, then something that Löb cannot tell.
+priv fn projects_worse(a: u8, b: u8) -> u8 { if a == 1 || b == 1 { 1 } else { std.num.max(a,b) } }
+
+/// Check the targets of a job and what they need, with at most `width` processes.
+priv fn projects_run(job: ProjectsJob, width: u64) -> u8 needs { std.sys.Process,std.tasks.Tasks,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError,std.Malformed } {
+    let names: Set<str> = Set.new()
+    for t in job.targets { if !names.insert(t.module.clone()) { std.sys.Stdio.eprintln("two files are the module ${t.module}"); return 1 } }
+    let p = projects_plan(job) catch {
+        ElabError.Message { text, .. } => { std.sys.Stdio.eprintln(text); return 1 },
+        ElabError.Unsupported { what } => { std.sys.Stdio.eprintln("not supported yet: $what"); return 3 },
+        ElabError.Timeout | ElabError.Postpone | ElabError.Depth | ElabError.Kernel { .. } => { std.sys.Stdio.eprintln("cannot read the imports"); return 1 },
+        _ => ?,
+    }
+    let roots = job.roots.clone()
+    let folder = ""
+    if p.steps.any({ x => x.save }) {
+        folder = projects_folder()?
+        roots.reverse(); roots.push(folder.clone()); roots.reverse()
+    }
+    defer projects_clean(folder)
+    let outs: Vec<str> = []
+    for x in p.steps {
+        let out = if x.save { std.path.join(folder,"${x.module.name.replace(".","/")}.olean") } else { "" }
+        if x.save { std.sys.Fs.make_dir_all(std.path.parent(out) ?? folder)? }
+        outs.push(move out)
+    }
+    if p.steps.len() == 1 && p.steps[0].error.is_none() {
+        let x = p.steps[0]
+        return check_one(x.shown,x.module.source,roots,x.module.name,"")?
+    }
+    let program = std.sys.Process.self_path()?
+    let commands: Vec<std.sys.Command> = []
+    for i in 0..p.steps.len() {
+        let x = p.steps[i]
+        let c = std.sys.command(program)
+        std.sys.arg(mut c,"check")
+        std.sys.arg(mut c,"--one")
+        std.sys.arg(mut c,x.shown)
+        std.sys.arg(mut c,x.module.source)
+        std.sys.arg(mut c,x.module.name)
+        std.sys.arg(mut c,outs[i])
+        for r in roots { std.sys.arg(mut c,r) }
+        commands.push(move c)
+    }
+    run_steps(p,commands,width)
+}
+
+/// Each worker takes a step whose imports are finished, until all steps are.
+priv fn run_steps(p: ProjectsPlan, commands: Vec<std.sys.Command>, width: u64) -> u8 needs { std.sys.Process,std.sys.Stdio,std.tasks.Tasks } {
+    let n = p.steps.len()
+    if n == 0 { return 0 }
+    let s = RunState { waiting: Vec.filled(n,0u64),users: [Vec.new<u64>() for _ in 0..n],results: [Option.None for _ in 0..n],failed: Vec.filled(n,false) }
+    for i in 0..n { for j in run_imports(p,i) { s.waiting[i] += 1; s.users[j].push(i) } }
+    let ready: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    for i in 0..n { if s.waiting[i] == 0 { let _ = ready.try_send(i) } }
+    let state = std.sync.Mutex.new(move s)
+    let _ = std.tasks.for_n_bounded(std.num.min(width,n),std.num.min(width,n)) { _ =>
+        while true {
+            let i = ready.recv() catch { _ => break }
+            let blocked = state.with { mut s => run_cause(p,s,i) }
+            let r = run_step(p,commands,i,blocked)
+            state.with { mut s => run_finish(p,mut s,ready,i,move r) }
+        }
+    }
+    std.sync.Channel.release(move ready)
+    std.sync.Mutex.into_inner(move state).code
+}
+
+/// The steps that step `i` imports, each once, in the order of its header.
+priv fn run_imports(p: ProjectsPlan, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let names = p.imports.get_cloned_str(p.steps[i].module.name) ?? []
+    for d in names { if p.places.get_cloned_str(d) is .Some(j) && !out.contains(j) { out.push(j) } }
+    out
+}
+
+/// The first import that failed. All of them are finished.
+priv fn run_cause(p: ProjectsPlan, s: RunState, i: u64) -> Option<u64> {
+    for j in run_imports(p,i) { if s.failed[j] { return .Some(j) } }
+    .None
+}
+
+priv fn run_step(p: ProjectsPlan, commands: Vec<std.sys.Command>, i: u64, cause: Option<u64>) -> RunResult needs { std.sys.Process } {
+    let x = p.steps[i]
+    if x.error is .Some((code,text)) { return RunResult { code,err: std.bytes.of_str("$text\n") } }
+    if cause is .Some(j) {
+        // Its code is that of the import, which has reported it.
+        return RunResult { code: 0,err: if x.check { std.bytes.of_str("not checked: ${x.shown} depends on ${p.steps[j].module.name}\n") } else { [] } }
+    }
+    if !x.check { return RunResult { code: 0 } }
+    let r = try std.sys.run_bytes(commands[i],0)
+    match move r {
+        .Ok(o) => {
+            if o.status is .Code { code } && !o.truncated { return RunResult { code,out: move o.stdout,err: move o.stderr } }
+            RunResult { code: 3,err: std.bytes.of_str("not checked: the process for ${x.shown} was ended\n") }
+        },
+        .Err(_) => RunResult { code: 3,err: std.bytes.of_str("not checked: cannot start a process for ${x.shown}\n") },
+    }
+}
+
+/// Record a result, print what is complete up to here, and release the files that waited for it.
+priv fn run_finish(p: ProjectsPlan, mut s: RunState, ready: std.sync.Channel<u64>, i: u64, move r: RunResult) needs { std.sys.Stdio } {
+    s.failed[i] = r.code != 0 || run_cause(p,s,i).is_some()
+    s.code = projects_worse(s.code,r.code)
+    s.results[i] = .Some(move r)
+    s.finished += 1
+    while s.printed < s.results.len() && s.results[s.printed].is_some() {
+        if std.mem.replace(mut s.results[s.printed],.None) is .Some(x) { run_print(x) }
+        s.printed += 1
+    }
+    for j in s.users[i].clone() {
+        s.waiting[j] -= 1
+        if s.waiting[j] == 0 { let _ = ready.try_send(j) }
+    }
+    if s.finished == s.failed.len() { ready.close() }
+}
+
+priv fn run_print(r: RunResult) needs { std.sys.Stdio } {
+    // A closed terminal is no reason to stop: the exit code still says the result.
+    if !r.err.is_empty() { let _ = try std.sys.Stdio.write_err_bytes(r.err) }
+    if !r.out.is_empty() { let _ = try std.sys.Stdio.write_out(r.out) }
+}
+
+/// `loeb check --one SHOWN FILE MODULE OUT ROOT...`: the check of one step.
+priv fn check_step(args: Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError,std.Malformed } {
+    if args.len() < 4 { return 2 }
+    check_one(args[0],args[1],args.slice(4,args.len()),args[2],args[3])?
+}
