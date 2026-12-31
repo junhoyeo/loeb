@@ -55,6 +55,45 @@ class WrongResults(unittest.TestCase):
             self.assertEqual(result["counts"][compare.CHECKED], 1)
             self.assertFalse(result["all_same"])
 
+    def test_let_nondep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "LetFlags.lean"
+            names = ["unchanged", "flag", "both", "boundType", "boundValue", "body", "badFlag", "noFlag"]
+            file.write_text("".join(f"def {n} (x : Nat) : Nat := let y := Nat.succ x; y\n" for n in names)
+                            + "axiom flagInType : (let T := Nat; T)\n")
+            commands = []
+            for record in compare.lean([file, "LetFlags"]):
+                name = record["name"]
+                let, = [node for node in record["nodes"] if node[0] == "let"]
+                if name != "unchanged":
+                    let[5] = not let[5]
+                if name == "both":
+                    let[1] = ["renamed"]
+                elif name in ("boundType", "boundValue", "body"):
+                    # Change exactly one child as well as the flag. All references
+                    # are earlier nodes; none of the three changes is flag-only.
+                    field = {"boundType": 2, "boundValue": 3, "body": 4}[name]
+                    replacement = let[2 if field != 2 else 3]
+                    self.assertNotEqual(let[field], replacement)
+                    let[field] = replacement
+                elif name == "badFlag":
+                    let[5] = 1
+                elif name == "noFlag":
+                    let.pop()
+                commands.append(dict(name=name, status="ok", declarations=[record]))
+            evidence = Path(tmp) / "stream"
+            evidence.write_text("\n".join(map(json.dumps, commands)))
+            r = compare.report(file, "unused", evidence=evidence)
+            results = {row["name"]: row["result"] for row in r["declarations"]}
+            self.assertEqual(results["unchanged"], compare.EXACT)
+            self.assertEqual(results["flag"], compare.NONDEP)
+            self.assertEqual(results["flagInType"], compare.NONDEP)
+            self.assertEqual(results["both"], compare.RENAMED_NONDEP)
+            for n in ("boundType", "boundValue", "body"):
+                self.assertNotIn(results[n], compare.SAME_TERMS)
+            for n in ("badFlag", "noFlag"):
+                self.assertEqual(results[n], "error")
+
     def test_differential(self):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / "Probe.lean"

@@ -110,6 +110,7 @@ structure Hand where
   lparams : List Name := []
   nparams : Nat := 0
   types : List InductiveType
+  deriving Inhabited
 
 def type0 : Expr := .sort (.succ .zero)
 def type1 : Expr := .sort (.succ (.succ .zero))
@@ -271,13 +272,18 @@ partial def termText (c : Ctx) (ps : List Name) : Expr → Except String String
 
 def flag (b : Bool) : String := if b then "1" else "0"
 
-def declText (c : Ctx) (ps : List Name) (nparams elimRank : Nat) (types : List InductiveType) : Except String (List String) := do
+/-- The rank of the universe parameter of the motive: the first of `u`, `u_1`, .. that is free. -/
+def elimRank (ps : List Name) : Nat :=
+  let free := (`u :: (List.range (ps.length + 1)).map fun i => Name.mkSimple s!"u_{i + 1}").find? (!ps.contains ·)
+  (ranked (free.get! :: ps)).idxOf free.get!
+
+def declText (c : Ctx) (ps : List Name) (nparams : Nat) (types : List InductiveType) : Except String (List String) := do
   let heads ← types.mapM fun t => return s!"{t.name} {← termText c ps t.type}"
   let rows ← types.mapM fun t => do
     let ctors ← t.ctors.mapM fun k => return s!"{k.name} {← termText c ps k.type}"
     return " ".intercalate (toString t.ctors.length :: ctors)
   return [ " ".intercalate (s!"begin {ps.length} {nparams} {types.length}" :: heads)
-         , " ".intercalate (s!"finish {elimRank}" :: rows) ]
+         , " ".intercalate (s!"finish {elimRank ps}" :: rows) ]
 
 /-- The recursors of the block of `I`, in the order of `add_inductive`. -/
 def recursors (env : Kernel.Environment) (v : InductiveVal) : List RecursorVal := Id.run do
@@ -292,11 +298,8 @@ def blockTypes (env : Kernel.Environment) (v : InductiveVal) : List InductiveTyp
     | some (.inductInfo i) => some { name := n, type := i.type, ctors := i.ctors.map fun k => { name := k, type := (env.find? k).get!.type } }
     | _ => none
 
-def inductiveText (c : Ctx) (v : InductiveVal) : Except String (List String) := do
-  let recs := recursors c.env v
-  let recParams := recs.head!.levelParams
-  let elimRank := if recParams.length > v.levelParams.length then (ranked recParams).idxOf recParams.head! else 0
-  declText c v.levelParams v.numParams elimRank (blockTypes c.env v)
+def inductiveText (c : Ctx) (v : InductiveVal) : Except String (List String) :=
+  declText c v.levelParams v.numParams (blockTypes c.env v)
 
 /-- What the kernel recorded for the block of `v`. -/
 def factsText (c : Ctx) (v : InductiveVal) : Except String (List String) := do
@@ -372,20 +375,113 @@ def handCase (env : Kernel.Environment) (h : Hand) : Except String (List String)
   let (_, _, lines) ← ((used ++ taken).forM (declare c)).run ([], [])
   let head := s!"case {h.name}" :: lines
   match env.addDeclCore 0 0 (.inductDecl h.lparams h.nparams h.types false) none with
-  | .error e => return head ++ (← declText c h.lparams h.nparams 0 h.types) ++ [s!"reject {message e}"]
+  | .error e => return head ++ (← declText c h.lparams h.nparams h.types) ++ [s!"reject {message e}"]
   | .ok env' =>
     let some (.inductInfo v) := env'.find? h.types.head!.name | throw "no type"
     let c' : Ctx := { env := env' }
     return head ++ (← inductiveText c' v) ++ (← factsText c' v)
 
+/-! ## Mutations -/
+
+/-- The block of an inductive type under new names. -/
+def renamed (env : Kernel.Environment) (n : Name) : Option Hand := do
+  let some (.inductInfo v) := env.find? n | none
+  let names := v.all ++ (blockTypes env v).flatMap (·.ctors.map (·.name))
+  let new (n : Name) : Name := if names.contains n then `F ++ n else n
+  let go (e : Expr) : Expr := e.replace fun
+    | .const n us => some (.const (new n) us)
+    | _ => none
+  return { name := toString n, lparams := v.levelParams, nparams := v.numParams
+         , types := (blockTypes env v).map fun t =>
+            { name := new t.name, type := go t.type, ctors := t.ctors.map fun k => { name := new k.name, type := go k.type } } }
+
+partial def subterms (e : Expr) : List Expr :=
+  e :: match e with
+  | .app f a => subterms f ++ subterms a
+  | .lam _ d b _ | .forallE _ d b _ => subterms d ++ subterms b
+  | .letE _ t v b _ => subterms t ++ subterms v ++ subterms b
+  | .proj _ _ e => subterms e
+  | _ => []
+
+abbrev Rand := StateM StdGen
+
+def pick (n : Nat) : Rand Nat := modifyGet fun g => randNat g 0 (n - 1)
+
+def oneOf [Inhabited α] (xs : List α) : Rand α := return xs[← pick xs.length]!
+
+/-- `e` with `f` at the subterm with the number `i`, in the order of `subterms`. -/
+partial def modifyAt (f : Expr → Expr) (e : Expr) (i : Nat) : Expr :=
+  if i == 0 then f e else
+  let size (e : Expr) := (subterms e).length
+  match e with
+  | .app g a => if i - 1 < size g then .app (modifyAt f g (i - 1)) a else .app g (modifyAt f a (i - 1 - size g))
+  | .lam n d b bi =>
+    if i - 1 < size d then .lam n (modifyAt f d (i - 1)) b bi else .lam n d (modifyAt f b (i - 1 - size d)) bi
+  | .forallE n d b bi =>
+    if i - 1 < size d then .forallE n (modifyAt f d (i - 1)) b bi else .forallE n d (modifyAt f b (i - 1 - size d)) bi
+  | _ => f e
+
+def randomLevel (ps : List Name) : Rand Level := do
+  let atoms := [.zero, .succ .zero, .succ (.succ .zero)] ++ ps.map .param
+  let a ← oneOf atoms
+  let b ← oneOf atoms
+  oneOf [a, a, .succ a, .max a b, .imax a b]
+
+/-- Another term for the subterm `e`, often of the same kind. -/
+def mutant (h : Hand) (e : Expr) : Rand Expr := do
+  let consts := h.types.map fun t => Expr.const t.name (h.lparams.map .param)
+  let l ← randomLevel h.lparams
+  let t ← oneOf consts
+  let i ← pick 4
+  let near := match e with
+    | .sort _ => [.sort l, .sort l]
+    | .const n us => [.const n (us.map fun _ => l), t]
+    | .bvar j => [.bvar (j + 1), .bvar (j - 1)]
+    | .app f a => [.app f (.bvar i), f, a]
+    | .forallE n d b bi => [.forallE n b d bi, .forallE n (.forallE `x d nat .default) b bi, d, .forallE n (.app (.const ``List [.zero]) d) b bi]
+    | _ => []
+  let others := [t, .app t (.bvar i), nat, .sort l, .bvar i, list .zero e, .app (.const ``Option [l]) e
+    , .app (.const ``PLift [l]) e, .app (.const ``ULift [l, .zero]) e, mkAppN (.const ``Prod [l, .zero]) #[e, nat]
+    , .app (.const ``Nonempty [l]) e, pi nat e, pi e e, .app (lam type0 (.bvar 0)) e, .letE `x type0 nat e false]
+  if near.isEmpty || (← pick 3) == 0 then oneOf others else oneOf near
+
+def mutate (h : Hand) : Rand Hand := do
+  if h.types.isEmpty then return h
+  if (← pick 12) == 0 then return { h with nparams := (← oneOf [h.nparams + 1, h.nparams - 1]) }
+  let i ← pick h.types.length
+  let t := h.types[i]!
+  let change (e : Expr) : Rand Expr := do
+    let at_ ← pick (subterms e).length
+    let new ← mutant h ((subterms e)[at_]!)
+    return modifyAt (fun _ => new) e at_
+  let t' ← if t.ctors.isEmpty || (← pick 8) == 0 then pure { t with type := (← change t.type) } else do
+    let j ← pick t.ctors.length
+    let k := t.ctors[j]!
+    let k' := { k with type := (← change k.type) }
+    pure { t with ctors := t.ctors.set j k' }
+  return { h with types := h.types.set i t' }
+
+/-- `count` declarations with one to three mutations each. -/
+def fuzz (env : Kernel.Environment) (count seed : Nat) : List Hand := Id.run do
+  let pool := hands ++ positive.filterMap (renamed env)
+  let go : Rand (List Hand) := (List.range count).mapM fun i => do
+    let mut h ← oneOf pool
+    for _ in [0:(← pick 3) + 1] do h ← mutate h
+    return { h with name := s!"{h.name}-{i}" }
+  return (go.run (mkStdGen seed)).1
+
 end Loeb.Inductive
 
 open Loeb.Inductive Lean in
-def main : IO UInt32 := do
+/-- Without arguments the fixed cases, with `COUNT SEED` that many mutations of them. -/
+def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
   let env := (← importModules #[{ module := `Oracle }] {} (loadExts := false)).toKernelEnv
   let .ok env := containers.foldlM (·.addDeclCore 0 0 · none) env | IO.eprintln "a container is rejected"; return 1
-  for r in positive.map (positiveCase env) ++ hands.map (handCase env) do
+  let results := match args with
+    | [count, seed] => (fuzz env count.toNat! seed.toNat!).map (handCase env)
+    | _ => positive.map (positiveCase env) ++ hands.map (handCase env)
+  for r in results do
     match r with
     | .ok lines => for l in lines do IO.println l
     | .error e => IO.eprintln e; return 1
