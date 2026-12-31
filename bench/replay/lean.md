@@ -24,9 +24,18 @@ bridge directly on `73a531f`. These are not results from `loeb-replay-olean`.
 | Sample: Lean | 27 / 27 | 1,740 | 0 | 0 | 0 |
 | Sample total | 59 / 60 | 3,657 | 1 | 0 | 0 |
 | Paired subset | 39 / 40 | 2,947 | 1 | 0 | 0 |
-| First 1,200 in import order | 1,198 / 1,200 | 129,198 | 2 | 0 | 0 |
+| First 1,260 in import order | 1,258 / 1,260 | 134,631 | 2 | 0 | 0 |
 | All Init | 651 / 653 | 65,348 | 2 | 0 | 0 |
-| Distinct modules in both runs combined | 1,227 / 1,229 | 131,107 | 2 | 0 | 0 |
+| Distinct Std | 397 / 397 | 46,820 | 0 | 0 | 0 |
+| Distinct Lean | 238 / 238 | 24,080 | 0 | 0 | 0 |
+| Distinct modules in both runs combined | 1,286 / 1,288 | 136,248 | 2 | 0 | 0 |
+
+The import-order run received SIGTERM. This leaves 1,086 modules without a
+checkpoint. To continue, omit `--limit 1260` from the last command below,
+using the same binary and output directory. The sample and first 1,260 were
+measured before adding the optional dependency watch to the probe. The
+watch only reads the admission map after a failure. Rebuilt binaries need
+a new output directory.
 
 Rows overlap. For each module the probe imports private parts, takes names
 whose index points to the final module image, skips unsafe and partial
@@ -103,7 +112,7 @@ nice python3 bench/replay/run.py --leanchecker --out .build/leanchecker --seed 2
 nice python3 bench/replay/run_tests.py
 nice blood build loeb.lean_probe.main -o .build/lean-probe
 nice python3 bench/replay/run.py --binary .build/lean-probe --out .build/probe --compare .build/leanchecker --seed 27 --limit 60
-nice python3 bench/replay/run.py --binary .build/lean-probe --out .build/probe --compare .build/leanchecker --limit 1200
+nice python3 bench/replay/run.py --binary .build/lean-probe --out .build/probe --compare .build/leanchecker --limit 1260
 ```
 
 Without `--seed`, `lean --deps-json` reads the installed source headers.
