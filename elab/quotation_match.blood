@@ -1,0 +1,375 @@
+namespace loeb.elab
+
+// Lean/Elab/Quotation.lean, `match` over syntax: getHeadInfo and compileStxMatch.
+
+/// Any: always succeeds. Kind: `$x:k`. Splice: `$[...]*` alone in its node. Slice: a splice among other children.
+/// Exact: an identifier or a literal. Shape: a node of a kind and an arity.
+@derive(Copy, Eq)
+priv enum QuoteCheck { Any, Kind, Splice, Slice, Exact, Shape }
+
+/// What a covered pattern binds to the discriminant.
+@derive(Copy, Eq)
+priv enum QuoteBind { None, Raw, Typed, Optional, Many, Sep }
+
+priv struct QuoteHead {
+    check: QuoteCheck, quoted: u64 = 0, kinds: Vec<u64> = [], before: u64 = 0, after: u64 = 0,
+    bind: QuoteBind = .None, id: u64 = 0, inner: u64 = 0,
+    /// The names of `x@pattern`, inner first.
+    names: Vec<u64> = [],
+}
+
+priv struct QuoteAlt { pats: Vec<u64>, rhs: u64 }
+
+@derive(Copy, Eq)
+priv enum QuoteCover { Covered { exhaustive: bool }, Uncovered, Undecided }
+
+priv fn quote_literal(kind: str) -> bool { kind == "str" || kind == "num" || kind == "char" || kind == "name" || kind == "scientific" }
+
+/// Structural equality without source positions.
+priv fn quote_same(s: State, a: u64, b: u64) -> bool {
+    match s.stx[a].node {
+        .Missing => s.stx[b].node is .Missing,
+        .Ident { name, raw, .. } => s.stx[b].node is .Ident { name: n, raw: r, .. } && n == name && r == raw,
+        .Atom { text } => s.stx[b].node is .Atom { text: t } && t == text,
+        .Node { kind, args } => {
+            let .Node { kind: k, args: other } = s.stx[b].node else { return false }
+            if k != kind || other.len() != args.len() { return false }
+            for i in 0..args.len() { if !quote_same(s, args[i], other[i]) { return false } }
+            true
+        },
+    }
+}
+
+/// The variable of an antiquotation in a pattern, 0 for `_`.
+priv fn quote_binder(mut s: State, anti: u64) -> u64 fails { ElabError } {
+    let e = quote_anti_term(mut s, anti)
+    if s.stx[e].node is .Ident {..} { return e }
+    if term_kind(s, e) == "Lean.Parser.Term.hole" { return 0 }
+    fail .Message { text: "unsupported antiquotation kind in pattern", pos: s.stx[anti].start }
+}
+
+/// getHeadInfo
+priv fn quote_head(mut s: State, pat: u64) -> QuoteHead fails { ElabError } {
+    if term_kind(s, pat) == "Lean.Parser.Term.namedPattern" {
+        if s.stx_arg(s.stx_arg(pat, 2), 0) != 0 { fail .Message { text: "match (syntax) : unexpected pattern kind", pos: s.stx[pat].start } }
+        let h = quote_head(mut s, s.stx_arg(pat, 3))?
+        h.names.push(s.stx_arg(pat, 0))
+        return h
+    }
+    if !quote_kind(s, pat) {
+        if s.stx[pat].node is .Ident {..} { return QuoteHead { check: .Any, bind: .Raw, id: pat } }
+        if term_kind(s, pat) == "Lean.Parser.Term.hole" { return QuoteHead { check: .Any } }
+        fail .Message { text: "match (syntax) : unexpected pattern kind", pos: s.stx[pat].start }
+    }
+    let quoted = quote_content(s, pat)
+    let kind = term_kind(s, quoted)
+    let args = term_children(s, quoted)
+    if s.stx[quoted].node is .Atom {..} || kind == "patternIgnore" { return QuoteHead { check: .Any } }
+    if quote_token(s, quoted) { return QuoteHead { check: .Any, bind: .Raw, id: quote_anti_term(mut s, quoted) } }
+    let canon = quote_canonical(s, quoted)
+    if parser_is_antiquots(s, quoted) && !quote_escaped(s, canon) {
+        let ks = quote_kinds(s, quoted)
+        let id = quote_binder(mut s, canon)?
+        let plain = term_children(s, s.stx_arg(canon, 3)).is_empty() || !ks.any({ k => !k.1 })
+        return QuoteHead { check: if plain { QuoteCheck.Any } else { .Kind }, quoted, kinds: [k.0 for k in ks],
+            bind: if id == 0 { QuoteBind.None } else { .Typed }, id, inner: quoted }
+    }
+    let last = quote_last(s, quoted)
+    if last == "antiquot_suffix_splice" || last == "antiquot_scope" { fail .Message { text: "unexpected antiquotation splice", pos: s.stx[quoted].start } }
+    if args.len() == 1 && quote_last(s, args[0]) == "antiquot_suffix_splice" {
+        let inner = s.stx_arg(args[0], 0)
+        let id = quote_binder(mut s, quote_canonical(s, inner))?
+        if id == 0 { return QuoteHead { check: .Any } }
+        let bind = match quote_splice_kind(s, args[0]) {
+            "optional" => QuoteBind.Optional, "many" => QuoteBind.Many, "sepBy" => QuoteBind.Sep,
+            k => fail .Message { text: "invalid antiquotation suffix splice kind `$k`", pos: s.stx[quoted].start },
+        }
+        return QuoteHead { check: .Any, quoted, bind, id, inner }
+    }
+    if args.len() == 1 && quote_last(s, args[0]) == "antiquot_scope" { return QuoteHead { check: .Splice, quoted } }
+    for i in 0..args.len() {
+        let k = quote_last(s, args[i])
+        if k == "antiquot_suffix_splice" || k == "antiquot_scope" { return QuoteHead { check: .Slice, quoted, before: i, after: args.len()-1-i } }
+    }
+    let plain = quote_unescape(mut s, quoted)
+    let exact = s.stx[plain].node is .Ident {..} || quote_literal(kind)
+    QuoteHead { check: if exact { QuoteCheck.Exact } else { .Shape }, quoted: plain, kinds: [s.stx_kind(plain)] }
+}
+
+/// HeadInfo.onMatch
+priv fn quote_cover(s: State, h: QuoteHead, taken: QuoteHead) -> QuoteCover {
+    let same_kinds = h.kinds == taken.kinds
+    let arity = term_children(s, h.quoted).len() == term_children(s, taken.quoted).len()
+    match h.check {
+        .Any => .Covered { exhaustive: taken.check == .Any },
+        .Kind => if taken.check == .Kind || taken.check == .Shape {
+            if same_kinds { .Covered { exhaustive: taken.check == .Kind } } else { .Uncovered }
+        } else { .Undecided },
+        .Splice => if taken.check == .Splice && quote_same(s, h.quoted, taken.quoted) { .Covered { exhaustive: true } } else { .Undecided },
+        .Slice => if taken.check != .Slice { .Undecided }
+            else if h.before == taken.before && h.after == taken.after { .Covered { exhaustive: true } } else { .Uncovered },
+        .Exact => match taken.check {
+            .Exact => if quote_same(s, h.quoted, taken.quoted) { .Covered { exhaustive: true } } else { .Uncovered },
+            .Splice | .Kind | .Shape => .Uncovered,
+            _ => .Undecided,
+        },
+        .Shape => match taken.check {
+            .Shape => if same_kinds && arity { .Covered { exhaustive: true } } else { .Uncovered },
+            .Kind => .Uncovered,
+            _ => .Undecided,
+        },
+    }
+}
+
+priv fn quote_wrap(mut s: State, arg: u64) -> u64 {
+    derive_node(mut s, "Lean.Parser.Term.quot", [derive_atom(mut s, "`("), arg, derive_atom(mut s, ")")])
+}
+
+/// The alternative without its first pattern, after the check `taken`.
+priv fn quote_apply(mut s: State, h: QuoteHead, taken: QuoteHead, alt: QuoteAlt, scope: u64) -> QuoteAlt {
+    let pats: Vec<u64> = []
+    let rhs = alt.rhs
+    match h.check {
+        .Any | .Kind => {
+            let n = match taken.check { .Shape => term_children(s, taken.quoted).len(), .Slice => taken.before+1+taken.after, _ => 0u64 }
+            for _ in 0..n { pats.push(derive_hole(mut s)) }
+        },
+        .Slice | .Shape => {
+            let args = term_children(s, h.quoted)
+            for i in 0..args.len() {
+                let arg = if h.check == .Slice && i == h.before { derive_null(mut s, [args[i]]) } else { args[i] }
+                pats.push(quote_wrap(mut s, arg))
+            }
+        },
+        _ => {},
+    }
+    if h.bind != .None {
+        let discr = quote_ident(mut s, scope, "__discr")
+        let value = match h.bind {
+            .Typed => quote_at(mut s, "Lean.TSyntax.mk", [quote_kind_list(mut s, h.inner), discr]),
+            .Optional => {
+                let mk = quote_at(mut s, "Lean.TSyntax.mk", [quote_kind_list(mut s, h.inner)])
+                derive_call(mut s, "Option.map", [mk, derive_call(mut s, "Lean.Syntax.getOptional?", [discr])])
+            },
+            .Many => quote_at(mut s, "Lean.TSyntaxArray.mk", [quote_kind_list(mut s, h.inner), derive_call(mut s, "Lean.Syntax.getArgs", [discr])]),
+            .Sep => quote_at(mut s, "Lean.Syntax.TSepArray.mk", [quote_kind_list(mut s, h.inner),
+                derive_str(mut s, quote_separator(s, s.stx_arg(h.quoted, 0))), derive_call(mut s, "Lean.Syntax.getArgs", [discr])]),
+            _ => discr,
+        }
+        rhs = quote_let(mut s, "have", h.id, [], value, rhs)
+    }
+    for n in h.names { rhs = quote_let(mut s, "have", n, [], quote_ident(mut s, scope, "__discr"), rhs) }
+    for i in 1..alt.pats.len() { pats.push(alt.pats[i]) }
+    QuoteAlt { pats, rhs }
+}
+
+/// deduplicate: a right-hand side that is used twice becomes a delayed declaration.
+priv fn quote_dedup(mut s: State, mut floated: Vec<(u64, Vec<u64>, u64)>, alt: QuoteAlt) -> QuoteAlt fails { ElabError } {
+    if term_kind(s, alt.rhs) == "Lean.Parser.Term.app" && s.stx[s.stx_arg(alt.rhs, 0)].node is .Ident {..} &&
+        !term_children(s, s.stx_arg(alt.rhs, 1)).any({ a => !(s.stx[a].node is .Ident {..}) }) { return QuoteAlt { pats: alt.pats.clone(), rhs: alt.rhs } }
+    let f = quote_ident(mut s, quote_fresh(mut s), "rhs")
+    let vars = quote_pattern_vars(mut s, alt.pats)?
+    let rhs = if vars.is_empty() { derive_app(mut s, f, [derive_global(mut s, "Unit.unit")]) } else { derive_app(mut s, f, vars.clone()) }
+    if vars.is_empty() { vars.push(derive_hole(mut s)) }
+    floated.push((f, move vars, alt.rhs))
+    QuoteAlt { pats: alt.pats.clone(), rhs }
+}
+
+priv fn quote_num_args(mut s: State, scope: u64) -> u64 { derive_call(mut s, "Lean.Syntax.getNumArgs", [quote_ident(mut s, scope, "__discr")]) }
+
+priv fn quote_arg_at(mut s: State, scope: u64, i: u64) -> u64 { derive_call(mut s, "Lean.Syntax.getArg", [quote_ident(mut s, scope, "__discr"), i]) }
+
+/// compileStxMatch. `scope` is the macro scope of this step.
+priv fn quote_compile(mut s: State, discrs: Vec<u64>, alts: Vec<QuoteAlt>, scope: u64, pos: u64) -> u64 fails { ElabError } {
+    s.tick()?
+    if alts.is_empty() { fail .Message { text: "non-exhaustive 'match' (syntax)", pos } }
+    if discrs.is_empty() { return alts[0].rhs }
+    let taken = quote_head(mut s, alts[0].pats[0])?
+    let yes: Vec<QuoteAlt> = []
+    let undecided: Vec<QuoteAlt> = []
+    let no: Vec<QuoteAlt> = []
+    let floated: Vec<(u64, Vec<u64>, u64)> = []
+    for alt in alts {
+        let h = quote_head(mut s, alt.pats[0])?
+        match quote_cover(s, h, taken) {
+            .Covered { exhaustive } if undecided.is_empty() => {
+                yes.push(quote_apply(mut s, h, taken, alt, scope))
+                if !exhaustive { no.push(QuoteAlt { pats: alt.pats.clone(), rhs: alt.rhs }) }
+            },
+            .Uncovered => no.push(QuoteAlt { pats: alt.pats.clone(), rhs: alt.rhs }),
+            _ => {
+                let next = quote_dedup(mut s, mut floated, alt)?
+                undecided.push(QuoteAlt { pats: next.pats.clone(), rhs: next.rhs })
+                no.push(next)
+            },
+        }
+    }
+    let rest = discrs.slice(1, discrs.len())
+    let q = taken.quoted
+    let size = term_children(s, q).len()
+    let news: Vec<u64> = []
+    if taken.check == .Slice {
+        for i in 0..taken.before { news.push(quote_arg_at(mut s, scope, derive_num(mut s, i))) }
+        let args = derive_call(mut s, "Lean.Syntax.getArgs", [quote_ident(mut s, scope, "__discr")])
+        let stop = derive_call(mut s, "Nat.sub", [quote_num_args(mut s, scope), derive_num(mut s, taken.after)])
+        news.push(derive_call(mut s, "Lean.mkNullNode", [derive_app(mut s, derive_proj(mut s, args, s.name("extract")), [derive_num(mut s, taken.before), stop])]))
+        for i in 0..taken.after {
+            let at = derive_call(mut s, "Nat.sub", [quote_num_args(mut s, scope), derive_num(mut s, taken.after-i)])
+            news.push(quote_arg_at(mut s, scope, at))
+        }
+    } else if taken.check == .Shape { for i in 0..size { news.push(quote_arg_at(mut s, scope, derive_num(mut s, i))) } }
+    if !undecided.is_empty() {
+        let vars: Vec<u64> = []
+        for _ in rest { vars.push(quote_ident(mut s, quote_fresh(mut s), "__discr")) }
+        let pats: Vec<u64> = []
+        for _ in news { pats.push(derive_hole(mut s)) }
+        for v in vars { pats.push(v) }
+        let rows: Vec<(Vec<u64>, u64)> = []
+        for u in undecided { rows.push((u.pats.clone(), quote_unused(mut s, u.rhs))) }
+        let inner: Vec<u64> = [quote_ident(mut s, scope, "__discr")]
+        for v in vars { inner.push(v) }
+        yes.push(QuoteAlt { pats, rhs: quote_case(mut s, inner, rows) })
+    }
+    for d in rest { news.push(d) }
+    let then = quote_compile(mut s, news, yes, quote_fresh(mut s), pos)?
+    let out = then
+    if taken.check != .Any {
+        let other = quote_compile(mut s, discrs, no, quote_fresh(mut s), pos)?
+        out = quote_test(mut s, taken, then, other, scope)?
+    }
+    for (f, vars, rhs) in floated { out = quote_let(mut s, "let_delayed", f, vars.clone(), rhs, out) }
+    quote_let(mut s, "have", quote_ident(mut s, scope, "__discr"), [], discrs[0], out)
+}
+
+priv fn quote_unused(mut s: State, t: u64) -> u64 {
+    derive_node(mut s, "Lean.Parser.Term.noErrorIfUnused", [derive_atom(mut s, "no_error_if_unused%"), t])
+}
+
+/// HeadInfo.doMatch for the checks that can fail.
+priv fn quote_test(mut s: State, h: QuoteHead, yes: u64, no: u64, scope: u64) -> u64 fails { ElabError } {
+    let discr = quote_ident(mut s, scope, "__discr")
+    let truth = derive_global(mut s, "Bool.true")
+    if h.check == .Splice { return quote_test_splice(mut s, h, yes, no, scope)? }
+    if h.check == .Kind {
+        let cond = derive_global(mut s, "Bool.false")
+        for k in h.kinds { cond = derive_call(mut s, "Bool.or", [cond, derive_call(mut s, "Lean.Syntax.isOfKind", [discr, derive_quote_name(mut s, k)])]) }
+        return derive_call(mut s, "cond", [cond, yes, no])
+    }
+    let size = term_children(s, h.quoted).len()
+    if h.check == .Slice {
+        let cond = derive_call(mut s, "GE.ge", [quote_num_args(mut s, scope), derive_num(mut s, size-1)])
+        return derive_call(mut s, "ite", [cond, yes, no])
+    }
+    let kind = term_kind(s, h.quoted)
+    let k = derive_quote_name(mut s, s.stx_kind(h.quoted))
+    let cond = if s.stx[h.quoted].node is .Ident { name, .. } { derive_call(mut s, "Lean.Syntax.matchesIdent", [discr, derive_quote_name(mut s, name)]) }
+        else if quote_literal(kind) { derive_call(mut s, "Lean.Syntax.matchesLit", [discr, k, derive_str(mut s, term_atom(s, s.stx_arg(h.quoted, 0)))]) }
+        else if kind == "null" { derive_call(mut s, "Lean.Syntax.matchesNull", [discr, derive_num(mut s, size)]) }
+        else { derive_call(mut s, "Lean.Syntax.isOfKind", [discr, k]) }
+    derive_call(mut s, "ite", [derive_call(mut s, "Eq", [cond, truth]), yes, no])
+}
+
+priv fn quote_test_splice(mut s: State, h: QuoteHead, then: u64, no: u64, scope: u64) -> u64 fails { ElabError } {
+    let discr = quote_ident(mut s, scope, "__discr")
+    let splice = s.stx_arg(h.quoted, 0)
+    let k = quote_splice_kind(s, splice)
+    let contents = term_children(s, s.stx_arg(splice, 3))
+    let ids: Vec<u64> = []
+    quote_anti_ids(mut s, splice, mut ids)?
+    let hole = derive_hole(mut s)
+    if k == "optional" {
+        let f = quote_ident(mut s, scope, "yes")
+        let unit = derive_node(mut s, "Lean.Parser.Term.tuple", [derive_lparen(mut s), derive_null(mut s, []), derive_atom(mut s, ")")])
+        let vars: Vec<u64> = [hole]
+        let nones: Vec<u64> = [unit]
+        let somes: Vec<u64> = [unit]
+        for id in ids {
+            vars.push(id)
+            nones.push(derive_global(mut s, "Option.none"))
+            somes.push(derive_paren(mut s, derive_call(mut s, "Option.some", [id])))
+        }
+        let pat = quote_wrap(mut s, derive_null(mut s, contents))
+        let inner = quote_case(mut s, [discr], [([pat], derive_app(mut s, f, move somes)), ([hole], no)])
+        let branch = derive_node(mut s, "termIfThenElse", [derive_atom(mut s, "if"), derive_call(mut s, "Lean.Syntax.isNone", [discr]),
+            derive_atom(mut s, "then"), derive_app(mut s, f, move nones), derive_atom(mut s, "else"), inner])
+        return quote_let(mut s, "let_delayed", f, move vars, then, branch)
+    }
+    let args = derive_call(mut s, "Lean.Syntax.getArgs", [discr])
+    if k == "sepBy" { args = derive_call(mut s, "Array.getSepElems", [args]) }
+    let tuple = quote_tuple(mut s, ids)
+    let yes = then
+    let found = if ids.len() == 1 { ids[0] } else { quote_ident(mut s, scope, "tuples") }
+    if ids.len() != 1 {
+        for id in ids {
+            let each = derive_app(mut s, derive_proj(mut s, found, s.name("map")), [derive_fun(mut s, [tuple], id)])
+            yes = quote_let(mut s, "have", id, [], each, yes)
+        }
+    }
+    let pat = quote_wrap(mut s, if contents.len() == 1 { contents[0] } else { derive_null(mut s, contents) })
+    let hit = quote_unused(mut s, derive_call(mut s, "Option.some", [tuple]))
+    let miss = quote_unused(mut s, derive_global(mut s, "Option.none"))
+    let rows = s.stx_arg(quote_case(mut s, [discr], [([pat], hit), ([hole], miss)]), 5)
+    let fun = derive_node(mut s, "Lean.Parser.Term.fun", [derive_atom(mut s, "fun"), rows])
+    let all = derive_app(mut s, derive_proj(mut s, args, s.name("mapM")), [fun])
+    quote_case(mut s, [all], [([derive_call(mut s, "Option.some", [found])], yes), ([derive_global(mut s, "Option.none")], no)])
+}
+
+/// hasNoErrorIfUnused
+priv fn quote_may_be_unused(s: State, rhs: u64) -> bool {
+    let t = rhs
+    while term_kind(s, t) == "Lean.Parser.Term.clear" { t = s.stx_arg(t, 3) }
+    term_kind(s, t) == "Lean.Parser.Term.noErrorIfUnused"
+}
+
+/// findUsedAlts: remove the markers of markRhss.
+priv fn quote_unmark(mut s: State, stx: u64, marks: Map<u64, u64>, mut used: Set<u64>) -> u64 {
+    let .Node { kind, args } = s.stx[stx].node.clone() else { return stx }
+    if kind == s.name("Lean.Parser.Term.app") && s.stx[args[0]].node is .Ident { name, .. } && marks.get_cloned(name) is .Some(i) {
+        let _ = used.insert(i)
+        return s.stx_arg(args[1], 0)
+    }
+    let changed = false
+    let out: Vec<u64> = []
+    for a in args {
+        let next = quote_unmark(mut s, a, marks, mut used)
+        if next != a { changed = true }
+        out.push(next)
+    }
+    if changed { s.stx_node(kind, move out, s.stx[stx].start, s.stx[stx].end) } else { stx }
+}
+
+/// match_syntax.expand for alternatives with at least one quotation.
+priv fn quote_match(mut s: State, discrs: Vec<u64>, rows: Vec<MatchAltSyntax>, pos: u64) -> u64 fails { ElabError } {
+    let scope = quote_enter(mut s)
+    defer s.terms_elab.next_macro_scope = s.parser.registry.scope+1
+    let marks: Map<u64, u64> = Map.new()
+    let alts: Vec<QuoteAlt> = []
+    for i in 0..rows.len() {
+        if rows[i].pats.len() != discrs.len() { fail .Message { text: "wrong number of patterns in a match", pos: rows[i].pos } }
+        let mark = quote_ident(mut s, quote_fresh(mut s), "alt_idx")
+        if s.stx[mark].node is .Ident { name, .. } { marks.insert(name, i) }
+        alts.push(QuoteAlt { pats: rows[i].pats.clone(), rhs: derive_app(mut s, mark, [rows[i].rhs]) })
+    }
+    let out = quote_compile(mut s, discrs, alts, scope, pos)?
+    let used: Set<u64> = Set.new()
+    let stx = quote_unmark(mut s, out, marks, mut used)
+    for i in 0..rows.len() {
+        if !used.contains(i) && !quote_may_be_unused(s, rows[i].rhs) { fail .Message { text: "redundant alternative #${i+1}", pos: rows[i].pos } }
+    }
+    stx
+}
+
+priv fn quote_rows(s: State, rows: Vec<MatchAltSyntax>) -> bool { rows.any({ r => r.pats.any({ p => quote_is(s, p) }) }) }
+
+/// A `match` term with syntax patterns, or nothing for an ordinary match.
+priv fn quote_match_term(mut s: State, stx: u64) -> Option<u64> fails { ElabError } {
+    let rows = match_alts(mut s, s.stx_arg(stx, 5))?
+    if !quote_rows(s, rows) { return .None }
+    if s.stx_arg(s.stx_arg(stx, 1), 0) != 0 || s.stx_arg(s.stx_arg(stx, 2), 0) != 0 { fail .Unsupported("syntax match with a motive or generalizing") }
+    let discrs: Vec<u64> = []
+    for d in match_separated(s, s.stx_arg(stx, 3)) {
+        if s.stx_arg(s.stx_arg(d, 0), 0) != 0 { fail .Unsupported("syntax match with a discriminant equality") }
+        discrs.push(s.stx_arg(d, 1))
+    }
+    .Some(quote_match(mut s, discrs, rows, s.stx[stx].start)?)
+}
