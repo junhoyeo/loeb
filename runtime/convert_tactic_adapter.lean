@@ -46,14 +46,20 @@ end Loeb.Runtime
 
 namespace Loeb.Runtime
 
-/-- A theorem that the current command made before this request, or made by it. -/
+/-- A theorem that the current command made before this request, or made by it, or a definition that
+    Lean makes on demand, as the splitter of a matcher. -/
 structure AuxTheorem where
   name : Name
   levelParams : List Name
   type : Expr
   value : Expr
-  /-- 1 when `mkAuxLemma` may reuse it. -/
+  /-- 1 when `mkAuxLemma` may reuse it, 2 for a definition. -/
   cached : Nat
+
+def AuxTheorem.toDeclaration (d : AuxTheorem) : Declaration :=
+  if d.cached == 2 then
+    .defnDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value, hints := .abbrev, safety := .safe}
+  else .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
 
 /-- Scope at the source position, passed independently from the command's environment. -/
 structure DispatchScope where
@@ -91,13 +97,18 @@ structure Answer where
   aux : Array AuxTheorem
   auxIdx : Nat
 
+/-- The reserved name that Lean makes `n` for: `n` itself, or a prefix as in `m.splitter._sparseCasesOn_1`. -/
+def reservedOwner? (env : Environment) : Name → Option Name
+  | .anonymous => none
+  | n@(.str p _) | n@(.num p _) => reservedOwner? env p <|> if isReservedName env n then some n else none
+
 /-- Add a declaration that the native kernel accepted. Lean makes a reserved one, as `f.hcongr_2` or
     `f.eq_1`, on demand and registers data with it, so it has to come from Lean's own action. -/
 def addAccepted (d : Declaration) : CoreM Unit := do
   if let [n] := d.getNames then
-    if isReservedName (← getEnv) n then
+    if let some owner := reservedOwner? (← getEnv) n then
       if (← getEnv).containsOnBranch n then return
-      executeReservedNameAction n
+      executeReservedNameAction owner
       if (← getEnv).containsOnBranch n then return
   addDecl d
 
@@ -127,7 +138,7 @@ private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM 
     for ns in scope.activeScopes do activateScoped ns
     if scope.classical == 1 then addInstance ``Classical.propDecidable .local 10
     for d in scope.aux do
-      addAccepted <| .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
+      addAccepted d.toDeclaration
       if d.cached == 1 then cacheLemma d.name d.levelParams d.type
     withTheReader Core.Context (fun c => { c with quotContext := scope.quotation, currMacroScope := scope.nextScope }) do
       modifyThe Core.State fun st => { st with
@@ -159,13 +170,18 @@ private def dependencyOrder (ds : Array AuxTheorem) : Array AuxTheorem := Id.run
       stack := deps.toList.map (·, false) ++ (d, true) :: rest
   return out
 
-/-- The theorems of `ext` that `env` lacks, or none when it also has another new constant. -/
+/-- The theorems of `ext` that `env` lacks and the definitions that Lean made on demand, or none when
+    it also has another new constant. -/
 private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := Id.run do
   let old := env.toKernelEnv
   let lemmas := (auxLemmasExt.getState ext).lemmas
   let mut out := #[]
   for (n,c) in ext.toKernelEnv.constants.map₂.toList do
     if (old.find? n).isSome then continue
+    if let .defnInfo d := c then
+      unless d.hints matches .abbrev && d.safety matches .safe && (reservedOwner? ext n).isSome do return none
+      out := out.push ⟨n, d.levelParams, d.type, d.value, 2⟩
+      continue
     let .thmInfo t := c | return none
     let known (isPrivate : Bool) := match lemmas.find? {type := t.type, isPrivate, defeq := false} with
       | some (m,_) => m == n
