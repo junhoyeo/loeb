@@ -16,10 +16,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 
 from compare import HERE, LEAN, MATHLIB_OPTIONS, SAME_TERMS, absolute, frontend, report
 from measure import MODULES
 from speed import lean_commands
+from speed_sample import LIMIT
 
 
 class Bench:
@@ -51,9 +53,12 @@ class Bench:
         file, package = self.paths(module)
         commands = []
         try:
-            r = report(file, self.args.loeb_elab, package, command_log=commands)
-        except ValueError as e:
-            print(f"{module}: {str(e)[-200:]}", flush=True)
+            with tempfile.NamedTemporaryFile(suffix=".jsonl") as evidence:
+                subprocess.run(frontend(self.args.loeb_elab, file, package), stdout=evidence,
+                               stderr=subprocess.DEVNULL, timeout=LIMIT)
+                r = report(file, self.args.loeb_elab, package, Path(evidence.name), command_log=commands)
+        except (subprocess.TimeoutExpired, ValueError) as e:
+            print(f"{module}: skipped: {str(e)[-200:]}", flush=True)
             return
         same = {d["name"] for d in r["declarations"] if d["result"] in SAME_TERMS}
         source, times, result = file.read_bytes(), self.times(module), []

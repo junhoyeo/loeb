@@ -1,0 +1,153 @@
+# The speed of Löb against Lean
+
+Base 8e29d78, Lean 4.35.0, Mathlib v4.35.0, Blood 0.0.28 (`--release`). MacBook Pro with M1 Pro
+(10 cores, 32 GB), macOS 26.6.2.
+
+**Löb is not faster than Lean in general.** On 38 library files that it completes without
+compiled tactics, it needs 0.89 of Lean's wall time, 0.77 of its CPU time and 1.02
+of its instructions (geometric means, Lean as users run it), and 3.11 times its memory. With the
+switches that take work away from Lean, the wall time is 0.95. A plain file of a user without
+the `module` header takes 1.37 times as long as in Lean. On the small files with `omega` or
+`grind`, Löb is 17 to 26 times slower.
+
+## Which files allow a claim
+
+`speed_sample.py` runs 180 files: the 80 of `library-sample.json` and 100 more of Lean (25), Std (25)
+and Mathlib (50), drawn with the seed 270127 and frozen in `speed-sample.json`. A file qualifies when
+`loeb-elab` finishes every command and every declaration has Lean's own term. That holds for 41 files:
+40 without the machine for compiled tactics, and `Mathlib.FieldTheory.IntermediateField.Algebraic`
+with it. The files are short, because Löb does not finish the long ones yet: the result
+says nothing about long files.
+
+`loeb check`, the command for users, is stricter: it accepts only 12 of the 38 files in the table. The others
+stop with "not supported yet", most often at the check that a definition is computable. It rejects
+`Lean.Namespace` at 20:1 ("type class instance expected"), which Lean accepts: a wrong verdict.
+
+## How it is measured
+
+`speed.py` runs the programs in turns, five times, after one run that is not counted and fills the
+file cache. The tables show medians. The other engineers started no build or test, but the
+owner's own programs ran. Between the fastest and the slowest of five runs, the instructions differ by
+0.4% and the wall time by 5.2% (medians). In a tenth of the cases the wall time differs by over 10%, so
+a ratio of wall times between 0.95 and 1.05 says nothing.
+
+- *Lean* is `lean FILE`, for Mathlib with the options and linters of its lakefile.
+- *Lean reduced* has `linter.all=false` and `compiler.postponeCompile=true`. The second acts only on
+  files with the `module` header.
+- Memory is the peak footprint: the memory of the process itself, without mapped files.
+- *Own instr.* compares the instructions after those of a file that has only the header. It is empty
+  when Lean's part is below 2% of its run, where the noise is larger than the part. In the median, the
+  header is 89% of Lean's instructions and 71% of Löb's: these files compare the import.
+
+What is not equal work:
+
+- Lean compiles definitions, runs linters and builds the info trees of the editor. No option stops the
+  compiler for files without `module`. Löb does none of this.
+- Lean uses several threads and Löb one. Compare the wall time for the user, the CPU time for the work.
+- Löb's kernel also checks the imported declarations that a term depends on. Lean trusts them.
+- `loeb-elab` prints every term as JSON. `loeb check` does not, and is as fast on these files.
+- Löb scans every object of every imported `.olean` file. Lean maps the files and reads what it needs.
+
+## Files without compiled tactics
+
+Wall, CPU, Instr. and Own instr. are Löb divided by Lean reduced: below 1, Löb is faster.
+
+| File | Löb wall, CPU | Lean wall, CPU | Lean reduced wall, CPU | Instructions Löb / Lean / reduced | Memory Löb / Lean | Wall | CPU | Instr. | Own instr. | `loeb check` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Apply.lean | 0.255 s, 0.250 s | 0.190 s, 0.185 s | 0.187 s, 0.185 s | 2.43 / 1.31 / 1.30 G | 435 / 78 MB | 1.36 | 1.35 | 1.86 |  | accepted |
+| Dependencies.lean | 0.250 s, 0.244 s | 0.185 s, 0.183 s | 0.186 s, 0.186 s | 2.43 / 1.31 / 1.32 G | 435 / 79 MB | 1.34 | 1.31 | 1.84 |  | accepted |
+| Tactic.lean | 0.255 s, 0.248 s | 0.188 s, 0.186 s | 0.188 s, 0.185 s | 2.43 / 1.30 / 1.30 G | 435 / 78 MB | 1.36 | 1.34 | 1.86 |  | accepted |
+| Term.lean | 0.255 s, 0.249 s | 0.180 s, 0.178 s | 0.185 s, 0.182 s | 2.43 / 1.30 / 1.30 G | 435 / 78 MB | 1.38 | 1.37 | 1.86 |  | accepted |
+| Init.Data.Queue | 0.050 s, 0.047 s | 0.085 s, 0.094 s | 0.082 s, 0.085 s | 0.45 / 0.68 / 0.63 G | 57 / 27 MB | 0.61 | 0.56 | 0.71 | 1.03 | unfinished |
+| Init.Data.Range.Polymorphic.Stream | 0.046 s, 0.043 s | 0.077 s, 0.085 s | 0.078 s, 0.079 s | 0.41 / 0.65 / 0.61 G | 63 / 29 MB | 0.59 | 0.55 | 0.68 | 0.38 | accepted |
+| Init.Data.String.Hashable | 0.052 s, 0.049 s | 0.075 s, 0.077 s | 0.074 s, 0.074 s | 0.46 / 0.58 / 0.57 G | 65 / 29 MB | 0.69 | 0.66 | 0.81 | 1.93 | unfinished |
+| Init.Grind.Homo.Int8 | 0.061 s, 0.058 s | 0.077 s, 0.074 s | 0.078 s, 0.075 s | 0.56 / 0.60 / 0.60 G | 88 / 32 MB | 0.79 | 0.77 | 0.93 | 0.99 | unfinished |
+| Init.Grind.Homo.UInt8 | 0.061 s, 0.058 s | 0.080 s, 0.078 s | 0.081 s, 0.079 s | 0.57 / 0.62 / 0.62 G | 88 / 33 MB | 0.75 | 0.73 | 0.92 | 0.79 | unfinished |
+| Lean.AutoDecl | 0.203 s, 0.198 s | 0.150 s, 0.147 s | 0.135 s, 0.132 s | 1.96 / 1.14 / 0.99 G | 191 / 48 MB | 1.51 | 1.50 | 1.99 | 4.85 | unfinished |
+| Lean.AuxRecursor | 0.189 s, 0.184 s | 0.129 s, 0.150 s | 0.120 s, 0.130 s | 1.84 / 1.02 / 0.91 G | 188 / 45 MB | 1.57 | 1.41 | 2.03 | 5.45 | unfinished |
+| Lean.Compiler.LCNF.Simp.Config | 0.019 s, 0.017 s | 0.050 s, 0.050 s | 0.050 s, 0.050 s | 0.16 / 0.40 / 0.40 G | 24 / 18 MB | 0.39 | 0.35 | 0.40 | 0.53 | accepted |
+| Lean.HeadIndex | 0.112 s, 0.107 s | 0.138 s, 0.176 s | 0.136 s, 0.158 s | 1.03 / 1.27 / 1.13 G | 134 / 41 MB | 0.82 | 0.68 | 0.91 | 0.52 | unfinished |
+| Lean.ImportingFlag | 0.063 s, 0.059 s | 0.079 s, 0.086 s | 0.077 s, 0.080 s | 0.57 / 0.65 / 0.62 G | 71 / 30 MB | 0.82 | 0.74 | 0.93 | 1.19 | unfinished |
+| Lean.InternalExceptionId | 0.088 s, 0.084 s | 0.093 s, 0.100 s | 0.091 s, 0.094 s | 0.82 / 0.74 / 0.70 G | 109 / 32 MB | 0.96 | 0.90 | 1.18 | 2.13 | unfinished |
+| Lean.Meta.Tactic.Grind.Arith.Linear | 0.259 s, 0.251 s | 0.178 s, 0.197 s | 0.169 s, 0.173 s | 2.52 / 1.47 / 1.31 G | 255 / 62 MB | 1.53 | 1.45 | 1.92 | 3.17 | unfinished |
+| Lean.Meta.Tactic.Grind.Order | 0.234 s, 0.232 s | 0.153 s, 0.163 s | 0.145 s, 0.144 s | 2.29 / 1.23 / 1.10 G | 219 / 55 MB | 1.62 | 1.61 | 2.09 | 4.98 | unfinished |
+| Lean.Meta.Tactic.Grind.VarRename | 0.099 s, 0.097 s | 0.116 s, 0.125 s | 0.102 s, 0.105 s | 0.93 / 0.93 / 0.76 G | 119 / 37 MB | 0.98 | 0.93 | 1.22 | 1.98 | unfinished |
+| Lean.Modifiers | 0.163 s, 0.158 s | 0.102 s, 0.100 s | 0.102 s, 0.098 s | 1.61 / 0.77 / 0.76 G | 164 / 42 MB | 1.61 | 1.61 | 2.13 | 29.78 | unfinished |
+| Lean.Namespace | 0.197 s, 0.192 s | 0.177 s, 0.181 s | 0.125 s, 0.128 s | 1.87 / 1.44 / 0.94 G | 174 / 46 MB | 1.57 | 1.50 | 1.99 | 4.67 | rejected |
+| Lean.OriginalConstKind | 0.183 s, 0.177 s | 0.110 s, 0.110 s | 0.109 s, 0.106 s | 1.77 / 0.84 / 0.79 G | 186 / 42 MB | 1.68 | 1.67 | 2.25 | 16.29 | unfinished |
+| Lean.ParserCompiler.Attribute | 0.235 s, 0.231 s | 0.167 s, 0.176 s | 0.132 s, 0.135 s | 2.29 / 1.31 / 0.99 G | 238 / 52 MB | 1.78 | 1.70 | 2.32 | 7.34 | unfinished |
+| Lean.PrivateName | 0.022 s, 0.019 s | 0.056 s, 0.067 s | 0.054 s, 0.060 s | 0.17 / 0.44 / 0.42 G | 16 / 15 MB | 0.40 | 0.32 | 0.41 | 0.82 | accepted |
+| Lean.ProjFns | 0.182 s, 0.176 s | 0.151 s, 0.169 s | 0.140 s, 0.148 s | 1.75 / 1.18 / 1.02 G | 167 / 46 MB | 1.30 | 1.19 | 1.71 | 2.94 | unfinished |
+| Lean.SubExpr | 0.243 s, 0.240 s | 0.255 s, 0.344 s | 0.227 s, 0.270 s | 2.29 / 2.14 / 1.65 G | 225 / 59 MB | 1.07 | 0.89 | 1.39 | 1.47 | unfinished |
+| Lean.ToLevel | 0.094 s, 0.089 s | 0.093 s, 0.093 s | 0.094 s, 0.092 s | 0.84 / 0.69 / 0.68 G | 128 / 37 MB | 1.00 | 0.96 | 1.22 | 1.59 | unfinished |
+| Mathlib.Basic.Nonempty | 0.247 s, 0.242 s | 0.395 s, 0.734 s | 0.359 s, 0.428 s | 2.45 / 4.25 / 2.97 G | 368 / 139 MB | 0.69 | 0.56 | 0.82 | 0.26 | accepted |
+| Mathlib.CategoryTheory.ConcreteCategory.Bundled | 0.273 s, 0.270 s | 0.364 s, 0.473 s | 0.340 s, 0.344 s | 2.80 / 3.02 / 2.64 G | 368 / 133 MB | 0.80 | 0.79 | 1.06 | 3.44 | accepted |
+| Mathlib.CategoryTheory.ObjectProperty.ContainsZero | 0.749 s, 0.743 s | 0.815 s, 1.096 s | 0.812 s, 0.848 s | 7.20 / 7.57 / 6.53 G | 1137 / 214 MB | 0.92 | 0.88 | 1.10 | 4.50 | accepted |
+| Mathlib.Control.ULiftable | 0.631 s, 0.628 s | 0.751 s, 0.950 s | 0.708 s, 0.740 s | 6.25 / 7.73 / 6.07 G | 993 / 203 MB | 0.89 | 0.85 | 1.03 | 3.27 | accepted |
+| Mathlib.Dynamics.FixedPoints.Defs | 0.300 s, 0.296 s | 0.455 s, 0.570 s | 0.432 s, 0.437 s | 2.96 / 3.93 / 3.47 G | 433 / 142 MB | 0.69 | 0.68 | 0.85 | 1.11 | accepted |
+| Mathlib.Lean.Elab.Tactic.Basic | 0.323 s, 0.319 s | 0.390 s, 0.415 s | 0.386 s, 0.391 s | 3.33 / 3.27 / 3.04 G | 392 / 135 MB | 0.83 | 0.82 | 1.09 | 2.01 | unfinished |
+| Mathlib.Lean.Meta.RefinedDiscrTree | 0.332 s, 0.327 s | 0.381 s, 0.432 s | 0.357 s, 0.363 s | 3.38 / 3.41 / 2.80 G | 399 / 135 MB | 0.93 | 0.90 | 1.21 | 3.79 | unfinished |
+| Mathlib.Probability.Kernel.SetIntegral | 1.401 s, 1.394 s | 1.394 s, 1.421 s | 1.372 s, 1.369 s | 13.44 / 10.61 / 10.31 G | 1647 / 352 MB | 1.02 | 1.02 | 1.30 |  | accepted |
+| Std.Async.ContextAsync | 0.245 s, 0.240 s | 0.297 s, 0.369 s | 0.234 s, 0.259 s | 2.46 / 2.76 / 1.86 G | 312 / 82 MB | 1.04 | 0.93 | 1.32 | 1.39 | unfinished |
+| Std.Async.UDP | 0.093 s, 0.090 s | 0.151 s, 0.172 s | 0.132 s, 0.142 s | 0.87 / 1.28 / 1.05 G | 110 / 52 MB | 0.71 | 0.63 | 0.83 | 0.72 | unfinished |
+| Std.Data.DTreeMap.Iterator | 0.148 s, 0.144 s | 0.107 s, 0.112 s | 0.108 s, 0.110 s | 1.40 / 0.82 / 0.80 G | 155 / 43 MB | 1.37 | 1.31 | 1.75 | 6.45 | unfinished |
+| Std.Data.HashSet.RawDecidableEquiv | 0.084 s, 0.081 s | 0.081 s, 0.078 s | 0.079 s, 0.077 s | 0.83 / 0.63 / 0.62 G | 101 / 32 MB | 1.06 | 1.05 | 1.35 | 5.87 | unfinished |
+| Std.Internal.ForIn.Basic | 0.059 s, 0.056 s | 0.086 s, 0.095 s | 0.087 s, 0.095 s | 0.55 / 0.72 / 0.70 G | 69 / 31 MB | 0.68 | 0.59 | 0.78 | 1.04 | accepted |
+| Std.Sat.AIG.CachedGates | 0.110 s, 0.106 s | 0.110 s, 0.124 s | 0.104 s, 0.108 s | 1.07 / 0.98 / 0.84 G | 125 / 38 MB | 1.06 | 0.98 | 1.28 | 1.49 | accepted |
+| Std.Sync.Basic | 0.052 s, 0.049 s | 0.067 s, 0.064 s | 0.066 s, 0.063 s | 0.48 / 0.54 / 0.54 G | 68 / 29 MB | 0.79 | 0.77 | 0.88 |  | accepted |
+| Std.Sync.StreamMap | 0.155 s, 0.150 s | 0.179 s, 0.212 s | 0.174 s, 0.186 s | 1.46 / 1.50 / 1.28 G | 227 / 62 MB | 0.89 | 0.81 | 1.14 | 0.68 | unfinished |
+
+Löb / lean, geometric mean: wall_s 0.93 (0.38 to 1.66, 25 of 42 below 1); cpu_s 0.82 (0.29 to 1.61, 27 of 42 below 1); instructions 1.08 (0.38 to 2.12, 21 of 42 below 1); footprint 3.28 (1.07 to 5.60, 0 of 42 below 1).
+
+Löb / lean_reduced, geometric mean: wall_s 0.98 (0.39 to 1.78, 23 of 42 below 1); cpu_s 0.92 (0.32 to 1.70, 26 of 42 below 1); instructions 1.21 (0.40 to 2.32, 14 of 42 below 1); footprint 3.34 (1.10 to 5.60, 0 of 42 below 1).
+
+## Files with `omega`, `grind`, `simp`, `decide`
+
+Four small files of five theorems each. Löb runs `simp` and `decide` itself; `omega` and `grind` start the machine.
+
+| File | Löb wall, CPU | Lean wall, CPU | Lean reduced wall, CPU | Instructions Löb / Lean / reduced | Memory Löb / Lean | Wall | CPU | Instr. | Own instr. | `loeb check` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Decide.lean | 0.265 s, 0.259 s | 0.184 s, 0.187 s | 0.186 s, 0.189 s | 2.61 / 1.39 / 1.39 G | 441 / 80 MB | 1.43 | 1.38 | 1.88 | 2.00 | accepted |
+| Grind.lean | 3.268 s, 3.263 s | 0.194 s, 0.200 s | 0.180 s, 0.185 s | 40.24 / 1.37 / 1.35 G | 1625 / 81 MB | 18.10 | 17.65 | 29.73 | 696.40 | accepted |
+| Omega.lean | 5.538 s, 5.531 s | 0.212 s, 0.229 s | 0.203 s, 0.217 s | 63.52 / 1.80 / 1.61 G | 1684 / 83 MB | 27.34 | 25.45 | 39.38 | 195.36 | accepted |
+| Simp.lean | 0.260 s, 0.259 s | 0.182 s, 0.185 s | 0.182 s, 0.184 s | 2.59 / 1.36 / 1.36 G | 444 / 80 MB | 1.43 | 1.41 | 1.91 | 2.92 | accepted |
+
+Löb / lean, geometric mean: wall_s 5.48 (1.43 to 26.08, 0 of 4 below 1); cpu_s 5.26 (1.38 to 24.16, 0 of 4 below 1); instructions 7.80 (1.88 to 35.25, 0 of 4 below 1); footprint 10.58 (5.49 to 20.38, 0 of 4 below 1).
+
+Löb / lean_reduced, geometric mean: wall_s 5.64 (1.43 to 27.34, 0 of 4 below 1); cpu_s 5.43 (1.38 to 25.45, 0 of 4 below 1); instructions 8.05 (1.88 to 39.38, 0 of 4 below 1); footprint 10.62 (5.50 to 20.45, 0 of 4 below 1).
+
+No ratio for speed/CompiledTactics.lean: {'loeb_elab': ['rejected'], 'loeb': ['rejected', 10], 'lean': ['rejected', 10], 'lean_reduced': ['rejected', 10], 'loeb_header': ['accepted'], 'lean_header': ['accepted']}
+
+Not measured yet: `Mathlib.RingTheory.Ideal.Lattice` and `Mathlib.Util.Tactic`, whose runs went on after the
+quiet period, `Mathlib.FieldTheory.IntermediateField.Algebraic` (about 40 s in Löb, 2.3 s in Lean, single loaded runs),
+and the list of the slowest declarations.
+
+## The ten largest costs
+
+`/usr/bin/sample` at 1 ms, on a build with `--symbols`. *Native* is the sum over the ten slowest
+files without the machine (4.3 s). *Algebraic* is the Mathlib file above (35 s), *omega* the small file
+`speed/Omega.lean` (4.8 s). The shares of nested functions overlap.
+
+| | Cost | Where | Measured |
+| --- | --- | --- | --- |
+| 1 | Lean's elaborator repeats every definition and instance inside the machine | `fr_commit` with `fr_direct` = 0 (`runtime/file_runtime.blood`) | Algebraic: 34 s of 50 s on a loaded machine; one `instance` up to 9.2 s. A theorem goes in directly, in 0.2 to 0.3 s |
+| 2 | The start of the machine | `fr_start`: `beginFile` imports the header again in Lean's code, then `rt_import` and `Vm.initialize` | omega: 2.9 s (header 1.0, initialization 1.4, IR 0.5). Algebraic: 10.8 s (8.3, 1.8, 0.7). Lean needs 0.2 s for the whole of `Omega.lean` |
+| 3 | A new kernel for every `addDecl` in the machine | `add_value` (`runtime/lean_add_decl.blood`): `State.new()`, `kernel_load_names`, then `command_admit_tree` over all dependencies | omega: 33% of the run. That is 1.6 s for five proofs, each checked twice this way before the real check. Lean checks one in 4 to 5 ms |
+| 4 | Buffers of the interpreter | `std.rt.buf_grow_val`, `buf_free_bytes`, `buf_resize_aligned`. Each call reads a thread-local counter (`_tlv_get_addr`). A `Frame` owns three containers, and `put` extends `vars` one value at a time | Algebraic: `_tlv_get_addr` alone 10.7%, with the buffer functions 17% |
+| 5 | The dispatch of the interpreter | `run_step` and `run_until_extern` (`runtime/vm.blood`), self time | Algebraic: 35%, omega: 18% |
+| 6 | Lookups of declarations and steps in hash maps | `std.seek` below `ir_step`, `ir_decl` and `call_extern` | Algebraic: 5.5% |
+| 7 | The scan of every imported object | `module_object_starts` (`elab/module_image.blood`) | native: 16%, `speed/Simp.lean`: 23%. It touches every page, so it also costs memory |
+| 8 | Reading whole files | `std.os.read_file` in `module_load_part`, `mapped_open` for the IR, `openat` for each file | native: 19%, `speed/Simp.lean`: 38%. `module_load_part` copies the file into the heap: 355 MB for `import Init` in a file without `module`, of 444 MB in all |
+| 9 | Syntax of the imports, prepared for every file | `parser_prepare_imports`: `parser_load_descr` 14%, `rt_prepare_macros` 13% | native: 32% |
+| 10 | The kernel on imported declarations | `command_admit_tree`, of it `bridge_inductive` 12% | native: 25% |
+
+Smaller, but easy to see: `module_snapshot` copies the whole `State` for each command that can fall
+back to the machine, 7.7% of `Mathlib.RingTheory.Ideal.Lattice`.
+
+What the numbers suggest, in the order of the gain:
+
+1. Add instances and definitions directly, as theorems, and compile their code only when the machine
+   calls it.
+2. Keep one kernel per machine and roll it back, instead of one per `addDecl`.
+3. Start the machine from the environment that Löb has already imported.
+4. Map the `.olean` files, and check an object when it is read.
