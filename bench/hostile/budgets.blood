@@ -1,0 +1,278 @@
+namespace loeb
+
+// A kernel that ran out of fuel must be as good as a new one. Each declaration of an export is
+// admitted with every budget up to the first one that is enough, always by the same kernel, and
+// after each failure that kernel must give the answer of a kernel that never ran out of fuel. The
+// same goes for a wrong variant of each declaration and for the public queries.
+
+/// Enough for each declaration and query of bench/hostile/budgets.ndjson.gz.
+priv const FULL_BUDGET: u64 = 1000000
+
+priv struct Sweep {
+    file: NdjsonExport,
+    /// The kernel under test.
+    k: Kernel,
+    /// A kernel that always has the full budget.
+    fresh: Kernel,
+    /// The loader before the current declaration. Both kernels give the same ids.
+    state: ExportLoader,
+    runs: u64 = 0,
+    faults: Vec<str> = [],
+}
+
+pub struct SweepReport { pub declarations: u64, pub runs: u64, pub faults: Vec<str> }
+
+/// Stops at the first declaration with a fault. The queries are about the declarations whose
+/// names start with `prefix`.
+pub fn sweep_budgets(bytes: [u8], prefix: str) -> SweepReport fails { Error } {
+    let file = read_export(bytes)?
+    let s = Sweep {
+        k: Kernel.new(FULL_BUDGET), fresh: Kernel.new(FULL_BUDGET), state: new_loader(file), file: move file,
+    }
+    let i: u64 = 0
+    while i < s.file.decls.len() && s.faults.is_empty() {
+        let first = s.k.env.len()
+        if wrong_variant(s.file, i) is .Some(wrong) { let _ = sweep_declaration(mut s, wrong, i) }
+        if !s.faults.is_empty() { break }
+        let whole = s.file.clone()
+        i = sweep_declaration(mut s, whole, i)
+        for decl in first..s.k.env.len() {
+            if s.faults.is_empty() && s.k.env[decl].name.starts_with(prefix) { sweep_queries(mut s, decl) }
+        }
+    }
+    SweepReport { declarations: i, runs: s.runs, faults: s.faults.clone() }
+}
+
+/// The next budget: every one up to 1,500, and then in steps of a quarter percent.
+priv fn next_budget(b: u64) -> u64 { if b < 1500 { b + 1 } else { b + b / 400 } }
+
+/// Admits the declaration `i` of `file` with every budget. When it is right it stays in both
+/// kernels, and the result is the index of the next one.
+priv fn sweep_declaration(mut s: Sweep, file: NdjsonExport, i: u64) -> u64 {
+    let first = s.k.env.len()
+    let start = mark(s.k)
+    let fresh_start = mark(s.fresh)
+    let fresh_state = s.state.clone()
+    let want = try load_export_decl(mut s.fresh, file, mut fresh_state, i, .Pinned)
+    if want.is_err() { undo(mut s.fresh, fresh_start) }
+    let name = name_to_string(file, fresh_state.current)
+    let b: u64 = 1
+    loop {
+        s.runs += 1
+        s.k.budget = b
+        let state = s.state.clone()
+        let got = try load_export_decl(mut s.k, file, mut state, i, .Pinned)
+        if got != Result.Err(Error.OutOfFuel) {
+            if got != want || (got.is_ok() && !same_declarations(s.k, s.fresh, first)) {
+                s.faults.push("$name, budget $b: $got, a new kernel says $want")
+            }
+            if got.is_err() || !s.faults.is_empty() { undo(mut s.k, start) } else { s.state = move state }
+            return got.ok() ?? i
+        }
+        // The kernel is used again as the failure left it.
+        s.k.budget = FULL_BUDGET
+        state = s.state.clone()
+        let again = try load_export_decl(mut s.k, file, mut state, i, .Pinned)
+        if again != want || (again.is_ok() && !same_declarations(s.k, s.fresh, first)) {
+            s.faults.push("$name, after budget $b: $again, a new kernel says $want")
+        }
+        undo(mut s.k, start)
+        if !s.faults.is_empty() { return i }
+        b = next_budget(b)
+    }
+}
+
+/// What `load_export` does after a declaration that fails.
+priv fn undo(mut k: Kernel, start: Mark) {
+    abort_pending(mut k)
+    rollback(mut k, start)
+}
+
+/// `file` with something at the declaration `i` that no kernel accepts: a type in the place of
+/// its own inhabitant, or in the place of the type of a constructor.
+priv fn wrong_variant(file: NdjsonExport, i: u64) -> Option<NdjsonExport> {
+    let wrong = file.clone()
+    match file.decls[i] {
+        .Def { name, params, ty, hint, safety, .. } => wrong.decls[i] = .Def { name, params, ty, value: ty, hint, safety }
+        .Thm { name, params, ty, .. } => wrong.decls[i] = .Thm { name, params, ty, value: ty }
+        .Opaque { name, params, ty, unsafe, .. } => wrong.decls[i] = .Opaque { name, params, ty, value: ty, unsafe }
+        .Inductive(block) => {
+            if file.blocks[block].ctors.is_empty() { return .None }
+            wrong.blocks[block].ctors[0].ty = file.blocks[block].types[0].ty
+        }
+        .Axiom { .. } | .Quot { .. } => return .None
+    }
+    .Some(move wrong)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Query { Infer, Whnf, Check, SameAsWhnf, SameAsOther }
+
+@derive(Copy, Show)
+priv enum Answer { Term { t: u64 }, Bool { b: bool }, Error { e: Error } }
+
+/// Asks each query about the declaration `decl` with every budget.
+priv fn sweep_queries(mut s: Sweep, decl: u64) {
+    for q in [Query.Infer, .Whnf, .Check, .SameAsWhnf, .SameAsOther] {
+        let start = mark(s.k)
+        let fresh_start = mark(s.fresh)
+        let want = answer(mut s.fresh, q, decl)
+        let b: u64 = 1
+        loop {
+            s.runs += 1
+            s.k.budget = b
+            let got = answer(mut s.k, q, decl)
+            let ran_out = got is .Error(.OutOfFuel)
+            if ran_out {
+                s.k.budget = FULL_BUDGET
+                got = answer(mut s.k, q, decl)
+            }
+            if !same_answer(s.k, got, s.fresh, want) {
+                s.faults.push("$q of ${s.k.env[decl].name}, ${if ran_out { "after" } else { "with" }} budget $b: another answer than a new kernel")
+            }
+            rollback(mut s.k, start)
+            if !ran_out || !s.faults.is_empty() { break }
+            b = next_budget(b)
+        }
+        rollback(mut s.fresh, fresh_start)
+        if !s.faults.is_empty() { return }
+    }
+}
+
+priv fn answer(mut k: Kernel, q: Query, decl: u64) -> Answer {
+    let ty = k.env[decl].ty
+    let term = declared_value(k.env[decl].kind) ?? ty
+    let other = k.env[decl / 2].ty
+    let r: Result<Answer, Error> = try {
+        match q {
+            .Infer => .Term(k.infer(term)?)
+            .Whnf => .Term(k.whnf(term)?)
+            .Check => {
+                k.check(term, if term == ty { k.infer(ty)? } else { ty })?
+                .Bool(true)
+            }
+            .SameAsWhnf => .Bool(k.defeq(term, k.whnf(term)?)?)
+            .SameAsOther => .Bool(k.defeq(ty, other)?)
+        }
+    }
+    match r {
+        .Ok(a) => a
+        .Err(e) => .Error(e)
+    }
+}
+
+priv fn same_answer(a: Kernel, x: Answer, b: Kernel, y: Answer) -> bool {
+    match (x, y) {
+        (.Term(t), .Term(u)) => same_tree(a, t, b, u)
+        (.Bool(p), .Bool(q)) => p == q
+        (.Error(e), .Error(f)) => e == f
+        _ => false
+    }
+}
+
+/// Whether two kernels have the same declarations from `first` on. The ids of declarations are
+/// the same in both, those of terms are not.
+priv fn same_declarations(a: Kernel, b: Kernel, first: u64) -> bool {
+    if a.env.len() != b.env.len() || a.pending.is_some() || a.names.len() != b.names.len() { return false }
+    for i in first..a.env.len() {
+        let x = a.env[i]
+        let y = b.env[i]
+        if x.name != y.name || x.arity != y.arity || x.known != y.known || !same_tree(a, x.ty, b, y.ty) { return false }
+        let same = match (x.kind, y.kind) {
+            (.Axiom, .Axiom) => true
+            (.Definition { value, hint }, .Definition { value: v, hint: h }) => hint == h && same_tree(a, value, b, v)
+            (.Theorem(value), .Theorem(v)) | (.Opaque(value), .Opaque(v)) => same_tree(a, value, b, v)
+            (.Quot(p), .Quot(q)) => p == q
+            (.Inductive(p), .Inductive(q)) => same_type_info(a.inductives[p], b.inductives[q])
+            (.Constructor(p), .Constructor(q)) => {
+                let c = a.constructors[p]
+                let d = b.constructors[q]
+                c.induct == d.induct && c.cidx == d.cidx && c.nparams == d.nparams && c.nfields == d.nfields
+            }
+            (.Recursor(p), .Recursor(q)) => same_recursor_info(a, a.recursors[p], b, b.recursors[q])
+            _ => false
+        }
+        if !same { return false }
+    }
+    true
+}
+
+priv fn same_type_info(x: InductiveInfo, y: InductiveInfo) -> bool {
+    x.nparams == y.nparams && x.nindices == y.nindices && x.all == y.all && x.ctors == y.ctors && x.nnested == y.nnested
+        && x.is_rec == y.is_rec && x.is_reflexive == y.is_reflexive
+}
+
+priv fn same_recursor_info(a: Kernel, x: RecursorInfo, b: Kernel, y: RecursorInfo) -> bool {
+    if x.all != y.all || x.nparams != y.nparams || x.nindices != y.nindices || x.nmotives != y.nmotives
+        || x.nminors != y.nminors || x.k != y.k || x.rules.len() != y.rules.len() { return false }
+    for i in 0..x.rules.len() {
+        let r = x.rules[i]
+        let q = y.rules[i]
+        if r.ctor != q.ctor || r.nfields != q.nfields || !same_tree(a, r.rhs, b, q.rhs) { return false }
+    }
+    true
+}
+
+priv fn same_tree(a: Kernel, x: u64, b: Kernel, y: u64) -> bool {
+    let seen = Set.new<(u64, u64)>()
+    let work: Vec<(u64, u64)> = [(x, y)]
+    while (try work.pop()).ok() is .Some(p) {
+        if !seen.insert(p) { continue }
+        match (a.nodes[p.0], b.nodes[p.1]) {
+            (.Sort(l), .Sort(m)) => if !same_level(a.levels, l, b.levels, m) { return false }
+            (.Var(i), .Var(j)) | (.FVar(i), .FVar(j)) => if i != j { return false }
+            (.NatLit(i), .NatLit(j)) => if a.nats[i] != b.nats[j] { return false }
+            (.StrLit(i), .StrLit(j)) => if a.strings[i] != b.strings[j] { return false }
+            (.Const { id, levels }, .Const { id: other, levels: ms }) => {
+                let us = a.instances[levels].us
+                let vs = b.instances[ms].us
+                if id != other || us.len() != vs.len() { return false }
+                for i in 0..us.len() { if !same_level(a.levels, us[i], b.levels, vs[i]) { return false } }
+            }
+            (.App { fun: c, arg: d }, .App { fun: e, arg: f }) | (.Lam { domain: c, body: d }, .Lam { domain: e, body: f })
+            | (.Pi { domain: c, body: d }, .Pi { domain: e, body: f }) => {
+                work.push((c, e))
+                work.push((d, f))
+            }
+            (.Let { ty, value, body }, .Let { ty: t, value: v, body: c }) => {
+                work.push((ty, t))
+                work.push((value, v))
+                work.push((body, c))
+            }
+            (.Proj { strukt, index, value }, .Proj { strukt: s, index: i, value: v }) => {
+                if strukt != s || index != i { return false }
+                work.push((value, v))
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn same_level(a: Vec<Level>, x: u64, b: Vec<Level>, y: u64) -> bool {
+    match (a[x], b[y]) {
+        (.Zero, .Zero) => true
+        (.Param { id }, .Param { id: other }) => id == other
+        (.Succ { x: p }, .Succ { x: q }) => same_level(a, p, b, q)
+        (.Max { a: p, b: q }, .Max { a: r, b: s }) | (.IMax { a: p, b: q }, .IMax { a: r, b: s }) =>
+            same_level(a, p, b, r) && same_level(a, q, b, s)
+        _ => false
+    }
+}
+
+namespace loeb.budgets
+
+/// `FILE PREFIX`: an export, and the start of the names of the declarations to ask queries about.
+pub fn main() -> u8 fails { loeb.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: loeb.budgets.main FILE.ndjson PREFIX")
+            return 2
+        }
+        let r = loeb.sweep_budgets(std.sys.Fs.read(args[0])?, args[1])?
+        for fault in r.faults { std.sys.Stdio.eprintln(fault) }
+        std.sys.Stdio.write_out("${r.declarations} declarations, ${r.runs} runs, ${r.faults.len()} faults\n")?
+        if r.faults.is_empty() { 0 } else { 1 }
+    }
+}
