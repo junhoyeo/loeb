@@ -157,7 +157,8 @@ entry, and `make build` writes a standalone binary to `.build/loeb`.
 | `interchange/` | Proofs that Lean exported: single terms and dependency bundles |
 | `examples/` | Lean files that both Lean and Löb check, and a Blood demo |
 | `reference/` | Lean exporters, proof fixtures and comparisons with Lean |
-| `bench/` | The Mathlib benchmark, the differential test and a timing comparison with Lean |
+| `bench/` | The Mathlib benchmark, the differential test and a [comparison with Lean](bench/lean/compare.py) of checking time and proof size |
+| `site/`, `tools/site/` | The website, and scripts that write its benchmark section, draw its share image and test it |
 
 The layout follows [Blood's style guide](https://github.com/anomalyco/blood/blob/v0.0.28/docs/style.md)
 and its first-party apps: the manifest and `main.blood` are in the package
