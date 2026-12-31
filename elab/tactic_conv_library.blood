@@ -1,0 +1,106 @@
+namespace loeb.elab
+
+// The conv tactics of Batteries and Mathlib, and conv tactics that only exist as compiled code.
+
+/// Whether a conv tactic handled the syntax. Its elaborator has to be imported.
+priv fn conv_library(mut s: State, mut f: TacticFrame, stx: u64, kind: str) -> bool fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    if s.modules.extensions.tactic_handlers.contains(s.stx_kind(stx)) {
+        if kind == "Batteries.Tactic.Conv.equals" { conv_equals(mut s,mut f,stx)?; return true }
+        if kind == "Mathlib.Tactic.Slice.convSlice___" { conv_slice(mut s,mut f,stx)?; return true }
+    }
+    if f.goals.is_empty() || !conv_marked(s,f.goals[0]) || !s.tactics.compiled.enabled || !is_compiled_tactic(s,stx) { return false }
+    conv_compiled(mut s,mut f,stx)?
+    true
+}
+
+/// `equals t => tac`: the open right side becomes `t`, and `tac` proves the equation.
+priv fn conv_equals(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let g = conv_main(mut s,f,stx)?
+    let (lhs,rhs) = conv_sides(mut s,g,stx)?
+    let start = s.terms_elab.pending.len()
+    let e = term_checked(mut s,s.stx_arg(stx,1),.Some(infer_type(mut s,lhs)?))?
+    term_synthesize(mut s,start)?
+    if !is_def_eq(mut s,rhs,e,.SemiReducible)? { fail tactic_err(s,stx,"failed to resolve the right side") }
+    let dot = parser_mnode(mut s,"Lean.cdot",[parser_matom(mut s,"·",stx),s.stx_arg(stx,3)])
+    conv_nested(mut s,mut f,parser_mnode(mut s,"Lean.Parser.Tactic.Conv.nestedTactic",[0,0,dot]))?
+}
+
+// ------------------------------------------------------------ slice
+
+/// `slice a b` focuses on the a-th to the b-th morphism of a composition.
+priv fn conv_slice(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let nums = [x for x in command_args(s,stx) if term_kind(s,x) == "num"]
+    if nums.len() != 2 { fail .Unsupported("slice syntax") }
+    let first = conv_index(s,nums[0])?
+    let last = conv_index(s,nums[1])?
+    let _ = conv_reassociate(mut s,mut f,false,stx)?
+    let i = 1u64
+    while i < first {
+        conv_split_goal(mut s,mut f,stx)?
+        if !f.goals.is_empty() { f.goals.push(f.goals.remove(0) ?? (fail .Unsupported("goal rotation"))) }
+        i += 1
+    }
+    let total = conv_reassociate(mut s,mut f,true,stx)?+1+first
+    while total > last {
+        conv_split_goal(mut s,mut f,stx)?
+        total -= 1
+    }
+    let _ = conv_reassociate(mut s,mut f,false,stx)?
+}
+
+priv fn conv_index(s: State, stx: u64) -> u64 fails { ElabError } {
+    std.num.parse_u64(term_nat_digits(s,stx)?) ?? (fail .Unsupported("slice index"))
+}
+
+/// `congr` on the main goal.
+priv fn conv_split_goal(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    tactic_prune(s,mut f)?
+    let g = conv_main(mut s,f,stx)?
+    let goals = conv_congr(mut s,g,stx)?
+    tactic_replace(mut f,move goals)
+}
+
+/// Repeat `rw [Category.assoc]` or `rw [← Category.assoc]` until it fails, and count.
+priv fn conv_reassociate(mut s: State, mut f: TacticFrame, inv: bool, stx: u64) -> u64 fails { ElabError } {
+    let n = 0u64
+    while true {
+        let arrow: Vec<u64> = []
+        if inv { arrow.push(parser_matom(mut s,"←",stx)) }
+        let id = parser_resolved_ident(mut s,"Category.assoc","CategoryTheory.Category.assoc")
+        let rule = parser_mnode(mut s,"Lean.Parser.Tactic.rwRule",[parser_mnode(mut s,"null",move arrow),id])
+        let rules = parser_mnode(mut s,"Lean.Parser.Tactic.rwRuleSeq",[parser_matom(mut s,"[",stx),parser_mnode(mut s,"null",[rule]),parser_matom(mut s,"]",stx)])
+        let config = parser_mnode(mut s,"Lean.Parser.Tactic.optConfig",[parser_mnode(mut s,"null",[])])
+        if !tactic_attempt(mut s,mut f,parser_mnode(mut s,"Lean.Parser.Tactic.Conv.convRw__",[parser_matom(mut s,"rw",stx),config,rules]))? { break }
+        n += 1
+    }
+    n
+}
+
+// ------------------------------------------------------------ compiled tactics
+
+/// The runtime needs a closed goal, so a local stands for the open right side. The tactics that
+/// call changeLhs or updateLhs once then leave a proof from which the same step can be read.
+priv fn conv_compiled(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let kind = s.names.show(s.stx_kind(stx))
+    if !s.tactics.compiled.enabled { fail .Unsupported(kind) }
+    let g = conv_main(mut s,f,stx)?
+    let old = s.ctx
+    let (lhs,_) = conv_sides(mut s,g,stx)?
+    lhs = instantiate_mvars(mut s,lhs)?
+    let c = s.push_local(LocalDecl { name: s.name("rhs"),info: .Default,ty: infer_type(mut s,lhs)? })
+    let closed = mk_mvar(mut s,conv_eq(mut s,lhs,c)?,.SyntheticOpaque,0)?
+    let rest = compiled_tactic_goals(mut s,closed,stx)?
+    if rest.len() != 1 { fail .Unsupported("result of conv tactic $kind") }
+    let next = instantiate_mvars(mut s,conv_sides(mut s,rest[0],stx)?.0)?
+    let proof = s.mvars[tactic_id(s,closed)?].value ?? (fail .Unsupported("result of conv tactic $kind"))
+    s.ctx = old
+    let step = TacticSimpStep { expr: next }
+    if tactic_app_of(mut s,proof,"Eq.trans",6) is .Some(a) && a[5] == rest[0] { step.proof = .Some(a[4]) }
+    else if !(proof == rest[0] || tactic_app_of(mut s,proof,"id",2) is .Some(a) && a[1] == rest[0]) { fail .Unsupported("result of conv tactic $kind") }
+    for t in [step.expr,step.proof ?? step.expr] {
+        if s.terms.abstract_over(t,[c]) != t { fail .Unsupported("conv tactic $kind that uses the right side") }
+    }
+    tactic_replace(mut f,[conv_apply_step(mut s,g,step,stx)?])
+}
