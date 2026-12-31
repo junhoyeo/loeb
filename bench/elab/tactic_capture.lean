@@ -14,6 +14,7 @@ structure Local where
   binder : Nat
   hidden : Bool
   nondep : Bool
+  auxName : Name
 
 structure Hole where
   id : Name
@@ -114,7 +115,8 @@ private def goal (g : MVarId) : MetaM Goal := g.withContext do
     let bi := match l.binderInfo with
       | .default => 0 | .implicit => 1 | .strictImplicit => 2 | .instImplicit => 3
     ls := ls.push {id := l.fvarId.name, user := l.userName, type := markHoles t, value := v.map markHoles,
-                   binder := bi, hidden := l.isImplementationDetail, nondep := l.isNondep}
+                   binder := bi, hidden := l.isImplementationDetail, nondep := l.isNondep,
+                   auxName := ((← getLCtx).auxDeclToFullName.get? l.fvarId).getD .anonymous}
     xs := xs.push l.toExpr
   let t := (← instantiateMVars (← g.getType)).abstract xs
   hs ← collectHoles t hs
@@ -183,6 +185,8 @@ private def checkedRejection (ci : ContextInfo) (t : TacticInfo) : IO (Option St
       let msg ← err.toMessageData.toString
       if msg.contains "Did not find an occurrence of the pattern" then return some "rewrite-no-match"
       if msg.contains "simp` made no progress" then return some "simp-unchanged"
+      if msg.contains "Expected the goal to be a binary relation" then return some "reflexivity-not-binary"
+      if msg.contains "No `[refl]` lemma registered for relation" then return some "reflexivity-no-lemma"
       if msg.contains "is not a reflexive relation" || msg.contains "is not a binary relation" ||
          msg.contains "Not a reflexive relation" || msg.contains "is not definitionally equal" ||
          msg.contains "failed to apply reflexivity" then return some "reflexivity"

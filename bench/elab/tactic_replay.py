@@ -31,6 +31,8 @@ def compare(ref, result):
                         "simp-unchanged": ("simp made no progress",),
                         "reflexivity": ("sides are not definitionally equal", "relation endpoints differ",
                                         "reflexivity needs a binary relation", "no reflexivity theorem"),
+                        "reflexivity-not-binary": ("reflexivity needs a binary relation",),
+                        "reflexivity-no-lemma": ("no reflexivity theorem",),
                         "assumption": ("assumption failed",)}[ref["rejected"]]
             status = result["status"]
             if status.startswith("error:") and any(status.endswith(s) for s in expected):
