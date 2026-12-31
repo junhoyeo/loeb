@@ -16,8 +16,11 @@ LEAN = ["elan", "run", "leanprover/lean4:v4.35.0", "lean"]
 DUMP = [*LEAN, "--run", str(HERE / "DumpEnv.lean")]
 EXACT = "same term"
 RENAMED = "same term, other binder names"
+NONDEP = "same term, other let nondep flags"
+RENAMED_NONDEP = "same term, other binder names and let nondep flags"
+SAME_TERMS = (EXACT, RENAMED, NONDEP, RENAMED_NONDEP)
 CHECKED = "same type and the kernel accepts the value"
-CLASSES = [EXACT, RENAMED, CHECKED, "different type", "unsupported", "error", "not reached"]
+CLASSES = [*SAME_TERMS, CHECKED, "different type", "unsupported", "error", "not reached"]
 
 
 def lines(data):
@@ -73,7 +76,7 @@ ARITY = {"zero": 1, "param": 2, "succ": 2, "max": 3, "imax": 3, "sort": 2, "bvar
          "const": 3, "app": 3, "lam": 5, "pi": 5, "let": 6, "proj": 4, "str": 2, "nat": 2}
 
 
-def roots(record, intern, *, ignore_binder_names=False):
+def roots(record, intern, *, ignore_binder_names=False, ignore_nondep=False):
     ids = []
 
     def ref(i):
@@ -92,6 +95,11 @@ def roots(record, intern, *, ignore_binder_names=False):
                 raise ValueError("invalid binder name")
             if ignore_binder_names:
                 row[1] = []
+        if k == "let":
+            if type(row[5]) is not bool:
+                raise ValueError("invalid let nondep flag")
+            if ignore_nondep:
+                row[5] = False
         for i in SLOTS.get(k, ()):
             row[i] = ref(row[i])
         if k == "const":
@@ -104,6 +112,11 @@ def roots(record, intern, *, ignore_binder_names=False):
     val = record["value"]
     return (json_key(record["params"]), ref(record["type"]), json_key(info),
             None if val is None else ref(val))
+
+
+def root_pair(reference, candidate, **options):
+    intern = {}
+    return roots(reference, intern, **options), roots(candidate, intern, **options)
 
 
 def compare(reference, commands, verify):
@@ -152,22 +165,22 @@ def compare(reference, commands, verify):
                     if (json_key(r["id"]) != json_key(rec["id"]) or rec["name"] not in
                             (r["name"], ".".join(map(str, r["id"])))):
                         raise ValueError("name components differ")
-                    pool = {}
-                    a, b = roots(r, pool), roots(rec, pool)
+                    a, b = root_pair(r, rec)
                     if a == b:
                         out[n] = (EXACT, "")
                         continue
-                    # Binding is represented by de Bruijn indices. Erase only the
-                    # display names, including names under recursor rule roots.
-                    pool = {}
-                    a = roots(r, pool, ignore_binder_names=True)
-                    b = roots(rec, pool, ignore_binder_names=True)
+                    a, b = root_pair(r, rec, ignore_binder_names=True, ignore_nondep=True)
                     if a[:2] != b[:2]:
                         out[n] = ("different type", "")
                     elif a[2] != b[2]:
                         out[n] = ("error", "declaration metadata differs")
                     elif a[3] == b[3]:
-                        out[n] = (RENAMED, "")
+                        named_a, named_b = root_pair(r, rec, ignore_nondep=True)
+                        if named_a == named_b:
+                            out[n] = (NONDEP, "")
+                        else:
+                            flagged_a, flagged_b = root_pair(r, rec, ignore_binder_names=True)
+                            out[n] = (RENAMED if flagged_a == flagged_b else RENAMED_NONDEP, "")
                     elif a[3] is None or b[3] is None:
                         out[n] = ("error", "missing or unexpected value")
                     else:
@@ -251,14 +264,14 @@ def report(file, exe, mathlib=None, evidence=None, trust_olean=False):
     counts = Counter(r["result"] for r in rows)
     blockers = Counter(c["status"].partition(":")[2].strip() or c.get("reason") or c.get("what") or "unspecified"
                        for c in cmds if c["status"] == "unsupported" or c["status"].startswith("unsupported:"))
-    return {"command_evidence_id": evidence_id(cmds), "verified": [r for r in rows if r["result"] in (EXACT, RENAMED, CHECKED)][:20],
+    return {"command_evidence_id": evidence_id(cmds), "verified": [r for r in rows if r["result"] in (*SAME_TERMS, CHECKED)][:20],
             "module": mod, "file": str(file), "import_ms": header["import_ms"] if header else None, "total": len(rows),
             "counts": {k: counts[k] for k in CLASSES},
             "unsupported_commands": blockers.most_common(20),
             "unsupported": Counter(r["reason"] for r in rows if r["result"] == "unsupported").most_common(20),
-            "first_differences": [r for r in rows if r["result"] not in (EXACT, RENAMED)][:10],
+            "first_differences": [r for r in rows if r["result"] not in SAME_TERMS][:10],
             "driver_error": issue, "unmatched_commands": extra, "declarations": rows,
-            "all_same": bool(rows) and not issue and not extra and counts[EXACT] + counts[RENAMED] == len(rows)}
+            "all_same": bool(rows) and not issue and not extra and sum(counts[k] for k in SAME_TERMS) == len(rows)}
 
 
 def absolute(s):
