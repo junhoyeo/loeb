@@ -2,6 +2,8 @@ namespace loeb.elab
 
 priv struct LetRecView {
     name: u64, short: u64, ty: u64, body: u64, attrs: Vec<u64>, raw_attrs: u64, typed: bool,
+    /// The type of the result is not written.
+    open: bool = false,
     /// Arguments of an application that gave an untyped helper its type.
     args: Vec<u64> = [],
 }
@@ -24,6 +26,7 @@ priv fn term_letrec(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails 
     for v in views { funs.push(s.push_local(LocalDecl {name:v.short,info:.Default,ty:v.ty})) }
     let inner = s.ctx
     let values: Vec<u64> = []
+    if views.any({ v => v.open }) { return term_letrec_open(mut s,stx,views,funs,expected,outer)? }
     for v in views {
         // Without a type Lean postpones the alternatives, and they run after withDeclName has ended.
         let value = if v.typed { term_local_rec_value(mut s,v.name,v.body,v.ty)? } else { elab_term_and_synthesize(mut s,v.body,.Some(v.ty))? }
@@ -38,6 +41,35 @@ priv fn term_letrec(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails 
     if !views[0].args.is_empty() { return s.terms.apps(closed[0],views[0].args) }
     let result = term_checked(mut s,s.stx_arg(stx,3),expected)?
     match_replace_vars(mut s,instantiate_mvars(mut s,result)?,funs,closed)
+}
+
+/// elabLetRec for a helper without a result type: the value and then the body can fix it, and what
+/// both postpone comes last.
+priv fn term_letrec_open(mut s: State, stx: u64, views: Vec<LetRecView>, funs: Vec<u64>, expected: Option<u64>, outer: u64) -> u64 fails { ElabError } {
+    let inner = s.ctx
+    let start = s.terms_elab.pending.len()
+    let values: Vec<u64> = []
+    for v in views { values.push(term_letrec_named(mut s,v)?) }
+    let result = term_checked(mut s,s.stx_arg(stx,3),expected)?
+    term_synth(mut s,start,.Full)?
+    let fixed = views.clone()
+    for i in 0..views.len() {
+        fixed[i].ty = instantiate_mvars(mut s,views[i].ty)?
+        if s.terms.facts[fixed[i].ty].mvar { fail .Message {text:"failed to infer the type of a local recursion",pos:s.stx[stx].start} }
+        if s.terms.at(funs[i]) is .FVar {id} { s.fvars[id].ty = fixed[i].ty }
+        values[i] = term_letrec_calls(mut s,values[i],0)?
+    }
+    let closed = term_letrec_lift(mut s,outer,fixed,funs,values)?
+    s.ctx = inner
+    for i in 0..funs.len() { s.scope.local_calls.push((funs[i],closed[i])) }
+    match_replace_vars(mut s,instantiate_mvars(mut s,result)?,funs,closed)
+}
+
+priv fn term_letrec_named(mut s: State, v: LetRecView) -> u64 fails { ElabError } {
+    let owner = s.matching.decl_name
+    defer s.matching.decl_name = owner
+    s.matching.decl_name = v.name
+    term_checked(mut s,v.body,.Some(v.ty))?
 }
 
 /// Lean.Elab.MutualClosure.Replacement.apply for the helpers recorded from `first` on.
@@ -81,9 +113,9 @@ priv fn term_letrec_view(mut s: State, entry: u64, cont: u64, expected: Option<u
     let type_spec = s.stx_arg(s.stx_arg(decl,2),0)
     let args: Vec<u64> = []
     let ty = if direct {
-        if type_spec == 0 { fail .Unsupported("local recursive binder result type") }
         let xs = elab_binders(mut s,term_children(s,s.stx_arg(decl,1)))?
-        let result = elab_type(mut s,s.stx_arg(type_spec,1))?
+        // Without a type the value of the helper fixes it.
+        let result = if type_spec == 0 { term_fresh_type(mut s)? } else { elab_type(mut s,s.stx_arg(type_spec,1))? }
         mk_pi(mut s,xs,result)?
     } else if type_spec != 0 { elab_type(mut s,s.stx_arg(type_spec,1))? } else {
         if !single { fail .Unsupported("untyped helper in a local recursive group") }
@@ -91,7 +123,7 @@ priv fn term_letrec_view(mut s: State, entry: u64, cont: u64, expected: Option<u
     }
     let body = if direct { term_branch_lambda(mut s,s.stx_arg(decl,1),s.stx_arg(decl,4)) }
         else { s.stx_node(s.name("Lean.Parser.Term.fun"),[0,alts],s.stx[decl].start,s.stx[decl].end) }
-    LetRecView {name,short,ty:instantiate_mvars(mut s,ty)?,body,attrs:move attrs,raw_attrs,typed:type_spec != 0,args:move args}
+    LetRecView {name,short,ty:instantiate_mvars(mut s,ty)?,body,attrs:move attrs,raw_attrs,typed:direct || type_spec != 0,open:direct && type_spec == 0,args:move args}
 }
 
 /// Infer the missing telescope of an equation-style local helper from its saturated
@@ -204,6 +236,7 @@ priv fn term_letrec_lift(mut s: State, outer: u64, views: Vec<LetRecView>, funs:
 
 priv fn term_letrec_declare(mut s: State, names: Vec<u64>, funs: Vec<u64>, types: Vec<u64>, values: Vec<u64>, params: Vec<u64>) fails { ElabError } {
     let recursive = values.any { v => s.terms.facts[v].fvar }
+    if recursive && s.scope.partial_body { return term_letrec_partial(mut s,names,funs,types,values,params)? }
     let compiled = if recursive { compile_recursion(mut s,names,funs,types,values)? } else { values.clone() }
     let proofs = 0u64
     for t in types { if term_type_level(mut s,t)? == 0 { proofs += 1 } }
@@ -227,6 +260,18 @@ priv fn term_letrec_declare(mut s: State, names: Vec<u64>, funs: Vec<u64>, types
         let kind: ConstKind = if proof { .Theorem(v) } else { .Definition {value:v,height:command_height(mut s,v)?,abbreviation:false} }
         s.scope.local_helpers.push(s.add_const(ConstInfo { name:names[i],params:params.clone(),ty,kind:move kind }))
     }
+}
+
+/// addAndCompilePartial: a recursive helper of a `partial` definition is an opaque constant.
+priv fn term_letrec_partial(mut s: State, names: Vec<u64>, funs: Vec<u64>, types: Vec<u64>, values: Vec<u64>, params: Vec<u64>) fails { ElabError } {
+    for t in types { if term_type_level(mut s,t)? == 0 { fail .Unsupported("proof by local recursion in a partial definition") } }
+    for i in 0..names.len() {
+        if s.terms.facts[types[i]].fvar { fail .Unsupported("unclosed local recursion") }
+        let v = command_partial_witness(mut s,types[i])?
+        let ty = command_cleanup_lets(mut s,types[i])?
+        s.scope.local_helpers.push(s.add_const(ConstInfo { name:names[i],params:params.clone(),ty,kind:.Opaque(v) }))
+    }
+    if !s.scope.no_code { command_add_unsafe_rec(mut s,names,funs,types,values,params)? }
 }
 
 priv fn term_local_rec_value(mut s: State, name: u64, rhs: u64, ty: u64) -> u64 fails { ElabError } {
