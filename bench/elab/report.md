@@ -2,7 +2,10 @@
 
 Of 5,020 kernel constants, 411 matched Lean exactly: 410 in Init.Prelude and
 one in Init.Core. No emitted declaration differed only in binder names. The
-comparator checks that case separately and counts it toward full coverage.
+comparator counts that case separately. The pinned driver emitted no let nodes;
+its flag-only and combined name/flag counts are therefore both zero.
+These counts were checked against the original command evidence IDs; the
+timings below are from the original five runs.
 All four Mathlib imports completed; the parser then stopped before producing
 a matching declaration. No target qualified for a speed comparison.
 
@@ -17,14 +20,14 @@ writer declines an inaccessible binder name.
 ## Source coverage
 
 
-| Module | Lean constants | Same term | Same term, other binder names | Same type, checked value | Different type | Unsupported | Error | Not reached |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Init.Prelude | 2340 | 410 (17.5%) | 0 | 0 | 118 (5.0%) | 438 (18.7%) | 39 (1.7%) | 1335 (57.1%) |
-| Init.Core | 1141 | 1 (0.1%) | 0 | 0 | 0 | 0 | 0 | 1140 (99.9%) |
-| Mathlib.Basic.Logic.Basic | 365 | 0 | 0 | 0 | 0 | 0 | 0 | 365 (100.0%) |
-| Mathlib.Logic.Function.Basic | 376 | 0 | 0 | 0 | 0 | 0 | 0 | 376 (100.0%) |
-| Mathlib.Data.List.Basic | 505 | 0 | 0 | 0 | 0 | 0 | 0 | 505 (100.0%) |
-| Mathlib.Logic.Relation | 293 | 0 | 0 | 0 | 0 | 0 | 0 | 293 (100.0%) |
+| Module | Lean constants | Same term | Binder names only | Let nondep flags only | Binder names and let nondep flags | Same type, checked value | Different type | Unsupported | Error | Not reached |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Init.Prelude | 2340 | 410 (17.5%) | 0 | 0 | 0 | 0 | 118 (5.0%) | 438 (18.7%) | 39 (1.7%) | 1335 (57.1%) |
+| Init.Core | 1141 | 1 (0.1%) | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1140 (99.9%) |
+| Mathlib.Basic.Logic.Basic | 365 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 365 (100.0%) |
+| Mathlib.Logic.Function.Basic | 376 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 376 (100.0%) |
+| Mathlib.Data.List.Basic | 505 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 505 (100.0%) |
+| Mathlib.Logic.Relation | 293 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 293 (100.0%) |
 
 Each denominator includes generated and private constants, and excludes imports. A different body that Lean's kernel accepts is not an exact match. Import and parser failures before a named declaration leave it not reached.
 
@@ -54,9 +57,9 @@ The following are the 20 most frequent unsupported reasons per file (or all if f
 ## End-to-end time
 
 
-Five fresh process runs of each executable per real file, alternating order; CPU is child user + system time. Timings are milliseconds. A partial attempt includes the process startup, imports and work until the driver exits; it is not the time to elaborate the file. A speed comparison requires all terms to match up to binder names and matching term evidence on every timed run.
+Five fresh process runs of each executable per real file, alternating order; CPU is child user + system time. Timings are milliseconds. A partial attempt includes the process startup, imports and work until the driver exits; it is not the time to elaborate the file. A speed comparison requires all terms to match up to binder names and let nondep flags and matching term evidence on every timed run.
 
-| Module | Same incl. renamed / total | Lean CPU / wall | Löb CPU / wall | 1m load before → after | Comparable |
+| Module | Same incl. names and flags / total | Lean CPU / wall | Löb CPU / wall | 1m load before → after | Comparable |
 | --- | --- | --- | --- | --- | --- |
 | Init.Prelude | 410 / 2340 | 2511 / 1789 | 44 / 67 | 145.0 → 145.1 | no |
 | Init.Core | 1 / 1141 | 1681 / 1341 | 8.64 / 24 | 147.2 → 143.4 | no |

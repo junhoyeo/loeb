@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 import json
 
-from compare import CHECKED, EXACT, RENAMED
+from compare import CLASSES, SAME_TERMS
 from measure import MODULES
 
 
@@ -20,13 +20,12 @@ def ms(x):
 
 def measure_tables(ds):
     yield "## Source coverage\n"
-    rows = [["Module", "Lean constants", "Same term", "Same term, other binder names", "Same type, checked value", "Different type",
+    rows = [["Module", "Lean constants", "Same term", "Binder names only", "Let nondep flags only", "Binder names and let nondep flags", "Same type, checked value", "Different type",
              "Unsupported", "Error", "Not reached"]]
     for d in ds:
         n = d["total"]
         rows.append([d["module"], n, *(f"{v} ({100*v/n:.1f}%)" if v else "0"
-                    for v in (d["counts"][k] for k in (EXACT, RENAMED, CHECKED, "different type",
-                                                       "unsupported", "error", "not reached")))])
+                    for v in (d["counts"][k] for k in CLASSES))])
     yield table(rows)
     yield "Each denominator includes generated and private constants, and excludes imports. A different body that Lean's kernel accepts is not an exact match. Import and parser failures before a named declaration leave it not reached."
     rows = [["Module", "First differences in oracle name order", "First unmatched failure"]]
@@ -40,13 +39,13 @@ def measure_tables(ds):
         yield "**" + d["module"] + "**: " + ("; ".join(f"{n} × `{k}`" for k, n in
             d["unsupported_commands"]) or "none") + "."
     yield "## End-to-end time\n"
-    yield "Five fresh process runs of each executable per real file, alternating order; CPU is child user + system time. Timings are milliseconds. A partial attempt includes the process startup, imports and work until the driver exits; it is not the time to elaborate the file. A speed comparison requires all terms to match up to binder names and matching term evidence on every timed run."
-    rows = [["Module", "Same incl. renamed / total", "Lean CPU / wall", "Löb CPU / wall", "1m load before → after", "Comparable"]]
+    yield "Five fresh process runs of each executable per real file, alternating order; CPU is child user + system time. Timings are milliseconds. A partial attempt includes the process startup, imports and work until the driver exits; it is not the time to elaborate the file. A speed comparison requires all terms to match up to binder names and let nondep flags and matching term evidence on every timed run."
+    rows = [["Module", "Same incl. names and flags / total", "Lean CPU / wall", "Löb CPU / wall", "1m load before → after", "Comparable"]]
     for d in ds:
         times = d["median_ms"]
         def elapsed(s):
             return " / ".join(ms(times[s][k]) for k in ("cpu_ms", "wall_ms")) if s in times else "—"
-        rows.append([d["module"], f"{d['counts'][EXACT] + d['counts'][RENAMED]} / {d['total']}", elapsed("lean"), elapsed("loeb"),
+        rows.append([d["module"], f"{sum(d['counts'][k] for k in SAME_TERMS)} / {d['total']}", elapsed("lean"), elapsed("loeb"),
                     f"{d['load_before'][0]:.1f} → {d['load_after'][0]:.1f}",
                     "yes" if d["speed_comparable"] else "no"])
     yield table(rows)
