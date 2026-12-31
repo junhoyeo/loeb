@@ -32,7 +32,8 @@ One chain of imports sets the limit. An earlier run (36bcc03, 67 accepted files)
 
 300 files drawn with a fixed seed, on 47e03cd. Each was checked alone against Lean's built modules, with a
 limit of 40 s: 59 accepted, 39 rejected, 191 not supported yet, 11 over the limit. **The 39 rejections are
-wrong verdicts**: Lean accepts these files. 18 of them say "compiled result has wrong type".
+wrong verdicts**: see [mathlib-rejected.md](mathlib-rejected.md). This run and the times below did not give
+Löb the options of Mathlib's lakefile; Lean had them.
 
 The accepted files are of two kinds (three files at a time, each once):
 

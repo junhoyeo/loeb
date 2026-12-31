@@ -39,22 +39,31 @@ def timed(run):
     return result, {"wall_s": round(wall, 2), "cpu_s": round(cpu, 2), "load": round(os.getloadavg()[0], 1)}
 
 
+def loeb_options(args, files):
+    """The traces of a Mathlib from the cache do not have the hashes that Loeb compares, and Loeb does not
+    read the options in a lakefile."""
+    if args.package:
+        return []
+    mathlib = args.mathlib.resolve()
+    inside = {f.is_relative_to(mathlib) for f in files}
+    if len(inside) != 1:
+        sys.exit("files of Mathlib and others need different options: check them in two runs")
+    return ["--old", *(x for o in MATHLIB_OPTIONS if inside == {True} for x in ("-D", o.removeprefix("-D")))]
+
+
 def loeb(args, files, jobs):
-    # The traces of a Mathlib from the cache do not have the hashes that Loeb compares.
-    old = [] if args.package else ["--old"]
     env = {**os.environ, "LOEB_RUNTIME_DIR": str(HERE.parent.parent / "runtime/compiled")}
-    p = subprocess.run([args.loeb, "check", *map(str, files), *old, "-j", str(jobs)], capture_output=True, text=True, env=env)
+    p = subprocess.run([args.loeb, "check", *map(str, files), *loeb_options(args, files), "-j", str(jobs)], capture_output=True, text=True, env=env)
     return p.returncode, p.stdout, p.stderr
 
 
 def accept(args, files):
     """The files that Loeb accepts, each checked alone: in one run a failure blocks all that import the file."""
     env = {**os.environ, "LOEB_RUNTIME_DIR": str(HERE.parent.parent / "runtime/compiled")}
-    old = [] if args.package else ["--old"]
 
     def one(f):
         try:
-            p = subprocess.run([args.loeb, "check", str(f), *old], capture_output=True, text=True, env=env, timeout=args.limit)
+            p = subprocess.run([args.loeb, "check", str(f), *loeb_options(args, [f])], capture_output=True, text=True, env=env, timeout=args.limit)
         except subprocess.TimeoutExpired:
             return f, None, f"over {args.limit} s"
         return f, p.returncode, p.stderr.strip()
@@ -63,7 +72,7 @@ def accept(args, files):
     good = [f for f, code, _ in rows if code == 0]
     print(f"{len(files)} files, each alone: {len(good)} accepted, {sum(c == 1 for _, c, _ in rows)} rejected, "
           f"{sum(c not in (0, 1) for _, c, _ in rows)} not finished", flush=True)
-    return good, {str(f): {"exit": code, "stderr": text[-300:]} for f, code, text in rows if code != 0}
+    return good, {str(f): {"exit": code, "stderr": text[:600]} for f, code, text in rows if code != 0}
 
 
 def writable(folder):
