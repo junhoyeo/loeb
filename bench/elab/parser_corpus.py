@@ -1,11 +1,20 @@
-"""Compare a frozen parser to Lean. Resume at completed files, with at most two active files."""
+"""Compare a frozen parser to Lean. Resume at completed files, with at most two active files.
+
+--compiled measures only modules whose direct imports have an .olean on LEAN_PATH; the
+others are written to OUT.left-out.json and count as not measured. --budget SECONDS starts
+no new file after that time and exits with 3 while files are left. Every row has the digest
+of the parser, and a result file never mixes two parsers.
+"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 from parser_holdout_run import inspect
@@ -24,6 +33,28 @@ def library(lean, mathlib):
                     for p in sorted((base/name).rglob('*.lean')))
 
 
+def header_imports(text):
+    text = re.sub(r'--.*', '', re.sub(r'/-.*?-/', '', text, flags=re.S))
+    for line in filter(None, map(str.strip, text.splitlines())):
+        if line in ('module', 'prelude'):
+            continue
+        m = re.fullmatch(r'(?:public )?(?:meta )?import (?:all )?(\S+)', line)
+        if not m:
+            return
+        yield m[1]
+
+
+def missing_imports(mod, lean, mathlib, roots, known):
+    base = mathlib if mod.split('.', 1)[0] == 'Mathlib' else lean/'src/lean'
+    result = []
+    for name in header_imports((base/(mod.replace('.', '/')+'.lean')).read_text()):
+        if name not in known:
+            known[name] = any((r/(name.replace('.', '/')+'.olean')).is_file() for r in roots)
+        if not known[name]:
+            result.append(name)
+    return result
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     for k in ['lean', 'mathlib', 'oracle', 'parser', 'out']:
@@ -32,6 +63,8 @@ def main():
     ap.add_argument('--phase', default='final')
     ap.add_argument('--jobs', type=int, choices=[1, 2], default=2)
     ap.add_argument('--cache', type=Path, help='reuse existing reference dumps; otherwise discard after each file')
+    ap.add_argument('--compiled', action='store_true', help='leave out modules with an import that is not compiled')
+    ap.add_argument('--budget', type=float, help='start no new file after this many seconds')
     a = ap.parse_args()
     mods = list(library(a.lean,a.mathlib))
     if a.manifest:
@@ -39,10 +72,18 @@ def main():
         mods = m if isinstance(m,list) else m[a.phase]
     if len(set(mods)) != len(mods):
         ap.error('duplicate module in manifest')
+    selected = len(mods)
+    left_out = {}
+    if a.compiled:
+        roots, known = [Path(p) for p in os.environ['LEAN_PATH'].split(':')], {}
+        left_out = {m: gone for m in mods if (gone := missing_imports(m, a.lean, a.mathlib, roots, known))}
+        mods = [m for m in mods if m not in left_out]
     provenance = dict(parser_sha256=digest(a.parser), oracle_sha256=digest(a.oracle),
                       lean=str(a.lean.resolve()), mathlib=str(a.mathlib.resolve()),
                       lean_path=os.environ['LEAN_PATH'],
                       modules_sha256=hashlib.sha256('\n'.join(mods).encode()).hexdigest(), files=len(mods))
+    if a.compiled:
+        provenance.update(selected=selected, left_out=len(left_out))
     a.out.parent.mkdir(parents=True,exist_ok=True)
     marker = a.out.with_suffix(a.out.suffix+'.run.json')
     if marker.exists():
@@ -52,6 +93,8 @@ def main():
         ap.error('existing result file has no provenance')
     else:
         marker.write_text(json.dumps(provenance,indent=2)+'\n')
+        if a.compiled:
+            a.out.with_suffix('.left-out.json').write_text(json.dumps(left_out, indent=0)+'\n')
     old = [json.loads(line) for line in a.out.read_text().splitlines()] if a.out.exists() else []
     done = {r['module'] for r in old}
     if len(done)!=len(old) or not done.issubset(mods):
@@ -69,9 +112,16 @@ def main():
             args.probe_without_oracle = True
             return inspect(args, mod, False, env, p)
 
+    todo = [n for n in mods if n not in done]
+    begin = time.monotonic()
     with a.out.open('a') as f, ThreadPoolExecutor(max_workers=a.jobs) as pool:
-        for row in pool.map(compare,(n for n in mods if n not in done)):
-            print(json.dumps(row, ensure_ascii=False),file=f,flush=True)
+        for i in range(0, len(todo), a.jobs):
+            if a.budget is not None and time.monotonic()-begin > a.budget:
+                print(f'{len(todo)-i} modules left', file=sys.stderr)
+                raise SystemExit(3)
+            for row in pool.map(compare, todo[i:i+a.jobs]):
+                row['parser_sha256'] = provenance['parser_sha256']
+                print(json.dumps(row, ensure_ascii=False),file=f,flush=True)
 
 
 if __name__ == '__main__':
