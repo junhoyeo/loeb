@@ -1,0 +1,205 @@
+namespace loeb
+
+priv const WIRE_BLOCK_LIMIT: u64 = 1024
+
+priv fn wire_names(doc: LeanExport, node: std.json.DocNode, limit: u64) -> Vec<u64> fails { AuditInputError } {
+    wire_array(node, limit)?
+    let names: Vec<u64> = []
+    let seen = Set.new<u64>()
+    let it = node.elems()
+    while it.next(node) is .Some(item) {
+        let id = wire_name(item, doc)?
+        if !seen.insert(id) { fail .Duplicate }
+        names.push(id)
+    }
+    names
+}
+
+priv fn wire_safe(node: std.json.DocNode) fails { AuditInputError } {
+    if wire_flag(node, "isUnsafe")? { fail .UnsupportedFormat }
+}
+
+priv fn wire_decl(doc: LeanExport, node: std.json.DocNode, kind: ExportKind, size: u64) -> ExportDecl fails { AuditInputError } {
+    wire_object(node, size)?
+    ExportDecl {
+        kind, name: wire_name(wire_field(node, "name")?, doc)?,
+        params: wire_names(doc, wire_field(node, "levelParams")?, 64)?,
+        ty: wire_term(node, "type", doc)?,
+    }
+}
+
+priv fn index_export_decl(mut doc: LeanExport, move decl: ExportDecl) fails { AuditInputError } {
+    if doc.decls.len() >= 32768 { fail .Limit }
+    if export_slot(doc, decl.name).is_some() { fail .Duplicate }
+    doc.lookup.insert(doc.names[decl.name].clone(), doc.decls.len())
+    doc.decls.push(move decl)
+}
+
+priv fn read_export_decl(mut doc: LeanExport, tag: str, node: std.json.DocNode) fails { AuditInputError } {
+    if tag == "axiom" {
+        let decl = wire_decl(doc, node, .Axiom, 4)?
+        wire_safe(node)?
+        index_export_decl(mut doc, move decl)?
+        return
+    }
+    if tag == "quot" {
+        let decl = wire_decl(doc, node, .Quotient, 4)?
+        let kind = wire_text(node, "kind")?
+        let name = doc.names[decl.name]
+        if !((kind == "type" && name == "Quot") || (kind == "ctor" && name == "Quot.mk") ||
+             (kind == "lift" && name == "Quot.lift") || (kind == "ind" && name == "Quot.ind")) { fail .InvalidFormat }
+        index_export_decl(mut doc, move decl)?
+        return
+    }
+    let decl = if tag == "def" {
+        if wire_text(node, "safety")? != "safe" { fail .UnsupportedFormat }
+        let hints = wire_field(node, "hints")?
+        if hints.is_object() {
+            wire_object(hints, 1)?
+            if wire_nat(wire_field(hints, "regular")?)? > 4294967295 { fail .InvalidFormat }
+        } else {
+            let hint = wire_string(hints)?
+            if hint != "opaque" && hint != "abbrev" { fail .InvalidFormat }
+        }
+        wire_decl(doc, node, .Definition, 7)?
+    } else if tag == "opaque" {
+        wire_safe(node)?
+        wire_decl(doc, node, .Opaque, 6)?
+    } else if tag == "thm" {
+        wire_decl(doc, node, .Theorem, 5)?
+    } else { fail .UnsupportedFormat }
+    let all = wire_names(doc, wire_field(node, "all")?, WIRE_BLOCK_LIMIT)?
+    if !all.contains(decl.name) { fail .InvalidReference }
+    if all.len() != 1 { fail .UnsupportedFormat }
+    decl.value = .Some(wire_term(node, "value", doc)?)
+    index_export_decl(mut doc, move decl)?
+}
+
+priv fn wire_bit(node: std.json.DocNode, key: str) -> u64 fails { AuditInputError } {
+    if wire_flag(node, key)? { 1 } else { 0 }
+}
+
+priv fn block_names(doc: LeanExport, nodes: std.json.DocNode, mut names: Vec<u64>) fails { AuditInputError } {
+    let it = nodes.elems()
+    while it.next(nodes) is .Some(node) { names.push(wire_name(wire_field(node, "name")?, doc)?) }
+}
+
+// The block's all[] is the ordered list of inductive *types*, not the full
+// set of declarations. Keep it as a prefix of related, delimited by shape[0].
+priv fn block_types(doc: LeanExport, node: std.json.DocNode, block: Vec<u64>, count: u64) -> Vec<u64> fails { AuditInputError } {
+    let all = wire_names(doc, wire_field(node, "all")?, WIRE_BLOCK_LIMIT)?
+    if all.len() != count { fail .InvalidReference }
+    for i in 0..count { if all[i] != block[i] { fail .InvalidReference } }
+    all
+}
+
+priv fn read_export_rules(doc: LeanExport, mut decl: ExportDecl, rules: std.json.DocNode) -> u64 fails { AuditInputError } {
+    wire_array(rules, WIRE_BLOCK_LIMIT)?
+    let owner: u64 = 0
+    let seen = Set.new<u64>()
+    let it = rules.elems()
+    while it.next(rules) is .Some(rule) {
+        wire_object(rule, 3)?
+        let name = wire_name(wire_field(rule, "ctor")?, doc)?
+        let fields = wire_count(rule, "nfields")?
+        let rhs = wire_term(rule, "rhs", doc)?
+        // Nested recursors may have rules for an earlier type's constructors.
+        let .Some(slot) = export_slot(doc, name) else { fail .InvalidReference }
+        let ctor = doc.decls[slot]
+        if ctor.kind != .Constructor || ctor.num_fields != fields { fail .InvalidReference }
+        if !seen.insert(rhs) { fail .Duplicate }
+        if owner == 0 { owner = ctor.parent }
+        if owner != ctor.parent || ctor.shape[0] != decl.rules.len() { fail .InvalidReference }
+        decl.related.push(name)
+        decl.shape.push(fields)
+        decl.rules.push(rhs)
+    }
+    if owner != 0 {
+        let .Some(slot) = export_slot(doc, owner) else { fail .InvalidReference }
+        let parent = doc.decls[slot]
+        if parent.related.len() != parent.shape[0] + rules.len() { fail .InvalidReference }
+    }
+    owner
+}
+
+priv fn read_export_block(mut doc: LeanExport, mut limits: ReaderLimits, node: std.json.DocNode) fails { AuditInputError } {
+    wire_object(node, 3)?
+    let types = wire_field(node, "types")?
+    let ctors = wire_field(node, "ctors")?
+    let recs = wire_field(node, "recs")?
+    wire_array(types, WIRE_BLOCK_LIMIT)?
+    wire_array(ctors, WIRE_BLOCK_LIMIT)?
+    wire_array(recs, WIRE_BLOCK_LIMIT)?
+    if types.len() == 0 || recs.len() == 0 { fail .InvalidFormat }
+    let size = types.len() + ctors.len() + recs.len()
+    limits.members += size * types.len()
+    if size > WIRE_BLOCK_LIMIT || limits.members > 1048576 { fail .Limit }
+    let block: Vec<u64> = []
+    block_names(doc, types, mut block)?
+    block_names(doc, ctors, mut block)?
+    block_names(doc, recs, mut block)?
+
+    let start = doc.decls.len()
+    let next_ctor = types.len()
+    let type_it = types.elems()
+    while type_it.next(types) is .Some(t) {
+        let decl = wire_decl(doc, t, .Inductive, 11)?
+        wire_safe(t)?
+        decl.num_params = wire_count(t, "numParams")?
+        let nested = wire_count(t, "numNested")?
+        if recs.len() != types.len() + nested { fail .InvalidReference }
+        decl.members = block.clone()
+        decl.shape = [types.len(), wire_count(t, "numIndices")?, nested, wire_bit(t, "isRec")?, wire_bit(t, "isReflexive")?]
+        decl.related = block_types(doc, t, block, types.len())?
+        for name in wire_names(doc, wire_field(t, "ctors")?, WIRE_BLOCK_LIMIT)? {
+            if next_ctor >= types.len() + ctors.len() || block[next_ctor] != name { fail .InvalidReference }
+            next_ctor += 1
+            decl.related.push(name)
+        }
+        index_export_decl(mut doc, move decl)?
+    }
+    if next_ctor != types.len() + ctors.len() { fail .InvalidReference }
+
+    let ctor_it = ctors.elems()
+    while ctor_it.next(ctors) is .Some(c) {
+        let decl = wire_decl(doc, c, .Constructor, 8)?
+        wire_safe(c)?
+        decl.parent = wire_name(wire_field(c, "induct")?, doc)?
+        decl.num_params = wire_count(c, "numParams")?
+        decl.num_fields = wire_count(c, "numFields")?
+        let cidx = wire_count(c, "cidx")?
+        decl.shape = [cidx]
+        let .Some(slot) = export_slot(doc, decl.parent) else { fail .InvalidReference }
+        if slot < start || slot >= start + types.len() { fail .InvalidReference }
+        let parent = doc.decls[slot]
+        let offset = types.len() + cidx
+        if offset >= parent.related.len() || parent.related[offset] != decl.name ||
+           parent.num_params != decl.num_params || parent.params != decl.params { fail .InvalidReference }
+        index_export_decl(mut doc, move decl)?
+    }
+
+    let minors: u64 = 0
+    let covered = Set.new<u64>()
+    let rec_it = recs.elems()
+    while rec_it.next(recs) is .Some(r) {
+        let decl = wire_decl(doc, r, .Recursor, 11)?
+        wire_safe(r)?
+        decl.num_params = wire_count(r, "numParams")?
+        let motives = wire_count(r, "numMotives")?
+        if motives != recs.len() || decl.num_params != doc.decls[start].num_params { fail .InvalidReference }
+        decl.related = block_types(doc, r, block, types.len())?
+        decl.shape = [types.len(), wire_count(r, "numIndices")?, motives, wire_count(r, "numMinors")?, wire_bit(r, "k")?]
+        let owner = read_export_rules(doc, mut decl, wire_field(r, "rules")?)?
+        if owner != 0 && decl.related.contains(owner) && !covered.insert(owner) { fail .Duplicate }
+        minors += decl.rules.len()
+        index_export_decl(mut doc, move decl)?
+    }
+    // A nonempty local type must have exactly one full set of rules. An
+    // empty type's recursor has no rule from which to infer its owner.
+    for i in start..start + types.len() {
+        if doc.decls[i].related.len() > types.len() && !covered.contains(doc.decls[i].name) { fail .InvalidReference }
+    }
+    for i in start + types.len() + ctors.len()..doc.decls.len() {
+        if doc.decls[i].shape[3] != minors { fail .InvalidReference }
+    }
+}

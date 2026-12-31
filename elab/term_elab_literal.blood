@@ -1,0 +1,164 @@
+namespace loeb.elab
+
+priv fn term_nat_digits(s: State, stx: u64) -> str fails { ElabError } {
+    let token = term_atom(s, s.stx_arg(stx, 0))
+    let digits = token.replace("_", "")
+    let radix = if digits.starts_with("0x") || digits.starts_with("0X") { 16u32 }
+        else if digits.starts_with("0o") || digits.starts_with("0O") { 8u32 }
+        else if digits.starts_with("0b") || digits.starts_with("0B") { 2u32 }
+        else { 10u32 }
+    let start = if radix == 10 { 0u64 } else { 2u64 }
+    if start >= digits.len() { fail .Unsupported("empty numeral") }
+    let value = std.bigint.BigInt.parse_radix(digits[start..digits.len()], radix) ??
+        (fail .Unsupported("invalid numeral"))
+    value.to_str()
+}
+
+priv fn term_hex(b: u8) -> u32 fails { ElabError } {
+    if b >= 48 && b <= 57 { return (b - 48).to_u32() }
+    if b >= 65 && b <= 70 { return (b - 55).to_u32() }
+    if b >= 97 && b <= 102 { return (b - 87).to_u32() }
+    fail .Unsupported("invalid hex escape")
+}
+
+priv fn term_unquote(token: str, char: bool) -> str fails { ElabError } {
+    if token.len() < 2 { fail .Unsupported("unterminated quoted literal") }
+    if !char && token.starts_with("r") {
+        let i = 1u64
+        while i < token.len() && token.byte(i) == 35 { i += 1 }
+        if i >= token.len() || token.byte(i) != 34 || token.len() < 2*i + 1 { fail .Unsupported("raw string delimiter") }
+        let end = token.len() - i
+        if token.byte(end) != 34 { fail .Unsupported("raw string delimiter") }
+        let slice: view str = token[i+1..end]; return slice.to_owned()
+    }
+    let quote = if char { 39u8 } else { 34u8 }
+    let end = token.len() - 1
+    if token.byte(0) != quote || token.byte(end) != quote { fail .Unsupported("quoted literal delimiter") }
+    let out = ""
+    let i = 1u64
+    while i < end {
+        let d = std.text.decode_char(token, i)
+        i += d.len
+        if d.c != 92 { std.text.push_char(mut out, d.c); continue }
+        if i >= end { fail .Unsupported("truncated escape") }
+        let esc = token.byte(i)
+        i += 1
+        if esc == 110 { out.push_byte(10) }
+        else if esc == 114 { out.push_byte(13) }
+        else if esc == 116 { out.push_byte(9) }
+        else if esc == 92 || esc == 34 || esc == 39 { out.push_byte(esc) }
+        else if esc == 120 || esc == 117 {
+            let count = if esc == 120 { 2u64 } else { 4u64 }
+            if end - i < count { fail .Unsupported("truncated hex escape") }
+            let code = 0u32
+            for offset in 0..count { code = code * 16 + term_hex(token.byte(i+offset))? }
+            i += count
+            let ch = std.text.Char.check(code) ?? 0
+            std.text.push_char(mut out, ch)
+        } else if !char && esc == 10 {
+            while i < end {
+                let b = token.byte(i)
+                if b != 32 && b != 9 && b != 10 && b != 13 { break }
+                i += 1
+            }
+        } else { fail .Unsupported("unrecognized literal escape") }
+    }
+    out
+}
+
+priv fn term_literal(mut s: State, stx: u64, kind: str, expected: Option<u64>) -> u64 fails { ElabError } {
+    if kind == "str" || kind == "char" {
+        let token = term_atom(s, s.stx_arg(stx, 0)); let str_val = term_unquote(token, kind == "char")?
+        if kind == "str" { return s.terms.string(str_val) }
+        if str_val.is_empty() { fail .Unsupported("empty character") }
+        let d = std.text.decode_char(str_val, 0)
+        if d.len != str_val.len() { fail .Unsupported("invalid character") }
+        let code: u32 = d.c
+        let f = term_builtin(mut s, "Char.ofNat", [])?
+        let arg = s.terms.nat("$code")
+        return s.terms.mk(.App { fun: f, arg })
+    }
+    let raw = kind == "Lean.Parser.Term.rawNatLit"
+    let val = s.terms.nat(term_nat_digits(s, if raw { s.stx_arg(stx, 1) } else { stx })?)
+    if raw { return val }
+    let u = mk_level_mvar(mut s)?
+    let data_level = s.terms.level(.Succ { of: u })
+    let sort = s.terms.mk(.Sort { level: data_level })
+    let ty = mk_mvar(mut s, sort, .Synthetic, 0)?
+    if expected is .Some(e) { let _ = is_def_eq(mut s, ty, e, .SemiReducible)? }
+    let of_nat = term_builtin(mut s, "OfNat", [u])?
+    let cls = s.terms.apps(of_nat, [ty, val])
+    let inst = term_pending(mut s, cls, .Instance)?
+    let ctor = term_builtin(mut s, "OfNat.ofNat", [u])?
+    s.terms.apps(ctor, [ty, val, inst])
+}
+
+
+priv fn term_name_literal(mut s: State, token: str) -> u64 fails { ElabError } {
+    if token.len() < 2 || token.byte(0) != 96 { fail .Unsupported("invalid name literal") }
+    let i = 1u64
+    let name = 0u64
+    while i < token.len() {
+        let first = std.text.decode_char(token, i)
+        if first.c == 0xab {
+            i += first.len
+            let start = i
+            while i < token.len() && std.text.decode_char(token, i).c != 0xbb { i += std.text.decode_char(token, i).len }
+            if i >= token.len() { fail .Unsupported("unterminated quoted name limb") }
+            name = s.names.str(name, token[start..i].clone())
+            i += std.text.decode_char(token, i).len
+        } else {
+            let start = i
+            while i < token.len() && token.byte(i) != 46 { i += std.text.decode_char(token, i).len }
+            if start == i { fail .Unsupported("empty name limb") }
+            if first.c >= 48 && first.c <= 57 {
+                let n = std.num.parse_u64(token[start..i]) ?? (fail .Unsupported("large numeric name limb"))
+                name = s.names.num(name, n)
+            } else { name = s.names.str(name, token[start..i].clone()) }
+        }
+        if i < token.len() {
+            if token.byte(i) != 46 || i + 1 == token.len() { fail .Unsupported("invalid name literal separator") }
+            i += 1
+        }
+    }
+    name
+}
+
+priv fn term_quote_name(mut s: State, stx: u64, kind: str) -> u64 fails { ElabError } {
+    let name = if kind == "Lean.Parser.Term.quotedName" {
+        let token = term_atom(s, s.stx_arg(s.stx_arg(stx, 0), 0))
+        term_name_literal(mut s, token)?
+    } else {
+        let n = term_id(s, s.stx_arg(stx, 2))?
+        let choices = resolve_global(mut s, n)?
+        if choices.len() != 1 || choices[0].1 != 0 { fail .Unsupported("ambiguous or unresolved quoted declaration") }
+        choices[0].0
+    }
+    let limbs: Vec<u64> = []
+    let simple = true
+    while name != 0 {
+        limbs.push(name)
+        if s.names.node(name) is .Num { .. } { simple = false }
+        name = s.names.parent(name)
+    }
+    limbs.reverse()
+    if simple && !limbs.is_empty() && limbs.len() <= 8 {
+        let f = term_builtin(mut s, "Lean.Name.mkStr${limbs.len()}", [])?
+        let args = [s.terms.string(s.names.last(limb)) for limb in limbs]
+        return s.terms.apps(f, args)
+    }
+    let n = term_builtin(mut s, "Lean.Name.anonymous", [])?
+    for limb in limbs {
+        if s.names.node(limb) is .Num { value, .. } {
+            let num = s.terms.nat("$value")
+            let nat = term_builtin(mut s, "Nat", [])?
+            let inst = s.terms.apps(term_builtin(mut s, "instOfNatNat", [])?, [num])
+            let value_expr = s.terms.apps(term_builtin(mut s, "OfNat.ofNat", [0])?, [nat, num, inst])
+            n = s.terms.apps(term_builtin(mut s, "Lean.Name.num", [])?, [n, value_expr])
+        } else {
+            let text = s.terms.string(s.names.last(limb))
+            n = s.terms.apps(term_builtin(mut s, "Lean.Name.str", [])?, [n, text])
+        }
+    }
+    n
+}

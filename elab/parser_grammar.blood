@@ -1,0 +1,384 @@
+namespace loeb.elab
+
+// Grammar programs are prefix expressions. A sequence [ ... ] appends to the syntax
+// stack; alternatives < ... > restore the cursor and stack before trying again.
+// Named C., T., A. and L. productions wrap their result in the corresponding
+// Lean syntax kind. Wrappers are explicit for optional and repeated sequences.
+priv enum ParserOp {
+    Seq, Alt, Optional, Many, Many1, Rep, Opt, Indent, WithoutPos, WithPos, Group, Null,
+    Category { name: u64, prec: u64 }, Call { pc: u64 }, Look, Not, Aligned { nonempty: bool }, Separated { nonempty: bool, trailing: bool },
+    OpenBody, Hexnum, RawTick, Interpolated, SemiList { nonempty: bool }, QuotedTactic, QuotedTerm, Ws, NoWs, ColGt, ColGe, ColEq, LeadPrec, Linebreak, Hygiene, FreshHygiene, DocBody, NoLinebreak,
+    Sym { text: str }, Ref { id: u64 }, Class { tag: ParserLex }, RawIdent, Field,
+    Term { prec: u64 }, Level { prec: u64 }, Command, Node { kind: u64 }, Fail,
+}
+priv struct ParserInst { op: ParserOp, next: u64 }
+priv struct ParserGrammar {
+    code: Vec<ParserInst> = [],
+    rules: Map<u64, u64> = Map.new(),
+    names: Map<str, u64> = Map.new(),
+}
+@derive(Copy)
+priv struct ParserCursor {
+    tk: ParserTok, prev: u64, col: i64, min_prec: u64 = 0, depth: u16 = 0, quote_depth: u16 = 0,
+}
+
+priv fn parser_column(src: str, pos: u64) -> i64 {
+    let i = pos
+    let col = 0i64
+    while i > 0 {
+        i -= 1
+        let b = src.byte(i)
+        if b == 10 { break }
+        if b < 128 || b >= 192 { col += 1 }
+    }
+    col
+}
+
+priv fn parser_node(mut s: State, kind: u64, move args: Vec<u64>) -> u64 {
+    let start = 0u64
+    let end = 0u64
+    for id in args {
+        if s.stx[id].end == 0 { continue }
+        if end == 0 { start = s.stx[id].start }
+        end = s.stx[id].end
+    }
+    s.stx_node(kind, move args, start, end)
+}
+
+priv fn parser_wrap(mut s: State, mut stack: Vec<u64>, base: u64, kind: u64) {
+    let args = stack.slice(base, stack.len())
+    stack.truncate(base)
+    stack.push(parser_node(mut s, kind, move args))
+}
+
+priv fn parser_leaf(mut s: State, src: str, tk: ParserTok, atom: bool) -> u64 {
+    let raw: str = src[tk.start..tk.end].clone()
+    let node = if tk.tag == .Ident && !atom { Syntax.Ident { name: tk.name, raw: move raw, scopes: [] } }
+        else { Syntax.Atom { text: move raw } }
+    s.stx.push(SyntaxNode { node, start: tk.start, end: tk.end })
+    let id = s.stx.len() - 1
+    if atom { return id }
+    let k = match tk.tag {
+        .Num => "num", .Scientific => "scientific", .Str => "str", .Char => "char", .Name => "name", _ => return id,
+    }
+    let kind = s.name(k)
+    parser_node(mut s, kind, [id])
+}
+
+priv fn parser_advance(mut s: State, src: str, mut c: ParserCursor, end: u64) fails { ElabError } {
+    c.prev = end
+    let start = parser_space(src,end)?
+    // After a dot Lean tries fieldIdx directly; 1.foo is not a scientific literal here.
+    if end > 0 && src.byte(end-1) == 46 && start == end && parser_digit(parser_byte(src,start)) < 10 {
+        let j = start+1
+        while parser_digit(parser_byte(src,j)) < 10 { j += 1 }
+        c.tk = ParserTok { tag: .Num,start,end: j }
+    } else { c.tk = parser_token(mut s,src,start)? }
+}
+
+priv fn parser_rule_id(mut g: ParserGrammar, name: str) -> u64 {
+    if g.names.get_cloned_str(name) is .Some(id) { return id }
+    let id = g.names.len()
+    g.names.insert(name.clone(), id)
+    id
+}
+
+priv fn parser_op(mut g: ParserGrammar, t: str) -> ParserOp {
+    if t.starts_with("'") { return .Sym { text: t[1..t.len()].clone() } }
+    match t {
+        "[" => .Seq, "<" => .Alt, "rep" => .Rep, "opt" => .Opt, "?" => .Optional, "*" => .Many, "+" => .Many1,
+        "%" => .Indent, "~" => .WithoutPos, "^" => .WithPos, "group" => .Group, "null" => .Null,
+        "ws" => .Ws, "tight" => .NoWs, "gt" => .ColGt, "ge" => .ColGe, "eqCol" => .ColEq, "leadPrec" => .LeadPrec, "nl" => .Linebreak,
+        "rawTick" => .RawTick, "builtinOpenBody" => .OpenBody, "quotedTactic" => .QuotedTactic, "quotedTm" => .QuotedTerm, "sameLine" => .NoLinebreak, "hyg" => .Hygiene, "freshHyg" => .FreshHygiene, "docBody" => .DocBody, "id" => .Class(.Ident),
+        "num" => .Class(.Num), "str" => .Class(.Str), "char" => .Class(.Char), "name" => .Class(.Name),
+        "sci" => .Class(.Scientific), "rawId" => .RawIdent, "field" => .Field, "cmd" => .Command,
+        "tm" => .Term(0), "tm25" => .Term(25), "tm75" => .Term(75), "lead" => .Term(1022),
+        "arg" => .Term(1023), "max" => .Term(1024), "lv" => .Level(0), "lvMax" => .Level(1024),
+        "fail" => .Fail, _ => .Ref(parser_rule_id(mut g, t)),
+    }
+}
+
+priv fn parser_kind(mut s: State, name: str) -> Option<u64> {
+    if name.len() < 2 || name.byte(1) != 46 { return .None }
+    if name.starts_with("P.") { return .Some(s.name("Lean.Parser.${name[2..name.len()]}")) }
+    let prefix = match name.byte(0) {
+        83 => "Syntax", 67 => "Command", 84 => "Term", 65 => "Attr", 76 => "Level", 82 => "Termination", 75 => "Tactic",
+        _ => return .None,
+    }
+    let suffix = name[2..name.len()]
+    .Some(s.name("Lean.Parser.$prefix.$suffix"))
+}
+
+priv fn parser_compile(mut g: ParserGrammar, words: Vec<str>, mut at: u64) {
+    let tok = words[at].clone()
+    at += 1
+    let op = parser_op(mut g, tok)
+    let list = op is .Seq | .Alt
+    let unary = op is .Rep | .Opt | .Many | .Many1 | .Optional | .Indent | .WithPos | .WithoutPos | .Group | .Null
+    let pc = g.code.len()
+    g.code.push(ParserInst { op: move op, next: pc + 1 })
+    if list {
+        while words[at] != "]" && words[at] != ">" { parser_compile(mut g, words, mut at) }
+        at += 1
+    } else if unary { parser_compile(mut g, words, mut at) }
+    g.code[pc].next = g.code.len()
+}
+
+priv fn parser_rule(mut s: State, name: str, expr: str) {
+    let kind = parser_kind(mut s, name)
+    let id = parser_rule_id(mut s.parser.grammar, name)
+    let pc = s.parser.grammar.code.len()
+    s.parser.grammar.rules.insert(id, pc)
+    if kind is .Some(k) { s.parser.grammar.code.push(ParserInst { op: .Node(k), next: pc + 1 }) }
+    let at = 0u64
+    parser_compile(mut s.parser.grammar, expr.split(" "), mut at)
+    if kind.is_some() { s.parser.grammar.code[pc].next = s.parser.grammar.code.len() }
+}
+
+// Only alternatives, optionals and repetitions speculate. Roll back all syntax
+// stack entries from a failed branch. The per-command Pratt cache can still reference its nodes.
+priv fn parser_attempt(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>, pc: u64) -> bool fails { ElabError } {
+    let saved = c
+    let base = out.len()
+    if parser_run(mut s, src, mut c, mut out, pc)? { return true }
+    out.truncate(base)
+    c = saved
+    false
+}
+
+priv fn parser_run(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>, pc: u64) -> bool fails { ElabError } {
+    let base = out.len()
+    let stop = s.parser.grammar.code[pc].next
+    match s.parser.grammar.code[pc].op {
+        .Seq | .Alt => {
+            let alt = s.parser.grammar.code[pc].op is .Alt
+            let i = pc + 1
+            while i < stop {
+                if alt {
+                    if parser_attempt(mut s, src, mut c, mut out, i)? { return true }
+                } else if !parser_run(mut s, src, mut c, mut out, i)? { return false }
+                i = s.parser.grammar.code[i].next
+            }
+            !alt
+        },
+        .Ref(id) => {
+            let .Some(addr) = s.parser.grammar.rules.get_cloned(id) else { return false }
+            parser_run(mut s, src, mut c, mut out, addr)?
+        },
+        .Optional | .Many | .Many1 | .Rep | .Opt => {
+            let optional = s.parser.grammar.code[pc].op is .Optional | .Opt
+            let required = s.parser.grammar.code[pc].op is .Many1
+            let count = 0u64
+            loop {
+                let start = c.tk.start
+                if !parser_attempt(mut s, src, mut c, mut out, pc + 1)? { break }
+                if c.quote_depth > 0 && !out.is_empty() && s.parser.grammar.code[pc].op is .Many | .Many1 {
+                    let _ = parser_suffix_splice(mut s, src, mut c, mut out, "*", "many")?
+                }
+                count += 1
+                if optional || c.tk.start == start { break }
+            }
+            if required && count == 0 { return false }
+            if s.parser.grammar.code[pc].op is .Rep | .Opt { return true }
+            let k = s.name("null")
+            parser_wrap(mut s, mut out, base, k)
+            true
+        },
+        .Group | .Null | .Node { .. } => {
+            let k = match s.parser.grammar.code[pc].op { .Node(id) => id, .Group => s.name("group"), _ => s.name("null") }
+            if !parser_run(mut s, src, mut c, mut out, pc + 1)? { return false }
+            parser_wrap(mut s, mut out, base, k)
+            true
+        },
+        .WithPos | .WithoutPos | .Indent => {
+            let saved = c.col
+            c.col = if s.parser.grammar.code[pc].op is .WithoutPos { -1 } else { parser_column(src, c.tk.start) }
+            let result = parser_run(mut s, src, mut c, mut out, pc + 1)?
+            c.col = saved
+            result
+        },
+        .ColGe => parser_column(src, c.tk.start) >= c.col,
+        .LeadPrec => c.min_prec <= 1022,
+        .ColEq => c.col < 0 || parser_column(src, c.tk.start) == c.col,
+        .ColGt => parser_column(src, c.tk.start) > c.col,
+        .NoWs => c.tk.start == c.prev,
+        .Ws => c.tk.start != c.prev,
+        .Linebreak => src[c.prev..c.tk.start].contains("\n"),
+        .NoLinebreak => !src[c.prev..c.tk.start].contains("\n"),
+        .Sym(t) => {
+            if src[c.tk.start..c.tk.end] != t { return false }
+            out.push(parser_leaf(mut s, src, c.tk, true))
+            if t == "/--" || t == "/-!" {
+                c.prev = c.tk.end
+                let pos = parser_space(src, c.prev)?
+                c.tk = ParserTok { tag: .Unknown, start: pos, end: pos }
+            } else { parser_advance(mut s, src, mut c, c.tk.end)? }
+            true
+        },
+        .Class(tag) => {
+            if c.tk.tag != tag { return false }
+            out.push(parser_leaf(mut s, src, c.tk, false))
+            parser_advance(mut s, src, mut c, c.tk.end)?
+            true
+        },
+        .RawIdent => {
+            let (id, end) = parser_ident(mut s.names, src, c.tk.start)?
+            if end == c.tk.start { return false }
+            out.push(parser_leaf(mut s, src, ParserTok { tag: .Ident, start: c.tk.start, end, name: id }, false))
+            parser_advance(mut s, src, mut c, end)?
+            true
+        },
+        .Field => {
+            let mut_end = c.tk.start
+            if parser_byte(src, mut_end) == 48 { return false }
+            while parser_digit(parser_byte(src, mut_end)) < 10 { mut_end += 1 }
+            if mut_end == c.tk.start { return false }
+            let tk = ParserTok { tag: .Atom, start: c.tk.start, end: mut_end }
+            let atom = parser_leaf(mut s, src, tk, true)
+            let k = s.name("fieldIdx")
+            out.push(parser_node(mut s, k, [atom]))
+            parser_advance(mut s, src, mut c, mut_end)?
+            true
+        },
+        .Hygiene | .FreshHygiene => {
+            let pos = if s.parser.grammar.code[pc].op is .FreshHygiene { c.tk.start } else { c.prev }
+            let id = s.stx.len()
+            s.stx.push(SyntaxNode { node: .Ident { name: 0, raw: "", scopes: [] }, start: pos, end: pos })
+            let k = s.name("hygieneInfo")
+            out.push(parser_node(mut s, k, [id]))
+            true
+        },
+        .DocBody => {
+            let end = parser_block(src, c.tk.start)?
+            out.push(parser_leaf(mut s, src, ParserTok { tag: .Atom, start: c.tk.start, end }, true))
+            parser_advance(mut s, src, mut c, end)?
+            true
+        },
+        .OpenBody => {
+            if out.is_empty() || src[c.tk.start..c.tk.end] != "in" { return false }
+            let decl = out[out.len()-1]
+            let scopes = s.scope.scoped.len()
+            let opens = s.scope.opens.len()
+            defer s.scope.scoped.truncate(scopes)
+            defer s.scope.opens.truncate(opens)
+            let kind = s.name("Lean.Parser.Command.open")
+            let cmd = parser_node(mut s,kind,[0,decl])
+            if (try command_open(mut s,cmd)) is .Err(_) { return false }
+            let old = std.mem.replace(mut s.parser.cache,Map.new())
+            defer s.parser.cache = move old
+            out.push(parser_leaf(mut s,src,c.tk,true))
+            parser_advance(mut s,src,mut c,c.tk.end)?
+            parser_pratt(mut s,src,mut c,mut out,0,false)?
+        },
+        .RawTick => {
+            let i = c.tk.start
+            if parser_byte(src,i) != 96 { return false }
+            out.push(parser_leaf(mut s,src,ParserTok { tag: .Atom,start: i,end: i+1 },true))
+            c.prev = i+1
+            c.tk = parser_token(mut s,src,i+1)?
+            true
+        },
+        .Interpolated => parser_interpolated(mut s,src,mut c,mut out,pc+1)?,
+        .SemiList(nonempty) => {
+            let outer = c.col
+            c.col = parser_column(src,c.tk.start)
+            defer c.col = outer
+            let inner = pc+1
+            if parser_attempt(mut s,src,mut c,mut out,inner)? {
+                loop {
+                    let start = c.tk.start
+                    if src[c.tk.start..c.tk.end] == ";" {
+                        out.push(parser_leaf(mut s,src,c.tk,true))
+                        parser_advance(mut s,src,mut c,c.tk.end)?
+                        if parser_column(src,c.tk.start) < c.col || !parser_attempt(mut s,src,mut c,mut out,inner)? { break }
+                    } else {
+                        if parser_column(src,c.tk.start) != c.col || !src[c.prev..c.tk.start].contains("\n") { break }
+                        let k = s.name("null"); let checkpoint = out.len()
+                        out.push(parser_node(mut s,k,[]))
+                        if !parser_attempt(mut s,src,mut c,mut out,inner)? { out.truncate(checkpoint); break }
+                    }
+                    if c.tk.start == start { return false }
+                }
+            } else if nonempty { return false }
+            let k = s.name("null")
+            parser_wrap(mut s,mut out,base,k)
+            true
+        },
+        .Hexnum => {
+            let start = c.tk.start
+            let end = parser_digits(src,start,16,true) ?? start
+            if end == start { return false }
+            let atom = parser_leaf(mut s,src,ParserTok { tag: .Atom,start,end }, true)
+            let k = s.name("hexnum")
+            out.push(parser_node(mut s,k,[atom]))
+            parser_advance(mut s,src,mut c,end)?
+            true
+        },
+        .QuotedTactic => {
+            c.quote_depth += 1
+            let cat = s.name("tactic")
+            let ok = parser_category(mut s,src,mut c,mut out,cat,0)?
+            c.quote_depth -= 1
+            ok
+        },
+        .QuotedTerm => {
+            c.quote_depth += 1
+            let ok = parser_pratt(mut s, src, mut c, mut out, 0, false)?
+            c.quote_depth -= 1
+            ok
+        },
+        .Call(p) => parser_run(mut s,src,mut c,mut out,p)?,
+        .Category { name, prec } => parser_category(mut s,src,mut c,mut out,name,prec)?,
+        .Look | .Not => {
+            let saved = c
+            let ok = parser_run(mut s,src,mut c,mut out,pc+1)?
+            out.truncate(base)
+            c = saved
+            if s.parser.grammar.code[pc].op is .Look { ok } else { !ok }
+        },
+        .Separated { nonempty, trailing } => {
+            let elem = pc+1
+            let sep = s.parser.grammar.code[elem].next
+            if parser_attempt(mut s,src,mut c,mut out,elem)? {
+                loop {
+                    let start = c.tk.start
+                    if !parser_attempt(mut s,src,mut c,mut out,sep)? { break }
+                    if !parser_attempt(mut s,src,mut c,mut out,elem)? {
+                        if !trailing { return false }
+                        break
+                    }
+                    if c.tk.start == start { return false }
+                }
+            } else if nonempty { return false }
+            let k = s.name("null")
+            parser_wrap(mut s,mut out,base,k)
+            true
+        },
+        .Aligned(nonempty) => {
+            let saved = c.col
+            c.col = parser_column(src,c.tk.start)
+            defer c.col = saved
+            let count = 0u64
+            while parser_column(src,c.tk.start) >= c.col {
+                let pos = c.tk.start
+                if !parser_attempt(mut s,src,mut c,mut out,pc+1)? { break }
+                if pos == c.tk.start { return false }
+                count += 1
+            }
+            if count == 0 && nonempty { return false }
+            let k = s.name("null")
+            parser_wrap(mut s,mut out,base,k)
+            true
+        },
+        .Term(prec) => parser_pratt(mut s, src, mut c, mut out, prec, false)?,
+        .Level(prec) => parser_pratt(mut s, src, mut c, mut out, prec, true)?,
+        .Command => parser_command_core(mut s, src, mut c, mut out)?,
+        .Fail => false,
+    }
+}
+
+priv fn parser_named(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>, rule: str) -> bool fails { ElabError } {
+    let .Some(id) = s.parser.grammar.names.get_cloned_str(rule) else { return false }
+    let .Some(pc) = s.parser.grammar.rules.get_cloned(id) else { return false }
+    parser_attempt(mut s, src, mut c, mut out, pc)?
+}

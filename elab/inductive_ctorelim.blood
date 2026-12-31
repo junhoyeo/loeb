@@ -1,0 +1,167 @@
+namespace loeb.elab
+
+priv fn induct_max_args(ts: Terms, l: u64, mut xs: Vec<u64>) {
+    if ts.level_at(l) is .Max { a, b } {
+        induct_max_args(ts, a, mut xs)
+        induct_max_args(ts, b, mut xs)
+    } else { xs.push(l) }
+}
+
+/// Lean.Meta.reassocMax after Level.normalize.
+priv fn induct_table_level(mut s: State, l: u64) -> u64 {
+    let seen: Map<u64,u64> = Map.new()
+    let v = meta_norm_level_core(.Some(s.names),mut s.terms,l,mut seen)
+    let xs: Vec<u64> = []
+    induct_max_args(s.terms,v,mut xs)
+    let j = xs.len()-1
+    let r = xs[j]
+    while j != 0 { j -= 1; r = s.terms.level(.Max { a: xs[j], b: r }) }
+    r
+}
+
+priv fn induct_nat_table(mut s: State, idx: u64, sort: u64, univ: u64, es: Vec<u64>, start: u64, stop: u64) -> u64 fails { ElabError } {
+    if start+1 == stop { return es[start] }
+    let mid = (start+stop)/2
+    let lo = induct_nat_table(mut s,idx,sort,univ,es,start,mid)?
+    let hi = induct_nat_table(mut s,idx,sort,univ,es,mid,stop)?
+    let limit = s.terms.nat("${mid-1}")
+    let cond = induct_builtin_app(mut s,"Nat.ble",[],[idx,limit])?
+    induct_builtin_app(mut s,"cond",[univ],[sort,cond,lo,hi])?
+}
+
+priv fn induct_put_elim(mut s: State, name: u64, params: Vec<u64>, value: u64, mut added: Set<u64>) fails { ElabError } {
+    let ty = infer_type(mut s,value)?
+    induct_aux_def(mut s,name,params,ty,value)?
+    let _ = added.insert(name)
+    let _ = s.env.protected.insert(name)
+}
+
+/// Lean.Meta.mkCtorElimType / mkIndCtorElim / mkConstructorElim.
+/// All three share the casesOn telescope. The lifted branch types are also
+/// the exact result of looking up a literal constructor index in the table.
+priv fn induct_ctor_elims(mut s: State, ind: ConstInfo, mut added: Set<u64>) fails { ElabError } {
+    let .Inductive { ctors, nparams, nindices, .. } = ind.kind else { fail .Unsupported("constructor elimination target") }
+    if ctors.len() <= 1 || s.terms.at(induct_pi_end(s.terms,ind.ty)) is .Sort(0) { return }
+    let idx_name = s.names.str(ind.name,"ctorIdx")
+    if (find_const(mut s,idx_name)?).is_none() { return }
+    let cn = s.names.str(ind.name,"casesOn")
+    let .Some(ci) = find_const(mut s,cn)? else { fail .Unsupported("constructor elimination requires casesOn") }
+    let cases = s.env.consts[ci].clone()
+    if cases.params.len() != ind.params.len()+1 { return }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let xs: Vec<u64> = []
+    let _ = induct_open(mut s,cases.ty,mut xs,std.u64.MAX)
+    let ps = xs.slice(0,nparams)
+    let pre = xs.slice(0,nparams+1)
+    let motive = xs[nparams]
+    let end = nparams+nindices+2
+    let majors = xs.slice(nparams+1,end)
+    let alts = xs.slice(end,xs.len())
+    if alts.len() != ctors.len() { fail .Unsupported("malformed casesOn telescope") }
+    let us = induct_levels(mut s.terms,cases.params)
+    let original = induct_levels(mut s.terms,ind.params)
+    let nat = term_builtin(mut s,"Nat",[])?
+    let one = s.terms.level(.Succ(0))
+    let kn = s.name("ctorIdx")
+    let idx = induct_local(mut s,kn,nat,.Default)
+    let types: Vec<u64> = []
+    let levels: Vec<u64> = []
+    let u: u64 = 0
+    for alt in alts {
+        let ty = induct_decl(s,alt)?.ty
+        let l = term_type_level(mut s,ty)?
+        types.push(ty)
+        levels.push(l)
+        u = term_level_max(mut s.terms,u,l,false)
+    }
+    u = induct_table_level(mut s,u)
+    let u1 = induct_table_level(mut s,term_level_max(mut s.terms,u,one,false))
+    let sort = s.terms.mk(.Sort(u1))
+    let lifted: Vec<u64> = []
+    for i in 0..alts.len() { lifted.push(induct_builtin_app(mut s,"PULift",[u,levels[i]],[types[i]])?) }
+    let table = induct_nat_table(mut s,idx,sort,s.terms.level(.Succ(u1)),lifted,0,alts.len())?
+    let table_bs = pre.clone()
+    table_bs.push(idx)
+    let tn = s.names.str(ind.name,"ctorElimType")
+    induct_put_elim(mut s,tn,cases.params,mk_lambda(mut s,table_bs,table)?,mut added)?
+
+    let f = s.terms.mk(.Const { name: tn, levels: us })
+    let family = s.terms.apps(f,pre)
+    let ity = s.terms.apps(family,[idx])
+    let idx_fn = s.terms.mk(.Const { name: idx_name, levels: original })
+    let applied = s.terms.apps(s.terms.apps(idx_fn,ps),majors)
+    let ety = induct_builtin_app(mut s,"Eq",[one],[nat,idx,applied])?
+    let hn = s.name("h")
+    let h = induct_local(mut s,hn,ety,.Default)
+    let kname = s.name("k")
+    let k = induct_local(mut s,kname,ity,.Default)
+    let arrow_name = term_fresh_binder_name(mut s,"x")
+    let x = induct_local(mut s,arrow_name,ety,.Default)
+    let mbody = mk_pi(mut s,[x],s.terms.apps(motive,majors))?
+    let m = mk_lambda(mut s,majors,mbody)?
+    let cases_fn = s.terms.mk(.Const { name: cn, levels: us })
+    let c = s.terms.apps(s.terms.apps(cases_fn,ps),[m])
+    c = s.terms.apps(c,majors)
+    for i in 0..ctors.len() {
+        let zs: Vec<u64> = []
+        let ctor = s.terms.mk(.Const { name: ctors[i], levels: original })
+        let ctor_ty = infer_type(mut s,s.terms.apps(ctor,ps))?
+        let _ = induct_open(mut s,ctor_ty,mut zs,std.u64.MAX)
+        let lit = s.terms.nat("$i")
+        let eq = induct_builtin_app(mut s,"Eq",[one],[nat,idx,lit])?
+        let heq = induct_local(mut s,hn,eq,.Default)
+        let ndrec = induct_builtin_app(mut s,"Eq.ndrec",[u1,one],[nat,idx,family,k,lit,heq])?
+        let down = induct_builtin_app(mut s,"PULift.down",[u,levels[i]],[types[i],ndrec])?
+        let branch = s.terms.apps(down,zs)
+        zs.push(heq)
+        c = s.terms.apps(c,[mk_lambda(mut s,zs,branch)?])
+    }
+    c = s.terms.apps(c,[h])
+    let bs = table_bs.clone()
+    bs.append_copy(majors)
+    bs.push(h)
+    bs.push(k)
+    let en = s.names.str(ind.name,"ctorElim")
+    induct_put_elim(mut s,en,cases.params,mk_lambda(mut s,bs,c)?,mut added)?
+
+    let elim = s.terms.mk(.Const { name: en, levels: us })
+    let tag = s.name("elab_as_elim")
+    let tagged: Vec<u64> = []
+    for i in 0..ctors.len() {
+        let lit = s.terms.nat("$i")
+        let eq = induct_builtin_app(mut s,"Eq",[one],[nat,applied,lit])?
+        let heq = induct_local(mut s,hn,eq,.Default)
+        let symm = induct_builtin_app(mut s,"Eq.symm",[one],[nat,applied,lit,heq])?
+        let up = induct_builtin_app(mut s,"PULift.up",[u,levels[i]],[types[i],alts[i]])?
+        let args = pre.clone()
+        args.push(lit)
+        args.append_copy(majors)
+        args.push(symm)
+        args.push(up)
+        let val = s.terms.apps(elim,args)
+        let binders = pre.clone()
+        binders.append_copy(majors)
+        binders.push(heq)
+        binders.push(alts[i])
+        let n = s.names.str(ctors[i],"elim")
+        induct_put_elim(mut s,n,cases.params,mk_lambda(mut s,binders,val)?,mut added)?
+        tagged.push(n)
+    }
+    let tags = s.env.attributes.remove(tag) ?? []
+    tags.append_copy(tagged)
+    s.env.attributes.insert(tag,move tags)
+}
+
+pub fn induct_gen_constructor_elims(mut s: State, name: u64) fails { ElabError } {
+    let first = s.env.consts.len()
+    let added: Set<u64> = Set.new()
+    errdefer induct_restore_env(mut s,first,added)
+    let idx = s.names.str(name,"ctorIdx")
+    let existed = (find_const(mut s,idx)?).is_some()
+    induct_ctor_idx(mut s,name)?
+    if !existed && s.env.by_name.contains(idx) { let _ = added.insert(idx) }
+    let .Some(id) = find_const(mut s,name)? else { fail .Unsupported("missing constructor elimination target") }
+    let info = s.env.consts[id].clone()
+    induct_ctor_elims(mut s,info,mut added)?
+}

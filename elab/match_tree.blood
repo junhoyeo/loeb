@@ -1,0 +1,185 @@
+namespace loeb.elab
+
+priv struct MatchRow {
+    index: u64,
+    pats: Vec<u64>,
+    rhs: u64,
+}
+
+priv fn match_remove_at(xs: Vec<u64>, col: u64) -> Vec<u64> {
+    [xs[i] for i in 0..xs.len() if i != col]
+}
+
+/// Row-major constructor splitting. Unsupported mixtures must not silently produce a dense
+/// tree where Lean would introduce a sparse eliminator.
+priv fn match_decide(mut s: State, vars: Vec<u64>, goal: u64, rows: Vec<MatchRow>, uelim: u64, mut used: Set<u64>, pos: u64) -> u64 fails { ElabError } {
+    s.tick()?
+    if rows.is_empty() {
+        if vars.is_empty() { fail .Unsupported("missing case requiring contradiction search") }
+        let ty = infer_type(mut s, vars[0])?
+        let fam = match_family(mut s, ty)?
+        if !fam.indices.is_empty() {
+            if vars.len() != 1 { fail .Unsupported("multiple indexed nomatch discriminants") }
+            let false_ty = match_const(mut s,s.name("False"),0)
+            let contra = match_index_cases(mut s,fam,vars[0],false_ty,rows,0,mut used,pos)?
+            return match_builtin_app(mut s,"False.elim",[uelim],[goal,contra])?
+        }
+        if !fam.ctors.is_empty() { fail .Unsupported("missing case requiring contradiction search") }
+        let n = s.names.str(fam.induct, "casesOn")
+        let .Some(ci) = find_const(mut s, n)? else { fail .Unsupported("missing empty eliminator") }
+        let us = s.terms.list_at(fam.levels)
+        let ls: Vec<u64> = []
+        if s.env.consts[ci].params.len() == us.len() + 1 { ls.push(0) }
+        ls.append_copy(us)
+        let false_ty = match_const(mut s, s.name("False"), 0)
+        let motive = s.terms.mk(.Lam { name: s.name("x"), info: .Default, ty, body: false_ty })
+        let args = fam.params.clone()
+        args.push(motive)
+        args.push(vars[0])
+        let absurd = s.terms.apps(match_const(mut s, n, s.terms.list(move ls)), args)
+        return s.terms.apps(match_const(mut s, s.name("False.elim"), s.terms.list([uelim])), [goal, absurd])
+    }
+    for i in 0..rows.len() {
+        for j in 0..vars.len() {
+            let p = rows[i].pats[j]
+            if match_as(mut s, p) is .Some(a) {
+                let updated = rows.clone()
+                updated[i].pats[j] = a[2]
+                let args: Vec<u64> = [vars[j], match_eq(mut s, a[0], vars[j], .None)?]
+                let rhs = s.terms.abstract_over(rows[i].rhs, [a[1], a[3]])
+                updated[i].rhs = s.terms.instantiate(rhs, args)
+                return match_decide(mut s, vars, goal, updated, uelim, mut used, pos)?
+            }
+            if !(s.terms.at(p) is .FVar { .. }) { break }
+        }
+    }
+    let first = rows[0]
+    let split: Option<u64> = .None
+    for i in 0..vars.len() {
+        if !(s.terms.at(first.pats[i]) is .FVar { .. }) { split = .Some(i); break }
+    }
+    let .Some(col) = split else {
+        used.insert(first.index)
+        let b = s.terms.abstract_over(first.rhs, first.pats)
+        return s.terms.instantiate(b, vars)
+    }
+    let literal = false
+    let ctor_present = false
+    for row in rows {
+        let p = row.pats[col]
+        if (match_nat_digits(mut s, p)).is_some() || s.terms.at(p) is .StrLit { .. } { literal = true }
+        else if !(s.terms.at(p) is .FVar { .. }) { ctor_present = true }
+    }
+    if literal {
+        if !ctor_present { return match_value_cases(mut s, vars, goal, rows, col, uelim, mut used, pos)? }
+        let expanded = match_expand_nats(mut s, rows, col)?
+        return match_decide(mut s, vars, goal, expanded, uelim, mut used, pos)?
+    }
+    let x = vars[col]
+    let .FVar { id } = s.terms.at(x) else { fail .Unsupported("non-variable matcher column") }
+    let fam = match_family(mut s, s.fvars[id].ty)?
+    if !fam.indices.is_empty() {
+        if vars.len() != 1 { fail .Unsupported("indexed match with other live columns") }
+        return match_index_cases(mut s,fam,x,goal,rows,uelim,mut used,pos)?
+    }
+    let selected: Vec<u64> = []
+    let wildcard = false
+    for row in rows {
+        if s.terms.at(row.pats[col]) is .FVar { .. } { wildcard = true }
+        else if s.terms.at(s.terms.head(row.pats[col])) is .Const { name, .. } && !selected.contains(name) { selected.push(name) }
+    }
+    let sparse = wildcard && selected.len() < fam.ctors.len() &&
+        (s.scope.options.get_cloned(s.name("backward.match.sparseCases")) ?? "true") == "true" &&
+        (find_const(mut s, s.name("Nat.hasNotBit"))?).is_some() &&
+        (find_const(mut s, s.names.str(fam.induct, "ctorIdx"))?).is_some()
+    if !sparse { selected = fam.ctors.clone() }
+    let other = match_remove_at(vars, col)
+    let reverted: Vec<u64> = []
+    let deps: Vec<u64> = [x]
+    for v in other {
+        let .FVar { id: j } = s.terms.at(v) else { fail .Unsupported("dependent matcher column") }
+        if s.terms.facts[s.terms.abstract_over(s.fvars[j].ty, deps)].loose != 0 {
+            reverted.push(v)
+            deps.push(v)
+        }
+    }
+    let elim_goal = mk_pi(mut s, reverted, goal)?
+    let elim_level = if reverted.is_empty() { uelim } else { match_sort_level(mut s, elim_goal)? }
+    let cases = if sparse { match_sparse_name(mut s, fam, selected)? } else { s.names.str(fam.induct, "casesOn") }
+    let .Some(ci) = find_const(mut s, cases)? else { fail .Unsupported("missing casesOn") }
+    let levels = s.terms.list_at(fam.levels)
+    let case_levels: Vec<u64> = []
+    if s.env.consts[ci].params.len() == levels.len() + 1 {
+        case_levels.push(elim_level)
+    } else if elim_level != 0 || s.env.consts[ci].params.len() != levels.len() {
+        fail .Unsupported("restricted inductive elimination")
+    }
+    case_levels.append_copy(levels)
+    let motive = s.terms.mk(.Lam {
+        name: s.name("x"), ty: fam.ty, body: s.terms.abstract_over(elim_goal, [x]), info: .Default,
+    })
+    let args = fam.params.clone()
+    args.push(motive)
+    args.push(x)
+    let saved = s.ctx
+    defer s.ctx = saved
+    for ctor in selected {
+        s.ctx = saved
+        let (tel, nfields) = match_ctor_fields(mut s, fam, ctor)?
+        let fields: Vec<u64> = []
+        for _ in 0..nfields {
+            let .Pi { name, ty, body, .. } = s.terms.at(tel) else { fail .Unsupported("constructor field telescope") }
+            let field = match_local(mut s, name, ty)
+            fields.push(field)
+            tel = s.terms.instantiate(body, [field])
+        }
+        let ctor_args = fam.params.clone()
+        ctor_args.append_copy(fields)
+        let v = s.terms.apps(match_const(mut s, ctor, fam.levels), ctor_args)
+        let branch_rows: Vec<MatchRow> = []
+        for row in rows {
+            let p = row.pats[col]
+            let rhs = s.terms.instantiate(s.terms.abstract_over(row.rhs, [x]), [v])
+            let ps = if s.terms.at(p) is .FVar { .. } {
+                rhs = s.terms.instantiate(s.terms.abstract_over(rhs, [p]), [v])
+                fields.clone()
+            } else if s.terms.at(s.terms.head(p)) is .Const { name, .. } && name == ctor {
+                s.terms.args(p).slice(fam.params.len(), ctor_args.len())
+            } else { continue }
+            ps.append_move(match_remove_at(row.pats, col))
+            branch_rows.push(MatchRow { index: row.index, pats: move ps, rhs })
+        }
+        if branch_rows.is_empty() && nfields == 0 && other.is_empty() && !s.terms.facts[fam.ty].fvar {
+            fail .Message { text: "Missing cases: ${s.names.show(ctor)}", pos }
+        }
+        let branch_vars = fields.clone()
+        let intro = fields.clone()
+        let from: Vec<u64> = [x]
+        let to: Vec<u64> = [v]
+        for y in other {
+            if reverted.contains(y) {
+                let .FVar { id: j } = s.terms.at(y) else { fail .Unsupported("reverted matcher column") }
+                let d = s.fvars[j]
+                let ty = s.terms.instantiate(s.terms.abstract_over(d.ty, from), to)
+                let y_new = match_local(mut s, d.name, ty)
+                branch_vars.push(y_new)
+                intro.push(y_new)
+                from.push(y)
+                to.push(y_new)
+            } else { branch_vars.push(y) }
+        }
+        let target = s.terms.instantiate(s.terms.abstract_over(goal, from), to)
+        let body = match_decide(mut s, branch_vars, target, branch_rows, uelim, mut used, pos)?
+        args.push(mk_lambda(mut s, intro, body)?)
+    }
+    if sparse {
+        s.ctx = saved
+        if !reverted.is_empty() { fail .Unsupported("sparse catch-all with dependent columns") }
+        let fallback = [row.clone() for row in rows if s.terms.at(row.pats[col]) is .FVar { .. }]
+        let rhs = match_decide(mut s, vars, goal, fallback, uelim, mut used, pos)?
+        let hyp_ty = match_not_bit(mut s, fam, match_mask(mut s, fam.ctors, selected), x)
+        args.push(s.terms.mk(.Lam { name: s.name("h"), info: .Default, ty: hyp_ty, body: rhs }))
+    }
+    let elim = s.terms.apps(match_const(mut s, cases, s.terms.list(move case_levels)), args)
+    s.terms.apps(elim, reverted)
+}

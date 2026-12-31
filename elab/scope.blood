@@ -1,10 +1,153 @@
 namespace loeb.elab
 
-/// Namespaces, open declarations, sections, variables, universes, options. Owner: commands.
-pub struct ScopeState {}
+pub enum CommandOpen { Simple { ns: u64, hiding: Vec<u64> }, Explicit { alias: u64, target: u64 } }
 
-/// Lean's `resolveGlobalName`: the constants that the identifier can mean, each with the rest
-/// of the name that is field access.
+priv struct CommandFrame {
+    header: u64, ns: u64, ctx: u64, universes: u64, opens: u64, scoped: u64,
+    included: Vec<u64>, omitted: Vec<u64>, options: Map<u64, str>,
+    noncomputable: bool, public_scope: bool, expose: bool,
+}
+
+pub struct ScopeState {
+    curr_namespace: u64 = 0, main_module: u64 = 0, module_mode: bool = false,
+    universes: Vec<u64> = [], opens: Vec<CommandOpen> = [], scoped: Vec<u64> = [],
+    included: Vec<u64> = [], omitted: Vec<u64> = [], options: Map<u64, str> = Map.new(),
+    noncomputable: bool = false, public_scope: bool = false, expose: bool = false,
+    spellings: Vec<(u64,u64,Vec<u64>)> = [],
+    inherited_docs: Map<u64,u64> = Map.new(),
+    incomplete_aux: Option<str> = .None,
+    frames: Vec<CommandFrame> = [],
+}
+
+priv fn command_private_name(mut s: State, name: u64) -> u64 {
+    let h = s.name("_private")
+    let m = s.names.append(h, s.scope.main_module)
+    let prefix = s.names.num(m, 0)
+    s.names.append(prefix, name)
+}
+
+priv fn command_lookup(mut s: State, name: u64) -> Option<u64> fails { ElabError } {
+    if find_const(mut s, name)?.is_some() { return .Some(name) }
+    if s.scope.main_module != 0 {
+        let p = command_private_name(mut s, name)
+        if find_const(mut s, p)?.is_some() { return .Some(p) }
+    }
+    .None
+}
+
+priv fn command_aliases(s: State, name: u64, skip: bool, mut out: Vec<u64>) {
+    if s.env.aliases.get_view(name) is .Some(xs) {
+        for x in xs { if !skip || !s.env.protected.contains(x) { out.push(x) } }
+    }
+}
+
+priv fn command_qualified(mut s: State, ns: u64, name: u64, mut out: Vec<u64>) fails { ElabError } {
+    let n = s.names.append(ns, name)
+    let atomic = s.names.parent(name) == 0
+    if !atomic || !s.env.protected.contains(n) {
+        if command_lookup(mut s, n)? is .Some(x) { out.push(x) }
+    }
+    command_aliases(s, n, atomic, mut out)
+}
+
+priv fn command_replace_prefix(mut ns: Names, n: u64, old: u64, new_name: u64) -> Option<u64> {
+    if n == old { return .Some(new_name) }
+    if n == 0 { return .None }
+    let .Some(p) = command_replace_prefix(mut ns, ns.parent(n), old, new_name) else { return .None }
+    match ns.node(n) {
+        .Str { .. } => .Some(ns.str(p, ns.last(n))),
+        .Num { value, .. } => .Some(ns.num(p, value)),
+        .Anonymous => .None,
+    }
+}
+
+priv fn command_resolve_id(mut s: State, id: u64) -> Vec<u64> fails { ElabError } {
+    let out: Vec<u64> = []
+    let ns = s.scope.curr_namespace
+    while ns != 0 {
+        command_qualified(mut s, ns, id, mut out)?
+        if !out.is_empty() { return out }
+        ns = s.names.parent(ns)
+    }
+    let atomic = s.names.parent(id) == 0
+    if !atomic {
+        let root = s.name("_root_")
+        let exact = command_replace_prefix(mut s.names, id, root, 0) ?? id
+        if command_lookup(mut s, exact)? is .Some(n) { return [n] }
+    }
+    command_aliases(s, id, atomic, mut out)
+    // Lean folds newest first and prepends each group; the resulting order is oldest first.
+    for i in 0..s.scope.opens.len() {
+        match s.scope.opens[i] {
+            .Simple { ns, hiding } => if !hiding.contains(id) { command_qualified(mut s, ns, id, mut out)? },
+            .Explicit { alias, target } => {
+                if alias == id { out.push(target) }
+                else if command_replace_prefix(mut s.names, id, alias, target) is .Some(n) && find_const(mut s, n)?.is_some() { out.push(n) }
+            },
+        }
+    }
+    if s.scope.main_module != 0 {
+        let p = command_private_name(mut s, id)
+        if find_const(mut s, p)?.is_some() { out.push(p) }
+    }
+    if find_const(mut s, id)?.is_some() { out.push(id) }
+    out
+}
+
+/// Lean's ResolveName.resolveGlobalName: return the first projection split with any candidates.
 pub fn resolve_global(mut s: State, name: u64) -> Vec<(u64, u64)> fails { ElabError } {
-    fail .Unsupported("resolve_global")
+    let fields: u64 = 0
+    let n = name
+    while s.names.node(n) is .Str { parent, .. } {
+        let candidates = command_resolve_id(mut s, n)?
+        if !candidates.is_empty() {
+            let seen: Set<u64> = Set.new()
+            let out: Vec<(u64, u64)> = []
+            for candidate in candidates { if seen.insert(candidate) { out.push((candidate, fields)) } }
+            return out
+        }
+        let limb = s.names.str(0, s.names.last(n))
+        fields = s.names.append(limb, fields)
+        n = parent
+    }
+    []
+}
+
+priv fn command_push_scope(mut s: State, header: u64, ns: bool) {
+    s.scope.frames.push(CommandFrame {
+        header, ns: s.scope.curr_namespace, ctx: s.ctx, universes: s.scope.universes.len(),
+        opens: s.scope.opens.len(), scoped: s.scope.scoped.len(), included: s.scope.included.clone(),
+        omitted: s.scope.omitted.clone(), options: s.scope.options.clone(), noncomputable: s.scope.noncomputable,
+        public_scope: s.scope.public_scope, expose: s.scope.expose,
+    })
+    if ns {
+        s.scope.curr_namespace = s.names.append(s.scope.curr_namespace, header)
+        let _ = s.env.namespaces.insert(s.scope.curr_namespace)
+        s.scope.scoped.push(s.scope.curr_namespace)
+    }
+}
+
+priv fn command_end_scope(mut s: State, header: u64, pos: u64) fails { ElabError } {
+    let limbs = command_limbs(s.names, header)
+    let n = std.num.max(1, limbs.len())
+    let size = s.scope.frames.len()
+    if n > size { fail .Message { text: "invalid 'end': insufficient open scopes", pos } }
+    for i in 0..n {
+        let h = if header == 0 { 0 } else { s.names.str(0, s.names.last(limbs[i])) }
+        if s.scope.frames[size - n + i].header != h { fail .Message { text: "invalid 'end': scope name mismatch", pos } }
+    }
+    for _ in 0..n {
+        let frame = s.scope.frames.pop() ?? fail ElabError.Message { text: "missing scope", pos }
+        s.scope.curr_namespace = frame.ns
+        s.ctx = frame.ctx
+        s.scope.universes.truncate(frame.universes)
+        s.scope.opens.truncate(frame.opens)
+        s.scope.scoped.truncate(frame.scoped)
+        s.scope.included = frame.included
+        s.scope.omitted = frame.omitted
+        s.scope.options = frame.options
+        s.scope.noncomputable = frame.noncomputable
+        s.scope.public_scope = frame.public_scope
+        s.scope.expose = frame.expose
+    }
 }

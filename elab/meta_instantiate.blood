@@ -1,0 +1,165 @@
+namespace loeb.elab
+
+priv fn meta_level_visit(mut s: State, u: u64, mut seen: Map<u64, u64>) -> u64 {
+    if seen.get_cloned(u) is .Some(r) { return r }
+    let r = match s.terms.level_at(u) {
+        .MVar { id } => if s.level_mvars[id] is .Some(v) { meta_level_visit(mut s, v, mut seen) } else { u },
+        .Succ { of } => {
+            let v = meta_level_visit(mut s, of, mut seen)
+            s.terms.level(.Succ { of: v })
+        },
+        .Max { a, b } | .IMax { a, b } => {
+            let x = meta_level_visit(mut s, a, mut seen)
+            let y = meta_level_visit(mut s, b, mut seen)
+            if s.terms.level_at(u) is .Max { s.terms.level(.Max { a: x, b: y }) }
+            else { s.terms.level(.IMax { a: x, b: y }) }
+        },
+        .Zero | .Param { .. } => u,
+    }
+    seen.insert(u, r)
+    r
+}
+
+priv struct MetaVisit {
+    terms: Map<u64, u64> = Map.new(),
+    levels: Map<u64, u64> = Map.new(),
+    revert: Option<u64> = .None,
+    exempt: Vec<u64> = [],
+}
+
+pub fn instantiate_mvars(mut s: State, t: u64) -> u64 fails { ElabError } {
+    let facts = s.terms.facts[t]
+    if !facts.mvar && !facts.level_mvar { return t }
+    let v = MetaVisit {}
+    meta_visit(mut s, t, mut v)?
+}
+
+priv fn meta_revert_deps(mut s: State, x: u64, exempt: Vec<u64>, e: u64) -> u64 fails { ElabError } {
+    if !s.terms.facts[e].mvar { return e }
+    let .FVar { id } = s.terms.at(x) else { return e }
+    let v = MetaVisit { revert: .Some(id), exempt: exempt.clone() }
+    meta_visit(mut s, e, mut v)?
+}
+
+priv fn meta_revert_one(mut s: State, id: u64, fvar: u64) -> u64 fails { ElabError } {
+    let d = s.mvars[id]
+    let x = s.terms.mk(.FVar { id: fvar })
+    let m = s.terms.mk(.MVar { id })
+    if !meta_ctx_has(s, d.ctx, fvar) { return m }
+    // Reuse existing local ids; moving a dependent declaration to the smaller
+    // context would make its type ill-scoped. Revert such declarations too.
+    let c = d.ctx
+    let tail: Vec<u64> = []
+    while s.contexts[c].fvar != fvar {
+        tail.push(s.contexts[c].fvar)
+        c = s.contexts[c].parent
+    }
+    c = s.contexts[c].parent
+    let xs: Vec<u64> = [x]
+    tail.reverse()
+    for fid in tail {
+        let l = s.fvars[fid]
+        if s.terms.facts[l.ty].mvar { fail .Unsupported("metavariable in forward dependency") }
+        let dep = s.terms.abstract_over(l.ty, xs) != l.ty
+        if l.value is .Some(val) {
+            if s.terms.facts[val].mvar { fail .Unsupported("metavariable in forward dependency") }
+            dep = dep || s.terms.abstract_over(val, xs) != val
+        }
+        if dep { xs.push(s.terms.mk(.FVar { id: fid })) }
+        else {
+            s.contexts.push(Context { parent: c, fvar: fid })
+            c = s.contexts.len() - 1
+        }
+    }
+    let args: Vec<u64> = []
+    for var in xs {
+        let .FVar { id: fid } = s.terms.at(var) else { fail .Unsupported("metavariable forward dependency") }
+        if s.fvars[fid].value.is_none() { args.push(var) }
+        else if d.kind == .SyntheticOpaque { fail .Unsupported("delayed abstraction over local let") }
+    }
+    let ty = mk_pi(mut s, xs, d.ty)?
+    let old = s.ctx
+    s.ctx = c
+    defer { s.ctx = old }
+    let kind: MVarKind = if d.depth == s.depth { d.kind } else { .SyntheticOpaque }
+    let fresh = mk_mvar(mut s, ty, kind, 0)?
+    let r = s.terms.apps(fresh, args)
+    if d.kind == .SyntheticOpaque {
+        let .MVar { id: aux } = s.terms.at(fresh) else { fail .Unsupported("invalid auxiliary metavariable") }
+        let pending = m
+        if s.meta.delayed.get_cloned(id) is .Some(nested) {
+            for f in nested.fvars { xs.push(f) }
+            pending = nested.pending
+        }
+        s.meta.trail.push(.Delayed { id: aux })
+        s.meta.delayed.insert(aux, MetaDelay { fvars: move xs, pending })
+    } else { meta_set_expr(mut s, id, r) }
+    r
+}
+
+priv fn meta_visit(mut s: State, t: u64, mut v: MetaVisit) -> u64 fails { ElabError } {
+    let facts = s.terms.facts[t]
+    if !facts.mvar && !facts.level_mvar { return t }
+    if v.terms.get_cloned(t) is .Some(r) { return r }
+    let r = match s.terms.at(t) {
+        .MVar { id } => {
+            if s.mvars[id].value.is_none() && s.meta.delayed.get_view(id) is .Some(delay) && delay.fvars.is_empty() {
+                let val = instantiate_mvars(mut s, delay.pending)?
+                if !s.terms.facts[val].mvar { return val }
+            }
+            if s.mvars[id].value is .Some(val) { meta_visit(mut s, val, mut v)? }
+            else if v.revert is .Some(fid) && !v.exempt.contains(t) { meta_revert_one(mut s, id, fid)? }
+            else { t }
+        },
+        .Sort { level } => {
+            let l = meta_level_visit(mut s, level, mut v.levels)
+            s.terms.mk(.Sort { level: l })
+        },
+        .Const { name, levels } => {
+            let us = s.terms.list_at(levels)
+            for u in mut us { u = meta_level_visit(mut s, u, mut v.levels) }
+            let ls = s.terms.list(move us)
+            s.terms.mk(.Const { name, levels: ls })
+        },
+        .App { fun, arg } => {
+            let f = meta_visit(mut s, fun, mut v)?
+            let a = meta_visit(mut s, arg, mut v)?
+            let head = s.terms.head(t)
+            let e = if f != fun && s.terms.at(head) is .MVar { meta_beta_apps(mut s.terms, f, [a]) }
+                else { s.terms.mk(.App { fun: f, arg: a }) }
+            let h = s.terms.head(e)
+            if s.terms.at(h) is .MVar { id } && s.meta.delayed.get_cloned(id) is .Some(delay) {
+                let args = s.terms.args(e)
+                if args.len() >= delay.fvars.len() {
+                    let val = instantiate_mvars(mut s, delay.pending)?
+                    if !s.terms.facts[val].mvar {
+                        let n = delay.fvars.len()
+                        let b = s.terms.abstract_over(val, delay.fvars)
+                        let inst = s.terms.instantiate(b, args.slice(0, n))
+                        e = meta_beta_apps(mut s.terms, inst, args.slice(n, args.len()))
+                    }
+                }
+            }
+            e
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            let d = meta_visit(mut s, ty, mut v)?
+            let b = meta_visit(mut s, body, mut v)?
+            if s.terms.at(t) is .Lam { s.terms.mk(.Lam { name, info, ty: d, body: b }) }
+            else { s.terms.mk(.Pi { name, info, ty: d, body: b }) }
+        },
+        .Let { name, ty, value, body } => {
+            let d = meta_visit(mut s, ty, mut v)?
+            let a = meta_visit(mut s, value, mut v)?
+            let b = meta_visit(mut s, body, mut v)?
+            s.terms.mk(.Let { name, ty: d, value: a, body: b })
+        },
+        .Proj { strukt, index, value } => {
+            let val = meta_visit(mut s, value, mut v)?
+            s.terms.mk(.Proj { strukt, index, value: val })
+        },
+        .FVar { .. } | .BVar { .. } | .NatLit { .. } | .StrLit { .. } => t,
+    }
+    v.terms.insert(t, r)
+    r
+}

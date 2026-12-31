@@ -1,0 +1,102 @@
+namespace loeb.elab
+
+priv fn match_builtin_app(mut s: State, name: str, us: Vec<u64>, args: Vec<u64>) -> u64 fails { ElabError } {
+    s.terms.apps(term_builtin(mut s, name, us)?, args)
+}
+
+priv fn match_heq(mut s: State, a: u64, ta: u64, b: u64, tb: u64, u: u64) -> u64 fails { ElabError } {
+    match_builtin_app(mut s, "HEq", [u], [ta, a, tb, b])?
+}
+
+priv fn match_disjoint(mut s: State, ty: u64, a: u64, b: u64, eq: u64, target: u64) -> u64 fails { ElabError } {
+    let fam = match_family(mut s, ty)?
+    let .Const { name: left, .. } = s.terms.at(s.terms.head(a)) else { fail .Unsupported("index is not a constructor") }
+    let .Const { name: right, .. } = s.terms.at(s.terms.head(b)) else { fail .Unsupported("index is not a constructor") }
+    if left == right || !fam.ctors.contains(left) || !fam.ctors.contains(right) {
+        fail .Unsupported("index equality needs injection or a variable substitution")
+    }
+    let idx = s.names.str(fam.induct, "ctorIdx")
+    if (find_const(mut s, idx)?).is_none() { fail .Unsupported("missing constructor index for noConfusion") }
+    let idx_args = fam.params.clone()
+    idx_args.append_copy(fam.indices)
+    let test_idx = s.terms.apps(match_const(mut s, idx, fam.levels), idx_args)
+    let contra = match_builtin_app(mut s, "noConfusion_of_Nat", [match_sort_level(mut s, ty)?], [ty, test_idx, a, b, eq])?
+    match_builtin_app(mut s, "False.elim", [match_sort_level(mut s, target)?], [target, contra])?
+}
+
+/// generalizeIndices, followed by unifyEqs: fixed constructor indices either coincide
+/// or discharge the entire minor by constructor disjointness. The equality of the
+/// original major to the refined major transports the selected RHS back to the goal.
+priv fn match_index_cases(mut s: State, fam: MatchFamily, major: u64, goal: u64, rows: Vec<MatchRow>, u: u64, mut used: Set<u64>, pos: u64) -> u64 fails { ElabError } {
+    if fam.indices.len() != 1 { fail .Unsupported("multiple dependent indices") }
+    let cx = s.ctx
+    defer s.ctx = cx
+    let index = fam.indices[0]
+    let index_ty = infer_type(mut s, index)?
+    let tu = match_sort_level(mut s, fam.ty)?
+    let family = s.terms.apps(match_const(mut s, fam.induct, fam.levels), fam.params)
+    let i_new = match_local(mut s, s.name("a"), index_ty)
+    let t_new = s.terms.apps(family, [i_new])
+    let x_new = match_local(mut s, s.name("x"), t_new)
+    if is_def_eq(mut s, t_new, fam.ty, .SemiReducible)? { fail .Unsupported("non-varying inductive index") }
+    let h = s.name("h")
+    let eq = match_local(mut s, h, match_eq(mut s, index_ty, index, .Some(i_new))?)
+    let heq = match_local(mut s, h, match_heq(mut s, major, fam.ty, x_new, t_new, tu)?)
+    let motive = mk_lambda(mut s, [i_new,x_new], mk_pi(mut s,[eq,heq],goal)?)?
+    let args = fam.params.clone()
+    args.append_copy([motive,index,major])
+    for ctor in fam.ctors {
+        s.ctx = cx
+        let (tel, nfields) = match_ctor_fields(mut s, fam, ctor)?
+        let fields: Vec<u64> = []
+        for _ in 0..nfields {
+            let .Pi { name, ty, body, .. } = s.terms.at(tel) else { fail .Unsupported("indexed constructor telescope") }
+            let field = match_local(mut s,name,ty)
+            fields.push(field)
+            tel = s.terms.instantiate(body,[field])
+        }
+        let ctor_args = fam.params.clone()
+        ctor_args.append_copy(fields)
+        let v = s.terms.apps(match_const(mut s,ctor,fam.levels),ctor_args)
+        let ix = s.terms.args(tel)
+        if ix.len() != fam.params.len()+1 { fail .Unsupported("indexed constructor result") }
+        let j = ix[fam.params.len()]
+        let hi = match_local(mut s,h,match_eq(mut s,index_ty,index,.Some(j))?)
+        let ht = match_heq(mut s,major,fam.ty,v,tel,tu)?
+        let hs = match_local(mut s,h,ht)
+        let vgoal = s.terms.instantiate(s.terms.abstract_over(goal,[major]),[v])
+        let body = if !(s.terms.at(index) is .FVar { .. } || s.terms.at(j) is .FVar { .. }) &&
+            is_def_eq(mut s,index,j,.SemiReducible)? {
+            let branches: Vec<MatchRow> = []
+            for row in rows {
+                let p = row.pats[0]
+                if s.terms.at(p) is .FVar { .. } { fail .Unsupported("indexed catch-all branch") }
+                if s.terms.at(s.terms.head(p)) is .Const { name, .. } && name == ctor {
+                    branches.push(MatchRow { index: row.index, pats: s.terms.args(p).slice(fam.params.len(),ctor_args.len()), rhs: row.rhs })
+                }
+            }
+            if branches.is_empty() { fail .Unsupported("missing reachable indexed alternative") }
+            let branch = match_decide(mut s, fields, vgoal, branches, u, mut used, pos)?
+            let he = match_builtin_app(mut s,"eq_of_heq",[tu],[fam.ty,major,v,hs])?
+            let symm = match_builtin_app(mut s,"Eq.symm",[tu],[fam.ty,major,v,he])?
+            let transport = match_builtin_app(mut s,"Eq.ndrec",[u,tu],[fam.ty,v,mk_lambda(mut s,[major],goal)?,branch,major,symm])?
+            mk_lambda(mut s,[hs],transport)?
+        } else {
+            let remaining = mk_pi(mut s,[hs],goal)?
+            match_disjoint(mut s,index_ty,index,j,hi,remaining)?
+        }
+        fields.push(hi)
+        args.push(mk_lambda(mut s,fields,body)?)
+    }
+    let cs = s.names.str(fam.induct,"casesOn")
+    let .Some(ci) = find_const(mut s,cs)? else { fail .Unsupported("indexed casesOn") }
+    let levels = s.terms.list_at(fam.levels)
+    let us: Vec<u64> = []
+    if s.env.consts[ci].params.len() == levels.len()+1 { us.push(u) }
+    else if u != 0 || s.env.consts[ci].params.len() != levels.len() { fail .Unsupported("indexed elimination universe") }
+    us.append_copy(levels)
+    let tree = s.terms.apps(match_const(mut s,cs,s.terms.list(move us)),args)
+    let refl = match_eq(mut s,index_ty,index,.None)?
+    let hrefl = match_builtin_app(mut s,"HEq.refl",[tu],[fam.ty,major])?
+    s.terms.apps(tree,[refl,hrefl])
+}
