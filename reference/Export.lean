@@ -10,8 +10,9 @@ postfix stack program, one opcode per line, and nothing else:
     end
 
 Levels and terms share one typed stack. `zero` and `param N` push levels, where
-`N` is the 0-based ordinal of the declaration's universe parameter (its position
-in `ConstantInfo.levelParams`, which is also the position in `Foo.{u, v}`).
+`N` is the 0-based rank of the universe parameter's name among the parameters of
+the declaration, in the kernel's name order (`nameCmp`). It is not the position in
+`Foo.{v, u}`: the kernel's level normalization depends on the order of the names.
 `succ` pops one level; `max` and `imax` pop `rhs` then `lhs`; `sort` pops a level
 and pushes `Sort`. `var N` pushes de Bruijn variable `N`. `app` pops `arg` then
 `fun`; `lam` and `pi` pop `body` then `domain`; `let` pops `body`, `value`, `ty`.
@@ -37,6 +38,27 @@ private def emit (line : String) : EmitM Unit := modify (·.push line)
 
 private def unsupported (what : String) : EmitM Unit := throw s!"unsupported: {what}"
 
+/-- The limbs of a name, root first. -/
+private def limbs : Name → List (Nat ⊕ String)
+  | .anonymous => []
+  | .num p n => limbs p ++ [.inl n]
+  | .str p s => limbs p ++ [.inr s]
+
+/-- `name::cmp_core` in Lean's src/util/name.cpp, the order in which the kernel sorts
+    universe parameters. `Name.cmp` differs for names of different depth: it puts `b`
+    before `a.b`. `compare` on strings is the bytewise order of the C++ `string_ref`. -/
+private def nameCmp (a b : Name) : Ordering := go (limbs a) (limbs b)
+where
+  go : List (Nat ⊕ String) → List (Nat ⊕ String) → Ordering
+    | [], [] => .eq
+    | [], _ :: _ => .lt
+    | _ :: _, [] => .gt
+    | .inl m :: as, .inl n :: bs => (compare m n).then (go as bs)
+    | .inr s :: as, .inr t :: bs => (compare s t).then (go as bs)
+    | .inl _ :: _, .inr _ :: _ => .lt
+    | .inr _ :: _, .inl _ :: _ => .gt
+
+/-- Opcodes for one level; `params` is in rank order. -/
 private def levelOps (params : List Name) : Level → EmitM Unit
   | .zero => emit "zero"
   | .succ l => do levelOps params l; emit "succ"
@@ -82,11 +104,12 @@ def exportConstantInfo (info : ConstantInfo) : Except String (Array String) := d
   unless (info.name.toString.splitOn ".").all segmentOK do
     throw s!"declaration name `{info.name}` is not a dotted ASCII identifier"
   let (levelParams, type, value) ← declParts info
+  let ranked := levelParams.mergeSort (nameCmp · · |>.isLE)
   let program : EmitM (Array String) := do
     emit "loeb 1"
     emit s!"name {info.name}"
-    exprOps levelParams type
-    exprOps levelParams value
+    exprOps ranked type
+    exprOps ranked value
     emit "end"
     get
   match program.run #[] with
