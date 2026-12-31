@@ -113,6 +113,12 @@ def replayConstant (name : Name) : M Unit := do
   | .ctorInfo info => modify fun s => { s with constructors := s.constructors.insert info.name }
   | .recInfo info => modify fun s => { s with recursors := s.recursors.insert info.name }
   | .quotInfo info =>
+    -- The exporter writes the package as four `quot` lines and the kernel adds all four at once:
+    -- a file that lists fewer states an incomplete package.
+    for q in [`Quot, `Quot.mk, `Quot.lift, `Quot.ind] do
+      match (← get).constants[q]? with
+      | some (.quotInfo _) => pure ()
+      | _ => throw s!"the quotient package of the file does not list `{q}`"
     addDecl .quotDecl
     checkGenerated info.name "quotient constant"
 
