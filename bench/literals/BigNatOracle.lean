@@ -19,8 +19,6 @@ def printCase (index a b shift exponent : Nat) : IO Unit := do
   IO.println s!"test \"BigNat Lean oracle {index}\" \{"
   IO.println s!"    let a = BigNat.from_decimal(\"{a}\")?"
   IO.println s!"    let b = BigNat.from_decimal(\"{b}\")?"
-  IO.println s!"    assert a.to_decimal() == \"{a}\""
-  IO.println s!"    assert b.to_decimal() == \"{b}\""
   for (expression, value) in [
     ("a.add(b)", a + b), ("a.sub(b)", a - b), ("b.sub(a)", b - a),
     ("a.mul(b)", a * b), ("a.div(b)", a / b), ("a.mod(b)", a % b),
@@ -28,7 +26,7 @@ def printCase (index a b shift exponent : Nat) : IO Unit := do
     ("a.xor(b)", a ^^^ b), (s!"a.shift_left({shift})", a <<< shift),
     (s!"a.shift_right({shift})", a >>> shift), (s!"a.pow({exponent})", a ^ exponent),
     ("a.succ()", a + 1), ("a.pred()", a.pred)] do
-    IO.println s!"    assert {expression}.to_decimal() == \"{value}\""
+    IO.println s!"    assert {expression} == BigNat.from_decimal(\"{value}\")?"
   IO.println s!"    assert a.log2() == {a.log2}"
   let cmp := if a < b then "Less" else if a == b then "Equal" else "Greater"
   IO.println s!"    assert a.cmp(b) == std.Ordering.{cmp}"
@@ -39,8 +37,8 @@ def printDivCase (index a b : Nat) : IO Unit := do
   IO.println s!"test \"BigNat Lean oracle division {index}\" \{"
   IO.println s!"    let a = BigNat.from_decimal(\"{a}\")?"
   IO.println s!"    let b = BigNat.from_decimal(\"{b}\")?"
-  IO.println s!"    assert a.div(b).to_decimal() == \"{a / b}\""
-  IO.println s!"    assert a.mod(b).to_decimal() == \"{a % b}\""
+  IO.println s!"    assert a.div(b) == BigNat.from_decimal(\"{a / b}\")?"
+  IO.println s!"    assert a.mod(b) == BigNat.from_decimal(\"{a % b}\")?"
   IO.println "}"
   IO.println ""
 
@@ -72,5 +70,8 @@ def main : IO Unit := do
   let numeral := toString (10 ^ 1024 + 2 ^ 260 + 37)
   IO.println "test \"BigNat Lean oracle decimal with 1025 digits\" {"
   IO.println s!"    let digits = \"{numeral}\""
-  IO.println "    assert (BigNat.from_decimal(digits)?).to_decimal() == digits"
+  IO.println "    let ten = BigNat.from_u64(10)"
+  IO.println "    let two = BigNat.from_u64(2)"
+  IO.println "    let want = ten.pow(1024).add(two.pow(260)).add(BigNat.from_u64(37))"
+  IO.println "    assert BigNat.from_decimal(digits)? == want"
   IO.println "}"

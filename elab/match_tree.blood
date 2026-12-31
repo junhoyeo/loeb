@@ -14,7 +14,25 @@ priv fn match_remove_at(xs: Vec<u64>, col: u64) -> Vec<u64> {
 /// tree where Lean would introduce a sparse eliminator.
 priv fn match_decide(mut s: State, vars: Vec<u64>, goal: u64, rows: Vec<MatchRow>, uelim: u64, mut used: Set<u64>, pos: u64) -> u64 fails { ElabError } {
     s.tick()?
-    if rows.is_empty() { fail .Unsupported("missing case requiring contradiction search") }
+    if rows.is_empty() {
+        if vars.is_empty() { fail .Unsupported("missing case requiring contradiction search") }
+        let ty = infer_type(mut s, vars[0])?
+        let fam = match_family(mut s, ty)?
+        if !fam.ctors.is_empty() { fail .Unsupported("missing case requiring contradiction search") }
+        let n = s.names.str(fam.induct, "casesOn")
+        let .Some(ci) = find_const(mut s, n)? else { fail .Unsupported("missing empty eliminator") }
+        let us = s.terms.list_at(fam.levels)
+        let ls: Vec<u64> = []
+        if s.env.consts[ci].params.len() == us.len() + 1 { ls.push(0) }
+        ls.append_copy(us)
+        let false_ty = match_const(mut s, s.name("False"), 0)
+        let motive = s.terms.mk(.Lam { name: s.name("x"), info: .Default, ty, body: false_ty })
+        let args = fam.params.clone()
+        args.push(motive)
+        args.push(vars[0])
+        let absurd = s.terms.apps(match_const(mut s, n, s.terms.list(move ls)), args)
+        return s.terms.apps(match_const(mut s, s.name("False.elim"), s.terms.list([uelim])), [goal, absurd])
+    }
     for i in 0..rows.len() {
         for j in 0..vars.len() {
             let p = rows[i].pats[j]
@@ -39,18 +57,32 @@ priv fn match_decide(mut s: State, vars: Vec<u64>, goal: u64, rows: Vec<MatchRow
         let b = s.terms.abstract_over(first.rhs, first.pats)
         return s.terms.instantiate(b, vars)
     }
+    let literal = false
+    let ctor_present = false
     for row in rows {
-        if (match_nat_digits(mut s, row.pats[col])).is_some() {
-            let expanded = match_expand_nats(mut s, rows, col)?
-            return match_decide(mut s, vars, goal, expanded, uelim, mut used, pos)?
-        }
+        let p = row.pats[col]
+        if (match_nat_digits(mut s, p)).is_some() || s.terms.at(p) is .StrLit { .. } { literal = true }
+        else if !(s.terms.at(p) is .FVar { .. }) { ctor_present = true }
     }
-    for row in rows {
-        if s.terms.at(row.pats[col]) is .FVar { .. } { fail .Unsupported("sparse constructor splitting") }
+    if literal {
+        if !ctor_present { return match_value_cases(mut s, vars, goal, rows, col, uelim, mut used, pos)? }
+        let expanded = match_expand_nats(mut s, rows, col)?
+        return match_decide(mut s, vars, goal, expanded, uelim, mut used, pos)?
     }
     let x = vars[col]
     let .FVar { id } = s.terms.at(x) else { fail .Unsupported("non-variable matcher column") }
     let fam = match_family(mut s, s.fvars[id].ty)?
+    let selected: Vec<u64> = []
+    let wildcard = false
+    for row in rows {
+        if s.terms.at(row.pats[col]) is .FVar { .. } { wildcard = true }
+        else if s.terms.at(s.terms.head(row.pats[col])) is .Const { name, .. } && !selected.contains(name) { selected.push(name) }
+    }
+    let sparse = wildcard && selected.len() < fam.ctors.len() &&
+        (s.scope.options.get_cloned(s.name("backward.match.sparseCases")) ?? "true") == "true" &&
+        (find_const(mut s, s.name("Nat.hasNotBit"))?).is_some() &&
+        (find_const(mut s, s.names.str(fam.induct, "ctorIdx"))?).is_some()
+    if !sparse { selected = fam.ctors.clone() }
     let other = match_remove_at(vars, col)
     let reverted: Vec<u64> = []
     let deps: Vec<u64> = [x]
@@ -63,7 +95,7 @@ priv fn match_decide(mut s: State, vars: Vec<u64>, goal: u64, rows: Vec<MatchRow
     }
     let elim_goal = mk_pi(mut s, reverted, goal)?
     let elim_level = if reverted.is_empty() { uelim } else { match_sort_level(mut s, elim_goal)? }
-    let cases = s.names.str(fam.induct, "casesOn")
+    let cases = if sparse { match_sparse_name(mut s, fam, selected)? } else { s.names.str(fam.induct, "casesOn") }
     let .Some(ci) = find_const(mut s, cases)? else { fail .Unsupported("missing casesOn") }
     let levels = s.terms.list_at(fam.levels)
     let case_levels: Vec<u64> = []
@@ -81,7 +113,7 @@ priv fn match_decide(mut s: State, vars: Vec<u64>, goal: u64, rows: Vec<MatchRow
     args.push(x)
     let saved = s.ctx
     defer s.ctx = saved
-    for ctor in fam.ctors {
+    for ctor in selected {
         s.ctx = saved
         let (tel, nfields) = match_ctor_fields(mut s, fam, ctor)?
         let fields: Vec<u64> = []
@@ -97,12 +129,15 @@ priv fn match_decide(mut s: State, vars: Vec<u64>, goal: u64, rows: Vec<MatchRow
         let branch_rows: Vec<MatchRow> = []
         for row in rows {
             let p = row.pats[col]
-            if s.terms.at(s.terms.head(p)) is .Const { name, .. } && name == ctor {
-                let ps = s.terms.args(p).slice(fam.params.len(), ctor_args.len())
-                ps.append_move(match_remove_at(row.pats, col))
-                let rhs = s.terms.instantiate(s.terms.abstract_over(row.rhs, [x]), [v])
-                branch_rows.push(MatchRow { index: row.index, pats: move ps, rhs })
-            }
+            let rhs = s.terms.instantiate(s.terms.abstract_over(row.rhs, [x]), [v])
+            let ps = if s.terms.at(p) is .FVar { .. } {
+                rhs = s.terms.instantiate(s.terms.abstract_over(rhs, [p]), [v])
+                fields.clone()
+            } else if s.terms.at(s.terms.head(p)) is .Const { name, .. } && name == ctor {
+                s.terms.args(p).slice(fam.params.len(), ctor_args.len())
+            } else { continue }
+            ps.append_move(match_remove_at(row.pats, col))
+            branch_rows.push(MatchRow { index: row.index, pats: move ps, rhs })
         }
         if branch_rows.is_empty() && nfields == 0 && other.is_empty() && !s.terms.facts[fam.ty].fvar {
             fail .Message { text: "Missing cases: ${s.names.show(ctor)}", pos }
@@ -126,6 +161,14 @@ priv fn match_decide(mut s: State, vars: Vec<u64>, goal: u64, rows: Vec<MatchRow
         let target = s.terms.instantiate(s.terms.abstract_over(goal, from), to)
         let body = match_decide(mut s, branch_vars, target, branch_rows, uelim, mut used, pos)?
         args.push(mk_lambda(mut s, intro, body)?)
+    }
+    if sparse {
+        s.ctx = saved
+        if !reverted.is_empty() { fail .Unsupported("sparse catch-all with dependent columns") }
+        let fallback = [row.clone() for row in rows if s.terms.at(row.pats[col]) is .FVar { .. }]
+        let rhs = match_decide(mut s, vars, goal, fallback, uelim, mut used, pos)?
+        let hyp_ty = match_not_bit(mut s, fam, match_mask(mut s, fam.ctors, selected), x)
+        args.push(s.terms.mk(.Lam { name: s.name("h"), info: .Default, ty: hyp_ty, body: rhs }))
     }
     let elim = s.terms.apps(match_const(mut s, cases, s.terms.list(move case_levels)), args)
     s.terms.apps(elim, reverted)

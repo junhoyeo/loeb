@@ -1,0 +1,208 @@
+namespace loeb
+
+// A partial evaluator for audit evidence, not a type or proof checker. It only
+// reads a validated export. Stuck terms, resource limits and large naturals all
+// give None; in particular, failing to reduce is never evidence of inequality.
+@derive(Copy)
+priv struct AuditClosure { expr: u64, env: u64 = 0 }
+
+@derive(Copy)
+priv struct AuditBinding { value: AuditClosure, outer: u64 }
+
+priv struct AuditReducer {
+    fuel: u64 = 2048,
+    bindings: Vec<AuditBinding> = [],
+}
+
+@derive(Copy)
+priv enum AuditHead { Number(u64), Symbol(u64), Negation(AuditClosure) }
+
+priv const AUDIT_TRACE_LIMIT: u64 = 16
+
+priv fn reduction_name(name: str) -> str {
+    if name.len() > 256 { return "${name[0..name.floor_char_boundary(256)]}…" }
+    name.clone()
+}
+
+priv fn audit_value(doc: LeanExport, expr: u64, mut trace: Vec<str>) -> Option<u64> {
+    let r = AuditReducer {}
+    r.natural(doc, AuditClosure { expr }, 0, mut trace)
+}
+
+priv fn audit_truth(doc: LeanExport, expr: u64, mut trace: Vec<str>) -> Option<bool> {
+    let r = AuditReducer {}
+    r.truth(doc, AuditClosure { expr }, 0, mut trace)
+}
+
+// Environments are one-based linked lists. Arguments keep the environment of
+// the caller, so neither substitution nor evaluating unused proofs is needed.
+priv fn AuditReducer.bind(mut r: AuditReducer, outer: u64, value: AuditClosure, body: u64) -> AuditClosure {
+    r.bindings.push(AuditBinding { value, outer })
+    AuditClosure { expr: body, env: r.bindings.len() }
+}
+
+priv fn AuditReducer.variable(mut r: AuditReducer, env: u64, index: u64) -> Option<AuditClosure> {
+    let link = env
+    for _ in 0..index {
+        if link == 0 || r.fuel == 0 { return .None }
+        r.fuel -= 1
+        link = r.bindings[link - 1].outer
+    }
+    if link == 0 { return .None }
+    .Some(r.bindings[link - 1].value)
+}
+
+// Only exact Lean Nat primitives with a binary Nat signature are shortcuts.
+// In particular OfNat, HAdd, LE, Coe and the chosen dictionaries *always*
+// use their actual definitions. As with the literals this assumes Lean's
+// built-in meanings, not authenticity of an untrusted artifact.
+priv fn audit_binary_primitive(doc: LeanExport, d: ExportDecl) -> bool {
+    match doc.names[d.name] {
+        "Nat.add" | "Nat.sub" | "Nat.mul" | "Nat.div" | "Nat.mod" | "Nat.pow" => {},
+        _ => return false,
+    }
+    let .Pi { domain: x, body } = doc.terms[d.ty] else { return false }
+    let .Pi { domain: y, body: z } = doc.terms[body] else { return false }
+    for ty in [x, y, z] {
+        let .Const { name, .. } = doc.terms[ty] else { return false }
+        if doc.names[name] != "Nat" { return false }
+    }
+    true
+}
+
+// The spine is reversed: the next lambda consumes the last argument. A
+// projection reduces only the receiver to a saturated constructor, then
+// continues at the chosen field with the original application spine intact.
+priv fn AuditReducer.head(mut r: AuditReducer, doc: LeanExport, start: AuditClosure, mut args: Vec<AuditClosure>, depth: u64, mut trace: Vec<str>) -> Option<AuditHead> {
+    if depth >= 64 { return .None }
+    let c = start
+    while r.fuel > 0 && c.expr < doc.terms.len() {
+        r.fuel -= 1
+        match doc.terms[c.expr] {
+            .App { fun, arg } => {
+                args.push(AuditClosure { expr: arg, env: c.env })
+                c.expr = fun
+            },
+            .Lam { body, .. } => {
+                let arg = args.pop() ?? return .None
+                c = r.bind(c.env, arg, body)
+            },
+            .Let { value, body, .. } => {
+                if trace.len() < AUDIT_TRACE_LIMIT { trace.push("unfold let") }
+                c = r.bind(c.env, AuditClosure { expr: value, env: c.env }, body)
+            },
+            .Var(index) => c = r.variable(c.env, index)?,
+            .Const { name, .. } => {
+                let slot = export_slot(doc, name)?
+                let kind = doc.decls[slot].kind
+                if kind is .Inductive | .Constructor { return .Some(.Symbol(slot)) }
+                if kind != .Definition {
+                    if trace.len() < AUDIT_TRACE_LIMIT { trace.push("stuck at $kind ${reduction_name(doc.names[name])}") }
+                    return .None
+                }
+                let expr = doc.decls[slot].value?
+                if audit_binary_primitive(doc, doc.decls[slot]) { return .Some(.Symbol(slot)) }
+                if trace.len() < AUDIT_TRACE_LIMIT { trace.push("unfold ${reduction_name(doc.names[name])}") }
+                c = AuditClosure { expr }
+            },
+            .Proj { name, index, base } => {
+                let fields: Vec<AuditClosure> = []
+                let receiver = AuditClosure { expr: base, env: c.env }
+                let .Symbol(slot) = r.head(doc, receiver, mut fields, depth + 1, mut trace)? else { return .None }
+                let n = doc.decls[slot].num_fields
+                if doc.decls[slot].kind != .Constructor || doc.decls[slot].parent != name || index >= n ||
+                   fields.len() < n || fields.len() - n != doc.decls[slot].num_params { return .None }
+                if trace.len() < AUDIT_TRACE_LIMIT { trace.push("project ${reduction_name(doc.names[name])}[$index]") }
+                c = fields[n - 1 - index]
+            },
+            .Nat(text) => {
+                if !args.is_empty() || doc.literals[text].len() > 20 { return .None }
+                let value = std.num.parse_u64(doc.literals[text]) ?? return .None
+                return .Some(.Number(value))
+            },
+            .Pi { domain, body } => {
+                // Ne unfolds through Not to P → False. No proof of P is forced.
+                let .Const { name, .. } = doc.terms[body] else { return .None }
+                if !args.is_empty() || doc.names[name] != "False" || doc.decls[export_slot(doc, name)?].kind != .Inductive { return .None }
+                return .Some(.Negation(AuditClosure { expr: domain, env: c.env }))
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn AuditReducer.natural(mut r: AuditReducer, doc: LeanExport, term: AuditClosure, depth: u64, mut trace: Vec<str>) -> Option<u64> {
+    let args: Vec<AuditClosure> = []
+    let slot = match r.head(doc, term, mut args, depth, mut trace)? {
+        .Number(value) => return .Some(value),
+        .Symbol(s) => s,
+        _ => return .None,
+    }
+    let id = doc.decls[slot].name
+    if doc.decls[slot].kind == .Constructor && doc.names[doc.decls[slot].parent] == "Nat" {
+        if doc.names[id] == "Nat.zero" && args.is_empty() { return .Some(0) }
+        if doc.names[id] == "Nat.succ" && args.len() == 1 {
+            let n = r.natural(doc, args[0], depth + 1, mut trace)?
+            if n == std.u64.MAX { return .None }
+            return .Some(n + 1)
+        }
+    }
+    // head stops at a definition only for the binary primitives above.
+    if doc.decls[slot].kind != .Definition || args.len() != 2 { return .None }
+    let a = r.natural(doc, args[1], depth + 1, mut trace)?
+    let b = r.natural(doc, args[0], depth + 1, mut trace)?
+    let value = audit_arithmetic(doc.names[id], a, b)?
+    if trace.len() < AUDIT_TRACE_LIMIT { trace.push("${doc.names[id]} $a $b = $value") }
+    .Some(value)
+}
+
+priv fn AuditReducer.truth(mut r: AuditReducer, doc: LeanExport, term: AuditClosure, depth: u64, mut trace: Vec<str>) -> Option<bool> {
+    let args: Vec<AuditClosure> = []
+    let slot = match r.head(doc, term, mut args, depth, mut trace)? {
+        .Negation(p) => return .Some(!r.truth(doc, p, depth + 1, mut trace)?),
+        .Symbol(s) => s,
+        _ => return .None,
+    }
+    if doc.decls[slot].kind != .Inductive { return .None }
+    let id = doc.decls[slot].name
+    match doc.names[id] {
+        "True" if args.is_empty() => return .Some(true),
+        "False" if args.is_empty() => return .Some(false),
+        "Nat.le" if args.len() == 2 => {},
+        "Eq" if args.len() == 3 => {
+            let params: Vec<AuditClosure> = []
+            let .Symbol(ty) = r.head(doc, args[2], mut params, depth + 1, mut trace)? else { return .None }
+            if !params.is_empty() || doc.decls[ty].kind != .Inductive || doc.names[doc.decls[ty].name] != "Nat" { return .None }
+        },
+        _ => return .None,
+    }
+    let a = r.natural(doc, args[1], depth + 1, mut trace)?
+    let b = r.natural(doc, args[0], depth + 1, mut trace)?
+    let result = if doc.names[id] == "Eq" { a == b } else { a <= b }
+    if trace.len() < AUDIT_TRACE_LIMIT { trace.push("${doc.names[id]} $a $b = $result") }
+    .Some(result)
+}
+
+// Truncated subtraction and division/modulo by zero follow Lean's Nat.
+priv fn audit_arithmetic(op: str, a: u64, b: u64) -> Option<u64> {
+    match op {
+        "Nat.add" if a <= std.u64.MAX - b => .Some(a + b),
+        "Nat.sub" => .Some(if a >= b { a - b } else { 0 }),
+        "Nat.mul" if b == 0 || a <= std.u64.MAX / b => .Some(a * b),
+        "Nat.div" => .Some(if b == 0 { 0 } else { a / b }),
+        "Nat.mod" => .Some(if b == 0 { a } else { a % b }),
+        "Nat.pow" => {
+            if b == 0 || a == 1 { return .Some(1) }
+            if a == 0 { return .Some(0) }
+            if b >= 64 { return .None }
+            let n: u64 = 1
+            for _ in 0..b {
+                if n > std.u64.MAX / a { return .None }
+                n *= a
+            }
+            .Some(n)
+        },
+        _ => .None,
+    }
+}
