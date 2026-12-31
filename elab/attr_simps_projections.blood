@@ -1,0 +1,319 @@
+namespace loeb.elab
+
+/// Mathlib's ParsedProjectionData. `source` is the field, `name` is what the lemmas are called after.
+priv struct SimpsParsed {
+    source: u64, name: u64, default: bool = true, prefix: bool = false,
+    expr: u64 = 0, proj_nrs: Vec<u64> = [], custom: bool = false,
+}
+
+@derive(Copy)
+priv enum SimpsRule { Rename { old: u64, new: u64 }, Erase { name: u64 }, Add { name: u64 }, Prefix { name: u64 } }
+
+/// Lean's getStructureFieldsFlattened.
+priv fn simps_flatten(s: State, strukt: u64, subobjects: bool, mut out: Vec<u64>) {
+    let .Some(info) = s.env.structures.get_view(strukt) else { return }
+    for field in info.fields {
+        let parent = info.subobjects.get_cloned(field)
+        if parent.is_none() || subobjects { out.push(field) }
+        if parent is .Some(p) { simps_flatten(s,p,subobjects,mut out) }
+    }
+}
+
+/// mkParsedProjectionData: the direct fields, then the other fields of all parents.
+priv fn simps_fields(s: State, strukt: u64) -> Vec<SimpsParsed> {
+    let out: Vec<SimpsParsed> = []
+    let .Some(info) = s.env.structures.get_view(strukt) else { return out }
+    for f in info.fields { out.push(SimpsParsed { source: f, name: f, default: !info.subobjects.contains(f) }) }
+    let all: Vec<u64> = []
+    simps_flatten(s,strukt,false,mut all)
+    for f in all { if !info.fields.contains(f) { out.push(SimpsParsed { source: f, name: f }) } }
+    out
+}
+
+/// applyProjectionRules. A rule for an unknown name adds a projection.
+priv fn simps_apply_rules(rules: Vec<SimpsRule>, mut projs: Vec<SimpsParsed>, pos: u64) fails { ElabError } {
+    for rule in rules {
+        let key = match rule { .Rename { old, .. } => old, .Erase { name } | .Add { name } | .Prefix { name } => name }
+        if projs.find_index({ p => p.name == key }).is_none() { projs.push(SimpsParsed { source: key, name: key }) }
+        for p in mut projs {
+            if p.name != key { continue }
+            match rule {
+                .Rename { new, .. } => p.name = new,
+                .Erase { .. } => p.default = false,
+                .Add { .. } => p.default = true,
+                .Prefix { .. } => p.prefix = true,
+            }
+        }
+    }
+    let seen: Set<u64> = Set.new()
+    for p in projs {
+        if !seen.insert(p.name) { fail .Message { text: "Invalid projection names. Two projections have the same name.", pos } }
+    }
+}
+
+/// Lean's findField?
+priv fn simps_field_owner(s: State, strukt: u64, field: u64) -> Option<u64> {
+    let .Some(info) = s.env.structures.get_view(strukt) else { return .None }
+    if info.fields.contains(field) { return .Some(strukt) }
+    for f in info.fields {
+        if info.subobjects.get_cloned(f) is .Some(parent) && simps_field_owner(s,parent,field) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// findProjectionIndices: the numbers of the projections from `strukt` to the field.
+priv fn simps_projection_numbers(s: State, strukt: u64, field: u64) -> Vec<u64> fails { ElabError } {
+    let .Some(owner) = simps_field_owner(s,strukt,field) else { fail .Message { text: "${s.names.show(strukt)} has no field ${s.names.show(field)}", pos: 0 } }
+    let .Some(info) = s.env.structures.get_view(owner) else { fail .Unsupported("simps structure metadata") }
+    let .Some(path) = induct_base_path(s,strukt,owner) else { fail .Unsupported("simps path to a parent structure") }
+    path.push(info.field_projections.get_cloned(field) ?? (fail .Unsupported("simps field projection")))
+    let out: Vec<u64> = []
+    for p in path {
+        let .Some(known) = s.env.projections.get_cloned(p) else { fail .Unsupported("simps projection number") }
+        out.push(known.index)
+    }
+    out
+}
+
+/// Lean's mkProjection. There is no result when the structure does not have the field.
+priv fn simps_mk_projection(mut s: State, e: u64, field: u64) -> Option<u64> fails { ElabError } {
+    let ty = whnf(mut s,infer_type(mut s,e)?,.SemiReducible)?
+    let .Const { name: strukt, levels } = s.terms.at(s.terms.head(ty)) else { return .None }
+    let .Some(info) = s.env.structures.get_cloned(strukt) else { return .None }
+    if info.field_projections.get_cloned(field) is .Some(name) {
+        let args = s.terms.args(ty)
+        args.push(e)
+        return .Some(s.terms.apps(s.terms.mk(.Const { name, levels }),args))
+    }
+    for f in info.fields {
+        if !info.subobjects.contains(f) { continue }
+        let .Some(parent) = simps_mk_projection(mut s,e,f)? else { continue }
+        if simps_mk_projection(mut s,parent,field)? is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+/// dropPrefixIfNotNumber?: what follows `pre` in `text`, unless that starts with a digit.
+priv fn simps_drop_prefix(text: str, pre: str) -> Option<str> {
+    if !text.starts_with(pre) { return .None }
+    let rest = text[pre.len()..text.len()].clone()
+    if !rest.is_empty() && rest.byte(0) >= 48 && rest.byte(0) <= 57 { return .None }
+    .Some(move rest)
+}
+
+/// Expr.instantiateLambdasOrApps: Lean's betaRev, which also instantiates head `let`s.
+priv fn simps_beta(mut ts: Terms, e: u64, args: Vec<u64>) -> u64 {
+    if args.is_empty() { return e }
+    let used = 0u64
+    let cur = e
+    loop {
+        match ts.at(cur) {
+            .Lam { body, .. } => {
+                used += 1
+                if used == args.len() { return ts.instantiate(body,args) }
+                cur = body
+            },
+            .Let { value, body, .. } => cur = ts.instantiate(body,[value]),
+            _ => return ts.apps(ts.instantiate(cur,args.slice(0,used)),args.slice(used,args.len())),
+        }
+    }
+}
+
+/// Lean's forallTelescopeReducing: the variables and the result type, which is reduced only when
+/// that shows one more binder.
+priv fn simps_telescope(mut s: State, ty: u64, mode: Reducibility, mut xs: Vec<u64>) -> u64 fails { ElabError } {
+    let cur = ty
+    loop {
+        if !(s.terms.at(cur) is .Pi { .. }) {
+            let reduced = whnf(mut s,cur,mode)?
+            if !(s.terms.at(reduced) is .Pi { .. }) { return cur }
+            cur = reduced
+        }
+        cur = induct_open(mut s,cur,mut xs,std.u64.MAX)
+    }
+}
+
+priv fn simps_head_name(s: State, t: u64) -> u64 {
+    if s.terms.at(s.terms.head(t)) is .Const { name, .. } { name } else { 0 }
+}
+
+/// getCompositeOfProjections: `fun params (x : S params) => x.a.b` and the projection numbers.
+priv fn simps_composite(mut s: State, strukt: u64, proj: str) -> (u64, Vec<u64>) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let .Some(id) = find_const(mut s,strukt)? else { fail .Unsupported("simps structure") }
+    let head = s.terms.mk(.Const { name: strukt, levels: induct_levels(mut s.terms,s.env.consts[id].params) })
+    let args: Vec<u64> = []
+    let _ = simps_telescope(mut s,s.env.consts[id].ty,.SemiReducible,mut args)?
+    let e = induct_local(mut s,s.name("x"),s.terms.apps(head,args),.Default)
+    args.push(e)
+    simps_composite_step(mut s,"${proj}_",e,[],args)?
+}
+
+priv fn simps_composite_step(mut s: State, proj: str, e: u64, pos: Vec<u64>, args: Vec<u64>) -> (u64, Vec<u64>) fails { ElabError } {
+    let strukt = simps_head_name(s,whnf(mut s,infer_type(mut s,e)?,.SemiReducible)?)
+    let fields: Vec<u64> = []
+    simps_flatten(s,strukt,true,mut fields)
+    let field = 0u64
+    let rest = ""
+    for f in fields { if simps_drop_prefix(proj,"${s.names.last(f)}_") is .Some(r) { field = f; rest = r.clone() } }
+    if field == 0 { fail .Message { text: "Failed to find constructor ${proj[0..proj.len()-1]} in structure ${s.names.show(strukt)}.", pos: 0 } }
+    let value = simps_mk_projection(mut s,e,field)? ?? (fail .Unsupported("simps projection to a field"))
+    let numbers = pos.clone()
+    numbers.append_move(simps_projection_numbers(s,strukt,field)?)
+    if rest.is_empty() { return (mk_lambda(mut s,args,value)?, move numbers) }
+    let more: Vec<u64> = []
+    let _ = simps_telescope(mut s,infer_type(mut s,value)?,.SemiReducible,mut more)?
+    let all = args.clone()
+    all.append_copy(more)
+    simps_composite_step(mut s,rest,s.terms.apps(value,more),numbers,all)?
+}
+
+/// findProjection: the projection, or the custom one that the declaration `S.Simps.name` gives.
+priv fn simps_find_projection(mut s: State, strukt: u64, mut proj: SimpsParsed, levels: u64) fails { ElabError } {
+    let (raw, numbers) = simps_composite(mut s,strukt,s.names.last(proj.source))?
+    proj.expr = raw
+    proj.proj_nrs = move numbers
+    let custom = s.names.append(s.names.str(strukt,"Simps"),proj.name)
+    let .Some(id) = find_const(mut s,custom)? else { return }
+    let .Definition { value, .. } = s.env.consts[id].kind else { return }
+    let given = s.terms.instantiate_params(value,s.env.consts[id].params,s.terms.list_at(levels))
+    if !is_def_eq(mut s,given,raw,.SemiReducible)? {
+        fail .Message { text: "Invalid custom projection: ${s.names.show(custom)} is not definitionally equal to the projection", pos: 0 }
+    }
+    proj.expr = given
+    proj.custom = true
+}
+
+/// The `findArgs` functions of Mathlib/Tactic/Simps/NotationClass.lean. An inner `.None` is an
+/// argument that unification finds; without a result the class is not used.
+priv fn simps_find_args(mut s: State, n: SimpsNotation, strukt: u64, args: Vec<u64>) -> Option<Vec<Option<u64>>> fails { ElabError } {
+    let .Some(cid) = find_const(mut s,n.class)? else { return .None }
+    let arity = 0u64
+    let t = s.env.consts[cid].ty
+    while s.terms.at(t) is .Pi { body, .. } { arity += 1; t = body }
+    let finder = s.names.show(n.finder)
+    if finder == "Simps.defaultfindArgs" {
+        if arity == args.len() { return .Some([Option.Some(a) for a in args]) }
+        if args.len() == 1 { return .Some([Option.Some(args[0]) for _ in 0..arity]) }
+        return .None
+    }
+    if finder == "Simps.findCoercionArgs" {
+        let .Some(id) = find_const(mut s,strukt)? else { return .None }
+        let head = s.terms.mk(.Const { name: strukt, levels: induct_levels(mut s.terms,s.env.consts[id].params) })
+        let out: Vec<Option<u64>> = [Option.Some(s.terms.apps(head,args))]
+        for _ in 1..arity { out.push(.None) }
+        return .Some(move out)
+    }
+    let needed = if finder == "Simps.copySecond" { 2u64 } else { 1u64 }
+    if args.len() < needed { fail .Unsupported("simps notation class without parameters") }
+    let out: Vec<Option<u64>> = []
+    match finder {
+        "Simps.copyFirst" | "Simps.copySecond" => {
+            for a in args { out.push(.Some(a)) }
+            out.push(.Some(args[needed-1]))
+        },
+        "Simps.nsmulArgs" | "Simps.zsmulArgs" => {
+            out.push(.Some(s.terms.mk(.Const { name: s.name(if finder == "Simps.nsmulArgs" { "Nat" } else { "Int" }), levels: 0 })))
+            out.push(.Some(args[0]))
+            for a in args { out.push(.Some(a)) }
+        },
+        "Simps.findZeroArgs" | "Simps.findOneArgs" => {
+            out.push(.Some(args[0]))
+            out.push(.Some(s.terms.nat(if finder == "Simps.findZeroArgs" { "0" } else { "1" })))
+        },
+        _ => fail .Unsupported("simps notation class with $finder"),
+    }
+    .Some(move out)
+}
+
+/// The application of a constant to all its arguments, as `elabAppArgs` checks it in explicit
+/// mode. There is no result when an argument has the wrong type.
+priv fn simps_explicit(mut s: State, name: u64, args: Vec<Option<u64>>) -> Option<Vec<u64>> fails { ElabError } {
+    let e = term_const(mut s,name,[],0)?
+    let ty = infer_type(mut s,e)?
+    let out: Vec<u64> = [e]
+    for arg in args {
+        ty = whnf(mut s,ty,.SemiReducible)?
+        let .Pi { ty: domain, body, .. } = s.terms.at(ty) else { return .None }
+        let value = arg ?? mk_mvar(mut s,domain,.Natural,0)?
+        if arg.is_some() && !is_def_eq(mut s,domain,infer_type(mut s,value)?,.SemiReducible)? { return .None }
+        out.push(value)
+        ty = s.terms.instantiate(body,[value])
+    }
+    .Some(move out)
+}
+
+/// findAutomaticProjectionsAux: the notation or coercion for a projection.
+priv fn simps_automatic(mut s: State, strukt: u64, proj: SimpsParsed, args: Vec<u64>, self_type: u64) -> Option<u64> fails { ElabError } {
+    let .Some(n) = s.modules.extensions.simps.notation.get_cloned(proj.source) else { return .None }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let .Some(given) = simps_find_args(mut s,n,strukt,args)? else { return .None }
+    let .Some(class) = simps_explicit(mut s,n.class,given)? else { return .None }
+    let goal = s.terms.apps(class[0],class.slice(1,class.len()))
+    let object = induct_local(mut s,s.name("self"),self_type,.Default)
+    let found = synth_instance(mut s,goal) catch { ElabError.Message { .. } => Option.None<u64>, _ => ? }
+    let .Some(inst) = found else { return .None }
+    let .Some(info) = s.env.structures.get_view(n.class) else { fail .Unsupported("simps notation class") }
+    let full: Vec<Option<u64>> = [Option.Some(a) for a in class.slice(1,class.len())]
+    full.push(.Some(inst))
+    let .Some(app) = simps_explicit(mut s,s.names.append(n.class,info.fields[0]),full)? else { fail .Unsupported("simps notation projection") }
+    let binders = args.clone()
+    if n.notation { binders.push(object) }
+    .Some(instantiate_mvars(mut s,mk_lambda(mut s,binders,s.terms.apps(app[0],app.slice(1,app.len())))?)?)
+}
+
+/// getRawProjections: the known projections of the structure, or new ones, which stay fixed.
+priv fn simps_raw_projections(mut s: State, strukt: u64, rules: Vec<SimpsRule>, pos: u64) -> SimpsStructure fails { ElabError } {
+    if simps_known(mut s,strukt)? is .Some(known) { return known }
+    let .Some(id) = find_const(mut s,strukt)? else { fail .Unsupported("simps structure") }
+    let projs = simps_fields(s,strukt)
+    if projs.is_empty() { fail .Message { text: "Declaration ${s.names.show(strukt)} is not a structure.", pos } }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    s.ctx = 0
+    let params = s.env.consts[id].params.clone()
+    let levels = induct_levels(mut s.terms,params)
+    simps_apply_rules(rules,mut projs,pos)?
+    for p in mut projs { simps_find_projection(mut s,strukt,mut p,levels)? }
+    let args: Vec<u64> = []
+    let _ = induct_open(mut s,s.env.consts[id].ty,mut args,std.u64.MAX)
+    let self_type = s.terms.apps(s.terms.mk(.Const { name: strukt, levels }),args)
+    for p in mut projs {
+        let .Some(expr) = simps_automatic(mut s,strukt,p,args,self_type)? else { continue }
+        if !is_def_eq(mut s,expr,p.expr,.SemiReducible)? {
+            fail .Message { text: "The projection ${s.names.show(p.name)} is not definitionally equal to its notation", pos }
+        }
+        if !p.custom { p.expr = instantiate_mvars(mut s,expr)? }
+    }
+    let out: Vec<SimpsProjection> = []
+    for p in projs {
+        out.push(SimpsProjection { name: p.name, expr: p.expr, proj_nrs: p.proj_nrs.clone(), prefix: p.prefix,
+            default: p.default && !meta_is_proof(mut s,p.expr)? })
+    }
+    let data = SimpsStructure { levels: move params, projections: move out }
+    s.modules.extensions.simps.structures.insert(strukt,data.clone())
+    data
+}
+
+/// The command `initialize_simps_projections`.
+pub fn simps_initialize(mut s: State, stx: u64) fails { ElabError } {
+    // The variant with a question mark has no separate node for the mark.
+    let parts = command_args(s,stx)
+    let spec = parts[parts.len()-1]
+    let target = command_resolve_unique(mut s,s.stx_arg(spec,0))?
+    let rules: Vec<SimpsRule> = []
+    for item in command_args(s,s.stx_arg(s.stx_arg(spec,1),1)) {
+        if command_atom(s,item) == "," { continue }
+        let rule = s.stx_arg(item,0)
+        rules.push(match term_kind(s,rule) {
+            "Lean.Parser.Command.simpsRule.rename" => .Rename { old: command_ident(s,s.stx_arg(rule,0))?, new: command_ident(s,s.stx_arg(rule,2))? },
+            "Lean.Parser.Command.simpsRule.erase" => .Erase { name: command_ident(s,s.stx_arg(rule,1))? },
+            "Lean.Parser.Command.simpsRule.add" => .Add { name: command_ident(s,s.stx_arg(rule,1))? },
+            "Lean.Parser.Command.simpsRule.prefix" => .Prefix { name: command_ident(s,s.stx_arg(rule,1))? },
+            other => fail .Unsupported("simps projection rule $other"),
+        })
+    }
+    let _ = simps_raw_projections(mut s,target,rules,s.stx[stx].start)?
+}
