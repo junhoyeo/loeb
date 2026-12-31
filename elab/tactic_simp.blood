@@ -6,8 +6,8 @@ priv struct TacticSimpStep { expr: u64, proof: Option<u64> = .None, done: bool =
 priv struct TacticSimpRule { rhs: u64, proof: u64, origin: u64 }
 priv struct TacticSimpSet {
     poly: Map<u64,Vec<u64>> = Map.new(), equations: Vec<u64> = [],
-    selected: Set<u64> = Set.new(),
-    local_origins: Set<u64> = Set.new(), unfold: Set<u64> = Set.new(),
+    procs: Set<u64> = Set.new(), erased: Set<u64> = Set.new(), selected: Set<u64> = Set.new(),
+    parent_proof: Map<u64,u64> = Map.new(), local_origins: Set<u64> = Set.new(), unfold: Set<u64> = Set.new(),
     unchanged: bool = true, contextual: bool = false, env: bool = false, defeq: bool = false, depth: u64 = 0, discharger: u64 = 0, explicit: Vec<(u64,bool)> = [],
     rules: Map<u64, TacticSimpRule> = Map.new(),
     cache: Map<u64, TacticSimpStep> = Map.new(),
@@ -23,17 +23,39 @@ priv fn tactic_simp_rules(mut s: State, args: u64) -> TacticSimpSet fails { Elab
         let rule = s.stx_arg(entries,i)
         i += 2
         if term_kind(s,rule) == "Lean.Parser.Tactic.simpStar" { star = true; continue }
+        if term_kind(s,rule) == "Lean.Parser.Tactic.simpErase" {
+            let ref = s.stx_arg(rule,1)
+            let h = term_head(mut s,ref)?
+            if s.terms.at(h) is .Const {name,..} {
+                if set.unfold.contains(name) || s.tactics.simp.unfolds.contains(name) { fail .Unsupported("erase simp definition equations") }
+                let _ = set.erased.insert(name)
+                set.explicit = [v for v in set.explicit if !(s.terms.at(v.0) is .Const {name: n,..} && n == name)]
+                continue
+            }
+            fail .Unsupported("erase local simp theorem")
+        }
         if term_kind(s,rule) != "Lean.Parser.Tactic.simpLemma" { fail .Unsupported("simp argument: ${term_kind(s,rule)}") }
         let id = s.stx_arg(rule,2)
         let phase = s.stx_arg(s.stx_arg(rule,0),0)
         if phase != 0 && term_kind(s,phase) != "Lean.Parser.Tactic.simpPost" { fail .Unsupported("explicit pre-simp theorem") }
         let sym = tactic_arity(s,s.stx_arg(rule,1)) != 0
+        if s.stx[id].node is .Ident {name,scopes,..} && scopes.is_empty() && term_local(mut s,name).is_none() {
+            let rs = resolve_global(mut s,name)?
+            let candidate = if rs.len() == 1 && rs[0].1 == 0 { rs[0].0 } else { name }
+            if (rs.is_empty() || rs.len() == 1) && s.tactics.simp.procedures.contains(candidate) {
+                if sym || phase != 0 { fail .Unsupported("modified explicit simproc") }
+                let _ = set.procs.insert(candidate)
+                let _ = set.erased.remove(candidate)
+                continue
+            }
+        }
         let h = if s.stx[id].node is .Ident {name,..} {
             let base = name
             while s.names.parent(base) != 0 && term_local(mut s,base).is_none() { base = s.names.parent(base) }
             if base != name && term_local(mut s,base).is_some() { tactic_simp_argument(mut s,id,mut set)? } else { term_head(mut s,id)? }
         } else { tactic_simp_argument(mut s,id,mut set)? }
         let ty = instantiate_mvars(mut s,infer_type(mut s,h)?)?
+        if s.terms.at(h) is .Const {name,..} { let _ = set.erased.remove(name) }
         if term_type_level(mut s,ty)? != 0 {
             if s.terms.at(h) is .Const {name,..} && !sym {
                 tactic_simp_def_rules(mut s,name,mut set)?
@@ -42,13 +64,13 @@ priv fn tactic_simp_rules(mut s: State, args: u64) -> TacticSimpSet fails { Elab
             fail .Unsupported("simp argument is not a proposition or a global definition")
         }
         if s.terms.at(h) is .FVar {id: fid} { let _ = set.local_origins.insert(fid) }
-        set.explicit.push((h,sym))
+        tactic_simp_add_proof(mut s,h,sym,mut set)?
     }
     if star {
         for fid in s.locals(s.ctx) {
             let d = s.fvars[fid]
             if d.hidden || term_type_level(mut s,d.ty)? != 0 || !set.local_origins.insert(fid) { continue }
-            set.explicit.push((s.terms.mk(.FVar {id: fid}),false))
+            tactic_simp_add_proof(mut s,s.terms.mk(.FVar {id: fid}),false,mut set)?
         }
     }
     set
@@ -110,7 +132,21 @@ priv fn tactic_simp_expr(mut s: State, e: u64, mut set: TacticSimpSet) -> Tactic
         set.cache.insert(e,result)
         return result
     }
-    if !set.defeq && tactic_simp_unfold(mut s,e,set)? is .Some(v) {
+    if s.terms.at(e) is .App && s.terms.at(s.terms.head(e)) is .Const {name,levels} &&
+        find_const(mut s,name)? is .Some(ci) {
+        let args = s.terms.args(e)
+        let v: Option<u64> = if s.env.consts[ci].kind is .Recursor {
+            meta_iota(mut s,ci,levels,args,.Reducible)?
+        } else if s.env.consts[ci].kind is .Definition {value,..} && tactic_aux_rec(mut s,name) {
+            .Some(meta_beta_apps(mut s.terms,meta_const_inst(mut s,ci,value,levels)?,args))
+        } else { .None }
+        if v is .Some(t) && t != e {
+            let result = tactic_simp_expr(mut s,t,mut set)?
+            set.cache.insert(e,result)
+            return result
+        }
+    }
+    if tactic_simp_unfold(mut s,e,set)? is .Some(v) {
         let result = tactic_simp_expr(mut s,v,mut set)?
         set.cache.insert(e,result)
         return result
@@ -194,13 +230,13 @@ priv fn tactic_simp_config(s: State, stx: u64, mut set: TacticSimpSet) fails { E
             else if k == "Lean.Parser.Tactic.valConfigItem" {
                 let val = s.stx_arg(item,3)
                 let .Ident {name,..} = s.stx[val].node else { fail .Unsupported("computed simp configuration") }
-                let lit = s.names.last(name)
+                let lit = s.names.last(tactic_case_name(s.names,name))
                 if lit != "true" && lit != "false" { fail .Unsupported("computed simp configuration") }
                 lit == "true"
             } else { fail .Unsupported("simp configuration syntax") }
         let field = s.stx_arg(item,1)
         let .Ident {name,..} = s.stx[field].node else { fail .Unsupported("simp configuration field") }
-        match s.names.last(name) {
+        match s.names.last(tactic_case_name(s.names,name)) {
             "failIfUnchanged" => set.unchanged = value,
             "contextual" => set.contextual = value,
             _ => fail .Unsupported("simp configuration: ${s.names.show(name)}"),
