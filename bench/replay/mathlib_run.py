@@ -8,6 +8,7 @@ time and memory limits of the runner.
 
     python3 bench/replay/mathlib_run.py PLAN --sample --binary .build/lean-probe --out .build/mathlib-sample
     python3 bench/replay/mathlib_run.py PLAN --limit 600 --binary .build/lean-probe --out .build/mathlib-order
+    python3 bench/replay/mathlib_run.py PLAN --all --jobs 5 --mib 6144 --timeout 600 --binary .build/lean-probe --out .build/all
     python3 bench/replay/mathlib_run.py PLAN --limit 600 --summary --out .build/mathlib-order
 
 PATTERN selects modules by shell globs on the dotted name, after the sample or the limit.
@@ -36,9 +37,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("plan", type=Path, help="the JSON of mathlib_plan.py")
     parser.add_argument("pattern", nargs="*", default=["*"], help="shell globs on dotted module names")
-    parser.add_argument("--sample", action="store_true", help="the sample of the plan, not its order")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--sample", action="store_true", help="the sample of the plan, not its order")
+    which.add_argument("--all", action="store_true", help="also the modules that Mathlib does not need, after its order")
+    which.add_argument("--names", type=Path, help="a job list: a file with one module name on each line")
     parser.add_argument("--limit", type=run.positive, help="at most this many modules, in the order of the plan")
-    parser.add_argument("--jobs", type=int, choices=[1, 2], default=1)
+    parser.add_argument("--jobs", type=run.positive, default=1, help="modules at once, each with up to --mib of memory")
     parser.add_argument("--timeout", type=run.positive, default=60, help="wall seconds per module")
     parser.add_argument("--mib", type=run.positive, default=2048, help="RSS limit per module")
     parser.add_argument("--out", type=Path, required=True, help="directory of the checkpoints")
@@ -53,6 +57,12 @@ def main(argv: list[str] | None = None) -> int:
     lib = ":".join(str(r) for r in roots)
     os.environ.update(PATH=f"{prefix}/bin:{os.environ['PATH']}", LEAN_PATH=lib, LEAN_NUM_THREADS="1")
     names = plan["sample"] if args.sample else plan["order"]
+    if args.all:
+        names = names + sorted(set(plan["modules"]) - set(names))
+    if args.names:
+        names = args.names.read_text().split()
+        if unknown := [n for n in names if n not in plan["modules"]]:
+            sys.exit(f"error: not in the plan: {', '.join(unknown[:5])}")
     names = [n for n in names if any(fnmatchcase(n, p) for p in args.pattern)]
     if args.limit:
         names = names[:args.limit]

@@ -208,7 +208,7 @@ def main():
     p.add_argument('--seed', type=int, help='shuffle instead of import order')
     p.add_argument('--limit', type=positive)
     p.add_argument('--list', action='store_true')
-    p.add_argument('--jobs', type=int, choices=[1, 2], default=1)
+    p.add_argument('--jobs', type=positive, default=1, help='modules at once, each with up to --mib of memory')
     p.add_argument('--timeout', type=positive, default=60, help='wall seconds per module')
     p.add_argument('--mib', type=positive, default=2048, help='RSS limit per module')
     p.add_argument('--out', type=Path, default=Path('.build/replay'))

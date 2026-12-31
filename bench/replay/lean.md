@@ -118,7 +118,7 @@ nice python3 bench/replay/run.py --binary .build/lean-probe --out .build/probe -
 Without `--seed`, `lean --deps-json` reads the installed source headers.
 The runner sorts the whole graph before filtering, so selected dependencies
 precede their importers even through unselected modules. Each process starts
-independently. The default is one worker; `--jobs 2` is the maximum. The
+independently. The default is one worker; `--jobs N` runs N modules at once. The
 per-process defaults are 60 wall seconds and 2,048 MiB of resident memory
 (sampled every 100 ms, not a hard allocation limit). Output beyond 1 MiB on
 either stream stops a run for that module. No success logs are retained.
