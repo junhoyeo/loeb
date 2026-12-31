@@ -2,20 +2,164 @@
 
 **793 / 6,979 declarations matched (11.4%); 3 / 80 files matched completely.** No recovery or reference parser boundaries. The denominator includes local private and generated constants. A checked alternative body and a recovered name earn no credit. Empty modules do not earn a complete-file pass.
 
-| Group | Files | Lean constants | Matched | Share | Complete files | Wrong types |
-| --- | --- | --- | --- | --- | --- | --- |
-| Init | 13 | 663 | 98 | 14.8% | 3 | 15 |
-| Std | 12 | 593 | 135 | 22.8% | 0 | 8 |
-| Lean | 10 | 2387 | 244 | 10.2% | 0 | 71 |
-| Mathlib | 45 | 3336 | 316 | 9.5% | 0 | 20 |
-| Init + Std | 25 | 1256 | 233 | 18.6% | 3 | 23 |
-| All | 80 | 6979 | 793 | 11.4% | 3 | 114 |
+| Group | Files | Lean constants | Matched | Share | Complete files | Structural type differences | Alarms (a) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Init | 13 | 663 | 98 | 14.8% | 3 | 15 | 6 |
+| Std | 12 | 593 | 135 | 22.8% | 0 | 8 | 0 |
+| Lean | 10 | 2387 | 244 | 10.2% | 0 | 71 | 0 |
+| Mathlib | 45 | 3336 | 316 | 9.5% | 0 | 20 | 1 |
+| Init + Std | 25 | 1256 | 233 | 18.6% | 3 | 23 | 6 |
+| All | 80 | 6979 | 793 | 11.4% | 3 | 114 | 7 |
 
 Frozen discovery seed: 270031; 25 Init/Std, 10 Lean and 45 Mathlib modules from 23 Mathlib top-level folders. Sampling requires source plus a local built module. The six targets and previously catalogued benchmark/parser samples were excluded. Folder-balanced discovery coverage is not an estimate of uniform whole-library coverage. This public list is a regression set once used for engineering; the final check uses an independent private draw.
 
-Named verdict totals: same term: 400; same term, other binder names: 391; same term, other let nondep flags: 0; same term, other binder names and let nondep flags: 2; same type and the kernel accepts the value: 35; different type: 114; unsupported: 1,095; error: 233; not reached: 4,487.
+Structural verdict totals (before kernel type audit): same term: 400; same term, other binder names: 391; same term, other let nondep flags: 0; same term, other binder names and let nondep flags: 2; same type and the kernel accepts the value: 35; different type: 114; unsupported: 1,095; error: 233; not reached: 4,487.
 
-Previous frozen run (430cb8c): 714 matches, 92 wrong types and 4,684 not reached. Change on 73a531f: +79 matches, +22 wrong types, -197 not reached.
+Previous frozen run (430cb8c): 714 matches, 92 structural type differences and 4,684 not reached. Change on 73a531f: +79 matches, -85 structural type differences, -197 not reached.
+
+## Kernel audit of different types
+
+The original `different type` verdict is a **structural** difference in the type or universe signature. It remains outside strict coverage. This audit checks that the candidate denotes a type, aligns universe parameters by position, and asks Lean 4.35's `Kernel.isDefEq` in the source environment. Category (b) establishes type equality only; it does not validate the body or grant a match. A resource or lookup exception is not a negative equality decision.
+
+| Category | Declarations |
+| --- | --- |
+| a: kernel type alarm | 7 |
+| b: definitionally equal type | 48 |
+| c: depends on failed declaration | 59 |
+| unchecked type comparison | 0 |
+
+Alarm outcomes: ill-typed: 4; unequal: 3. An ill-typed expression was rejected before conversion; it is not an isDefEq false.
+
+**a: kernel type alarm**
+
+| Module | Declaration | Kernel outcome | Evidence |
+| --- | --- | --- | --- |
+| Init.Data.Order.PackageFactories | Std.LinearOrderPackage.casesOn | ill-typed | (kernel) function expected |
+| Init.Data.Order.PackageFactories | Std.LinearOrderPackage.mk | unequal | — |
+| Init.Data.Order.PackageFactories | Std.LinearOrderPackage.rec | ill-typed | (kernel) function expected |
+| Init.Data.Order.PackageFactories | Std.LinearOrderPackage.recOn | ill-typed | (kernel) function expected |
+| Init.Data.Order.PackageFactories | Std.LinearOrderPackage.mk._flat_ctor | unequal | — |
+| Init.Data.Order.PackageFactories | Std.LinearOrderPackage.mk.noConfusion | ill-typed | (kernel) function expected |
+| Mathlib.Data.List.Forall2 | _private.Mathlib.Data.List.Forall2.0.List.rel_map.match_1_7 | unequal | — |
+
+**c: depends on failed declaration**
+
+| Module | Declaration | Kernel outcome | Evidence |
+| --- | --- | --- | --- |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult | unequal | Lean.Lsp.DocumentSymbol (same command: Lean.Lsp.DocumentSymbolResult.mk) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel | unequal | Lean.Lsp.InlayHintLabelPart (same command: Lean.Lsp.InlayHintLabel.parts) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult._sizeOf_inst | ill-typed | Lean.Lsp.DocumentSymbol (same command: Lean.Lsp.DocumentSymbolResult) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.casesOn | ill-typed | Lean.Lsp.DocumentSymbol (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.mk | unequal | Lean.Lsp.DocumentSymbol (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.noConfusion | ill-typed | Lean.Lsp.DocumentSymbol (same command: Lean.Lsp.DocumentSymbolResult) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.rec | ill-typed | Lean.Lsp.DocumentSymbol (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.recOn | ill-typed | Lean.Lsp.DocumentSymbol (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.syms | unequal | Lean.Lsp.DocumentSymbol (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel._sizeOf_inst | ill-typed | Lean.Lsp.InlayHintLabelPart (same command: Lean.Lsp.InlayHintLabel) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.casesOn | ill-typed | Lean.Lsp.InlayHintLabelPart (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.ctorElimType | unequal | Lean.Lsp.InlayHintLabelPart (same command: Lean.Lsp.InlayHintLabel) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.noConfusion | ill-typed | Lean.Lsp.InlayHintLabelPart (same command: Lean.Lsp.InlayHintLabel) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.parts | unequal | Lean.Lsp.InlayHintLabelPart (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.rec | ill-typed | Lean.Lsp.InlayHintLabelPart (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.recOn | ill-typed | Lean.Lsp.InlayHintLabelPart (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.mk._flat_ctor | unequal | Lean.Lsp.DocumentSymbol (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.mk.inj | ill-typed | Lean.Lsp.DocumentSymbol (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.mk.injEq | ill-typed | Lean.Lsp.DocumentSymbol (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.mk.noConfusion | ill-typed | Lean.Lsp.DocumentSymbol (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.mk.sizeOf_spec | ill-typed | Lean.Lsp.DocumentSymbol (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.name.inj | ill-typed | Lean.Lsp.InlayHintLabelPart (same command: Lean.Lsp.InlayHintLabel) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.name.injEq | ill-typed | Lean.Lsp.InlayHintLabelPart (same command: Lean.Lsp.InlayHintLabel) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.name.noConfusion | ill-typed | Lean.Lsp.InlayHintLabelPart (same command: Lean.Lsp.InlayHintLabel) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.name.sizeOf_spec | ill-typed | Lean.Lsp.InlayHintLabelPart (same command: Lean.Lsp.InlayHintLabel) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.parts.elim | ill-typed | Lean.Lsp.InlayHintLabelPart (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.parts.inj | ill-typed | Lean.Lsp.InlayHintLabelPart (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.parts.injEq | ill-typed | Lean.Lsp.InlayHintLabelPart (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.parts.noConfusion | ill-typed | Lean.Lsp.InlayHintLabelPart (missing reference constant replaced by implicit binder) |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.parts.sizeOf_spec | ill-typed | Lean.Lsp.InlayHintLabelPart (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.AttributeExtensionState | unequal | Lean.AttributeImpl (same command: Lean.AttributeExtensionState.mk) |
+| Lean.Attributes | Lean.EnumAttributes | unequal | Lean.AttributeImpl (same command: Lean.EnumAttributes.mk) |
+| Lean.Attributes | Lean.instInhabitedAttributeExtensionState | ill-typed | Lean.AttributeImpl (same command: Lean.AttributeExtensionState) |
+| Lean.Attributes | Lean.instInhabitedEnumAttributes | ill-typed | Lean.AttributeImpl (same command: Lean.EnumAttributes) |
+| Lean.Attributes | Lean.mkAttributeImplOfConstant | different signature | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.AttributeExtensionState._sizeOf_inst | ill-typed | Lean.AttributeImpl (same command: Lean.AttributeExtensionState) |
+| Lean.Attributes | Lean.AttributeExtensionState.casesOn | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.AttributeExtensionState.map | unequal | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.AttributeExtensionState.mk | unequal | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.AttributeExtensionState.noConfusion | ill-typed | Lean.AttributeImpl (same command: Lean.AttributeExtensionState) |
+| Lean.Attributes | Lean.AttributeExtensionState.rec | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.AttributeExtensionState.recOn | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.EnumAttributes._sizeOf_inst | ill-typed | Lean.AttributeImpl (same command: Lean.EnumAttributes) |
+| Lean.Attributes | Lean.EnumAttributes.attrs | unequal | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.EnumAttributes.casesOn | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.EnumAttributes.mk | unequal | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.EnumAttributes.noConfusion | ill-typed | Lean.AttributeImpl (same command: Lean.EnumAttributes) |
+| Lean.Attributes | Lean.EnumAttributes.rec | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.EnumAttributes.recOn | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.AttributeExtensionState.mk._flat_ctor | unequal | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.AttributeExtensionState.mk.inj | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.AttributeExtensionState.mk.injEq | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.AttributeExtensionState.mk.noConfusion | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.AttributeExtensionState.mk.sizeOf_spec | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.EnumAttributes.mk._flat_ctor | unequal | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.EnumAttributes.mk.inj | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.EnumAttributes.mk.injEq | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.EnumAttributes.mk.noConfusion | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+| Lean.Attributes | Lean.EnumAttributes.mk.sizeOf_spec | ill-typed | Lean.AttributeImpl (missing reference constant replaced by implicit binder) |
+
+**b: definitionally equal type**
+
+| Module | Declaration | Kernel outcome | Evidence |
+| --- | --- | --- | --- |
+| Mathlib.Tactic.DefEqAbuse | _private.Mathlib.Tactic.DefEqAbuse.0.Lean.MessageData.VisitStep.ascend.inj | equal | — |
+| Mathlib.Tactic.DefEqAbuse | _private.Mathlib.Tactic.DefEqAbuse.0.Lean.MessageData.VisitStep.ascend.injEq | equal | — |
+| Mathlib.Tactic.DefEqAbuse | _private.Mathlib.Tactic.DefEqAbuse.0.Lean.MessageData.VisitStep.descend.inj | equal | — |
+| Mathlib.Tactic.DefEqAbuse | _private.Mathlib.Tactic.DefEqAbuse.0.Lean.MessageData.VisitStep.descend.injEq | equal | — |
+| Mathlib.Order.OmegaCompletePartialOrder | OmegaCompletePartialOrder.Chain.mk.inj | equal | — |
+| Mathlib.Order.OmegaCompletePartialOrder | OmegaCompletePartialOrder.Chain.mk.injEq | equal | — |
+| Mathlib.Order.OmegaCompletePartialOrder | OmegaCompletePartialOrder.Chain.mk.noConfusion | equal | — |
+| Mathlib.Order.OmegaCompletePartialOrder | OmegaCompletePartialOrder.Chain.mk.sizeOf_spec | equal | — |
+| Init.Data.Queue | Std.Queue.dequeue? | equal | — |
+| Init.Data.Queue | Std.Queue.enqueue | equal | — |
+| Init.Data.Queue | Std.Queue.enqueueAll | equal | — |
+| Init.Data.Queue | Std.Queue.isEmpty | equal | — |
+| Init.Data.Queue | Std.Queue.toArray | equal | — |
+| Mathlib.Logic.Equiv.Basic | Equiv.subtypeCongr | equal | — |
+| Mathlib.Logic.Equiv.Basic | Equiv.Perm.extendDomain | equal | — |
+| Mathlib.Logic.Equiv.Basic | Equiv.Perm.extendDomain_symm | equal | — |
+| Mathlib.Logic.Equiv.Basic | Equiv.Perm.subtypeCongr | equal | — |
+| Mathlib.Logic.Equiv.Basic | Equiv.Perm.subtypeCongr.symm | equal | — |
+| Std.Time.Date.Unit.Weekday | Std.Time.Weekday.noConfusion | equal | — |
+| Std.Time.Date.Unit.Weekday | Std.Time.Weekday.noConfusionType | equal | — |
+| Mathlib.Basic.Nonempty | _private.Mathlib.Basic.Nonempty.0.nonempty_pprod.match_1_1 | equal | — |
+| Mathlib.Basic.Nonempty | _private.Mathlib.Basic.Nonempty.0.nonempty_prod.match_1_1 | equal | — |
+| Mathlib.Basic.Nonempty | _private.Mathlib.Basic.Nonempty.0.nonempty_psum.match_1_3 | equal | — |
+| Mathlib.Basic.Nonempty | _private.Mathlib.Basic.Nonempty.0.nonempty_sum.match_1_3 | equal | — |
+| Mathlib.FieldTheory.Fixed | AlgEquiv.fintype | equal | — |
+| Init.Data.Order.PackageFactories | Std.LinearPreorderPackage.mk._flat_ctor | equal | — |
+| Init.Data.Order.PackageFactories | Std.PartialOrderPackage.mk._flat_ctor | equal | — |
+| Init.Data.Order.PackageFactories | Std.PreorderPackage.mk._flat_ctor | equal | — |
+| Init.Data.Order.PackageFactories | Std.PreorderPackage.mk.noConfusion | equal | — |
+| Std.Data.DHashMap.Internal.Model | Std.DHashMap.Internal.buckets_size_withComputedSize | equal | — |
+| Std.Data.DHashMap.Internal.Model | Std.DHashMap.Internal.buckets_withComputedSize | equal | — |
+| Std.Data.DHashMap.Internal.Model | Std.DHashMap.Internal.size_withComputedSize | equal | — |
+| Std.Data.DHashMap.Internal.Model | Std.DHashMap.Internal.withComputedSize | equal | — |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentHighlightKind.noConfusion | equal | — |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentHighlightKind.noConfusionType | equal | — |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.FoldingRangeKind.noConfusion | equal | — |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.FoldingRangeKind.noConfusionType | equal | — |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintKind.noConfusion | equal | — |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintKind.noConfusionType | equal | — |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.SignatureHelpTriggerKind.noConfusion | equal | — |
+| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.SignatureHelpTriggerKind.noConfusionType | equal | — |
+| Lean.Attributes | Lean.AttributeApplicationTime.noConfusion | equal | — |
+| Lean.Attributes | Lean.AttributeApplicationTime.noConfusionType | equal | — |
+| Lean.Attributes | Lean.AttributeKind.noConfusion | equal | — |
+| Lean.Attributes | Lean.AttributeKind.noConfusionType | equal | — |
+| Std.Time.Time.HourMarker | Std.Time.HourMarker.noConfusion | equal | — |
+| Std.Time.Time.HourMarker | Std.Time.HourMarker.noConfusionType | equal | — |
+| Mathlib.Algebra.Order.Module.PositiveLinearMap | PositiveLinearMap.mk._flat_ctor | equal | — |
+
+For category (c) the strict driver must have reported an earlier failed declaration, and its reference constant must be absent from the candidate type and replaced by a same-named implicit binder. Generated siblings inherit that witness only across explicit type or inductive-family links in the same source command. A generated name or an earlier error by itself does not suppress an alarm. A future `depends on failed NAME` command status is a failure with no type credit; it is not a kernel mismatch.
 
 ## Cross-library root priorities
 
@@ -250,125 +394,6 @@ First, `roots.py` identifies failed commands that do not mention names from an e
 
 Mathlib.Analysis.Analytic.Composition: Separate source-only replay after timeout; no independent weights or verdicts.
 
-## Wrong types (highest priority)
-
-| Module | Declaration |
-| --- | --- |
-| Mathlib.Tactic.DefEqAbuse | _private.Mathlib.Tactic.DefEqAbuse.0.Lean.MessageData.VisitStep.ascend.inj |
-| Mathlib.Tactic.DefEqAbuse | _private.Mathlib.Tactic.DefEqAbuse.0.Lean.MessageData.VisitStep.ascend.injEq |
-| Mathlib.Tactic.DefEqAbuse | _private.Mathlib.Tactic.DefEqAbuse.0.Lean.MessageData.VisitStep.descend.inj |
-| Mathlib.Tactic.DefEqAbuse | _private.Mathlib.Tactic.DefEqAbuse.0.Lean.MessageData.VisitStep.descend.injEq |
-| Mathlib.Order.OmegaCompletePartialOrder | OmegaCompletePartialOrder.Chain.mk.inj |
-| Mathlib.Order.OmegaCompletePartialOrder | OmegaCompletePartialOrder.Chain.mk.injEq |
-| Mathlib.Order.OmegaCompletePartialOrder | OmegaCompletePartialOrder.Chain.mk.noConfusion |
-| Mathlib.Order.OmegaCompletePartialOrder | OmegaCompletePartialOrder.Chain.mk.sizeOf_spec |
-| Init.Data.Queue | Std.Queue.dequeue? |
-| Init.Data.Queue | Std.Queue.enqueue |
-| Init.Data.Queue | Std.Queue.enqueueAll |
-| Init.Data.Queue | Std.Queue.isEmpty |
-| Init.Data.Queue | Std.Queue.toArray |
-| Mathlib.Logic.Equiv.Basic | Equiv.subtypeCongr |
-| Mathlib.Logic.Equiv.Basic | Equiv.Perm.extendDomain |
-| Mathlib.Logic.Equiv.Basic | Equiv.Perm.extendDomain_symm |
-| Mathlib.Logic.Equiv.Basic | Equiv.Perm.subtypeCongr |
-| Mathlib.Logic.Equiv.Basic | Equiv.Perm.subtypeCongr.symm |
-| Std.Time.Date.Unit.Weekday | Std.Time.Weekday.noConfusion |
-| Std.Time.Date.Unit.Weekday | Std.Time.Weekday.noConfusionType |
-| Mathlib.Basic.Nonempty | _private.Mathlib.Basic.Nonempty.0.nonempty_pprod.match_1_1 |
-| Mathlib.Basic.Nonempty | _private.Mathlib.Basic.Nonempty.0.nonempty_prod.match_1_1 |
-| Mathlib.Basic.Nonempty | _private.Mathlib.Basic.Nonempty.0.nonempty_psum.match_1_3 |
-| Mathlib.Basic.Nonempty | _private.Mathlib.Basic.Nonempty.0.nonempty_sum.match_1_3 |
-| Mathlib.FieldTheory.Fixed | AlgEquiv.fintype |
-| Init.Data.Order.PackageFactories | Std.LinearOrderPackage.casesOn |
-| Init.Data.Order.PackageFactories | Std.LinearOrderPackage.mk |
-| Init.Data.Order.PackageFactories | Std.LinearOrderPackage.rec |
-| Init.Data.Order.PackageFactories | Std.LinearOrderPackage.recOn |
-| Init.Data.Order.PackageFactories | Std.LinearOrderPackage.mk._flat_ctor |
-| Init.Data.Order.PackageFactories | Std.LinearOrderPackage.mk.noConfusion |
-| Init.Data.Order.PackageFactories | Std.LinearPreorderPackage.mk._flat_ctor |
-| Init.Data.Order.PackageFactories | Std.PartialOrderPackage.mk._flat_ctor |
-| Init.Data.Order.PackageFactories | Std.PreorderPackage.mk._flat_ctor |
-| Init.Data.Order.PackageFactories | Std.PreorderPackage.mk.noConfusion |
-| Std.Data.DHashMap.Internal.Model | Std.DHashMap.Internal.buckets_size_withComputedSize |
-| Std.Data.DHashMap.Internal.Model | Std.DHashMap.Internal.buckets_withComputedSize |
-| Std.Data.DHashMap.Internal.Model | Std.DHashMap.Internal.size_withComputedSize |
-| Std.Data.DHashMap.Internal.Model | Std.DHashMap.Internal.withComputedSize |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentHighlightKind.noConfusion |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentHighlightKind.noConfusionType |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult._sizeOf_inst |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.casesOn |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.mk |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.noConfusion |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.rec |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.recOn |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.syms |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.FoldingRangeKind.noConfusion |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.FoldingRangeKind.noConfusionType |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintKind.noConfusion |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintKind.noConfusionType |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel._sizeOf_inst |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.casesOn |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.ctorElimType |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.noConfusion |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.parts |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.rec |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.recOn |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.SignatureHelpTriggerKind.noConfusion |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.SignatureHelpTriggerKind.noConfusionType |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.mk._flat_ctor |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.mk.inj |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.mk.injEq |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.mk.noConfusion |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.DocumentSymbolResult.mk.sizeOf_spec |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.name.inj |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.name.injEq |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.name.noConfusion |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.name.sizeOf_spec |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.parts.elim |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.parts.inj |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.parts.injEq |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.parts.noConfusion |
-| Lean.Data.Lsp.LanguageFeatures | Lean.Lsp.InlayHintLabel.parts.sizeOf_spec |
-| Lean.Attributes | Lean.AttributeExtensionState |
-| Lean.Attributes | Lean.EnumAttributes |
-| Lean.Attributes | Lean.instInhabitedAttributeExtensionState |
-| Lean.Attributes | Lean.instInhabitedEnumAttributes |
-| Lean.Attributes | Lean.mkAttributeImplOfConstant |
-| Lean.Attributes | Lean.AttributeApplicationTime.noConfusion |
-| Lean.Attributes | Lean.AttributeApplicationTime.noConfusionType |
-| Lean.Attributes | Lean.AttributeExtensionState._sizeOf_inst |
-| Lean.Attributes | Lean.AttributeExtensionState.casesOn |
-| Lean.Attributes | Lean.AttributeExtensionState.map |
-| Lean.Attributes | Lean.AttributeExtensionState.mk |
-| Lean.Attributes | Lean.AttributeExtensionState.noConfusion |
-| Lean.Attributes | Lean.AttributeExtensionState.rec |
-| Lean.Attributes | Lean.AttributeExtensionState.recOn |
-| Lean.Attributes | Lean.AttributeKind.noConfusion |
-| Lean.Attributes | Lean.AttributeKind.noConfusionType |
-| Lean.Attributes | Lean.EnumAttributes._sizeOf_inst |
-| Lean.Attributes | Lean.EnumAttributes.attrs |
-| Lean.Attributes | Lean.EnumAttributes.casesOn |
-| Lean.Attributes | Lean.EnumAttributes.mk |
-| Lean.Attributes | Lean.EnumAttributes.noConfusion |
-| Lean.Attributes | Lean.EnumAttributes.rec |
-| Lean.Attributes | Lean.EnumAttributes.recOn |
-| Lean.Attributes | Lean.AttributeExtensionState.mk._flat_ctor |
-| Lean.Attributes | Lean.AttributeExtensionState.mk.inj |
-| Lean.Attributes | Lean.AttributeExtensionState.mk.injEq |
-| Lean.Attributes | Lean.AttributeExtensionState.mk.noConfusion |
-| Lean.Attributes | Lean.AttributeExtensionState.mk.sizeOf_spec |
-| Lean.Attributes | Lean.EnumAttributes.mk._flat_ctor |
-| Lean.Attributes | Lean.EnumAttributes.mk.inj |
-| Lean.Attributes | Lean.EnumAttributes.mk.injEq |
-| Lean.Attributes | Lean.EnumAttributes.mk.noConfusion |
-| Lean.Attributes | Lean.EnumAttributes.mk.sizeOf_spec |
-| Std.Time.Time.HourMarker | Std.Time.HourMarker.noConfusion |
-| Std.Time.Time.HourMarker | Std.Time.HourMarker.noConfusionType |
-| Mathlib.Algebra.Order.Module.PositiveLinearMap | PositiveLinearMap.mk._flat_ctor |
-| Mathlib.Data.List.Forall2 | _private.Mathlib.Data.List.Forall2.0.List.rel_map.match_1_7 |
-
 ## Crashes, timeouts and measurement failures
 
 0 crashes; 1 timeouts (120 s per file, including the reference check); 0 protocol errors; 1 oracle/harness errors. Crashed files can retain credit only for previously emitted, independently compared terms. Files without a finished comparison contribute no matches; their built private-module constant counts stay in the denominator.
@@ -384,11 +409,11 @@ Init.Grind.Homo.Int8, Init.Data.Range.Polymorphic.Stream, Init.Grind.Homo.UInt8
 
 ## Reached declaration symptoms (separate from root impact)
 
-Every named declaration failure is assigned once. Wrong kernel types are listed first regardless of frequency, then observed causes are grouped by symptom and ordered by affected declarations. Owners are the proposed first investigators. The olean owner handles imported extension/runtime failures, including tactics implemented in Lean code. Unreached constants and unattributed file-level stops are not charged to guessed causes.
+Only independently confirmed type alarms (a) are included here. These are listed first; then observed causes are grouped by symptom and ordered by affected declarations. Owners are the proposed first investigators. The olean owner handles imported extension/runtime failures, including tactics implemented in Lean code. Unreached constants and unattributed file-level stops are not charged to guessed causes.
 
 | Owner | Cause | Declarations | Example module / emitted reason |
 | --- | --- | --- | --- |
-| meta | different kernel type (investigate first divergence) | 114 | Mathlib.Tactic.DefEqAbuse: different type |
+| meta | confirmed kernel type alarm (a) | 7 | Init.Data.Order.PackageFactories: Std.LinearOrderPackage.casesOn |
 | meta | postponed elaboration | 308 | Mathlib.Order.OmegaCompletePartialOrder: postponed elaboration |
 | terms | unavailable field | 169 | Mathlib.Tactic.DefEqAbuse: unavailable field: Lean.MessageData.visitTraceNodesM |
 | terms | unknown identifier | 146 | Mathlib.Tactic.DefEqAbuse: unknown identifier: findLeafFailures |
