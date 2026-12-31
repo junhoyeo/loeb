@@ -5,7 +5,7 @@ MATHLIB_REV := 56a005855ea17e0b0958f73ec801ae140b0a1679
 MATHLIB_PROOFS := reference/mathlib/Mathlib.Tactic.GCongr.imp_mono.proof \
                   reference/mathlib/BAll.imp_left.proof reference/mathlib/BAll.imp_right.proof
 
-.PHONY: build test verify verify-mathlib check-fixtures benchmark differential
+.PHONY: build test verify verify-audit verify-mathlib check-fixtures benchmark differential differential-lean
 
 build:
 	mkdir -p .build
@@ -32,7 +32,10 @@ check-fixtures: build
 	.build/loeb import reference/mathlib/BAll.imp_left.proof
 	.build/loeb import reference/mathlib/BAll.imp_right.proof
 
-verify: test
+verify-audit: build
+	python3 reference/audit/verify.py
+
+verify: test verify-audit
 	python3 bench/mathlib/benchmark.py --self-test
 	$(LEAN) reference/Kernel.lean
 	$(LEAN) examples/Term.lean
@@ -56,6 +59,9 @@ verify: test
 	cat reference/Bundle.lean reference/PrimitiveTypes.lean > .build/PrimitiveTypes.lean
 	$(LEAN) .build/PrimitiveTypes.lean > .build/primitive-types.proof
 	.build/loeb import .build/primitive-types.proof
+	python3 bench/differential/check_cases.py
+	python3 bench/differential/level_oracle.py --out .build/levels_oracle_tests.blood
+	cmp kernel/levels_oracle_tests.blood .build/levels_oracle_tests.blood
 
 verify-mathlib: check-fixtures
 	test -n "$(MATHLIB)"
@@ -68,6 +74,12 @@ benchmark: build
 	test -n "$(MATHLIB)"
 	python3 bench/mathlib/benchmark.py --mathlib "$(MATHLIB)" --output .build/report.json
 
-differential: benchmark
+differential-lean: build
+	python3 bench/differential/fuzz.py levels --loeb .build/loeb --out .build/levels --seed 1 --cases 5000
+	python3 bench/differential/corpus.py --out .build/primitives
+	python3 bench/differential/fuzz.py --loeb .build/loeb --corpus .build/primitives \
+		--out .build/differential-primitives --seed 1 --mutants-per-bundle 20
+
+differential: differential-lean benchmark
 	python3 bench/differential/fuzz.py --loeb .build/loeb --corpus .build/report.bundles \
 		--out .build/differential --seed 1 --mutants-per-bundle 20

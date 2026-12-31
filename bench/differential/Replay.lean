@@ -114,7 +114,9 @@ def popTerm (stack : Array Entry) : Step (Expr × Array Entry) := do
   let (e, s) ← pop stack
   match e with | .term t => return (t, s) | .lvl _ => throw "expected a term"
 
-def levelParam (n : Nat) : Name := Name.mkSimple s!"u{n}"
+/-- Lean's `normalize` sorts parameters with `name::cmp`, and `param N` is the N-th name in that
+order. Numeric components compare as numbers; as strings, `u10` would sort before `u2`. -/
+def levelParam (n : Nat) : Name := .num (.mkSimple "u") n
 
 /-- `const NAME K`: an earlier block under its fresh name, or a builtin; `K` must be its arity. -/
 def resolveConst (ctx : Ctx) (name : String) (k : Nat) : Step Name :=

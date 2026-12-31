@@ -12,7 +12,7 @@ from statistics import median
 import subprocess
 import time
 
-from compare import HERE, LEAN, EXACT, RENAMED, absolute, evidence_id, frontend, lines, report, split_stream
+from compare import HERE, LEAN, SAME_TERMS, absolute, evidence_id, frontend, lines, report, split_stream
 
 MODULES = ("Init.Prelude", "Init.Core", "Mathlib.Basic.Logic.Basic",
            "Mathlib.Logic.Function.Basic", "Mathlib.Data.List.Basic", "Mathlib.Logic.Relation")
@@ -114,7 +114,8 @@ def main():
         root = args.mathlib if mod.startswith("Mathlib.") else prefix/"src"/"lean"
         r = capture(root, mod, args.mathlib, args.loeb_elab, args.runs)
         (args.out/(mod+".json")).write_text(json.dumps(r, indent=2, ensure_ascii=False)+"\n")
-        print(f"{mod}: {r['counts'][EXACT]} exact + {r['counts'][RENAMED]} renamed / {r['total']}", flush=True)
+        counts = ", ".join(f"{k}: {r['counts'][k]}" for k in SAME_TERMS)
+        print(f"{mod} ({r['total']} constants): {counts}", flush=True)
 
 
 if __name__ == "__main__":
