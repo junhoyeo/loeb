@@ -81,9 +81,16 @@ unsafe def main (args : List String) : IO Unit := do
   enableInitializersExecution
   initSearchPath (← findSysroot)
   let ictx := Parser.mkInputContext (← IO.FS.readFile path) path
-  let opts := profiler.set (({} : Options).setBool `Elab.async true) true
+  let mut opts := profiler.set (({} : Options).setBool `Elab.async true) true
+  if (`Mathlib).isPrefixOf mod.toName then
+    -- mathlibLeanOptions of Mathlib's lakefile, as far as they decide whether a file elaborates.
+    opts := Meta.maxSynthPendingDepth.set (Elab.autoImplicit.set opts false) 3
   let (header, ps, msgs) ← Parser.parseHeader ictx
   let (env, msgs) ← processHeader header opts msgs ictx (mainModule := mod.toName)
+  -- Lean continues with an empty environment, whose syntax is not that of the module.
+  if msgs.hasErrors then
+    for msg in msgs.toList do IO.eprintln (← msg.toString)
+    throw <| IO.userError "import failed"
   let state ← IO.withStdout (← IO.getStderr) <| IO.processCommands ictx ps (Command.mkState env msgs opts)
   if state.commandState.messages.hasErrors then
     for msg in state.commandState.messages.toList do
