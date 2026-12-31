@@ -102,15 +102,15 @@ def reservedOwner? (env : Environment) : Name → Option Name
   | .anonymous => none
   | n@(.str p _) | n@(.num p _) => reservedOwner? env p <|> if isReservedName env n then some n else none
 
-/-- Add a declaration that the native kernel accepted. Lean makes a reserved one, as `f.hcongr_2` or
+/-- Add a declaration that the native side made. Lean makes a reserved one, as `f.hcongr_2` or
     `f.eq_1`, on demand and registers data with it, so it has to come from Lean's own action. -/
-def addAccepted (d : Declaration) : CoreM Unit := do
+def addNative (d : Declaration) (add : Declaration → CoreM Unit) : CoreM Unit := do
   if let [n] := d.getNames then
     if let some owner := reservedOwner? (← getEnv) n then
       if (← getEnv).containsOnBranch n then return
       executeReservedNameAction owner
       if (← getEnv).containsOnBranch n then return
-  addDecl d
+  add d
 
 /-- `mkAuxLemma` may reuse this theorem for the same statement. -/
 def cacheLemma (n : Name) (levelParams : List Name) (type : Expr) : CoreM Unit := do
@@ -138,7 +138,8 @@ private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM 
     for ns in scope.activeScopes do activateScoped ns
     if scope.classical == 1 then addInstance ``Classical.propDecidable .local 10
     for d in scope.aux do
-      addAccepted d.toDeclaration
+      -- The driver has not checked the auxiliaries of the running command yet.
+      addNative d.toDeclaration addDecl
       if d.cached == 1 then cacheLemma d.name d.levelParams d.type
     withTheReader Core.Context (fun c => { c with quotContext := scope.quotation, currMacroScope := scope.nextScope }) do
       modifyThe Core.State fun st => { st with
