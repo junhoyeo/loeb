@@ -26,6 +26,22 @@ The one failure of the fourth sample, `.$(x)` in a quotation, was fixed after th
 table keeps the measured result. Rows: [third](parser_holdout_data/round3_sample100.jsonl),
 [fourth](parser_holdout_data/round4_sample100.jsonl).
 
+## The whole library
+
+All 9,772 modules of Init, Std and Mathlib v4.35.0 with the frozen parser `41d64fb`: **9,733 modules
+(99.60%) and 488,022 of 488,207 commands (99.96%) are exact.** Lean gives a reference for every
+module and none is left out. Every row comes from the same parser binary.
+
+| Library | Exact modules | Exact commands |
+| --- | ---: | ---: |
+| Init | 653 / 653 | 38,496 / 38,496 |
+| Std | 494 / 494 | 33,592 / 33,592 |
+| Mathlib | 8,586 / 8,625 | 415,934 / 416,119 |
+
+[parser_full_run.json](parser_full_run.json) names the 39 modules that are not exact, with the first
+cause of each. Files of this library were used to develop the parser, so this is a coverage number
+and not an unbiased sample.
+
 ## 300 modules of the whole library
 
 A plain random draw from all 9,772 modules of Init, Std and Mathlib, seed 2027010205, with nothing
