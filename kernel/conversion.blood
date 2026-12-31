@@ -9,23 +9,29 @@ pub fn Kernel.whnf(mut k: Kernel, term: u64) -> u64 fails { Error } {
 pub fn Kernel.defeq(mut k: Kernel, lhs: u64, rhs: u64) -> bool fails { Error } {
     begin_query(mut k, lhs)?
     if rhs >= k.nodes.len() { fail .BadTerm }
-    let a = infer_core(mut k, lhs)?
-    let b = infer_core(mut k, rhs)?
+    let a = infer_core(mut k, lhs, false)?
+    let b = infer_core(mut k, rhs, false)?
     convert(mut k, a, b)? && convert(mut k, lhs, rhs)?
 }
 
+/// Lean's `whnf`: `reduce_head` and δ until neither applies.
 priv fn whnf_core(mut k: Kernel, term: u64) -> u64 fails { Error } {
     loop (t = term) {
+        let head = reduce_head(mut k, t)?
+        let .Some(next) = unfold(mut k, head) else { break head }
+        continue(next)
+    }
+}
+
+/// Lean's `whnf_core`: β, ζ and ι at the head, without δ. The major premise of a recursor
+/// is still reduced with `whnf_core`.
+priv fn reduce_head(mut k: Kernel, term: u64) -> u64 fails { Error } {
+    loop (t = term) {
         tick(mut k)?
-        let e = k.nodes[t]
-        match e {
-            .Const(id) => {
-                let .Some(value) = k.env[id].unfolding else { break t }
-                continue(value)
-            },
+        match k.nodes[t] {
             .Let { value, body, .. } => continue(instantiate(mut k.nodes, body, value)),
             .App { fun, arg } => {
-                let head = whnf_core(mut k, fun)?
+                let head = reduce_head(mut k, fun)?
                 if k.nodes[head] is .Lam { body, .. } {
                     continue(instantiate(mut k.nodes, body, arg))
                 }
@@ -39,53 +45,93 @@ priv fn whnf_core(mut k: Kernel, term: u64) -> u64 fails { Error } {
     }
 }
 
+/// Lean's `unfold_definition`: δ on the constant at the head of an application.
+priv fn unfold(mut k: Kernel, term: u64) -> Option<u64> {
+    let (head, n) = spine(k, term)
+    let .Const { levels, .. } = k.nodes[head] else { return .None }
+    let .Some(value) = value_at(mut k, levels) else { return .None }
+    .Some(bapp(mut k, value, spine_args(k, term, n)))
+}
+
+/// Lean's `is_def_eq_binding`. As there, the variable has the type of the right side.
 priv fn binders_equal(mut k: Kernel, d: u64, body: u64, other: u64, rhs: u64) -> bool fails { Error } {
     if !convert(mut k, d, other)? { return false }
-    k.locals.push(d)
+    k.locals.push(other)
     defer pop_local(mut k)
     convert(mut k, body, rhs)?
 }
 
-// Compare a lambda to a neutral function under a fresh variable. Check its
-// domain first: conversion can visit subterms of different types.
+/// Lean's `try_eta_expansion`: compare a lambda with the expansion of the other side.
 priv fn eta_equal(mut k: Kernel, domain: u64, body: u64, neutral: u64) -> bool fails { Error } {
-    let ty = infer_core(mut k, neutral)?
+    let ty = infer_core(mut k, neutral, true)?
     let head = whnf_core(mut k, ty)?
     let .Pi { domain: other, .. } = k.nodes[head] else { return false }
-    if !convert(mut k, domain, other)? { return false }
     let fun = lift(mut k.nodes, neutral, 1, 0)
     let arg = add(mut k.nodes, .Var(0))
     let app = add(mut k.nodes, .App { fun, arg })
-    k.locals.push(domain)
-    defer pop_local(mut k)
-    convert(mut k, body, app)?
+    binders_equal(mut k, domain, body, other, app)?
 }
 
+/// Lean's `quick_is_def_eq`: a final answer for the easy cases.
+priv fn quick_equal(mut k: Kernel, a: u64, b: u64) -> Option<bool> fails { Error } {
+    if a == b { return .Some(true) }
+    match (k.nodes[a], k.nodes[b]) {
+        (.Sort(u), .Sort(v)) => .Some(level_eq(mut k.levels, u, v)),
+        (.Var(i), .Var(j)) => if i == j { .Some(true) } else { .None },
+        (.Pi { domain, body }, .Pi { domain: d, body: t }) => .Some(binders_equal(mut k, domain, body, d, t)?),
+        (.Lam { domain, body }, .Lam { domain: d, body: t }) => .Some(binders_equal(mut k, domain, body, d, t)?),
+        _ => .None,
+    }
+}
+
+/// Lean's `is_def_eq_app`: the heads, then the arguments from left to right.
+priv fn apps_equal(mut k: Kernel, a: u64, b: u64) -> bool fails { Error } {
+    let (f, n) = spine(k, a)
+    let (g, m) = spine(k, b)
+    if n == 0 || n != m || !convert(mut k, f, g)? { return false }
+    let xs = spine_args(k, a, n)
+    let ys = spine_args(k, b, n)
+    for i in 0..n { if !convert(mut k, xs[i], ys[i])? { return false } }
+    true
+}
+
+/// Lean's `is_def_eq_core`, in its order. The order matters: level equality is incomplete,
+/// so two ways to compare the same terms can give different answers.
 priv fn convert(mut k: Kernel, lhs: u64, rhs: u64) -> bool fails { Error } {
     tick(mut k)?
-    if lhs == rhs { return true }
-    let a = whnf_core(mut k, lhs)?
-    let b = whnf_core(mut k, rhs)?
-    if a == b { return true }
-    let x = k.nodes[a]
-    let y = k.nodes[b]
-    let equal = match (x, y) {
-        (.Sort(u), .Sort(v)) => return level_eq(k.levels, u, v),
-        (.Var(i), .Var(j)) => i == j,
-        (.Const(i), .Const(j)) => i == j,
-        (.App { fun, arg }, .App { fun: g, arg: z }) => convert(mut k, fun, g)? && convert(mut k, arg, z)?,
-        (.Pi { domain, body }, .Pi { domain: d, body: t }) => return binders_equal(mut k, domain, body, d, t)?,
-        (.Lam { domain, body }, .Lam { domain: d, body: t }) => binders_equal(mut k, domain, body, d, t)?,
+    if quick_equal(mut k, lhs, rhs)? is .Some(equal) { return equal }
+    let a = reduce_head(mut k, lhs)?
+    let b = reduce_head(mut k, rhs)?
+    if a != lhs || b != rhs {
+        if quick_equal(mut k, a, b)? is .Some(equal) { return equal }
+    }
+    // Proof irrelevance decides for every inhabitant of a proposition.
+    let p = infer_core(mut k, a, true)?
+    if is_prop(mut k, p)? {
+        let q = infer_core(mut k, b, true)?
+        return convert(mut k, p, q)?
+    }
+    // Lean's `lazy_delta_reduction`. A proof stream has no reducibility hints, so all
+    // definitions count as `abbrev`: when both sides unfold, both do.
+    while true {
+        let x = unfold(mut k, a)
+        let y = unfold(mut k, b)
+        if x.is_none() && y.is_none() { break }
+        if x is .Some(t) { a = reduce_head(mut k, t)? }
+        if y is .Some(t) { b = reduce_head(mut k, t)? }
+        if quick_equal(mut k, a, b)? is .Some(equal) { return equal }
+    }
+    match (k.nodes[a], k.nodes[b]) {
+        (.Const { id, levels }, .Const { id: other, levels: ms }) => id == other && levels_equal(mut k, levels, ms),
         (.Lam { domain, body }, _) => eta_equal(mut k, domain, body, b)?,
         (_, .Lam { domain, body }) => eta_equal(mut k, domain, body, a)?,
-        _ => false,
+        _ => apps_equal(mut k, a, b)?,
     }
-    if equal { return true }
-    // Proof irrelevance applies to inhabitants of the same proposition,
-    // never to arbitrary propositions (whose type is Sort 0).
-    let p = infer_core(mut k, a)?
-    let u = sort_of(mut k, p)?
-    if !level_eq(k.levels, u, 0) { return false }
-    let q = infer_core(mut k, b)?
-    convert(mut k, p, q)?
+}
+
+priv fn levels_equal(mut k: Kernel, a: u64, b: u64) -> bool {
+    for i in 0..k.instances[a].us.len() {
+        if !level_eq(mut k.levels, k.instances[a].us[i], k.instances[b].us[i]) { return false }
+    }
+    true
 }
