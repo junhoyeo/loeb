@@ -34,6 +34,20 @@ def measure_tables(ds):
         un = d["unmatched_commands"]
         rows.append([d["module"], diff or "—", (un[0]["status"] if un else "—")])
     yield table(rows)
+    yield "## Leading causes by number of declarations"
+    yield ("Each named Lean constant contributes its first reported blocker or comparison failure once. "
+           "The ranking shows the top 20 per file. Unreached constants have no individual diagnosis; "
+           "their count and the first unmatched command failure are shown separately.")
+    for d in ds:
+        causes = d["declaration_causes"]
+        yield (f"**{d['module']}**: {sum(c['declarations'] for c in causes)} attributed; "
+               f"{d['counts']['not reached']} not reached.")
+        if causes:
+            yield table([["First observed cause", "Declarations"],
+                         *[[c["result"] + (": " + c["reason"] if c["reason"] else ""), c["declarations"]]
+                           for c in causes[:20]]])
+        else:
+            yield "No blocker was attributed to a named declaration."
     yield "The following are the 20 most frequent unsupported reasons per file (or all if fewer). Counts are command occurrences, including unnamed commands; they need not equal the number of unsupported constants."
     for d in ds:
         yield "**" + d["module"] + "**: " + ("; ".join(f"{n} × `{k}`" for k, n in

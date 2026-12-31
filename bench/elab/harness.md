@@ -36,7 +36,10 @@ this format. It may contain any number of generated constants. A successful
 named row without evidence is an error, even if it claims kernel acceptance.
 Unsupported or failed rows should include a name and reason; a failure that
 cannot be attributed to a particular declaration is reported separately.
-Missing declarations remain in the denominator. For a different body with
+The JSON `declaration_causes` ranks all named declaration failures by count;
+the report shows the first 20 per file. A failed command naming several
+constants counts once per distinct Lean constant. Unattributed commands
+and not-reached constants are reported separately. Missing declarations remain in the denominator. For a different body with
 identical universes, type and metadata, the oracle decodes the candidate and
 calls Lean's kernel using the reference type. Such a result is weaker than
 exact equality (even a different natural number may typecheck). Rechecks
