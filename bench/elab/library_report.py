@@ -263,6 +263,7 @@ def render(results, manifest, sig):
         "64b6ec8": ("73a531f", 793, 114, 4487),
         "90d6d05": ("64b6ec8", 2105, 60, 3446),
         "926c454": ("90d6d05", 2313, 88, 3271),
+        "12cbd7b": ("926c454", 2487, 84, 3188),
     }.get(sig.get("base", "")[:7])
     if previous and manifest["modules"] == discovery_modules():
         rev, matched, wrong, unreached = previous
@@ -289,6 +290,13 @@ def render(results, manifest, sig):
               "runtime inside this limit. These files were not verified; they are not failures of the elaborator.",
               table([["Module","Lean constants","Stage"],*[[r["module"],r["total"],r["diagnostic"]] for r in limited]])
               if limited else "None."]
+    large = sorted((r for r in results if r.get("peak_mb", 0) > 2048), key=lambda r: -r["peak_mb"])
+    if any("peak_mb" in r for r in results):
+        parts += ["## Files above 2 GB",
+                  "Peak resident memory of the strict driver, without the Lean reference. Seconds cover the whole measurement "
+                  "of the file on a loaded machine and are not a benchmark.",
+                  table([["Module","Peak MB","Seconds"],*[[r["module"],r["peak_mb"],round(r["elapsed_s"])] for r in large]])
+                  if large else "None."]
     parts += ["## Complete files", ", ".join(r["module"] for r in results if r["complete"]) or "None."]
     buckets=Counter()
     examples={}

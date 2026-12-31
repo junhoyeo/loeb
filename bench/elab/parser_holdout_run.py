@@ -25,7 +25,8 @@ def proc(cmd, directory, env):
                 argv = [sys.executable, '-c',
                         'import os,resource,sys; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); os.execvp(sys.argv[2],sys.argv[2:])',
                         env['LOEB_COMPARE_FILE_LIMIT'], *argv]
-            r = subprocess.run(argv, stdout=out, stderr=err, env=env, timeout=240)
+            r = subprocess.run(argv, stdout=out, stderr=err, env=env,
+                               timeout=float(env.get('LOEB_COMPARE_TIMEOUT', 240)))
             return r.returncode
         except subprocess.TimeoutExpired:
             return 124

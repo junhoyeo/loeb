@@ -87,10 +87,10 @@ A linked step in `ir.linked` saves the map lookup of `ir_step` for straight-line
 
 | Module | Steps, Lean's code | Steps, native | Objects compared | Result |
 | --- | ---: | ---: | ---: | --- |
-| `Init` | 120,390,974 | 90,053,716 | 11,862,463 | equal |
-| `Mathlib.Order.Basic` | 250,956,532 | 146,303,349 | 36,799,382 | equal |
+| `Init` | 120,390,974 | 90,053,716 | 11,862,461 | equal |
+| `Mathlib.Order.Basic` | 250,956,532 | 146,303,349 | 36,799,382 | only `IO.stdGenRef` differs |
 
-The steps include the initializers.
+The steps include the initializers. The run for `Mathlib.Order.Basic` was made before `IO.stdGenRef` was left out. Both sides run in this VM, so the comparison shows that the native functions change nothing; it does not compare the VM with Lean's own process. A global that only one side has evaluated is skipped.
 
 ## Where compiled tactics spend their steps, and a faster code format
 
