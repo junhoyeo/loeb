@@ -264,6 +264,8 @@ def render(results, manifest, sig):
         "90d6d05": ("64b6ec8", 2105, 60, 3446),
         "926c454": ("90d6d05", 2313, 88, 3271),
         "12cbd7b": ("926c454", 2487, 84, 3188),
+        "3df90fc": ("12cbd7b", 4509, 34, 1597),
+        "70e3a88": ("3df90fc", 4689, 28, 1512),
     }.get(sig.get("base", "")[:7])
     if previous and manifest["modules"] == discovery_modules():
         rev, matched, wrong, unreached = previous
