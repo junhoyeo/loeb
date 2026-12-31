@@ -1,0 +1,151 @@
+namespace loeb.elab
+
+@derive(std.Json)
+priv struct CommandReport {
+    name: str, status: str, start: u64, end: u64, parse_ms: f64, elab_ms: f64, kernel_ms: f64,
+}
+
+priv fn command_status(e: ElabError) -> str {
+    match e {
+        .Unsupported(what) => "unsupported: $what",
+        .Message { text, pos } => "error: $pos: $text",
+        .Kernel { error, name } => "error: kernel rejected $name: $error",
+        .Postpone => "unsupported: postponed elaboration",
+        .Timeout => "unsupported: heartbeat limit",
+    }
+}
+
+priv fn command_report(name: str, status: str, start: u64, end: u64, parse: u64, elab: u64, kernel: u64, decls: Vec<str>)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let row = CommandReport {
+        name: name.clone(), status: status.clone(), start, end,
+        parse_ms: parse.to_f64() / 1000000.0, elab_ms: elab.to_f64() / 1000000.0, kernel_ms: kernel.to_f64() / 1000000.0,
+    }
+    let prefix = std.json.encode(row)
+    std.sys.Stdio.write_out("${prefix[0..prefix.len()-1]},\"declarations\":[${std.text.join(decls, ",")}]}\n")?
+}
+
+priv fn command_decl_name(mut s: State, stx: u64) -> u64 {
+    let kind = s.stx_kind(stx)
+    if kind == s.name("Lean.Parser.Command.in") { return command_decl_name(mut s, s.stx_arg(stx, 2)) }
+    if kind == s.name("Lean.Parser.Command.declaration") {
+        let d = s.stx_arg(stx, 1)
+        let kw = s.names.last(s.stx_kind(d))
+        let decl_id = if kw == "instance" { s.stx_arg(s.stx_arg(d, 3), 0) } else { s.stx_arg(d, 1) }
+        let id = s.stx_arg(decl_id, 0)
+        if kw == "example" { return 0 }
+        if s.stx[id].node is .Ident { name, .. } {
+            let root = s.name("_root_")
+            let full = command_replace_prefix(mut s.names, name, root, 0) ?? s.names.append(s.scope.curr_namespace, name)
+            let vis = s.stx_arg(s.stx_arg(s.stx_arg(s.stx_arg(stx, 0), 2), 0), 0)
+            let v = command_atom(s, vis)
+            if v == "private" || (s.scope.module_mode && !s.scope.public_scope && v != "public") { return command_private_name(mut s, full) }
+            return full
+        }
+    }
+    0
+}
+
+priv fn command_run_one(mut s: State, mut b: Bridge, mut recovery: CommandRecovery, cmd: u64, parse_ns: u64, search: Vec<str>, trust: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let before = std.sys.Clock.now()
+    let target = command_decl_name(mut s, cmd)
+    let name = s.names.show(target)
+    let first = s.env.consts.len()
+    let result = try elab_command(mut s, cmd)
+    let elaborated_at = std.sys.Clock.now()
+    let status = "ok"
+    if result is .Err(e) { status = command_status(e) }
+    else {
+        for i in first..s.env.consts.len() {
+            if s.modules.constants.contains(s.env.consts[i].name) { continue }
+            if (try b.admit(s, i)) is .Err(e) { status = command_status(e); break }
+        }
+    }
+    let checked_at = std.sys.Clock.now()
+    let evidence: Vec<str> = []
+    if status == "ok" {
+        for i in first..s.env.consts.len() {
+            let c = s.env.consts[i]
+            if c.name == 0 || s.modules.constants.contains(c.name) { continue }
+            match (try command_evidence(s, c)) {
+                .Ok(json) => evidence.push(json.clone()),
+                .Err(e) => { status = command_status(e); evidence.clear(); break },
+            }
+        }
+    }
+    if status != "ok" {
+        // Keep ids stable, but do not make a failed source declaration resolvable.
+        for i in first..s.env.consts.len() {
+            if !s.modules.constants.contains(s.env.consts[i].name) { command_forget(mut s, i) }
+        }
+        if trust && target != 0 {
+            if (try command_recover(mut recovery, mut s, search, target)) is .Err(e) {
+                std.sys.Stdio.eprintln("$name: recovery: ${command_status(e)}")
+            }
+        }
+    }
+    command_report(name, status, s.stx[cmd].start, s.stx[cmd].end, parse_ns,
+        elaborated_at - before, checked_at - elaborated_at, evidence)?
+    status == "ok"
+}
+
+pub fn run_elab_file(source: str, search: Vec<str>, module_name: str, trust: bool, dump: Option<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let s = State.new()
+    s.scope.main_module = s.name(module_name)
+    let b = Bridge.new(1000000)
+    s.fuel = 1000000
+    let start = std.sys.Clock.now()
+    let header = try parse_header(mut s, source)
+    let elapsed = std.sys.Clock.now() - start
+    let (imports, at) = match move header {
+        .Ok(h) => move h,
+        .Err(e) => { command_report("header", command_status(e), 0, 0, elapsed, 0, 0, [])?; return 1 },
+    }
+    let pos = parser_space(source, 0) ?? 0
+    s.scope.module_mode = (parser_header_kw(mut s, source, pos, "module") ?? pos) != pos
+    let recovery = CommandRecovery {}
+    for name in imports {
+        let before = std.sys.Clock.now()
+        let loaded = try { if s.scope.module_mode { import_module(mut s, search, name)? } else { import_private_module(mut s, search, name)? } }
+        if loaded is .Err(e) {
+            command_report(s.names.show(name), command_status(e), 0, at, 0, std.sys.Clock.now() - before, 0, [])?
+            return 1
+        }
+    }
+    if dump is .Some(data) {
+        let res = try read_syntax_dump(mut s, data)
+        let cmds = match move res {
+            .Ok(xs) => move xs,
+            .Err(e) => { command_report("syntax dump", command_status(e), 0, 0, 0, 0, 0, [])?; return 1 },
+        }
+        let code = 0u8
+        for cmd in cmds {
+            if s.stx_kind(cmd) == s.name("Lean.Parser.Command.eoi") { break }
+            s.fuel = 1000000
+            if !command_run_one(mut s, mut b, mut recovery, cmd, 0, search, trust)? { code = 1 }
+        }
+        return code
+    }
+    let exit_code = 0u8
+    loop (offset = at) {
+        s.fuel = 1000000
+        let begin = std.sys.Clock.now()
+        let parsed = try parse_command(mut s, source, offset)
+        let parsed_at = std.sys.Clock.now()
+        let (cmd, next) = match move parsed {
+            .Ok(.Some(p)) => p,
+            .Ok(.None) => break,
+            .Err(e) => { command_report("parser", command_status(e), offset, offset, parsed_at - begin, 0, 0, [])?; return 1 },
+        }
+        if s.stx_kind(cmd) == s.name("Lean.Parser.Command.eoi") { break }
+        if next <= offset || next > source.len() {
+            command_report("parser", "error: invalid command boundary", offset, offset, parsed_at - begin, 0, 0, [])?
+            return 1
+        }
+        if !command_run_one(mut s, mut b, mut recovery, cmd, parsed_at - begin, search, trust)? { exit_code = 1 }
+        continue(next)
+    }
+    exit_code
+}
