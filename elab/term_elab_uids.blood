@@ -1,0 +1,107 @@
+namespace loeb.elab
+
+// A quotation names a section variable by its unique name (Scope.varUIds), which carries a macro scope.
+// Lean takes that scope after it has elaborated all section binders again: every term and every macro
+// that it tries takes one scope, and so does an anonymous instance. The count is made on the syntax, for
+// the forms that are compared with Lean; for others the name stays unknown.
+
+priv const UID_UNKNOWN: u64 = std.u64.MAX
+
+/// The scopes that `elabTerm` takes for the type of a binder.
+priv fn uid_steps(mut s: State, stx: u64) -> Option<u64> fails { ElabError } {
+    s.tick()?
+    if s.stx[stx].node is .Ident { .. } { return .Some(1) }
+    let args = term_children(s, stx)
+    match term_kind(s, stx) {
+        "num" | "str" | "Lean.Parser.Term.hole" | "Lean.Parser.Term.type" | "Lean.Parser.Term.sort" | "Lean.Parser.Term.prop" |
+        "Lean.Elab.Term.termType*" | "Lean.Elab.Term.termSort*" => .Some(1),
+        "Lean.Parser.Term.app" => {
+            if !(s.stx[args[0]].node is .Ident { .. }) && term_kind(s, args[0]) != "Lean.Parser.Term.explicitUniv" { return .None }
+            uid_sum(mut s, 1, term_children(s, args[1]))?
+        },
+        "Lean.Parser.Term.arrow" => uid_sum(mut s, 1, [args[0], args[2]])?,
+        "Lean.Parser.Term.paren" => uid_sum(mut s, 2, [args[1]])?,
+        "Lean.Parser.Term.typeAscription" if s.stx_arg(args[3], 0) != 0 => uid_sum(mut s, 2, [args[1], s.stx_arg(args[3], 0)])?,
+        "Lean.Parser.Term.binrel" => {
+            // A side that is an operator belongs to the tree of the relation.
+            for a in [args[2], args[3]] {
+                let k = term_kind(s, a)
+                if !(s.stx[a].node is .Ident { .. }) && k != "num" && k != "Lean.Parser.Term.app" { return .None }
+            }
+            uid_sum(mut s, 1, [args[2], args[3]])?
+        },
+        k => {
+            if k.starts_with("Lean.Parser.") { return .None }
+            let next = s.terms_elab.next_macro_scope
+            let scope = s.parser.registry.scope
+            defer { s.terms_elab.next_macro_scope = next; s.parser.registry.scope = scope }
+            let tried = 0u64
+            let .Some(inner) = expand_macro_next(mut s, stx, mut tried)? else { return .None }
+            if tried != 1 { return .None }
+            uid_sum(mut s, 2, [inner])?
+        },
+    }
+}
+
+priv fn uid_sum(mut s: State, base: u64, parts: Vec<u64>) -> Option<u64> fails { ElabError } {
+    let n = base
+    for p in parts { n += uid_steps(mut s, p)? ?? return .None }
+    .Some(n)
+}
+
+/// The names of the new variables of one binder, 0 for an anonymous instance, and its scopes.
+priv fn uid_binder(mut s: State, binder: u64) -> Option<(Vec<u64>, u64)> fails { ElabError } {
+    let kind = term_kind(s, binder)
+    if kind == "Lean.Parser.Term.instBinder" {
+        let name = 0u64
+        if s.stx[s.stx_arg(s.stx_arg(binder, 1), 0)].node is .Ident { name: n, .. } { name = n }
+        let steps = uid_steps(mut s, s.stx_arg(binder, 2))? ?? return .None
+        return .Some(([name].to_vec(), if name == 0 { steps+1 } else { steps }))
+    }
+    if kind != "Lean.Parser.Term.explicitBinder" && kind != "Lean.Parser.Term.implicitBinder" && kind != "Lean.Parser.Term.strictImplicitBinder" { return .None }
+    if kind == "Lean.Parser.Term.explicitBinder" && s.stx_arg(s.stx_arg(binder, 3), 0) != 0 { return .None }
+    let .Some(names) = precheck_names(s, term_children(s, s.stx_arg(binder, 1))) else { return .None }
+    let ty = s.stx_arg(s.stx_arg(binder, 2), 1)
+    if ty == 0 {
+        // A binder without a type changes the variables that exist already.
+        for n in names { if !quote_section_var(s, n) { return .None } }
+        let none: Vec<u64> = []
+        return .Some((none, 0))
+    }
+    let steps = uid_steps(mut s, ty)? ?? return .None
+    .Some((names.clone(), steps*names.len()))
+}
+
+/// After `variable` has added `count` variables: record the unique names of the new ones.
+priv fn uid_variables(mut s: State, stx: u64, count: u64) {
+    let entered = derive_enter_command(mut s, stx)
+    let .Some(old) = entered else { s.scope.var_steps = UID_UNKNOWN; return }
+    let ctx = s.parser.registry.quot_context
+    parser_leave_quot_context(mut s, old)
+    if s.scope.var_steps == UID_UNKNOWN { return }
+    let names: Vec<u64> = []
+    let steps = s.scope.var_steps
+    for b in command_args(s, s.stx_arg(stx, 1)) {
+        // The count must not refuse a command that has been elaborated.
+        let counted = try uid_binder(mut s, b)
+        let .Ok(.Some((ns, n))) = counted else { s.scope.var_steps = UID_UNKNOWN; return }
+        names.append_copy(ns)
+        steps += n
+    }
+    // More variables than names: Lean bound some automatically, in an elaboration that it repeats.
+    let .Some(quot) = ctx else { s.scope.var_steps = UID_UNKNOWN; return }
+    if names.len() != count { s.scope.var_steps = UID_UNKNOWN; return }
+    s.scope.var_steps = steps
+    for i in 0..names.len() { if names[i] != 0 { s.scope.var_uids.push((names[i], parser_scoped_name(mut s.names, quot, names[i], 3+steps+i))) } }
+}
+
+/// The scope of the first name of the last `variable`. Without a count no quotation of the file uses it.
+priv fn uid_first_scope(s: State) -> u64 { if s.scope.var_steps == UID_UNKNOWN { 3 } else { 3+s.scope.var_steps } }
+
+/// resolveSectionVariable for one name. The last variable of a name is the visible one.
+priv fn uid_of(s: State, name: u64) -> Option<u64> {
+    if s.scope.var_steps == UID_UNKNOWN { return .None }
+    let i = s.scope.var_uids.len()
+    while i > 0 { i -= 1; if s.scope.var_uids[i].0 == name { return .Some(s.scope.var_uids[i].1) } }
+    .None
+}
