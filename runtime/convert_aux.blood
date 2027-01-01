@@ -36,7 +36,7 @@ priv fn compiled_needed(s:State,target:u64) -> Set<u64> fails {ElabError} {
 /// alternative, or one for the artificial `Unit` argument. None for a matcher with equations.
 priv fn compiled_matcher(s:State,id:u64) -> Option<Vec<u64>> {
     let c = s.env.consts[id]
-    let .Some(info) = s.matching.rec_info.get_view(c.name) else { return .None }
+    let .Some(info) = s.matching.rec_info.get_view(c.name) else { return compiled_returned_matcher(s,c.name) }
     let out:Vec<u64> = [info.captures,info.discrs,if info.uelim is .Some(p) {p+1} else {0u64}]
     let t = c.ty
     for _ in 0..(info.captures+1+info.discrs) {
@@ -61,6 +61,14 @@ priv fn compiled_matcher(s:State,id:u64) -> Option<Vec<u64>> {
         if count != arity || arity == 0 { return .None }
         out.push(if thunk {1u64} else {2*arity})
     }
+    .Some(move out)
+}
+
+/// The same for a matcher that a compiled tactic made.
+priv fn compiled_returned_matcher(s:State,name:u64) -> Option<Vec<u64>> {
+    let .Some(m) = s.modules.extensions.matchers.get_view(name) else { return .None }
+    let out:Vec<u64> = [m.params,m.discrs,if m.elim_pos is .Some(p) {p+1} else {0u64}]
+    for alt in m.alternatives { out.push(if alt.2 {1u64} else {2*alt.0}) }
     .Some(move out)
 }
 
@@ -123,28 +131,33 @@ priv fn compiled_known_goal(mut s:State,target:u64,sent:Vec<(u64,bool)>) fails {
     if !compiled_only_uses(s,[target],sent)? { fail .Unsupported("compiled goal uses a definition of its own command") }
 }
 
-priv fn compiled_aux_vm(mut vm:loeb.rt.Vm,s:State,aux:Vec<(u64,bool)>) -> loeb.rt.Value fails {loeb.rt.RtError} {
+/// What Lean needs besides the declaration: its kind, and the record of a matcher or an eliminator.
+priv fn compiled_record(s:State,id:u64) -> Vec<u64> {
+    let out:Vec<u64> = [2]
+    if compiled_matcher(s,id) is .Some(info) { out[0] = 3; out.append_copy(info) }
+    else if compiled_sparse(s,id) is .Some(ctors) { out[0] = 4; out.append_copy(ctors) }
+    out
+}
+
+priv fn compiled_aux_vm(mut vm:loeb.rt.Vm,s:State,aux:Vec<(u64,bool)>,records:Vec<Vec<u64>>) -> loeb.rt.Value fails {loeb.rt.RtError} {
     let rows:Vec<loeb.rt.Value> = []
-    for pair in aux {
+    for i in 0..aux.len() {
+        let pair = aux[i]
         let c = s.env.consts[pair.0]
-        let data:Vec<loeb.rt.Value> = []
-        let kind = 2u64
-        let made = s.tactics.compiled.made.contains((pair.0,false))
-        if !made && compiled_matcher(s,pair.0) is .Some(info) { kind = 3; for n in info { data.push(.Tagged(n)) } }
-        else if !made && compiled_sparse(s,pair.0) is .Some(ctors) { kind = 4; for n in ctors { data.push(.Tagged(n)) } }
         let (value,cached) = match c.kind {
             .Theorem(v) => (v,if pair.1 {1u64} else {0u64}),
-            .Definition { value: v, .. } => (v,kind),
+            .Definition { value: v, .. } => (v,records[i][0]),
             _ => fail .Panic,
         }
+        let data:Vec<loeb.rt.Value> = [.Tagged(n) for n in records[i].slice(1,records[i].len())]
         rows.push(vm.ctor(0,[vm.lean_name(s.names,c.name)?,dispatch_list_names(mut vm,s,c.params)?,
             loeb.rt.expr_to_vm(mut vm,s,c.ty)?,loeb.rt.expr_to_vm(mut vm,s,value)?,.Tagged(cached),vm.alloc(.Array {items:move data})],0)?)
     }
     vm.alloc(.Array {items:move rows})
 }
 
-priv fn compiled_read_aux(mut s:State,vm:loeb.rt.Vm,rows:loeb.rt.Value) -> Vec<(ConstInfo,bool)> fails {ElabError} {
-    let out:Vec<(ConstInfo,bool)> = []
+priv fn compiled_read_aux(mut s:State,vm:loeb.rt.Vm,rows:loeb.rt.Value) -> Vec<(ConstInfo,bool,Vec<u64>)> fails {ElabError} {
+    let out:Vec<(ConstInfo,bool,Vec<u64>)> = []
     if rows == loeb.rt.Value.Tagged(0) { return out }
     try {
         let items = vm.items(rows)?
@@ -159,8 +172,13 @@ priv fn compiled_read_aux(mut s:State,vm:loeb.rt.Vm,rows:loeb.rt.Value) -> Vec<(
             let ty = loeb.rt.expr_from_vm_for_kernel(vm,mut s,vm.field(row,2)?)?
             let value = loeb.rt.expr_from_vm_for_kernel(vm,mut s,vm.field(row,3)?)?
             let cached = vm.field(row,4)?
-            let kind = if cached == loeb.rt.Value.Tagged(2) { ConstKind.Definition { value,height:0,abbreviation:true } } else { ConstKind.Theorem(value) }
-            out.push((ConstInfo {name,params:move params,ty,kind:move kind},cached == loeb.rt.Value.Tagged(1)))
+            let data:Vec<u64> = []
+            if cached == loeb.rt.Value.Tagged(3) || cached == loeb.rt.Value.Tagged(4) {
+                data.push(if cached == loeb.rt.Value.Tagged(3) {3u64} else {4u64})
+                for n in vm.items(vm.field(row,5)?)? { let .Tagged(v) = n else { fail loeb.rt.RtError.Panic }; data.push(v) }
+            }
+            let kind = if cached == loeb.rt.Value.Tagged(2) || !data.is_empty() { ConstKind.Definition { value,height:0,abbreviation:true } } else { ConstKind.Theorem(value) }
+            out.push((ConstInfo {name,params:move params,ty,kind:move kind},cached == loeb.rt.Value.Tagged(1),move data))
         }
     } catch { _ => fail .Unsupported("invalid compiled auxiliary theorem") }
     out
@@ -176,15 +194,55 @@ priv fn compiled_add_aux(mut s:State,info:ConstInfo) -> bool fails {ElabError} {
     true
 }
 
+/// Keep the record of a matcher, or of an eliminator of a sparse `match`, that Lean made. A later
+/// native `match` of the command can reuse it.
+priv fn compiled_register_matcher(mut s:State,id:u64,data:Vec<u64>) fails {ElabError} {
+    let name = s.env.consts[id].name
+    let .Definition {value,..} = s.env.consts[id].kind else { fail .Unsupported("compiled matcher without a value") }
+    let hide = command_project(s.names,name) == s.name("_private")
+    let private_key = s.scope.module_mode && hide
+    if data[0] == 4 {
+        let t = value
+        while s.terms.at(t) is .Lam {body,..} { t = body }
+        let .Const {name:rec,..} = s.terms.at(s.terms.head(t)) else { fail .Unsupported("compiled sparse eliminator") }
+        let fam = s.names.parent(rec)
+        let .Some(f) = find_const(mut s,fam)? else { fail .Unsupported("compiled sparse eliminator") }
+        let .Inductive {ctors,..} = s.env.consts[f].kind else { fail .Unsupported("compiled sparse eliminator") }
+        let used:Vec<u64> = []
+        for i in data.slice(1,data.len()) { if i >= ctors.len() { fail .Unsupported("compiled sparse eliminator") }; used.push(ctors[i]) }
+        s.env.reducibility.insert(name,.Reducible)
+        s.matching.sparse.insert((fam,move used,private_key),id)
+        return
+    }
+    if data.len() < 4 { fail .Unsupported("compiled matcher record") }
+    let alternatives:Vec<(u64,u64,bool)> = []
+    let overlaps:Map<u64,Vec<u64>> = Map.new()
+    let i = 4u64
+    while i < data.len() {
+        if i+4 > data.len() || data[i+3] > data.len()-i-4 { fail .Unsupported("compiled matcher record") }
+        let end = i+4+data[i+3]
+        if end > i+4 { overlaps.insert(alternatives.len(),data.slice(i+4,end)) }
+        alternatives.push((data[i],data[i+1],data[i+2] != 0))
+        i = end
+    }
+    s.modules.extensions.matchers.insert(name,ModuleMatcher {overlaps:move overlaps,params:data[1],discrs:data[2],
+        elim_pos:if data[3] == 0 {Option.None<u64>} else {Option.Some(data[3]-1)},alternatives:move alternatives,discr_names:Vec.filled(data[2],Option.None<u64>)})
+    if !hide { s.env.reducibility.insert(name,.Instances) }
+    let compile = (s.scope.options.get_cloned(s.name("bootstrap.genMatcherCode")) ?? "true") == "true"
+    let keys:Map<u64,u64> = Map.new()
+    s.matching.by_value.insert((match_key(mut s.terms,value,mut keys),compile,private_key),id)
+}
+
 /// Add the theorems of the answer to the environment, as Lean did when it ran the tactic.
 priv fn compiled_publish_aux(mut s:State,cursor:u64,index:u64) fails {ElabError} {
     let aux = s.tactics.compiled.decoded[cursor].aux.clone()
     for pair in aux {
-        let (info,reuse) = pair
+        let (info,reuse,data) = pair
         let name = info.name
         let ty = info.ty
         if !compiled_add_aux(mut s,info)? { continue }
         s.tactics.compiled.made.push((s.env.consts.len()-1,reuse))
+        if !data.is_empty() { compiled_register_matcher(mut s,s.env.consts.len()-1,data)? }
         // The proof of a theorem runs in its own branch, whose cache Lean drops.
         if reuse && s.matching.parent_indices.is_empty() {
             s.scope.proof_cache.insert((command_proof_key(mut s,ty),command_project(s.names,name) == s.name("_private")),name)

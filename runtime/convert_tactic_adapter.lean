@@ -53,12 +53,14 @@ structure AuxTheorem where
   levelParams : List Name
   type : Expr
   value : Expr
-  /-- 1 when `mkAuxLemma` may reuse it, 2 for a definition, 3 for a matcher of the native side, 4 for
-      an eliminator that such a matcher uses. -/
+  /-- 1 when `mkAuxLemma` may reuse it, 2 for a definition, 3 for a matcher, 4 for an eliminator
+      that such a matcher uses. -/
   cached : Nat
   /-- For a matcher: the numbers of parameters and discriminants, the position of the elimination
       universe plus one, and twice the number of fields of each alternative, or 1 for the
-      artificial `Unit` argument. For an eliminator: the positions of its constructors. -/
+      artificial `Unit` argument. For an eliminator: the positions of its constructors. A matcher
+      that Lean returns has for each alternative the numbers of its fields and overlaps, 1 for the
+      `Unit` argument, and the alternatives that overlap it after their number. -/
   data : Array Nat := #[]
 
 def AuxTheorem.toDeclaration (d : AuxTheorem) : Declaration :=
@@ -140,9 +142,9 @@ def addSparseCasesOn (d : AuxTheorem) : MetaM Unit := do
   let .const (.str ind "rec") _ := d.value.getLambdaBody.getAppFn | throwError "no recursor"
   let info ← getConstInfoInduct ind
   let .str owner last := d.name | throwError "unexpected name"
-  let some idx := (last.splitOn "_").getLast?.bind String.toNat? | throwError "unexpected name"
+  let idx :: parentIdxs := ((last.splitOn "_").filterMap String.toNat?).reverse | throwError "unexpected name"
   let saved ← getDeclNGen
-  setDeclNGen {namePrefix := owner, idx}
+  setDeclNGen {namePrefix := owner, idx, parentIdxs}
   try discard <| mkSparseCasesOn ind (d.data.map (info.ctors.toArray[·]!)) finally setDeclNGen saved
   d.checkMade
 
@@ -228,8 +230,25 @@ private def dependencyOrder (ds : Array AuxTheorem) : Array AuxTheorem := Id.run
       stack := deps.toList.map (·, false) ++ (d, true) :: rest
   return out
 
-/-- The theorems of `ext` that `env` lacks and the definitions that Lean made on demand, or none when
-    it also has another new constant. -/
+/-- A definition that the native side can make its own: one that Lean made on demand, a matcher
+    without equations, or an eliminator of a sparse `match`. -/
+private def newDefinition (env : Environment) (d : DefinitionVal) : Option AuxTheorem := do
+  guard (d.hints matches .abbrev && d.safety matches .safe)
+  let row (kind : Nat) (data : Array Nat) : AuxTheorem := ⟨d.name, d.levelParams, d.type, d.value, kind, data⟩
+  if (reservedOwner? env d.name).isSome then return row 2 #[]
+  if let some m := getMatcherInfoCore? env d.name then
+    guard (m.discrInfos.all (·.hName?.isNone))
+    let uElim := match m.uElimPos? with | some i => i+1 | none => 0
+    let alts := m.altInfos.mapIdx fun i a =>
+      let over := m.overlaps.overlapping i
+      #[a.numFields, a.numOverlaps, a.hasUnitThunk.toNat, over.size] ++ over
+    return row 3 (alts.foldl (· ++ ·) #[m.numParams, m.numDiscrs, uElim])
+  let info ← getSparseCasesOnInfoCore env d.name
+  let .inductInfo ind ← env.find? info.indName | none
+  return row 4 (info.insterestingCtors.map (ind.ctors.idxOf ·))
+
+/-- The theorems of `ext` that `env` lacks and the definitions that the native side can take, or none
+    when it also has another new constant. -/
 private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := Id.run do
   let old := env.toKernelEnv
   let lemmas := (auxLemmasExt.getState ext).lemmas
@@ -237,8 +256,8 @@ private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := I
   for (n,c) in ext.toKernelEnv.constants.map₂.toList do
     if (old.find? n).isSome then continue
     if let .defnInfo d := c then
-      unless d.hints matches .abbrev && d.safety matches .safe && (reservedOwner? ext n).isSome do return none
-      out := out.push ⟨n, d.levelParams, d.type, d.value, 2, #[]⟩
+      let some row := newDefinition ext d | return none
+      out := out.push row
       continue
     let .thmInfo t := c | return none
     let known (isPrivate : Bool) := match lemmas.find? {type := t.type, isPrivate, defeq := false} with
