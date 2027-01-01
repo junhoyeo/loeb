@@ -381,7 +381,8 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
         pure r
       let val ← instantiateMVars val
       let ty ← instantiateMVars (← inferType val)
-      if hasExpected && goals.isEmpty then unless ← isDefEq ty body do
+      -- For a term the expected type is a hint, as for `elabTerm`; the caller compares the types.
+      if hasExpected && !isTerm && goals.isEmpty then unless ← isDefEq ty body do
         gap.set (some "compiled result has wrong type")
         return none
       let val ← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false)
