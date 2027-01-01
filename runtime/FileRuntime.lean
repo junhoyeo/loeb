@@ -175,26 +175,32 @@ private def isSyntaxCode (c : ConstantInfo) : Bool :=
   c matches .defnInfo _ && [``ParserDescr, ``TrailingParserDescr, ``Macro,
     ``PrettyPrinter.Unexpander].any c.type.isConstOf
 
-/-- Lean makes these on demand, some more than the one asked for, and resolves their names before
-    they exist. So it does not matter when they come. -/
-private def isOnDemand (env : Environment) : Name → Bool
+private def hasOnDemandName (env : Environment) : Name → Bool
   | .anonymous => false
-  | .str p s => s == "_arg_pusher" || Runtime.isMadeOnDemand env (.str p s) || isOnDemand env p
-  | .num p i => Runtime.isMadeOnDemand env (.num p i) || isOnDemand env p
+  | n@(.str p _) | n@(.num p _) => Runtime.isMadeOnDemand env n || hasOnDemandName env p
 
-/-- A constant in which the change differs from `expected`, apart from the theorems that Lean makes
-    on demand. With `kind` 1 the code of a syntax command may be new too, with 2 anything. -/
+/-- Lean makes these on demand, some more than the one asked for, and resolves their names before
+    they exist. So it does not matter when they come. None of them is an axiom. -/
+private def isOnDemand (env : Environment) (n : Name) : ConstantInfo → Bool
+  | .thmInfo _ => n matches .str _ "_arg_pusher" || hasOnDemandName env n
+  | .defnInfo _ => hasOnDemandName env n
+  | _ => false
+
+/-- A constant in which the change differs from `expected`, apart from those that Lean makes on
+    demand. With `kind` 1 the code of a syntax command may be new too, with 2 all but axioms. -/
 def difference (old new : Session) (expected : Array Name) (kind : Nat) : Option Name := Id.run do
   let before := old.cmd.env.toKernelEnv
   let after := new.cmd.env.toKernelEnv
   let env := new.cmd.env
   for n in expected do
-    if after.find? n |>.isNone then return n
-    if (before.find? n).isSome && !isOnDemand env n then return n
+    let some c := after.find? n | return n
+    if (before.find? n).isSome && !isOnDemand env n c then return n
   return after.constants.foldStage2 (s := none) fun found n c =>
-    if found.isSome || (before.find? n).isSome || expected.contains n || isOnDemand env n ||
-      kind == 2 || (kind == 1 && isSyntaxCode c) then found
+    if found.isSome || (before.find? n).isSome || expected.contains n || isOnDemand env n c ||
+      (kind == 2 && !(c matches .axiomInfo _)) || (kind == 1 && isSyntaxCode c) then found
     else some n
+
+def isAxiom (s : Session) (n : Name) : Bool := s.cmd.env.toKernelEnv.find? n matches some (.axiomInfo _)
 
 def makeDecl (n : Name) (us : List Name) (ty : Expr) (kind : Nat) (value : Option Expr)
     (height hint : Nat) : Option Declaration := do
