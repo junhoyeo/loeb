@@ -187,7 +187,7 @@ the kernel accepts every declaration. Rejection exits with 1.
 | `make verify-export` | Lean writes the [export fixtures](reference/export) and the [pinned digests](kernel/pins_table.blood) again byte for byte. Lean's kernel and Löb give the same verdict on hand-written exports, on 133 inductive declarations (with equal recursors), on 1,500 comparisons of universe levels, and on 33 theorems about literals and quotients with three wrong variants. | Lean 4.35.0 and 4.37.1 through `elan`, Python 3, network for the first build of `lean4export` |
 | `make verify` | `make test`, `make verify-audit` and `make verify-export`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. The verdicts on 160 recorded proofs and 3,200 questions about universe levels equal those of Lean's kernel. | The same |
 | `make verify-mathlib MATHLIB=DIR` | Lean regenerates the three [Mathlib fixtures](reference/Mathlib.md) from a built checkout. | A built Mathlib v4.35.0 checkout |
-| `make hostile` | 350 deep, huge and malformed `lean4export` files end with an answer: no crash, no more than 60 s and no more than 2 GB. A kernel that ran out of its budget at any step answers afterwards like a new one ([budgets.blood](bench/hostile/budgets.blood)). | Python 3 |
+| `make hostile` | 352 deep, huge and malformed `lean4export` files end with an answer: no crash, no more than 60 s and no more than 2 GB. A kernel that ran out of its budget at any step answers afterwards like a new one ([budgets.blood](bench/hostile/budgets.blood)). | Python 3 |
 | `make parallel MATHLIB=DIR` | `-j N` gives the bytes that `-j 1` gives, on 3,780 mutants of Lean core, on the hostile files and on 100 runs of one file. | A built Mathlib v4.35.0 checkout |
 | `make benchmark-export MATHLIB=DIR` | The [Mathlib benchmark](#mathlib-benchmark) on `lean4export` files, and the same for 189 declarations of Lean core | A built Mathlib v4.35.0 checkout |
 | `make differential-export MATHLIB=DIR` | The [differential test](#differential-test) on mutated `lean4export` files | A built Mathlib v4.35.0 checkout |
@@ -456,7 +456,7 @@ Other limits:
   a term higher than 20,000 and a numeral with more than 65,536 digits. The
   type checker nests at most 10,000 calls. Arithmetic on literals pays for
   the size of its numbers, so `2 ^ 1000000` is not computed. Lean has none
-  of these limits. `make hostile` runs 350 hostile files against them.
+  of these limits. `make hostile` runs 352 hostile files against them.
 - Memory grows with the file, to several times its size.
 - Lean's kernel keeps a universe level as it is when an instantiation puts the
   same object back into it. Löb has no such object identity and always

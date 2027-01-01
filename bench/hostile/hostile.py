@@ -625,6 +625,28 @@ def many_large_numbers(f, n):
         f.define(f"d{i}", f.pi(p, f.pi(f.app(v0, t), f.app(v1, same))), f.lam(p, f.lam(f.app(v0, t), v0)))
 
 
+@case(8)
+def many_large_checks(f, n):
+    """Checks that each need nearly the whole budget: threads must not have a budget each."""
+    define = f.define
+    for i in range(n):
+        f.define = lambda _, *rest: define(f"d{i}", *rest)
+        wide_open_product(f, 280 + 4 * i)
+
+
+@case(40)
+def many_checks_of_one_term(f, n):
+    """Checks that fill the caches and make hardly any new term: a limit on new terms is not enough."""
+    f.with_arithmetic()
+    add = binary(f, "add")
+    row = [f.lit(i) for i in range(64)]
+    row += [f.app(f.app(add, row[i * 7919 % 64]), f.lit(100 + i)) for i in range(300000)]
+    while len(row) > 1:
+        row = [f.app(f.app(add, row[i]), row[i + 1]) if i + 1 < len(row) else row[i] for i in range(0, len(row), 2)]
+    for i in range(n):
+        f.define(f"d{i}", f.nat, row[0])
+
+
 @case()
 def shift_right_by_huge(f, _):
     f.with_arithmetic()
