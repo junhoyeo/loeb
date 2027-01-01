@@ -53,12 +53,13 @@ structure AuxTheorem where
   levelParams : List Name
   type : Expr
   value : Expr
-  /-- 1 when `mkAuxLemma` may reuse it, 2 for a definition, 3 for a matcher of the native side, 4 for
-      an eliminator that such a matcher uses. -/
+  /-- 1 when `mkAuxLemma` may reuse it, 2 for a definition, 3 for a matcher, 4 for an eliminator that
+      a sparse matcher uses. -/
   cached : Nat
   /-- For a matcher: the numbers of parameters and discriminants, the position of the elimination
-      universe plus one, and twice the number of fields of each alternative, or 1 for the
-      artificial `Unit` argument. For an eliminator: the positions of its constructors. -/
+      universe plus one, the number of alternatives, and for each of them twice the number of its
+      fields, or 1 for the artificial `Unit` argument. In an answer the pairs of overlapping
+      alternatives follow, the later one first. For an eliminator: the positions of its constructors. -/
   data : Array Nat := #[]
 
 def AuxTheorem.toDeclaration (d : AuxTheorem) : Declaration :=
@@ -155,7 +156,7 @@ def addSparseCasesOn (d : AuxTheorem) : MetaM Unit := do
 def addMatcher (d : AuxTheorem) : MetaM Unit := do
   let numParams := d.data[0]!
   let numDiscrs := d.data[1]!
-  let altInfos := d.data[3:].toArray.map fun n : Nat =>
+  let altInfos := d.data[4:4 + d.data[3]!].toArray.map fun n : Nat =>
     ({numFields := n / 2, numOverlaps := 0, hasUnitThunk := n == 1} : Match.AltParamInfo)
   let uElimPos? := if d.data[2]! == 0 then none else some (d.data[2]! - 1)
   let env ← getEnv
@@ -232,24 +233,40 @@ private def dependencyOrder (ds : Array AuxTheorem) : Array AuxTheorem := Id.run
       stack := deps.toList.map (·, false) ++ (d, true) :: rest
   return out
 
-/-- The theorems of `ext` that `env` lacks and the definitions that Lean made on demand, or none when
-    it also has another new constant. -/
-private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := Id.run do
+private def matcherData (info : MatcherInfo) : Option (Array Nat) := do
+  guard <| info.altInfos.all (·.numOverlaps == 0) && info.discrInfos.all (·.hName?.isNone)
+  let uElim := info.uElimPos?.elim 0 (· + 1)
+  let alts := info.altInfos.map fun a => if a.hasUnitThunk then 1 else 2 * a.numFields
+  let overlaps := (Array.range alts.size).flatMap fun i => (info.overlaps.overlapping i).flatMap (#[i, ·])
+  return #[info.numParams, info.numDiscrs, uElim, alts.size] ++ alts ++ overlaps
+
+private def sparseData (env : Environment) (info : SparseCasesOnInfo) : Option (Array Nat) := do
+  let some (.inductInfo ind) := env.find? info.indName | none
+  info.insterestingCtors.mapM fun c => ind.ctors.idxOf? c
+
+/-- The theorems, matchers and eliminators of `ext` that `env` lacks and the definitions that Lean
+    made on demand, or the name of another new constant. -/
+private def newConstants (env ext : Environment) : Except Name (Array AuxTheorem) := do
   let old := env.toKernelEnv
   let lemmas := (auxLemmasExt.getState ext).lemmas
   let mut out := #[]
   for (n,c) in ext.toKernelEnv.constants.map₂.toList do
     if (old.find? n).isSome then continue
     if let .defnInfo d := c then
-      unless d.hints matches .abbrev && d.safety matches .safe && (reservedOwner? ext n).isSome do return none
-      out := out.push ⟨n, d.levelParams, d.type, d.value, 2, #[]⟩
+      unless d.hints matches .abbrev && d.safety matches .safe do throw n
+      let (kind, data) ←
+        if (reservedOwner? ext n).isSome then pure (2, #[])
+        else if let some data := getMatcherInfoCore? ext n >>= matcherData then pure (3, data)
+        else if let some data := getSparseCasesOnInfoCore ext n >>= sparseData ext then pure (4, data)
+        else throw n
+      out := out.push ⟨n, d.levelParams, d.type, d.value, kind, data⟩
       continue
-    let .thmInfo t := c | return none
+    let .thmInfo t := c | throw n
     let known (isPrivate : Bool) := match lemmas.find? {type := t.type, isPrivate, defeq := false} with
       | some (m,_) => m == n
       | none => false
     out := out.push ⟨n, t.levelParams, t.type, t.value, if known true || known false then 1 else 0, #[]⟩
-  return some (dependencyOrder (out.qsort fun a b => auxOrder a.name < auxOrder b.name))
+  return dependencyOrder (out.qsort fun a b => auxOrder a.name < auxOrder b.name)
 
 /-- The locals of a residual goal in order. An incoming local with the same declaration is its
     index plus four. Every other local is new: zero, plus one when it is an implementation detail,
@@ -322,10 +339,14 @@ where
           go n (todo.eraseIdxIfInBounds i) (hs.push h) (gs.push ⟨position, natural, order, values⟩)
     return none
 
-/-- Both term and tactic calls use the active attribute table. New theorems are returned with
-    Lean's names for them. Other new constants, and those of an `example`, are inlined. -/
+/-- Both term and tactic calls use the active attribute table. New theorems and matchers are returned
+    with Lean's names for them. The constants of an `example` are inlined, and in a proof any other
+    new constant is. In data that would hide the helper proofs of the constant and give their names
+    to other statements, so there it is no answer. -/
 unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Bool)
     (scope : DispatchScope) (stx : Syntax) (isTerm : Bool) (hasExpected : Bool) : IO Answer := do
+  -- Why the bridge has no answer. That is not an error of the tactic, which would reject the file.
+  let gap ← IO.mkRef (none : Option String)
   let r ← scopedMeta env scope do
     let ctx : Elab.Term.Context := {declName? := if scope.declName.isAnonymous then none else some scope.declName}
     if isTerm then
@@ -346,14 +367,17 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
         pure r
       let val ← instantiateMVars val
       let ty ← instantiateMVars (← inferType val)
-      if hasExpected && goals.isEmpty then unless ← isDefEq ty body do throwError "compiled result has wrong type"
+      if hasExpected && goals.isEmpty then unless ← isDefEq ty body do
+        gap.set (some "compiled result has wrong type")
+        return none
       let val ← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false)
       let ty ← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false)
       if val.hasMVar || ty.hasMVar || val.hasFVar || ty.hasFVar || val.hasSorry || ty.hasSorry then
         -- Lean's tactics log an error of a nested proof and go on with `sorry`.
         for msg in (← Core.getMessageLog).toList do
           if msg.severity matches .error then throwError "incomplete compiled result: {msg.data}"
-        throwError "incomplete compiled result"
+        gap.set (some "incomplete compiled result")
+        return none
       let error? := (← Core.getMessageLog).toList.find? (·.severity matches .error)
       let logged ← match error? with
         | some msg => do
@@ -364,10 +388,21 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
     let some (val,ty,goals,logged) := out | return none
     let auxIdx := (← getDeclNGen).idx
     if !scope.declName.isAnonymous then
-      if let some aux := newTheorems (← getEnv) ext then
-        if aux.any fun d => d.type.hasSorry || d.value.hasSorry then throwError "incomplete compiled result"
+      match newConstants (← getEnv) ext with
+      | .ok aux =>
+        if aux.any fun d => d.type.hasSorry || d.value.hasSorry then
+          gap.set (some "incomplete compiled result")
+          return none
         return some ⟨val, ty, goals, aux, auxIdx, logged⟩
+      | .error n =>
+        unless ← isProp ty do
+          gap.set (some s!"{stx.getKind} made the constant {n}")
+          return none
+    let old := (← getEnv).toKernelEnv
+    for (n, c) in ext.toKernelEnv.constants.map₂.toList do
+      if c matches .axiomInfo _ && (old.find? n).isNone then gap.set (some s!"a tactic adds the axiom {n}")
     return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx, logged⟩
+  if let some text ← gap.get then throw <| IO.Error.unsupportedOperation 0 text
   let some answer := r | throw <| IO.Error.unsupportedOperation 0 s!"unhandled syntax or residual goals: {stx.getKind}"
   return answer
 
