@@ -9,3 +9,11 @@ theorem statement (n : Nat) (h : (match n with | 0 => True | _ + 1 => False)) : 
   | zero => rfl
   | succ n => exact h.elim
 theorem grindAfterStatement (p : Prop) (h : p) : p := by grind
+-- Each proof makes the equations of the matcher of `List.filterMap` again, and that takes numbers.
+theorem firstFilterMap (f : Nat → Option Nat) (a : Nat) (l : List Nat) (ha : f a = none) (h : (a :: l).filterMap f = [] ∧ l ≠ []) : ∀ x ∈ l, f x = none := by
+  have : l.filterMap f = [] := by grind
+  grind
+theorem secondFilterMap (f : Nat → Option Nat) (g : Nat → Nat) (a : Nat) (l : List Nat) (ha : f a = none) (h : (a :: l).filterMap f = (a :: l).map g) :
+    ∀ x ∈ a :: l, f x = some (g x) := by
+  have : (l.filterMap f).length = l.length + 1 := by grind
+  grind
