@@ -137,7 +137,7 @@ def whole_file(entry, args, env, lean):
             del programs["loeb"]
         samples, outputs = alternate(programs, env, args.repeats)
     verdicts = {k: verdict(samples[k][0]["exit"], outputs[k]) for k in programs}
-    row = {"file": entry, "load": [load, os.getloadavg()], "verdicts": verdicts,
+    row = {"file": entry, "load": [load, os.getloadavg()], "finished": time.time(), "verdicts": verdicts,
            "median": medians(samples), "samples": samples}
     # The verdict alone does not show that the terms are Lean's. Library files have a reference.
     row["same_terms"] = report(file, args.loeb_elab, args.mathlib if options else None)["all_same"] \
