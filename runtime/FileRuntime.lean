@@ -94,7 +94,7 @@ private def addAccepted (d : Declaration) : CoreM Unit :=
     makes on demand for it is not on the main branch, so the next proof makes it again, and that
     takes a number of the name generator. The proof of an instance and the
     value of a definition stay on the main branch. -/
-private def addAll (ds : Array Declaration) (main : Name) (cached : Array Name) (onMain : Bool)
+private def addAll (ds : Array Declaration) (main : Name) (cached rules : Array Name) (onMain : Bool)
     (isHidden : Bool) : CoreM Unit := do
   let addOne (d : Declaration) :=
     withExporting (isExporting := !d.getNames.all isPrivateName && !(isHidden && d.getNames.contains main)) do
@@ -103,7 +103,7 @@ private def addAll (ds : Array Declaration) (main : Name) (cached : Array Name) 
   for d in statement do
     addOne d
     if let .thmDecl t := d then
-      if cached.contains t.name then Loeb.Runtime.cacheLemma t.name t.levelParams t.type
+      if cached.contains t.name then Loeb.Runtime.cacheLemma t.name t.levelParams t.type (rules.contains t.name)
   if proof.isEmpty then return
   let exported := !isPrivateName main || (← ResolveName.backward.privateInPublic.getM)
   let async ← (← getEnv).addConstAsync main .thm (exportedKind? := guard exported *> some .axiom)
@@ -134,11 +134,12 @@ private def impliedAttrs (attrs : Array Attribute) (inst : Syntax) (isRfl : Nat)
 
 /-- Add declarations that the native kernel accepted, with the modifiers of the command. Lean compiles
     the code of a definition, because later commands can run it.
-    `main` is the last of them, after its auxiliary theorems. Later commands may reuse `cached`. -/
-def add (s : Session) (pos : Nat) (ds : Array Declaration) (main : Name) (cached : Array Name) (isProtected : Nat)
+    `main` is the last of them, after its auxiliary theorems. Later commands may reuse `cached`, where `rules`
+    are the lemmas whose key has `defeq`. -/
+def add (s : Session) (pos : Nat) (ds : Array Declaration) (main : Name) (cached rules : Array Name) (isProtected : Nat)
     (attrs inst : Syntax) (isRfl : Nat) (mode : Option DefMode) : IO Session :=
   runAt s pos <| Command.liftTermElabM do
-    addAll ds main cached (!inst.isMissing || mode.isSome) (mode matches some ⟨_, _, 1⟩)
+    addAll ds main cached rules (!inst.isMissing || mode.isSome) (mode matches some ⟨_, _, 1⟩)
     if isProtected == 1 then modifyEnv (addProtected · main)
     withExporting (isExporting := !isPrivateName main) do
         let attrs ← if attrs.isMissing then pure #[] else elabDeclAttrs attrs
