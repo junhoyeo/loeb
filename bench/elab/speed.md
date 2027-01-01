@@ -8,7 +8,10 @@ compiled tactics, it needs 0.89 → 0.87 of Lean's wall time, 0.76 → 0.75 of i
 of its instructions (geometric means, Lean as users run it), and 3.13 → 1.27 times its memory. With the
 switches that take work away from Lean, the wall time is 0.94 → 0.93. A plain file of a user without
 the `module` header takes 1.37 → 1.35 times as long as in Lean. As soon as a file needs `omega`,
-`grind` or `nlinarith`, Löb is 16 to 27 times slower.
+`grind` or `nlinarith`, Löb is 16 to 27 times slower. Of 20 long files that it
+completes, the 18 without such tactics need 0.52 of Lean's wall time, the two with them 8 and 32 times as much.
+
+The newer base 084f0c6 was compared with 86ec84a command by command: see `speed-slower.md`.
 
 ## Which files allow a claim
 
@@ -121,6 +124,45 @@ Löb / lean_reduced, geometric mean: wall_s 7.10 → 6.82 (0 → 0 of 5 below 1)
 No ratio for speed/CompiledTactics.lean, which both reject: `loeb-elab` gives no position, so it is not
 known that both did the same work. Löb took 4.59 → 4.26 s, 1745 → 1016 MB.
 
+## Long files
+
+20 files of more than 500 lines that `loeb-elab` completes on 86ec84a, each with Lean's own terms, measured on 86ec84a like
+the files above. They are the first 20 that qualify out of 1175 tried (of 1593 files of that length), taken in turns from
+Init, Std, Lean and Mathlib. So they are files that Löb can do, not a sample of all long files: only
+2 of the 18 without compiled tactics are from Mathlib, and many have short commands or much text.
+
+Without compiled tactics (18 files, in sum 4.8 s against 9.4 s):
+
+| File | Lines | Wall, Löb / Lean | Ratio | Ratio, Lean reduced | CPU | Footprint |
+| --- | --- | --- | --- | --- | --- | --- |
+| Std.Time.Format.Modifier | 809 | 0.17 / 0.87 s | 0.20 | 0.49 | 0.16 | 1.02 |
+| Init.Prelude | 6160 | 0.29 / 1.05 s | 0.27 | 0.29 | 0.15 | 1.12 |
+| Init.Data.SInt.Basic | 2021 | 0.09 / 0.31 s | 0.30 | 0.32 | 0.18 | 0.72 |
+| Init.Data.UInt.Basic | 1006 | 0.07 / 0.20 s | 0.35 | 0.36 | 0.23 | 0.82 |
+| Lean.Compiler.LCNF.Simp.ConstantFold | 705 | 0.39 / 0.93 s | 0.42 | 0.62 | 0.29 | 1.52 |
+| Std.Http.Protocol.H1.Parser | 548 | 0.28 / 0.67 s | 0.42 | 0.83 | 0.34 | 1.26 |
+| Init.MetaTypes | 524 | 0.08 / 0.17 s | 0.45 | 0.56 | 0.32 | 2.47 |
+| Lean.Compiler.LCNF.JoinPoints | 675 | 0.33 / 0.67 s | 0.50 | 0.75 | 0.38 | 1.90 |
+| Lean.Elab.PreDefinition.PartialFixpoint.Induction | 543 | 0.40 / 0.76 s | 0.52 | 0.76 | 0.40 | 1.49 |
+| Lean.Elab.Parallel | 664 | 0.34 / 0.61 s | 0.56 | 0.95 | 0.42 | 1.45 |
+| Init.Data.Float.Float | 547 | 0.07 / 0.12 s | 0.61 | 0.62 | 0.47 | 1.01 |
+| Init.Data.Float.Float32 | 563 | 0.07 / 0.12 s | 0.61 | 0.63 | 0.47 | 1.01 |
+| Mathlib.Algebra.Ring.InjSurj | 523 | 1.00 / 1.60 s | 0.62 | 0.64 | 0.42 | 2.45 |
+| Init.Data.Iterators.Combinators.Monadic.FilterMap | 554 | 0.11 / 0.17 s | 0.66 | 0.66 | 0.47 | 2.22 |
+| Std.Data.TreeSet.Basic | 538 | 0.14 / 0.19 s | 0.74 | 0.87 | 0.50 | 1.57 |
+| Mathlib.Tactic.CategoryTheory.Coherence.Datatypes | 504 | 0.44 / 0.57 s | 0.78 | 0.82 | 0.43 | 1.08 |
+| Std.Data.ExtTreeSet.Basic | 570 | 0.17 / 0.19 s | 0.91 | 0.98 | 0.56 | 1.71 |
+| Lean.Server.ProtocolOverview | 512 | 0.35 / 0.25 s | 1.37 | 1.47 | 1.28 | 1.35 |
+| **Geometric mean** | | | 0.52 | 0.65 | 0.36 | 1.37 |
+
+With compiled tactics (2 files, in sum 57.9 s against 3.6 s):
+
+| File | Lines | Wall, Löb / Lean | Ratio | Ratio, Lean reduced | CPU | Footprint |
+| --- | --- | --- | --- | --- | --- | --- |
+| Mathlib.Analysis.SpecialFunctions.Trigonometric.Deriv | 781 | 18.90 / 2.34 s | 8.06 | 8.20 | 3.74 | 14.64 |
+| Mathlib.Topology.Order.LocalExtr | 577 | 39.02 / 1.24 s | 31.53 | 34.56 | 13.12 | 13.72 |
+| **Geometric mean** | | | 15.94 | 16.83 | 7.01 | 14.18 |
+
 ## The import alone
 
 `speed_imports.py`, medians of nine runs. A `module` file is the header of that Mathlib file, without a
@@ -138,6 +180,21 @@ read, not all objects before; the difference also has everything else between th
 | plain, no import | 0.26 / 0.14 / 0.19 s | 0.26 / 0.14 / 0.19 s | 2.26 / 1.30 / 1.28 G | 135 / 61 / 77 MB | 168 / 182 / 394 MB |
 
 Geometric mean against Lean: CPU 0.86 → 0.53, instructions 1.07 → 0.68, footprint 1.10 → 0.76, resident 0.51 → 0.61.
+
+The same on 084f0c6, in a run of its own. Every cell is Löb 86ec84a / Löb 084f0c6 / Lean.
+
+| Header | CPU | Wall | Instructions | Footprint | Resident |
+| --- | --- | --- | --- | --- | --- |
+| module, Mathlib.Analysis.Calculus.TangentCone.Basic | 0.66 / 0.48 / 1.04 s | 0.67 / 0.49 / 1.05 s | 5.97 / 4.37 / 7.69 G | 217 / 205 / 264 MB | 654 / 711 / 971 MB |
+| module, Mathlib.RingTheory.MvPolynomial.Symmetric.Defs | 0.65 / 0.47 / 0.97 s | 0.65 / 0.47 / 0.97 s | 5.77 / 4.22 / 7.13 G | 223 / 203 / 249 MB | 643 / 697 / 932 MB |
+| module, Mathlib.Topology.Algebra.Order.Field | 0.61 / 0.44 / 0.92 s | 0.61 / 0.45 / 0.92 s | 5.49 / 4.04 / 6.90 G | 207 / 193 / 233 MB | 607 / 658 / 871 MB |
+| module, Mathlib.Logic.Relation | 0.27 / 0.20 / 0.40 s | 0.27 / 0.21 / 0.40 s | 2.47 / 1.90 / 2.89 G | 109 / 90 / 132 MB | 272 / 293 / 453 MB |
+| plain, Mathlib.Analysis.Calculus.TangentCone.Basic | 1.47 / 0.70 / 1.26 s | 1.48 / 0.71 / 1.27 s | 12.11 / 6.23 / 8.93 G | 367 / 289 / 282 MB | 539 / 1005 / 1816 MB |
+| plain, Mathlib.Logic.Relation | 0.65 / 0.30 / 0.50 s | 0.66 / 0.31 / 0.50 s | 5.65 / 2.77 / 3.54 G | 214 / 131 / 140 MB | 287 / 449 / 844 MB |
+| plain, no import | 0.25 / 0.14 / 0.18 s | 0.25 / 0.14 / 0.18 s | 2.26 / 1.31 / 1.28 G | 131 / 69 / 77 MB | 164 / 189 / 394 MB |
+
+Geometric mean against Lean: CPU 0.88 → 0.54, footprint of 084f0c6 0.84, resident 0.63, instructions 0.69. The footprint
+grew since 5b49d4a; the cause is not known.
 
 ## The commands on which Löb is slower, by cause
 

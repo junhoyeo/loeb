@@ -59,7 +59,8 @@ structure AuxTheorem where
   /-- For a matcher: the numbers of parameters and discriminants, the position of the elimination
       universe plus one, the number of alternatives, and for each of them twice the number of its
       fields, or 1 for the artificial `Unit` argument. In an answer the pairs of overlapping
-      alternatives follow, the later one first. For an eliminator: the positions of its constructors. -/
+      alternatives follow, the later one first. For an eliminator: the positions of its constructors.
+      For a theorem: a 1 when its key for `mkAuxLemma` has `defeq`. -/
   data : Array Nat := #[]
 
 def AuxTheorem.toDeclaration (d : AuxTheorem) : Declaration :=
@@ -127,6 +128,15 @@ private def makeReserved (owner : Name) : CoreM Unit := do
   if Match.isCongrEqnReservedNameSuffix owner.getString! then discard <| (Match.genMatchCongrEqns m).run'
   else discard <| (Match.getEquationsFor m).run'
 
+/-- The private matcher whose equations or splitter `n` belongs to. Lean reserves these names only
+    for a matcher that is not private. -/
+def privateMatcherOwner? (env : Environment) : Name → Option Name
+  | .str p s =>
+    if (s == "splitter" || Meta.isEqnReservedNameSuffix s) && isPrivateName p && Meta.isMatcherCore env p then some p
+    else privateMatcherOwner? env p
+  | .num p _ => privateMatcherOwner? env p
+  | .anonymous => none
+
 /-- Add a declaration that the native side made. Lean makes a reserved one, as `f.hcongr_2` or
     `f.eq_1`, on demand and registers data with it, so it has to come from Lean's own action. -/
 def addNative (d : Declaration) (add : Declaration → CoreM Unit) : CoreM Unit := do
@@ -135,12 +145,17 @@ def addNative (d : Declaration) (add : Declaration → CoreM Unit) : CoreM Unit 
       if (← getEnv).containsOnBranch n then return
       makeReserved owner
       if (← getEnv).containsOnBranch n then return
+    else if let some matcher := privateMatcherOwner? (← getEnv) n then
+      if (← getEnv).containsOnBranch n then return
+      discard <| (Meta.Match.getEquationsFor matcher).run'
+      if (← getEnv).containsOnBranch n then return
   add d
 
 /-- `mkAuxLemma` may reuse this theorem for the same statement. -/
-def cacheLemma (n : Name) (levelParams : List Name) (type : Expr) : CoreM Unit := do
+def cacheLemma (n : Name) (levelParams : List Name) (type : Expr) (defeq : Bool) : CoreM Unit := do
   let isPrivate := !(← getEnv).header.isModule || isPrivateName n
-  modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert {type, isPrivate, defeq := false} (n, levelParams)⟩)
+  modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert {type, isPrivate, defeq} (n, levelParams)⟩)
+  if defeq && !defeqAttr.hasTag (← getEnv) n then defeqAttr.setTag n
 
 /-- Remove the notes that the kernel ignores and that the native side does not keep. -/
 partial def eraseMData (e : Expr) : Expr :=
@@ -160,9 +175,9 @@ def addSparseCasesOn (d : AuxTheorem) : MetaM Unit := do
   let .const (.str ind "rec") _ := d.value.getLambdaBody.getAppFn | throwError "no recursor"
   let info ← getConstInfoInduct ind
   let .str owner last := d.name | throwError "unexpected name"
-  let some idx := (last.splitOn "_").getLast?.bind String.toNat? | throwError "unexpected name"
+  let idx :: parentIdxs := ((last.splitOn "_").filterMap String.toNat?).reverse | throwError "unexpected name"
   let saved ← getDeclNGen
-  setDeclNGen {namePrefix := owner, idx}
+  setDeclNGen {namePrefix := owner, idx, parentIdxs}
   try discard <| mkSparseCasesOn ind (d.data.map (info.ctors.toArray[·]!)) finally setDeclNGen saved
   d.checkMade
 
@@ -214,7 +229,7 @@ private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM 
         continue
       -- The driver has not checked the auxiliaries of the running command yet.
       addNative d.toDeclaration addDecl
-      if d.cached == 1 then cacheLemma d.name d.levelParams d.type
+      if d.cached == 1 then cacheLemma d.name d.levelParams d.type (!d.data.isEmpty)
     withTheReader Core.Context (fun c => { c with quotContext := scope.quotation, currMacroScope := scope.nextScope }) do
       modifyThe Core.State fun st => { st with
         nextMacroScope := scope.nextScope+1
@@ -279,10 +294,12 @@ private def newConstants (env ext : Environment) : Except Name (Array AuxTheorem
       out := out.push ⟨n, d.levelParams, d.type, d.value, kind, data⟩
       continue
     let .thmInfo t := c | throw n
-    let known (isPrivate : Bool) := match lemmas.find? {type := t.type, isPrivate, defeq := false} with
+    let known (defeq isPrivate : Bool) := match lemmas.find? {type := t.type, isPrivate, defeq} with
       | some (m,_) => m == n
       | none => false
-    out := out.push ⟨n, t.levelParams, t.type, t.value, if known true || known false then 1 else 0, #[]⟩
+    let isRule := known true true || known true false
+    out := out.push ⟨n, t.levelParams, t.type, t.value,
+      if isRule || known false true || known false false then 1 else 0, if isRule then #[1] else #[]⟩
   return dependencyOrder (out.qsort fun a b => auxOrder a.name < auxOrder b.name)
 
 /-- The locals of a residual goal in order. An incoming local with the same declaration is its
