@@ -176,11 +176,15 @@ private def isSyntaxCode (c : ConstantInfo) : Bool :=
   c matches .defnInfo _ && [``ParserDescr, ``TrailingParserDescr, ``Macro,
     ``PrettyPrinter.Unexpander].any c.type.isConstOf
 
+private def hasOnDemandName (env : Environment) : Name → Bool
+  | .anonymous => false
+  | n@(.str p _) | n@(.num p _) => Runtime.isMadeOnDemand env n || hasOnDemandName env p
+
 /-- Lean makes these on demand, some more than the one asked for, and resolves their names before
     they exist. So it does not matter when they come. None of them is an axiom. -/
 private def isOnDemand (env : Environment) (n : Name) : ConstantInfo → Bool
-  | .thmInfo _ => n matches .str _ "_arg_pusher" || (Loeb.Runtime.reservedOwner? env n).isSome
-  | .defnInfo _ => (Loeb.Runtime.reservedOwner? env n).isSome
+  | .thmInfo _ => n matches .str _ "_arg_pusher" || hasOnDemandName env n
+  | .defnInfo _ => hasOnDemandName env n
   | _ => false
 
 /-- A constant in which the change differs from `expected`, apart from those that Lean makes on
