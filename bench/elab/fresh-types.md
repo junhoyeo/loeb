@@ -3,7 +3,7 @@
 The 26 declarations of [fresh-2.md](fresh-2.md) whose type Lean's kernel does not find equal to Lean's own, measured again on `f6e29561`. All 26 are still wrong there. Written by `type_diff.py`.
 
 - **Order of universe parameters** (22): the statement is the same expression with the same universe names. Only the list of parameters has another order, so explicit universes `foo.{u, v}` mean something else.
-- **Another type** (4): the first subterms that differ are shown, after the universe parameters are matched by position. The three `_simp_1_N` of `LightProfinite.Sequence` look like one cause: Lean's `_4, _5, _6` begin with `GroupWithZero, InvolutiveInv, Add` and Löb's with `InvolutiveInv, Add, AddMonoidWithOne`, so Löb's numbers are one ahead, as if it had skipped the `GroupWithZero` lemma.
+- **Another type** (4): the first subterms that differ are shown, after the universe parameters are matched by position. The three `_simp_1_N` of `LightProfinite.Sequence` look like one cause: Löb's numbers are one too low from `_3` on. Lean's `_4, _5, _6` begin with `GroupWithZero, InvolutiveInv, Add`, and Löb's with `InvolutiveInv, Add, AddMonoidWithOne`. Löb also makes a `_simp_1_3`, which Lean does not have. So in Lean something uses the number 3 and leaves no declaration; what it is has not been traced.
 
 ## Init.Data.Iterators.Lemmas.Combinators.FilterMap
 
