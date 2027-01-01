@@ -7,6 +7,10 @@ A run changes one byte or cuts the end. With the hash of the file left alone, th
 the output for the good heap and write a good heap again. With a hash that fits the damage, only the
 checks of the reader are left: the run must end with the good output or with a command that is not
 accepted, never with a trap, a signal or a timeout, and never by accepting the false theorem.
+
+`--ir N` damages the compiled code of Lean instead, in N runs: Lean's library is a folder of links in
+which one `.ir` file is a damaged copy. The code is checked when it is read, so a run can end in any
+way but the ones above.
 """
 import argparse
 from collections import Counter
@@ -16,6 +20,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -65,8 +70,10 @@ def xxh64(data):
     return h ^ (h >> 32)
 
 
-def run(loeb, source, cache, limit):
+def run(loeb, source, cache, limit, lean_path=None):
     env = dict(os.environ, XDG_CACHE_HOME=str(cache))
+    if lean_path:
+        env["LEAN_PATH"] = str(lean_path)
     try:
         p = subprocess.run([loeb, str(source)], env=env, capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
@@ -80,11 +87,62 @@ def run(loeb, source, cache, limit):
             "out": re.sub(r'_ms": ?[0-9.e+-]+', '_ms":0', p.stdout)}
 
 
+# Files that the tactic reads, and files that most runs never touch.
+CODE = ["Init/Prelude", "Init/Data/Array/Basic", "Lean/Expr", "Lean/Environment", "Lean/Meta/Basic", "Lean/Meta/InferType",
+        "Lean/Elab/Tactic/Basic", "Lean/Elab/Tactic/Omega/Frontend", "Lean/Elab/Tactic/Omega/Core", "Lean/Elab/Term/TermElabM",
+        "Lean/Elab/Do/Basic", "Lean/Server/Completion"]
+
+
+def finish(args, result):
+    Path(args.out).write_text(json.dumps(result, indent=1) + "\n")
+    faults = [r for r in result["rows"] if r["fault"]]
+    for r in faults[:10]:
+        print("FAULT", r)
+    raise SystemExit(1 if faults else 0)
+
+
+def damage_code(args, rng, tmp):
+    lib = Path(subprocess.run(["lean", "--print-prefix"], capture_output=True, text=True, check=True).stdout.strip()) / "lib/lean"
+    source = tmp / "Fuzz.lean"
+    source.write_text(SOURCE)
+
+    def case(i, name, pos, bit):
+        root = tmp / f"lib{i}"
+        for folder, _, names in os.walk(lib):
+            to = root / Path(folder).relative_to(lib)
+            to.mkdir(parents=True)
+            for n in names:
+                if ".olean" in n or ".ir" in n:
+                    (to / n).symlink_to(Path(folder) / n)
+        file = root / f"{name}.ir"
+        data = bytearray(file.read_bytes())
+        at = 96 + int(pos * (len(data) - 96))
+        data[at] ^= bit
+        file.unlink()
+        file.write_bytes(data)
+        r = run(args.loeb, source, "/dev/null", args.timeout, root)
+        shutil.rmtree(root)
+        fault = None
+        if r["code"] == "timeout" or r["code"] not in (0, 1) or "trap" in r["err"]:
+            fault = "crash or timeout"
+        elif r["status"].get("wrong") == "ok":
+            fault = "accepted the false theorem"
+        return {"file": name, "at": at, "bit": bit, "good": r["status"].get("good"), "fault": fault, "code": r["code"],
+                "err": r["err"] if fault else ""}
+
+    plan = [(i, rng.choice(CODE), rng.random(), 1 << rng.randrange(8)) for i in range(args.ir)]
+    with ThreadPoolExecutor(args.jobs) as pool:
+        rows = list(pool.map(lambda c: case(*c), plan))
+    print(f"{len(rows)} damaged code files:", dict(Counter("accepted" if r["good"] == "ok" else "refused" for r in rows)))
+    return rows
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--loeb", required=True, type=lambda p: str(Path(p).resolve()))
     ap.add_argument("--out", required=True)
     ap.add_argument("--runs", type=int, default=60, help="damaged files with the old hash and with a new one, each")
+    ap.add_argument("--ir", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--timeout", type=float, default=180)
@@ -92,6 +150,8 @@ def main():
     rng = random.Random(args.seed)
     with tempfile.TemporaryDirectory(prefix="loeb-heap-fuzz-") as tmp:
         tmp = Path(tmp)
+        if args.ir:
+            return finish(args, {"rows": damage_code(args, rng, tmp)})
         source = tmp / "Fuzz.lean"
         source.write_text(SOURCE)
         # No heap is saved while the program is younger than two seconds.
@@ -139,13 +199,9 @@ def main():
                 plan.append((len(plan), kind, rng.randrange(32 if hashed else 0, end), 1 << rng.randrange(8), hashed))
         with ThreadPoolExecutor(args.jobs) as pool:
             rows = list(pool.map(lambda c: case(*c), plan))
-    Path(args.out).write_text(json.dumps({"size": len(data), "rows": rows}, indent=1) + "\n")
     print(f"{len(rows)} damaged files of {len(data)} bytes:",
           dict(Counter((("new hash" if r["hashed"] else "old hash") + (", same output" if r["same"] else ", refused")) for r in rows)))
-    faults = [r for r in rows if r["fault"]]
-    for r in faults[:10]:
-        print("FAULT", r)
-    raise SystemExit(1 if faults else 0)
+    finish(args, {"size": len(data), "rows": rows})
 
 
 if __name__ == "__main__":
