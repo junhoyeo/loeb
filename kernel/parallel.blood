@@ -56,35 +56,53 @@ priv fn show_mark(mut w: Kernel, m: Mark) {
     w.instance_index.split = m.instances
 }
 
-/// The check of `job` by `w`, one of `share` workers of the kernel `k`, or `.None` when it needs
-/// more than its part of the fuel or of the limbs. With fuel left at the end the parts had no
-/// influence.
-priv fn check_job(k: Kernel, mut w: Kernel, job: Job, share: u64) -> Option<Result<(), Error>> {
+/// The check of `job` by the worker `w` of the kernel `k`, or `.None` when `w` starved. Otherwise
+/// the fuel was the one of the sequential run, and so is the answer, `OutOfFuel` too.
+priv fn check_job(k: Kernel, mut w: Kernel, job: Job) -> Option<Result<(), Error>> {
     show_mark(mut w, job.start)
-    w.remaining = std.num.min(k.budget / share, job.budget)
-    w.limbs_left = limb_share(share)
+    w.starved = false
+    fuel_up(mut w, job.budget)
+    w.limbs_left = w.limb_budget
     let d = k.env.at(job.decl)
     let checked = run_check(mut w, d.name, .Some(d.arity), d.ty, d.kind, job.start)
-    if w.remaining == 0 && share > 1 { .None } else { .Some(checked) }
+    if w.starved { .None } else { .Some(checked) }
 }
 
 /// The answers of one worker: the job and its result.
 priv struct Answers { rows: Vec<(u64, Result<(), Error>)> }
 
-/// Checks the jobs `order`, each with the part `1 / share` of what one check can use. A job after one that failed can stay
-/// without an answer.
-priv fn check_round(k: Kernel, order: Vec<u64>, workers: u64, share: u64) -> Vec<Answers> needs { std.tasks.Tasks } {
+/// One of `workers` kernels over the rows of `k` that take their fuel from `pool`.
+priv fn new_pool_worker(k: view Kernel, pool: view std.sync.Atomic<u64>, workers: u64) -> Kernel from { k, pool } {
+    let w = new_worker(k)
+    w.pool = .Some(pool)
+    w.limb_budget = limb_share(workers)
+    w
+}
+
+/// Checks the jobs `order`. All workers take their fuel from one pool, which has half a budget: the
+/// allocator can keep that memory while the last round uses a whole one. A job that starved stays without an answer, and so can a job after one that failed.
+///
+/// A worker keeps its buffers for the next job, and what it leased for them. When that is much, it
+/// starts again without them and gives it back, so that the workers keep a quarter of the pool at most.
+priv fn check_round(k: Kernel, order: Vec<u64>, workers: u64) -> Vec<Answers> needs { std.tasks.Tasks } {
     let next = std.sync.Atomic.new(0u64)
     let failed = std.sync.Atomic.new(std.u64.MAX)
+    let pool = std.sync.Atomic.new(k.budget / 2)
     std.tasks.run_workers(workers) { _ =>
-        let w = new_worker(k)
+        let w = new_pool_worker(k, pool, workers)
         let out = Answers { rows: [] }
         while true {
             let i = next.fetch_add(1, .Relaxed)
             if i >= order.len() { break }
             let j = order[i]
             if j > failed.load(.Relaxed) { continue }
-            let .Some(r) = check_job(k, mut w, k.jobs[j], share) else { continue }
+            let answer = check_job(k, mut w, k.jobs[j])
+            if w.leased > k.budget / (8 * workers) {
+                let leased = w.leased
+                w = new_pool_worker(k, pool, workers)
+                let _ = pool.fetch_add(leased, .Relaxed)
+            }
+            let .Some(r) = answer else { continue }
             if r.is_err() { lower_to(failed, j) }
             out.rows.push((j, r))
         }
@@ -121,11 +139,12 @@ priv fn drop_from(mut k: Kernel, job: Job) -> str {
 /// The first job that fails.
 priv fn first_failure(k: Kernel, workers: u64) -> Option<(u64, Error)> needs { std.tasks.Tasks } {
     let answers = Vec.filled<Option<Result<(), Error>>>(k.jobs.len(), .None)
-    let count = std.num.min(workers, MAX_WORKERS)
+    // A thread costs more than the checks of a few terms.
+    let count = std.num.min(std.num.min(workers, MAX_WORKERS), k.nodes.len() / 256)
     while count > 1 {
         let order = open_jobs(k, answers)
         if order.is_empty() { break }
-        for a in check_round(k, order, std.num.min(count, order.len()), count) {
+        for a in check_round(k, order, std.num.min(count, order.len())) {
             for (j, r) in a.rows { answers[j] = .Some(r) }
         }
         count /= 4
@@ -133,7 +152,7 @@ priv fn first_failure(k: Kernel, workers: u64) -> Option<(u64, Error)> needs { s
     let last = new_worker(k)
     for j in 0..k.jobs.len() {
         let job = k.jobs[j]
-        let answer = if answers[j].is_some() { answers[j] } else { check_job(k, mut last, job, 1) }
+        let answer = if answers[j].is_some() { answers[j] } else { check_job(k, mut last, job) }
         match answer {
             .Some(.Ok(_)) => (),
             .Some(.Err(e)) => return .Some((j, e)),
