@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from compare import LEAN, absolute, frontend, lean, lines, root_pair, split_stream
+from compare import LEAN, absolute, by_position, frontend, lean, lines, split_stream, verdict
 
 
 def level(rec, i):
@@ -72,25 +72,6 @@ def same(a, i, b, j, ctx=()):
     if x[0] == "proj":
         return (i, j, ctx) if x[1:3] != y[1:3] else same(a, x[3], b, y[3], ctx)
     return None if show(a, i) == show(b, j) else (i, j, ctx)
-
-
-def by_position(ref, got):
-    """Löb's record with the universe parameters renamed to Lean's by their position."""
-    if len(ref["params"]) != len(got["params"]):
-        return got
-    names = {json.dumps(g): r for g, r in zip(got["params"], ref["params"])}
-    nodes = [["param", names.get(json.dumps(n[1]), n[1])] if n[0] == "param" else n for n in got["nodes"]]
-    return dict(got, nodes=nodes, params=ref["params"])
-
-
-def verdict(ref, got):
-    a, b = root_pair(ref, got, ignore_binder_names=True, ignore_nondep=True)
-    if a[1] != b[1]:
-        a, b = root_pair(ref, by_position(ref, got), ignore_binder_names=True, ignore_nondep=True)
-        return "another type" if a[1] != b[1] else "names of universe parameters"
-    if a[0] == b[0]:
-        return "equal"
-    return "order of universe parameters" if sorted(map(str, ref["params"])) == sorted(map(str, got["params"])) else "other universe parameters"
 
 
 def params(rec):
