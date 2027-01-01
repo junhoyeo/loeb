@@ -1,0 +1,115 @@
+diff --git a/runtime/lean_kernel.blood b/runtime/lean_kernel.blood
+index 2e646f05..3cd4fbbe 100644
+--- a/runtime/lean_kernel.blood
++++ b/runtime/lean_kernel.blood
+@@ -18,7 +18,7 @@ priv fn rt_names(vm: Vm,mut s: loeb.elab.State,ls: Value) -> Vec<u64> fails { Rt
+ 
+ /// Mirror only declarations actually reachable from this particular kernel
+ /// environment. A fresh check cannot accidentally inherit another branch's axioms.
+-priv fn kernel_info(vm: Vm,mut s: loeb.elab.State,tag: u64,v: Value) -> loeb.elab.ConstInfo fails { RtError } {
++priv fn kernel_info(vm: Vm,mut s: loeb.elab.State,tag: u64,v: Value,trust: bool = false) -> loeb.elab.ConstInfo fails { RtError } {
+     let base = vm.field(v,0)?
+     let name = name_from_vm(vm,mut s.names,vm.field(base,0)?)?
+     let params = rt_names(vm,mut s,vm.field(base,1)?)?
+@@ -35,10 +35,10 @@ priv fn kernel_info(vm: Vm,mut s: loeb.elab.State,tag: u64,v: Value) -> loeb.ela
+             let height = if h is .Ref { .. } { vm.scalar(h,0,0,4)? } else { 0u64 }
+             .Definition { value:expr_from_vm_for_kernel(vm,mut s,vm.field(v,1)?)?,height,abbreviation:h == .Tagged(1) }
+         },
+-        2 => .Theorem {value:expr_from_vm_for_kernel(vm,mut s,vm.field(v,1)?)?},
++        2 => if trust { .Axiom } else { .Theorem {value:expr_from_vm_for_kernel(vm,mut s,vm.field(v,1)?)?} },
+         3 => {
+             if vm.scalar(v,3,0,1)? != 0 { safety = .Unsafe }
+-            .Opaque {value:expr_from_vm_for_kernel(vm,mut s,vm.field(v,1)?)?}
++            if trust { .Axiom } else { .Opaque {value:expr_from_vm_for_kernel(vm,mut s,vm.field(v,1)?)?} }
+         },
+         4 => .Quot,
+         5 => {
+@@ -79,11 +79,11 @@ priv fn kernel_lookup(mut vm: Vm,kenv: Value,n: Value) -> Value needs { LeanCall
+ /// Decode one constant of `kenv` into `s`. The result is its `ConstantInfo` with a reference for the
+ /// caller, or none for a private constant of an imported module, which only another declaration
+ /// may lead to (`behind`).
+-priv fn kernel_load_one(mut vm: Vm,kenv: Value,mut s: loeb.elab.State,dep: u64,behind: bool) -> Option<Value> needs { LeanCall } fails { RtError } {
++priv fn kernel_load_one(mut vm: Vm,kenv: Value,mut s: loeb.elab.State,dep: u64,behind: bool,trust: bool = false) -> Option<Value> needs { LeanCall } fails { RtError } {
+     let held: Option<Value> = .None
+     let c = if kernel_find(mut vm,kenv,s,dep)? is .Some(ci) {
+         held = .Some(ci)
+-        kernel_info(vm,mut s,vm.tag(ci)?,vm.field(ci,0)?)?
++        kernel_info(vm,mut s,vm.tag(ci)?,vm.field(ci,0)?,trust)?
+     } else {
+         if !behind { fail .Missing {name:"kernel dependency: ${s.names.show(dep)}"} }
+         kernel_private_info(mut vm,mut s,dep)?
+diff --git a/runtime/lean_kernel_session.blood b/runtime/lean_kernel_session.blood
+index 991c1c79..f50de343 100644
+--- a/runtime/lean_kernel_session.blood
++++ b/runtime/lean_kernel_session.blood
+@@ -16,6 +16,7 @@ pub struct KernelSession {
+     s: loeb.elab.State = loeb.elab.State.new(),
+     kernel: loeb.elab.SessionKernel = loeb.elab.SessionKernel.new(),
+     held: Map<u64,Value> = Map.new(),
++    full: bool = false,
+ }
+ 
+ /// What the session was asked and what it said, for lean_kernel_session_check.blood, which asks a new
+@@ -60,13 +61,20 @@ priv fn session_ask(mut vm: Vm,kenv: Value,tag: u64,val: Value,ci: Value) needs
+     let result = try session_check(mut vm,mut ses,kenv,tag,val)
+     if result is .Ok(.Some(name)) {
+         vm.inc(ci,1)?
++        if ses.held.get_cloned(name) is .Some(old) { vm.dec(old,1)? }
+         ses.held.insert(name,ci)
+         vm.kernel_session = .Some(move ses)
+         return
+     }
+     let fresh = ses.held.is_empty()
++    let again = result is .Err(.Lean { .. }) && !ses.full
+     vm.kernel_session = .Some(move ses)
+     session_end(mut vm)?
++    if again {
++        if result is .Err(.Lean { value }) { vm.dec(value,1)? }
++        vm.kernel_session = .Some(KernelSession { full: true })
++        return session_ask(mut vm,kenv,tag,val,ci)?
++    }
+     if result is .Err(e) { fail e.clone() }
+     if fresh { fail .Panic }
+     vm.session_restarts += 1
+@@ -78,7 +86,13 @@ priv fn session_check(mut vm: Vm,mut ses: KernelSession,kenv: Value,tag: u64,val
+     ses.s.fuel = vm.fuel
+     let info = kernel_info(vm,mut ses.s,tag,val)?
+     let own = info.name
+-    if ses.s.env.by_name.contains(own) { return .None }
++    if ses.s.env.by_name.get_cloned(own) is .Some(old) {
++        if !session_equal(ses.s.env.consts[old],info) { return .None }
++        for dep in loeb.elab.rt_kernel_deps(mut ses.s,old)? {
++            if dep != own && !session_same(mut vm,ses,kenv,dep)? { return .None }
++        }
++        return .Some(own)
++    }
+     let id = ses.s.add_const(move info)
+     let direct = loeb.elab.rt_kernel_deps(mut ses.s,id)?
+     // First of all, because the walk below can meet such a name behind another one.
+@@ -93,7 +107,7 @@ priv fn session_check(mut vm: Vm,mut ses: KernelSession,kenv: Value,tag: u64,val
+         if !visited.insert(dep) { continue }
+         // What is behind a constant of the session was loaded with it.
+         if ses.s.env.by_name.contains(dep) { continue }
+-        if kernel_load_one(mut vm,kenv,mut ses.s,dep,behind)? is .Some(ci) { ses.held.insert(dep,ci) }
++        if kernel_load_one(mut vm,kenv,mut ses.s,dep,behind,!ses.full)? is .Some(ci) { ses.held.insert(dep,ci) }
+         let cid = ses.s.env.by_name.get_cloned(dep) ?? (fail .Panic)
+         for n in loeb.elab.rt_kernel_deps(mut ses.s,cid)? { stack.push((n,true)) }
+         for n in kernel_string_parts(mut vm,kenv,mut ses.s,dep)? { stack.push((n,true)) }
+@@ -102,6 +116,17 @@ priv fn session_check(mut vm: Vm,mut ses: KernelSession,kenv: Value,tag: u64,val
+     .Some(own)
+ }
+ 
++/// Whether a declaration is the one that the session checked. Equal terms have equal ids.
++priv fn session_equal(a: loeb.elab.ConstInfo,b: loeb.elab.ConstInfo) -> bool {
++    if a.name != b.name || a.params != b.params || a.ty != b.ty || a.safety != b.safety { return false }
++    match a.kind {
++        .Theorem { value: x } => b.kind is .Theorem { value: y } && x == y,
++        .Opaque { value: x } => b.kind is .Opaque { value: y } && x == y,
++        .Definition { value: x,height: h,abbreviation: k } => b.kind is .Definition { value: y,height: i,abbreviation: l } && x == y && h == i && k == l,
++        _ => false,
++    }
++}
++
+ priv fn session_same(mut vm: Vm,ses: KernelSession,kenv: Value,name: u64) -> bool needs { LeanCall } fails { RtError } {
+     let .Some(now) = kernel_find(mut vm,kenv,ses.s,name)? else { return false }
+     vm.dec(now,1)?

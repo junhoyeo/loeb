@@ -2,7 +2,7 @@
 . ~/loeb-work/aot-env.sh; cd ~/loeb-work/aot; T=~/loeb-work/tmp-aot; P=$(elan run leanprover/lean4:v4.35.0 lean --print-prefix); L=$P/lib/lean; bad=0; no(){ echo "FAIL $*"; bad=1; }
 rm -f .build/loeb-elab .build/loeb-aot .build/aot-check; quiet
 blood check >/tmp/g.c 2>&1 || no check; blood lint 2>&1 | grep -E 'runtime/(aot|vm\.|file_runtime\.|lean_host\.|lean_math\.|lean_thread\.)' && no lint
-for t in object extern extern_collections convert_expr projects_heap aot aot_expr vm vm_undo file_runtime lean_host lean_math lean_region lean_kernel_session lean_private projects_native projects_delayed projects_mapped projects_save; do nice blood test --engine native runtime/${t}_tests.blood > $T/t-$t.txt 2>&1 && echo "$t $(tail -1 $T/t-$t.txt | cut -c1-60)" || no $t; done
+for t in object extern extern_collections convert_expr projects_heap aot aot_expr vm vm_undo file_runtime lean_host lean_math lean_region lean_kernel_session lean_private projects_native projects_delayed projects_mapped projects_save; do nice blood test --engine native --timeout 180 runtime/${t}_tests.blood > $T/t-$t.txt 2>&1 && echo "$t $(tail -1 $T/t-$t.txt | cut -c1-60)" || no $t; done
 quiet; nice blood build loeb.elab.main --release -o .build/loeb-elab > /tmp/g.s 2>&1 || no stub
 /usr/bin/time -l sh runtime/aot_build.sh loeb.elab.main .build/loeb-aot > /tmp/b.log 2>&1 || no aot; grep -E "^skipped|wanted|maximum resident| real " /tmp/b.log | cut -c1-220
 sh runtime/aot_build.sh loeb.aot_check.main .build/aot-check > /tmp/b2.log 2>&1 || no aotcheck

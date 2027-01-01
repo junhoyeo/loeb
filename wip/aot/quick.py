@@ -14,7 +14,7 @@ def path(n,k):
     p=Q+f'{n}_{k}.lean'; i,b=G[n]
     open(p,'w').write(''.join(f'import {m}\n' for m in i.split())+''.join(f'theorem {n}_{j} {b}\n' for j in range(k))); return p
 def run(a):
-    b,n,k=a; env=dict(os.environ,LOEB_RUNTIME_DIR=TREE.get(os.path.basename(b).replace(':off',''),rt)+'/runtime/compiled')
+    b,n,k=a; env=dict(os.environ,LOEB_RUNTIME_DIR=TREE.get(os.path.basename(b).replace(':off',''),T+os.path.basename(b).replace(':off','')[4:])+'/runtime/compiled')
     if b.endswith(':off'): b=b[:-4]; env['LOEB_AOT']='0'
     while os.path.exists(os.path.expanduser('~/loeb-refs/QUIET')): __import__('time').sleep(1)
     p=subprocess.run(['/usr/bin/time','-l','nice',b,path(n,k)],capture_output=True,text=True,env=env)
