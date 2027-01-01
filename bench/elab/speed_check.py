@@ -9,7 +9,7 @@
 the output says `checked`. An accepted file is checked again without the code of Lean's compiled
 tactics: if that fails, the file needs them. `measure` times the accepted files, from the start of the
 program to its exit. Loeb and Lean run in turns and swap their order each time, after one run of each that is
-not counted. The medians count. `report` prints the tables.
+not counted. The medians count. A file that takes over 4 s is measured once in each order. `report` prints the tables.
 
 The candidates are the small files of speed-check.json and the 180 library files that speed_sample.py
 draws with a fixed seed, so the share that is accepted is that of a sample. The long files of speed.json
@@ -95,12 +95,12 @@ class Check:
             saved.write_text(json.dumps(row, ensure_ascii=False) + "\n")
         return json.loads(saved.read_text())
 
-    def measure(self, entry):
+    def measure(self, entry, seconds):
         saved = self.args.out / "measured" / f"{Path(entry).name}.json"
         if saved.exists():
             return
         load = os.getloadavg()
-        samples, outputs = alternate(self.programs(entry), self.env, self.args.repeats)
+        samples, outputs = alternate(self.programs(entry), self.env, self.args.repeats if seconds < 4 else 2)
         codes = {k: runs[0]["exit"] for k, runs in samples.items()}
         if not accepted(codes["loeb_check"], outputs["loeb_check"]) or codes["lean"] != 0:
             raise SystemExit(f"{entry}: not accepted by both: {codes}")
@@ -173,6 +173,7 @@ def main():
     ap.add_argument("--loeb", type=lambda s: str(Path(s).resolve()))
     ap.add_argument("--mathlib", type=absolute)
     ap.add_argument("--out", required=True, type=lambda s: Path(s).resolve())
+    ap.add_argument("--group", choices=("small", "sample", "long"), action="append", help="all when left out")
     ap.add_argument("--jobs", type=int, default=4, help="for try")
     ap.add_argument("--repeats", type=int, default=6, help="for measure; an even number runs both orders equally often")
     args = ap.parse_args()
@@ -181,14 +182,14 @@ def main():
         return
     if not args.loeb or not args.mathlib or args.repeats % 2:
         ap.error("needs --loeb, --mathlib and an even number of repeats")
-    check, entries = Check(args), [e for es in candidates().values() for e in es]
+    check, entries = Check(args), [e for g, es in candidates().items() if g in (args.group or [g]) for e in es]
     with ThreadPoolExecutor(args.jobs) as pool:
         tried = list(pool.map(check.attempt, entries))
     print(f"{sum(t['accepted'] for t in tried)} of {len(tried)} accepted", flush=True)
     if args.action == "measure":
         # Short files first: an interrupted run then has most of them.
         for t in sorted((t for t in tried if t["accepted"]), key=lambda t: t["seconds"]):
-            check.measure(t["file"])
+            check.measure(t["file"], t["seconds"])
 
 
 if __name__ == "__main__":
