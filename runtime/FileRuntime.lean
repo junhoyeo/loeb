@@ -179,7 +179,7 @@ private def isSyntaxCode (c : ConstantInfo) : Bool :=
 
 private def hasOnDemandName (env : Environment) : Name → Bool
   | .anonymous => false
-  | n@(.str p _) | n@(.num p _) => isReservedName env n || hasOnDemandName env p
+  | n@(.str p _) | n@(.num p _) => Runtime.isMadeOnDemand env n || hasOnDemandName env p
 
 /-- Lean makes these on demand, some more than the one asked for, and resolves their names before
     they exist. So it does not matter when they come. None of them is an axiom. -/
