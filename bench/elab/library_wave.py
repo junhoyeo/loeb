@@ -22,6 +22,9 @@ RULES = [
     ("runtime", r"tactic extern|Parser\.Tactic\.(omega|grind|lia|cutsat)\b|file runtime"),
     ("mathlib-tactics", r"registered term elaborator|simproc:|to_fun|Mathlib\.Tactic\.|Batteries\.Tactic\.|Aesop|"
                         r"Mathlib\.Meta|residual goals"),
+    ("mathlib-tactics", r"compiled result has wrong type"),
+    ("commands", r"set_option "),
+    ("tactics", r"decide configuration"),
     ("meta", r"failed to synthesize instance|stuck (instance|coercion)|no coercion"),
     ("inductive", r"universe metavariable generalization"),
     ("do", r"Parser\.Term\.do"),
