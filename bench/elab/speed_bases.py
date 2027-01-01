@@ -8,7 +8,8 @@
     python3 bench/elab/speed_bases.py slower NEW --mathlib MATHLIB [--causes DIR]
 
 OLD and NEW are commits. speed-bases.json names the files. `build` compiles a commit in a worktree
-below --work. `measure` runs every file once per commit, and once in Lean, whose times are kept.
+below --work, with runtime/aot_build.sh like a release. A commit from before that script only has the
+interpreter, which is 2 to 3 times slower in compiled tactics: do not compare across it. `measure` runs every file once per commit, and once in Lean, whose times are kept.
 The least time over all kept runs counts, because other load only adds time: `--run 1` adds a run.
 `compare` flags the commands that both commits finish, that take over 100 ms and at least 1.5 times
 as long as before. It runs their files again, both commits in turns and at most three files at a
@@ -133,8 +134,10 @@ class Bases:
             git("worktree", "add", "--detach", str(src), commit)
         git("checkout", "--quiet", "--detach", commit, cwd=src)
         home.mkdir(exist_ok=True)
-        subprocess.run(["blood", "build", "loeb.elab.main", "--release", "-o", str(home / "loeb-elab")],
-                       cwd=src, check=True, capture_output=True)
+        command = ["blood", "build", "loeb.elab.main", "--release", "-o"]
+        if (src / "runtime/aot_build.sh").exists():
+            command = ["sh", "runtime/aot_build.sh", "loeb.elab.main"]
+        subprocess.run([*command, str(home / "loeb-elab")], cwd=src, check=True, capture_output=True)
         shutil.copytree(src / "runtime/compiled", home / "runtime")
         print(f"built {commit}", flush=True)
         return home
