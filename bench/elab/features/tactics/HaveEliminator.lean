@@ -1,3 +1,4 @@
+-- lean: accept
 inductive Ev : Nat → Prop
   | zero : Ev 0
   | step {n : Nat} : Ev n → Ev (n + 2)

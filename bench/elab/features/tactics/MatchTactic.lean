@@ -1,3 +1,4 @@
+-- lean: accept
 /-! The tactic `match`: named holes, several patterns for one side, nested matches and recursion. -/
 
 theorem a1 {P : Nat → Prop} (n : Nat) (h : ∀ n, P n) : P n := by

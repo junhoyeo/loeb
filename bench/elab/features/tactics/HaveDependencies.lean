@@ -1,3 +1,4 @@
+-- lean: accept
 /-! The value of a `have` is no dependency: `revert`, `cases`, `rcases`, `split` and `match` see a hypothesis. -/
 
 axiom P : Nat → Prop

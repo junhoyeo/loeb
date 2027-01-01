@@ -1,3 +1,4 @@
+-- lean: accept
 module
 public import Mathlib.Algebra.Group.Pi.Basic
 @[expose] public section

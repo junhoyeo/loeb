@@ -1,3 +1,4 @@
+-- lean: accept
 /-! `simp [*]` and `clear` see a `have` without a stated type like any other hypothesis. -/
 
 variable {f : Nat → Nat} {x y : Nat}
