@@ -1,0 +1,808 @@
+namespace loeb.elab
+
+// Native Blood implementation of Mathlib's `linarith` and `nlinarith` tactics.
+//
+// Normalizes linear (and for `nlinarith`, quadratic square/pairwise-product) hypotheses over any
+// `[CommRing α] [LinearOrder α] [IsStrictOrderedRing α]` (`ℝ`, `ℚ`, `ℤ`, etc.) to `e ≤ 0` /
+// `e < 0` / `e = 0`, finds a positive rational Farkas certificate via Fourier-Motzkin elimination
+// in compiled Blood, clears denominators to positive integers, combines hypotheses using
+// `Mathlib.Tactic.Linarith.*`, proves the weighted sum equals `0` via `native_ring_prove_eq`,
+// and closes with `Mathlib.Tactic.Linarith.lt_irrefl`. Pure `ℕ` goals delegate to `om_prove_target`.
+
+priv const LIN_MAX_ROWS: u64 = 256
+priv const LIN_MAX_VARS: u64 = 48
+
+@derive(Copy, Eq)
+priv enum LinRel { Eq, Le, Lt }
+
+/// Lazy proof recipe for a normalized `e ≤ 0` / `e < 0` / `e = 0` hypothesis.
+/// Lean proof terms are only constructed for the handful of hypotheses that appear with nonzero
+/// multipliers in the final Farkas certificate!
+@derive(Copy)
+priv enum LinHypSrc {
+    ZeroLtOne,
+    Le { pr: u64 },
+    Lt { pr: u64 },
+    EqFwd { pr: u64 },
+    EqRev { a: u64, b: u64, pr: u64 },
+    NotLe { pr: u64 },
+    NotLt { pr: u64 },
+    ProdLt { i: u64, j: u64 },
+    ProdLe { i: u64, j: u64 },
+    Square { x: u64 },
+}
+
+priv struct LinHyp {
+    expr: u64,
+    rel: LinRel,
+    src: LinHypSrc,
+    coeffs: Map<u64, NativeRat>,
+    c0: NativeRat,
+}
+
+priv struct LinRow {
+    coeffs: Vec<NativeRat>,
+    c0: NativeRat,
+    strict: bool,
+    farkas: Vec<(u64, NativeRat)>,
+}
+
+priv struct LinBuilder {
+    ty: u64,
+    u: u64,
+    atoms: Vec<u64> = [],
+    atom_pairs: Vec<(u64, u64)> = [],
+    hyps: Vec<LinHyp> = [],
+    zero_e: u64 = 0,
+    one_e: u64 = 0,
+    add_f: u64 = 0,
+    sub_f: u64 = 0,
+    mul_f: u64 = 0,
+    zero_lt_one_idx: u64 = 0,
+    nonlinear: bool = false,
+}
+
+priv fn lin_intern_atom(mut s: State, mut b: LinBuilder, e: u64) -> u64 fails { ElabError } {
+    for i in 0..b.atoms.len() {
+        if b.atoms[i] == e || is_def_eq(mut s, b.atoms[i], e, .Reducible)? { return i }
+    }
+    let idx = b.atoms.len()
+    b.atoms.push(e)
+    idx
+}
+
+priv fn lin_intern_prod_atom(mut s: State, mut b: LinBuilder, x: u64, y: u64) -> u64 fails { ElabError } {
+    // Canonicalize commutative product `x * y` and `y * x` to the same atom id for `nlinarith`.
+    for i in 0..b.atom_pairs.len() {
+        let (px, py) = b.atom_pairs[i]
+        if px == 0 { continue }
+        if (is_def_eq(mut s, px, x, .Reducible)? && is_def_eq(mut s, py, y, .Reducible)?)
+            || (is_def_eq(mut s, px, y, .Reducible)? && is_def_eq(mut s, py, x, .Reducible)?) {
+            return i
+        }
+    }
+    let prod_e = s.terms.apps(b.mul_f, [x, y])
+    for i in 0..b.atoms.len() {
+        if b.atoms[i] == prod_e || is_def_eq(mut s, b.atoms[i], prod_e, .Reducible)? {
+            let need = i + 1
+            if b.atom_pairs.len() < need {
+                b.atom_pairs.reserve(need - b.atom_pairs.len())
+                while b.atom_pairs.len() < need { b.atom_pairs.push((0, 0)) }
+            }
+            b.atom_pairs[i] = (x, y)
+            return i
+        }
+    }
+    let idx = b.atoms.len()
+    b.atoms.push(prod_e)
+    let need = idx + 1
+    if b.atom_pairs.len() < need {
+        b.atom_pairs.reserve(need - b.atom_pairs.len())
+        while b.atom_pairs.len() < need { b.atom_pairs.push((0, 0)) }
+    }
+    b.atom_pairs[idx] = (x, y)
+    idx
+}
+
+priv fn lin_add_scaled(coeffs: Map<u64, NativeRat>, c0: NativeRat, other_c: Map<u64, NativeRat>, other_0: NativeRat, scale: NativeRat) -> (Map<u64, NativeRat>, NativeRat) {
+    let out: Map<u64, NativeRat> = Map.new()
+    for i in 0..coeffs.len() {
+        let q = coeffs.values_view()[i]
+        out.insert(coeffs.keys_view()[i], NativeRat { num: q.num.clone(), den: q.den.clone() })
+    }
+    let nc0 = nrat_add(c0, nrat_mul(other_0, scale))
+    for i in 0..other_c.len() {
+        let v = other_c.keys_view()[i]
+        let delta = nrat_mul(other_c.values_view()[i], scale)
+        let cur = out.get_cloned(v) ?? nrat_zero()
+        let next = nrat_add(cur, delta)
+        if next.num.is_zero() { let _ = out.remove(v) }
+        else { out.insert(v, move next) }
+    }
+    (move out, move nc0)
+}
+
+priv fn lin_eval_const_rat(mut s: State, mut cache: Map<u64, u64>, e: u64, stx: u64) -> Option<NativeRat> {
+    if !nn_looks_numeric(s, e) { return .None }
+    let res = try nn_eval(mut s, mut cache, e, stx)
+    match res {
+        .Ok(.Nat { n, .. }) => .Some(nrat_int(n)),
+        .Ok(.Int { z, .. }) => .Some(nrat_int(z)),
+        .Ok(.Rat { q, .. }) => .Some(NativeRat { num: q.num.clone(), den: q.den.clone() }),
+        .Err(_) => .None,
+    }
+}
+
+/// Decompose `e : b.ty` into an affine form `c0 + ∑ coeffs[v] * atom[v]`.
+/// When `b.nonlinear` is true, also expands quadratic products of affine forms into canonical product atoms.
+priv fn lin_parse_affine(mut s: State, mut cache: Map<u64, u64>, mut b: LinBuilder, e0: u64, stx: u64) -> (Map<u64, NativeRat>, NativeRat) fails { ElabError } {
+    s.tick()?
+    let e = instantiate_mvars(mut s, e0)?
+    if lin_eval_const_rat(mut s, mut cache, e, stx) is .Some(q) {
+        return (Map.new(), move q)
+    }
+    let w = whnf(mut s, e, .Reducible)?
+    let head = s.terms.head(w)
+    if s.terms.at(head) is .Const { name, .. } {
+        let fname = s.names.show(name)
+        let args = s.terms.args(w)
+        let k = args.len()
+        if ((fname == "HAdd.hAdd" && k == 6) || (fname == "Add.add" && k == 4) || (fname == "Int.add" && k == 2))
+            && is_def_eq(mut s, infer_type(mut s, args[k - 2])?, b.ty, .SemiReducible)? {
+            let (ca, c0a) = lin_parse_affine(mut s, mut cache, mut b, args[k - 2], stx)?
+            let (cb, c0b) = lin_parse_affine(mut s, mut cache, mut b, args[k - 1], stx)?
+            return lin_add_scaled(ca, c0a, cb, c0b, nrat_one())
+        }
+        if ((fname == "HSub.hSub" && k == 6) || (fname == "Sub.sub" && k == 4) || (fname == "Int.sub" && k == 2))
+            && is_def_eq(mut s, infer_type(mut s, args[k - 2])?, b.ty, .SemiReducible)? {
+            let (ca, c0a) = lin_parse_affine(mut s, mut cache, mut b, args[k - 2], stx)?
+            let (cb, c0b) = lin_parse_affine(mut s, mut cache, mut b, args[k - 1], stx)?
+            return lin_add_scaled(ca, c0a, cb, c0b, nrat_neg(nrat_one()))
+        }
+        if (fname == "Neg.neg" && k == 3) || (fname == "Int.neg" && k == 1) {
+            let (ca, c0a) = lin_parse_affine(mut s, mut cache, mut b, args[k - 1], stx)?
+            return lin_add_scaled(Map.new(), nrat_zero(), ca, c0a, nrat_neg(nrat_one()))
+        }
+        if ((fname == "HMul.hMul" && k == 6) || (fname == "Mul.mul" && k == 4) || (fname == "Int.mul" && k == 2))
+            && is_def_eq(mut s, infer_type(mut s, args[k - 2])?, b.ty, .SemiReducible)? {
+            let lhs = args[k - 2]
+            let rhs = args[k - 1]
+            if lin_eval_const_rat(mut s, mut cache, lhs, stx) is .Some(ql) {
+                let (cr, c0r) = lin_parse_affine(mut s, mut cache, mut b, rhs, stx)?
+                return lin_add_scaled(Map.new(), nrat_zero(), cr, c0r, ql)
+            }
+            if lin_eval_const_rat(mut s, mut cache, rhs, stx) is .Some(qr) {
+                let (cl, c0l) = lin_parse_affine(mut s, mut cache, mut b, lhs, stx)?
+                return lin_add_scaled(Map.new(), nrat_zero(), cl, c0l, qr)
+            }
+            if b.nonlinear {
+                let (cl, c0l) = lin_parse_affine(mut s, mut cache, mut b, lhs, stx)?
+                let (cr, c0r) = lin_parse_affine(mut s, mut cache, mut b, rhs, stx)?
+                let out_c: Map<u64, NativeRat> = Map.new()
+                let out_0 = nrat_mul(c0l, c0r)
+                if !c0l.num.is_zero() {
+                    let (oc, o0) = lin_add_scaled(out_c, out_0, cr, nrat_zero(), c0l)
+                    out_c = move oc; out_0 = move o0
+                }
+                if !c0r.num.is_zero() {
+                    let (oc, o0) = lin_add_scaled(out_c, out_0, cl, nrat_zero(), c0r)
+                    out_c = move oc; out_0 = move o0
+                }
+                for i in 0..cl.len() {
+                    let vi = cl.keys_view()[i]
+                    let qi = cl.values_view()[i]
+                    let ax = b.atoms[vi]
+                    for j in 0..cr.len() {
+                        let vj = cr.keys_view()[j]
+                        let qj = cr.values_view()[j]
+                        let ay = b.atoms[vj]
+                        let pv = lin_intern_prod_atom(mut s, mut b, ax, ay)?
+                        let cur = out_c.get_cloned(pv) ?? nrat_zero()
+                        let next = nrat_add(cur, nrat_mul(qi, qj))
+                        if next.num.is_zero() { let _ = out_c.remove(pv) }
+                        else { out_c.insert(pv, move next) }
+                    }
+                }
+                return (move out_c, move out_0)
+            }
+        }
+        if ((fname == "HDiv.hDiv" && k == 6) || (fname == "Div.div" && k == 4))
+            && is_def_eq(mut s, infer_type(mut s, args[k - 2])?, b.ty, .SemiReducible)? {
+            if lin_eval_const_rat(mut s, mut cache, args[k - 1], stx) is .Some(qd) {
+                if nrat_inv(qd) is .Some(inv_d) {
+                    let (cl, c0l) = lin_parse_affine(mut s, mut cache, mut b, args[k - 2], stx)?
+                    return lin_add_scaled(Map.new(), nrat_zero(), cl, c0l, inv_d)
+                }
+            }
+        }
+        if b.nonlinear && ((fname == "HPow.hPow" && k == 6) || (fname == "Pow.pow" && k == 5))
+            && is_def_eq(mut s, infer_type(mut s, args[k - 2])?, b.ty, .SemiReducible)? {
+            if lin_eval_const_rat(mut s, mut cache, args[k - 1], stx) is .Some(qe) && qe.den == nbi_one() && qe.num == nbi_u64(2) {
+                let prod_e = s.terms.apps(b.mul_f, [args[k - 2], args[k - 2]])
+                return lin_parse_affine(mut s, mut cache, mut b, prod_e, stx)?
+            }
+        }
+    }
+    let idx = lin_intern_atom(mut s, mut b, e)?
+    let m: Map<u64, NativeRat> = Map.new()
+    m.insert(idx, nrat_one())
+    (move m, nrat_zero())
+}
+
+priv fn lin_add_zero_hyp(mut s: State, mut cache: Map<u64, u64>, mut b: LinBuilder, expr: u64, rel: LinRel, src: LinHypSrc, stx: u64) fails { ElabError } {
+    let (coeffs, c0) = lin_parse_affine(mut s, mut cache, mut b, expr, stx)?
+    b.hyps.push(LinHyp { expr, rel, src, coeffs: move coeffs, c0: move c0 })
+}
+
+priv fn lin_ingest_prop(mut s: State, mut cache: Map<u64, u64>, mut b: LinBuilder, p0: u64, pr: u64, stx: u64) fails { ElabError } {
+    s.tick()?
+    let p = instantiate_mvars(mut s, p0)?
+    if tactic_app_of(mut s, p, "And", 2) is .Some(aa) {
+        let p1 = tactic_constant_app(mut s, "And.left", [], [aa[0], aa[1], pr])?
+        let p2 = tactic_constant_app(mut s, "And.right", [], [aa[0], aa[1], pr])?
+        lin_ingest_prop(mut s, mut cache, mut b, aa[0], p1, stx)?
+        lin_ingest_prop(mut s, mut cache, mut b, aa[1], p2, stx)?
+        return
+    }
+    if tactic_app_of(mut s, p, "LE.le", 4) is .Some(la) && is_def_eq(mut s, la[0], b.ty, .SemiReducible)? {
+        let expr = s.terms.apps(b.sub_f, [la[2], la[3]])
+        lin_add_zero_hyp(mut s, mut cache, mut b, expr, .Le, .Le { pr }, stx)?
+        return
+    }
+    if tactic_app_of(mut s, p, "GE.ge", 4) is .Some(la) && is_def_eq(mut s, la[0], b.ty, .SemiReducible)? {
+        let expr = s.terms.apps(b.sub_f, [la[3], la[2]])
+        lin_add_zero_hyp(mut s, mut cache, mut b, expr, .Le, .Le { pr }, stx)?
+        return
+    }
+    if tactic_app_of(mut s, p, "LT.lt", 4) is .Some(la) && is_def_eq(mut s, la[0], b.ty, .SemiReducible)? {
+        let expr = s.terms.apps(b.sub_f, [la[2], la[3]])
+        lin_add_zero_hyp(mut s, mut cache, mut b, expr, .Lt, .Lt { pr }, stx)?
+        return
+    }
+    if tactic_app_of(mut s, p, "GT.gt", 4) is .Some(la) && is_def_eq(mut s, la[0], b.ty, .SemiReducible)? {
+        let expr = s.terms.apps(b.sub_f, [la[3], la[2]])
+        lin_add_zero_hyp(mut s, mut cache, mut b, expr, .Lt, .Lt { pr }, stx)?
+        return
+    }
+    if tactic_app_of(mut s, p, "Eq", 3) is .Some(ea) && is_def_eq(mut s, ea[0], b.ty, .SemiReducible)? {
+        let expr1 = s.terms.apps(b.sub_f, [ea[1], ea[2]])
+        lin_add_zero_hyp(mut s, mut cache, mut b, expr1, .Eq, .EqFwd { pr }, stx)?
+        let expr2 = s.terms.apps(b.sub_f, [ea[2], ea[1]])
+        lin_add_zero_hyp(mut s, mut cache, mut b, expr2, .Eq, .EqRev { a: ea[1], b: ea[2], pr }, stx)?
+        return
+    }
+    if tactic_app_of(mut s, p, "Not", 1) is .Some(na) {
+        let inner = whnf(mut s, instantiate_mvars(mut s, na[0])?, .Reducible)?
+        if tactic_app_of(mut s, inner, "LE.le", 4) is .Some(la) && is_def_eq(mut s, la[0], b.ty, .SemiReducible)? {
+            let expr = s.terms.apps(b.sub_f, [la[3], la[2]])
+            lin_add_zero_hyp(mut s, mut cache, mut b, expr, .Lt, .NotLe { pr }, stx)?
+            return
+        }
+        if tactic_app_of(mut s, inner, "LT.lt", 4) is .Some(la) && is_def_eq(mut s, la[0], b.ty, .SemiReducible)? {
+            let expr = s.terms.apps(b.sub_f, [la[3], la[2]])
+            lin_add_zero_hyp(mut s, mut cache, mut b, expr, .Le, .NotLt { pr }, stx)?
+            return
+        }
+    }
+}
+
+/// Add quadratic hypotheses (`0 ≤ e * e` and pairwise products of inequalities) for `nlinarith`
+/// purely symbolically — ZERO Lean proof terms are built unless Farkas FM selects them!
+priv fn lin_add_nonlinear_hyps(mut s: State, mut cache: Map<u64, u64>, mut b: LinBuilder, stx: u64) fails { ElabError } {
+    let base_n = b.hyps.len()
+    let cap_h = if base_n > 10 { 10u64 } else { base_n }
+    // 1. Pairwise products of inequalities `e1 ≤ 0, e2 ≤ 0 => 0 - e1 * e2 ≤ 0` (or `< 0`).
+    for i in 0..cap_h {
+        if i == b.zero_lt_one_idx { continue }
+        let e1 = b.hyps[i].expr
+        let r1 = b.hyps[i].rel
+        if r1 == .Eq { continue }
+        for j in i..cap_h {
+            if j == b.zero_lt_one_idx { continue }
+            let e2 = b.hyps[j].expr
+            let r2 = b.hyps[j].rel
+            if r2 == .Eq { continue }
+            let prod = s.terms.apps(b.mul_f, [e1, e2])
+            let expr = s.terms.apps(b.sub_f, [b.zero_e, prod])
+            if r1 == .Lt && r2 == .Lt {
+                lin_add_zero_hyp(mut s, mut cache, mut b, expr, .Lt, .ProdLt { i, j }, stx)?
+            } else {
+                lin_add_zero_hyp(mut s, mut cache, mut b, expr, .Le, .ProdLe { i, j }, stx)?
+            }
+        }
+    }
+    // 2. Squares of single atoms (`0 - x * x ≤ 0`) and pairwise difference/sum squares
+    // (`0 - (x ± y)*(x ± y) ≤ 0`) for cross-terms `x * y`.
+    let natoms = if b.atoms.len() > 8 { 8u64 } else { b.atoms.len() }
+    for i in 0..natoms {
+        if i < b.atom_pairs.len() && b.atom_pairs[i].0 != 0 { continue }
+        let x = b.atoms[i]
+        let prod = s.terms.apps(b.mul_f, [x, x])
+        let expr = s.terms.apps(b.sub_f, [b.zero_e, prod])
+        let pv = lin_intern_prod_atom(mut s, mut b, x, x)?
+        let m: Map<u64, NativeRat> = Map.new()
+        m.insert(pv, nrat_neg(nrat_one()))
+        b.hyps.push(LinHyp { expr, rel: .Le, src: .Square { x }, coeffs: move m, c0: nrat_zero() })
+    }
+    let npairs = b.atom_pairs.len()
+    for i in 0..npairs {
+        let (px, py) = b.atom_pairs[i]
+        if px == 0 || py == 0 || px == py { continue }
+        let pxx = lin_intern_prod_atom(mut s, mut b, px, px)?
+        let pxy = lin_intern_prod_atom(mut s, mut b, px, py)?
+        let pyy = lin_intern_prod_atom(mut s, mut b, py, py)?
+        let sub_c = s.terms.apps(b.sub_f, [px, py])
+        let sub_e = s.terms.apps(b.sub_f, [b.zero_e, s.terms.apps(b.mul_f, [sub_c, sub_c])])
+        let m_sub: Map<u64, NativeRat> = Map.new()
+        m_sub.insert(pxx, nrat_neg(nrat_one()))
+        m_sub.insert(pxy, nrat_int(nbi_u64(2)))
+        m_sub.insert(pyy, nrat_neg(nrat_one()))
+        b.hyps.push(LinHyp { expr: sub_e, rel: .Le, src: .Square { x: sub_c }, coeffs: move m_sub, c0: nrat_zero() })
+        let add_c = s.terms.apps(b.add_f, [px, py])
+        let add_e = s.terms.apps(b.sub_f, [b.zero_e, s.terms.apps(b.mul_f, [add_c, add_c])])
+        let m_add: Map<u64, NativeRat> = Map.new()
+        m_add.insert(pxx, nrat_neg(nrat_one()))
+        m_add.insert(pxy, nrat_int(nbi_neg(nbi_u64(2))))
+        m_add.insert(pyy, nrat_neg(nrat_one()))
+        b.hyps.push(LinHyp { expr: add_e, rel: .Le, src: .Square { x: add_c }, coeffs: move m_add, c0: nrat_zero() })
+    }
+}
+
+priv fn lin_materialize_proof(mut s: State, mut cache: Map<u64, u64>, mut built: Map<u64, u64>, b: LinBuilder, idx: u64, stx: u64) -> u64 fails { ElabError } {
+    if built.get_cloned(idx) is .Some(pf) { return pf }
+    let pf = match b.hyps[idx].src {
+        .ZeroLtOne => {
+            let z_lt_1 = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Linarith.zero_lt_one", [("α", b.ty)], [], stx)?
+            native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Linarith.sub_neg_of_lt", [("α", b.ty)], [z_lt_1], stx)?
+        },
+        .Le { pr } => native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Linarith.sub_nonpos_of_le", [("α", b.ty)], [pr], stx)?,
+        .Lt { pr } => native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Linarith.sub_neg_of_lt", [("α", b.ty)], [pr], stx)?,
+        .EqFwd { pr } => native_mk_app_cached(mut s, mut cache, "sub_eq_zero_of_eq", [], [pr], stx)?,
+        .EqRev { a, b: be, pr } => {
+            let eq_u = term_type_level(mut s, b.ty)?
+            let sym = tactic_constant_app(mut s, "Eq.symm", [eq_u], [b.ty, a, be, pr])?
+            native_mk_app_cached(mut s, mut cache, "sub_eq_zero_of_eq", [], [sym], stx)?
+        },
+        .NotLe { pr } => {
+            let lt_pr = native_mk_app_cached(mut s, mut cache, "lt_of_not_ge", [], [pr], stx)?
+            native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Linarith.sub_neg_of_lt", [("α", b.ty)], [lt_pr], stx)?
+        },
+        .NotLt { pr } => {
+            let le_pr = native_mk_app_cached(mut s, mut cache, "le_of_not_gt", [], [pr], stx)?
+            native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Linarith.sub_nonpos_of_le", [("α", b.ty)], [le_pr], stx)?
+        },
+        .ProdLt { i, j } => {
+            let p1 = lin_materialize_proof(mut s, mut cache, mut built, b, i, stx)?
+            let p2 = lin_materialize_proof(mut s, mut cache, mut built, b, j, stx)?
+            let pos_pr = native_mk_app_cached(mut s, mut cache, "mul_pos_of_neg_of_neg", [], [p1, p2], stx)?
+            native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Linarith.sub_neg_of_lt", [("α", b.ty)], [pos_pr], stx)?
+        },
+        .ProdLe { i, j } => {
+            let p1 = lin_materialize_proof(mut s, mut cache, mut built, b, i, stx)?
+            let p2 = lin_materialize_proof(mut s, mut cache, mut built, b, j, stx)?
+            let le1 = if b.hyps[i].rel == .Lt { native_mk_app_cached(mut s, mut cache, "le_of_lt", [], [p1], stx)? } else { p1 }
+            let le2 = if b.hyps[j].rel == .Lt { native_mk_app_cached(mut s, mut cache, "le_of_lt", [], [p2], stx)? } else { p2 }
+            let nn_pr = native_mk_app_cached(mut s, mut cache, "mul_nonneg_of_nonpos_of_nonpos", [], [le1, le2], stx)?
+            native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Linarith.sub_nonpos_of_le", [("α", b.ty)], [nn_pr], stx)?
+        },
+        .Square { x } => {
+            let sq_pr = native_mk_app_cached(mut s, mut cache, "mul_self_nonneg", [], [x], stx)?
+            native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Linarith.sub_nonpos_of_le", [("α", b.ty)], [sq_pr], stx)?
+        },
+    }
+    built.insert(idx, pf)
+    pf
+}
+
+// ------------------------------------------------------------ exact rational Farkas FM solver
+
+priv fn lin_farkas_combine(a: Vec<(u64, NativeRat)>, sa: NativeRat, b: Vec<(u64, NativeRat)>, sb: NativeRat) -> Vec<(u64, NativeRat)> {
+    let m: Map<u64, NativeRat> = Map.new()
+    for p in a {
+        let q = nrat_mul(p.1, sa)
+        if !q.num.is_zero() { m.insert(p.0, move q) }
+    }
+    for p in b {
+        let delta = nrat_mul(p.1, sb)
+        let cur = m.get_cloned(p.0) ?? nrat_zero()
+        let next = nrat_add(cur, delta)
+        if next.num.is_zero() { let _ = m.remove(p.0) }
+        else { m.insert(p.0, move next) }
+    }
+    let out: Vec<(u64, NativeRat)> = []
+    for i in 0..m.len() { out.push((m.keys_view()[i], NativeRat { num: m.values_view()[i].num.clone(), den: m.values_view()[i].den.clone() })) }
+    out
+}
+
+priv fn lin_row_is_unsat(r: LinRow) -> bool {
+    for c in r.coeffs { if !c.num.is_zero() { return false } }
+    nbi_is_pos(r.c0.num) || (r.c0.num.is_zero() && r.strict)
+}
+
+/// Eliminate variables via Markowitz-ordered Fourier-Motzkin over `ℚ`, returning positive rational
+/// Farkas multipliers `(hyp_idx, λ)` + `extra_c0` (positive constant to cancel with `0 - 1 < 0`).
+priv fn lin_solve_farkas(b: LinBuilder) -> Option<(Vec<(u64, NativeRat)>, NativeRat)> {
+    let nvars = b.atoms.len()
+    if nvars > LIN_MAX_VARS { return .None }
+    let rows: Vec<LinRow> = []
+    for i in 0..b.hyps.len() {
+        let cs = [b.hyps[i].coeffs.get_cloned(v) ?? nrat_zero() for v in 0..nvars]
+        let r = LinRow {
+            coeffs: move cs,
+            c0: NativeRat { num: b.hyps[i].c0.num.clone(), den: b.hyps[i].c0.den.clone() },
+            strict: b.hyps[i].rel == .Lt,
+            farkas: [(i, nrat_one())],
+        }
+        if lin_row_is_unsat(r) {
+            return .Some((r.farkas.clone(), NativeRat { num: r.c0.num.clone(), den: r.c0.den.clone() }))
+        }
+        rows.push(move r)
+    }
+    let alive = [true for _ in 0..nvars]
+    for _ in 0..nvars {
+        // Pick alive variable minimizing `pos * neg` (Markowitz).
+        let best_v = nvars
+        let best_score = std.u64.MAX
+        for v in 0..nvars {
+            if !alive[v] { continue }
+            let pos = 0u64; let neg = 0u64
+            for r in rows {
+                if nbi_is_pos(r.coeffs[v].num) { pos += 1 }
+                else if nbi_is_neg(r.coeffs[v].num) { neg += 1 }
+            }
+            if pos == 0 && neg == 0 { alive[v] = false; continue }
+            let score = pos * neg
+            if score < best_score { best_score = score; best_v = v }
+        }
+        if best_v == nvars { break }
+        alive[best_v] = false
+        let pos_idx: Vec<u64> = []
+        let neg_idx: Vec<u64> = []
+        let next_rows: Vec<LinRow> = []
+        for idx in 0..rows.len() {
+            let c = rows[idx].coeffs[best_v]
+            if nbi_is_pos(c.num) { pos_idx.push(idx) }
+            else if nbi_is_neg(c.num) { neg_idx.push(idx) }
+            else {
+                let copy_cs = [NativeRat { num: x.num.clone(), den: x.den.clone() } for x in rows[idx].coeffs]
+                let copy_fk = [(p.0, NativeRat { num: p.1.num.clone(), den: p.1.den.clone() }) for p in rows[idx].farkas]
+                next_rows.push(LinRow {
+                    coeffs: move copy_cs,
+                    c0: NativeRat { num: rows[idx].c0.num.clone(), den: rows[idx].c0.den.clone() },
+                    strict: rows[idx].strict,
+                    farkas: move copy_fk,
+                })
+            }
+        }
+        for pi in pos_idx {
+            for ni in neg_idx {
+                if next_rows.len() >= LIN_MAX_ROWS { return .None }
+                let sa = nrat_neg(rows[ni].coeffs[best_v])
+                let sb = NativeRat { num: rows[pi].coeffs[best_v].num.clone(), den: rows[pi].coeffs[best_v].den.clone() }
+                let new_cs: Vec<NativeRat> = []
+                for v in 0..nvars {
+                    let val = nrat_add(nrat_mul(rows[pi].coeffs[v], sa), nrat_mul(rows[ni].coeffs[v], sb))
+                    new_cs.push(move val)
+                }
+                let new_c0 = nrat_add(nrat_mul(rows[pi].c0, sa), nrat_mul(rows[ni].c0, sb))
+                let new_fk = lin_farkas_combine(rows[pi].farkas, sa, rows[ni].farkas, sb)
+                let nr = LinRow {
+                    coeffs: move new_cs,
+                    c0: move new_c0,
+                    strict: rows[pi].strict || rows[ni].strict,
+                    farkas: move new_fk,
+                }
+                if lin_row_is_unsat(nr) {
+                    return .Some((nr.farkas.clone(), NativeRat { num: nr.c0.num.clone(), den: nr.c0.den.clone() }))
+                }
+                next_rows.push(move nr)
+            }
+        }
+        rows = move next_rows
+    }
+    .None
+}
+
+// ------------------------------------------------------------ kernel proof emission
+
+priv fn lin_mk_nat_const(mut s: State, mut cache: Map<u64, u64>, ty: u64, u: u64, n: std.bigint.BigInt, stx: u64) -> (u64, u64) fails { ElabError } {
+    // Returns `(c : ty, proof : 0 < c)` for `n >= 1`.
+    let raw = native_raw_nat(mut s, n)
+    let ofn_ty = tactic_constant_app(mut s, "OfNat", [u], [ty, raw])?
+    let .Some(ofn_inst) = native_synth_cached(mut s, mut cache, ofn_ty)? else { fail .Unsupported("native linarith: OfNat") }
+    let c_term = tactic_constant_app(mut s, "OfNat.ofNat", [u], [ty, raw, ofn_inst])?
+    let raw0 = native_raw_nat(mut s, nbi_zero())
+    let of0_ty = tactic_constant_app(mut s, "OfNat", [u], [ty, raw0])?
+    let .Some(of0_inst) = native_synth_cached(mut s, mut cache, of0_ty)? else { fail .Unsupported("native linarith: OfNat 0") }
+    let z_term = tactic_constant_app(mut s, "OfNat.ofNat", [u], [ty, raw0, of0_inst])?
+    let (yes, lt_pf) = nn_eval_lt(mut s, mut cache, ty, z_term, c_term, stx)?
+    if !yes { fail .Unsupported("native linarith: coeff not pos") }
+    (c_term, lt_pf)
+}
+
+priv fn lin_emit_refutation(mut s: State, mut cache: Map<u64, u64>, b: LinBuilder, farkas0: Vec<(u64, NativeRat)>, extra_c0: NativeRat, stx: u64) -> u64 fails { ElabError } {
+    // Combine `farkas0` with `extra_c0` copies of `zero_lt_one_idx` (`0 - 1 < 0`) so total sum == 0 < 0!
+    let merged: Map<u64, NativeRat> = Map.new()
+    for p in farkas0 {
+        let cur = merged.get_cloned(p.0) ?? nrat_zero()
+        let next = nrat_add(cur, p.1)
+        if !next.num.is_zero() { merged.insert(p.0, move next) }
+    }
+    if nbi_is_pos(extra_c0.num) {
+        let cur = merged.get_cloned(b.zero_lt_one_idx) ?? nrat_zero()
+        let next = nrat_add(cur, extra_c0)
+        if !next.num.is_zero() { merged.insert(b.zero_lt_one_idx, move next) }
+    }
+    // Clear denominators via LCM of all denominators, then reduce by GCD of integer numerators.
+    let lcm_d = nbi_one()
+    for i in 0..merged.len() {
+        let d = merged.values_view()[i].den
+        let g = nbi_gcd(lcm_d, d)
+        lcm_d = lcm_d.div(g) ?? lcm_d.clone()
+        lcm_d = lcm_d.mul(d)
+    }
+    let ints: Vec<(u64, std.bigint.BigInt)> = []
+    let g_all = nbi_zero()
+    for i in 0..merged.len() {
+        let q = merged.values_view()[i]
+        let mul = lcm_d.div(q.den) ?? nbi_one()
+        let k = q.num.mul(mul)
+        if !nbi_is_pos(k) { fail .Unsupported("native linarith: non-pos multiplier") }
+        g_all = if g_all.is_zero() { k.clone() } else { nbi_gcd(g_all, k) }
+        ints.push((merged.keys_view()[i], move k))
+    }
+    if ints.is_empty() { fail .Unsupported("native linarith: empty certificate") }
+
+    // Scale and sum ONLY the participating hypotheses (materializing their proofs lazily!).
+    let built: Map<u64, u64> = Map.new()
+    let acc_expr = 0u64
+    let acc_rel = LinRel.Eq
+    let acc_pf = 0u64
+    let have_acc = false
+    for item in ints {
+        let h = b.hyps[item.0]
+        let h_proof = lin_materialize_proof(mut s, mut cache, mut built, b, item.0, stx)?
+        let k = if g_all > nbi_one() { item.1.div(g_all) ?? item.1.clone() } else { item.1.clone() }
+        let (se, spf) = if k == nbi_one() {
+            (h.expr, h_proof)
+        } else {
+            let (ct, pos_pf) = lin_mk_nat_const(mut s, mut cache, b.ty, b.u, k, stx)?
+            let lemma = match h.rel {
+                .Eq => "Mathlib.Tactic.Linarith.mul_eq",
+                .Le => "Mathlib.Tactic.Linarith.mul_nonpos",
+                .Lt => "Mathlib.Tactic.Linarith.mul_neg",
+            }
+            let pr = native_mk_app_cached(mut s, mut cache, lemma, [("α", b.ty)], [h_proof, pos_pf], stx)?
+            (s.terms.apps(b.mul_f, [ct, h.expr]), pr)
+        }
+        if !have_acc {
+            acc_expr = se; acc_rel = h.rel; acc_pf = spf; have_acc = true
+        } else {
+            let (lemma, next_rel) = match (acc_rel, h.rel) {
+                (.Eq, .Eq) => ("Mathlib.Tactic.Linarith.eq_of_eq_of_eq", LinRel.Eq),
+                (.Eq, .Le) => ("Mathlib.Tactic.Linarith.le_of_eq_of_le", LinRel.Le),
+                (.Eq, .Lt) => ("Mathlib.Tactic.Linarith.lt_of_eq_of_lt", LinRel.Lt),
+                (.Le, .Eq) => ("Mathlib.Tactic.Linarith.le_of_le_of_eq", LinRel.Le),
+                (.Lt, .Eq) => ("Mathlib.Tactic.Linarith.lt_of_lt_of_eq", LinRel.Lt),
+                (.Le, .Le) => ("Mathlib.Tactic.Linarith.add_nonpos", LinRel.Le),
+                (.Le, .Lt) => ("Mathlib.Tactic.Linarith.add_lt_of_le_of_neg", LinRel.Lt),
+                (.Lt, .Le) => ("Mathlib.Tactic.Linarith.add_lt_of_neg_of_le", LinRel.Lt),
+                (.Lt, .Lt) => ("Mathlib.Tactic.Linarith.add_neg", LinRel.Lt),
+            }
+            acc_pf = native_mk_app_cached(mut s, mut cache, lemma, [("α", b.ty)], [acc_pf, spf], stx)?
+            acc_expr = s.terms.apps(b.add_f, [acc_expr, se])
+            acc_rel = next_rel
+        }
+    }
+    if acc_rel != .Lt { fail .Unsupported("native linarith: final sum not strict") }
+    // Prove `acc_expr = 0` via native Blood `ring`!
+    let sum_eq_zero = native_ring_prove_eq(mut s, mut cache, b.ty, acc_expr, b.zero_e, false, stx)?
+    // Transport `acc_expr < 0` along `acc_expr = 0` to `0 < 0`.
+    let lt_ty_lam = {
+        let lt_inst_ty = tactic_constant_app(mut s, "LT", [b.u], [b.ty])?
+        let .Some(lt_inst) = native_synth_cached(mut s, mut cache, lt_inst_ty)? else { fail .Unsupported("native linarith: LT") }
+        let body = tactic_constant_app(mut s, "LT.lt", [b.u], [b.ty, lt_inst, s.terms.mk(.BVar { index: 0 }), b.zero_e])?
+        s.terms.mk(.Lam { name: s.name("_x"), info: .Default, ty: b.ty, body })
+    }
+    let eq_u = term_type_level(mut s, b.ty)?
+    let zero_lt_zero = tactic_constant_app(mut s, "Eq.subst", [eq_u], [b.ty, lt_ty_lam, acc_expr, b.zero_e, sum_eq_zero, acc_pf])?
+    let not_lt = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Linarith.lt_irrefl", [("α", b.ty), ("a", b.zero_e)], [], stx)?
+    s.terms.mk(.App { fun: not_lt, arg: zero_lt_zero })
+}
+
+priv fn lin_detect_carrier(mut s: State, target: u64, hyps: Vec<(u64, u64)>) -> Option<u64> fails { ElabError } {
+    if tactic_app_of(mut s, target, "LE.le", 4) is .Some(a) { return .Some(a[0]) }
+    if tactic_app_of(mut s, target, "GE.ge", 4) is .Some(a) { return .Some(a[0]) }
+    if tactic_app_of(mut s, target, "LT.lt", 4) is .Some(a) { return .Some(a[0]) }
+    if tactic_app_of(mut s, target, "GT.gt", 4) is .Some(a) { return .Some(a[0]) }
+    if tactic_app_of(mut s, target, "Eq", 3) is .Some(a) { return .Some(a[0]) }
+    if tactic_app_of(mut s, target, "Ne", 3) is .Some(a) { return .Some(a[0]) }
+    for h in hyps {
+        let p = instantiate_mvars(mut s, h.0)?
+        if tactic_app_of(mut s, p, "LE.le", 4) is .Some(a) { return .Some(a[0]) }
+        if tactic_app_of(mut s, p, "GE.ge", 4) is .Some(a) { return .Some(a[0]) }
+        if tactic_app_of(mut s, p, "LT.lt", 4) is .Some(a) { return .Some(a[0]) }
+        if tactic_app_of(mut s, p, "GT.gt", 4) is .Some(a) { return .Some(a[0]) }
+        if tactic_app_of(mut s, p, "Eq", 3) is .Some(a) && !tactic_is_const(mut s, a[0], "Prop") { return .Some(a[0]) }
+    }
+    .None
+}
+
+priv fn lin_derive_false(mut s: State, mut cache: Map<u64, u64>, ty: u64, hyps: Vec<(u64, u64)>, nonlinear: bool, stx: u64) -> u64 fails { ElabError } {
+    let u = native_type_u(mut s, ty)?
+    let ha_ty = tactic_constant_app(mut s, "HAdd", [u, u, u], [ty, ty, ty])?
+    let .Some(ha) = native_synth_cached(mut s, mut cache, ha_ty)? else { fail .Unsupported("native linarith: HAdd") }
+    let hs_ty = tactic_constant_app(mut s, "HSub", [u, u, u], [ty, ty, ty])?
+    let .Some(hs) = native_synth_cached(mut s, mut cache, hs_ty)? else { fail .Unsupported("native linarith: HSub") }
+    let hm_ty = tactic_constant_app(mut s, "HMul", [u, u, u], [ty, ty, ty])?
+    let .Some(hm) = native_synth_cached(mut s, mut cache, hm_ty)? else { fail .Unsupported("native linarith: HMul") }
+    let raw0 = native_raw_nat(mut s, nbi_zero())
+    let raw1 = native_raw_nat(mut s, nbi_one())
+    let .Some(of0) = native_synth_cached(mut s, mut cache, tactic_constant_app(mut s, "OfNat", [u], [ty, raw0])?)? else { fail .Unsupported("native linarith: 0") }
+    let .Some(of1) = native_synth_cached(mut s, mut cache, tactic_constant_app(mut s, "OfNat", [u], [ty, raw1])?)? else { fail .Unsupported("native linarith: 1") }
+    let zero_e = tactic_constant_app(mut s, "OfNat.ofNat", [u], [ty, raw0, of0])?
+    let one_e = tactic_constant_app(mut s, "OfNat.ofNat", [u], [ty, raw1, of1])?
+    let b = LinBuilder {
+        ty, u,
+        zero_e, one_e,
+        add_f: tactic_constant_app(mut s, "HAdd.hAdd", [u, u, u], [ty, ty, ty, ha])?,
+        sub_f: tactic_constant_app(mut s, "HSub.hSub", [u, u, u], [ty, ty, ty, hs])?,
+        mul_f: tactic_constant_app(mut s, "HMul.hMul", [u, u, u], [ty, ty, ty, hm])?,
+        nonlinear,
+    }
+    // Register `0 - 1 < 0` lazily (proof built only if `zero_lt_one_idx` appears in the certificate!).
+    b.zero_lt_one_idx = b.hyps.len()
+    b.hyps.push(LinHyp {
+        expr: s.terms.apps(b.sub_f, [zero_e, one_e]),
+        rel: .Lt,
+        src: .ZeroLtOne,
+        coeffs: Map.new(),
+        c0: nrat_neg(nrat_one()),
+    })
+
+    for h in hyps {
+        lin_ingest_prop(mut s, mut cache, mut b, h.0, h.1, stx)?
+    }
+    if nonlinear {
+        lin_add_nonlinear_hyps(mut s, mut cache, mut b, stx)?
+    }
+    let .Some((farkas, extra_c0)) = lin_solve_farkas(b) else {
+        fail .Unsupported("native linarith: no refutation")
+    }
+    lin_emit_refutation(mut s, mut cache, b, farkas, extra_c0, stx)?
+}
+
+priv fn lin_prove_target(mut s: State, mut cache: Map<u64, u64>, target0: u64, extra_hyps: Vec<(u64, u64)>, nonlinear: bool, stx: u64) -> u64 fails { ElabError } {
+    s.tick()?
+    let entry_ctx = s.ctx
+    defer s.ctx = entry_ctx
+    let target = instantiate_mvars(mut s, target0)?
+    if s.terms.at(target) is .Pi { name, info, ty, body } {
+        let old_ctx = s.ctx
+        let x = s.push_local(LocalDecl { name, info, ty })
+        let inst = s.terms.instantiate(body, [x])
+        let pr = lin_prove_target(mut s, mut cache, inst, extra_hyps, nonlinear, stx)?
+        let lam = mk_lambda(mut s, [x], pr)?
+        s.ctx = old_ctx
+        return lam
+    }
+    if tactic_app_of(mut s, target, "And", 2) is .Some(aa) {
+        let p1 = lin_prove_target(mut s, mut cache, aa[0], extra_hyps, nonlinear, stx)?
+        let p2 = lin_prove_target(mut s, mut cache, aa[1], extra_hyps, nonlinear, stx)?
+        return tactic_constant_app(mut s, "And.intro", [], [aa[0], aa[1], p1, p2])?
+    }
+    if tactic_is_const(mut s, target, "True") { return meta_const(mut s, "True.intro") }
+
+    let hyps: Vec<(u64, u64)> = []
+    for id in s.locals(s.ctx) {
+        if s.fvars[id].hidden || tactic_is_aux(s, id) { continue }
+        let ty = instantiate_mvars(mut s, s.fvars[id].ty)?
+        if (try term_type_level(mut s, ty)) is .Ok(0) {
+            hyps.push((ty, s.terms.mk(.FVar { id })))
+        }
+    }
+    for eh in extra_hyps { hyps.push(eh) }
+
+    let .Some(carrier) = lin_detect_carrier(mut s, target, hyps)? else {
+        fail .Unsupported("native linarith: unknown carrier")
+    }
+    // Pure Nat linear arithmetic delegates straight to our native Blood `omega`!
+    if !nonlinear && tactic_is_const(mut s, carrier, "Nat") && extra_hyps.is_empty() && native_has_const(mut s, "Int.Internal.Linear.le_unsat")? {
+        if (try om_prove_target(mut s, target, stx)) is .Ok(om_pr) { return om_pr }
+    }
+    if tactic_is_const(mut s, target, "False") {
+        return lin_derive_false(mut s, mut cache, carrier, hyps, nonlinear, stx)?
+    }
+    // Equality `a = b`: split via `Mathlib.Tactic.Linarith.eq_of_not_lt_of_not_gt`.
+    if tactic_app_of(mut s, target, "Eq", 3) is .Some(ea) && is_def_eq(mut s, ea[0], carrier, .SemiReducible)? {
+        let u = native_type_u(mut s, carrier)?
+        let .Some(lt_inst) = native_synth_cached(mut s, mut cache, tactic_constant_app(mut s, "LT", [u], [carrier])?)? else {
+            fail .Unsupported("native linarith: eq LT")
+        }
+        let lt1 = tactic_constant_app(mut s, "LT.lt", [u], [carrier, lt_inst, ea[1], ea[2]])?
+        let lt2 = tactic_constant_app(mut s, "LT.lt", [u], [carrier, lt_inst, ea[2], ea[1]])?
+        let old_ctx = s.ctx
+        let h1 = s.push_local(LocalDecl { name: s.name("_lin_lt1"), info: .Default, ty: lt1 })
+        let hyps1 = hyps.clone(); hyps1.push((lt1, h1))
+        let b1 = lin_derive_false(mut s, mut cache, carrier, hyps1, nonlinear, stx)?
+        let not_lt1 = mk_lambda(mut s, [h1], b1)?
+        s.ctx = old_ctx
+        let h2 = s.push_local(LocalDecl { name: s.name("_lin_lt2"), info: .Default, ty: lt2 })
+        let hyps2 = hyps.clone(); hyps2.push((lt2, h2))
+        let b2 = lin_derive_false(mut s, mut cache, carrier, hyps2, nonlinear, stx)?
+        let not_lt2 = mk_lambda(mut s, [h2], b2)?
+        s.ctx = old_ctx
+        return native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Linarith.eq_of_not_lt_of_not_gt", [("α", carrier)], [ea[1], ea[2], not_lt1, not_lt2], stx)?
+    }
+    if tactic_app_of(mut s, target, "Not", 1) is .Some(na) {
+        let old_ctx = s.ctx
+        let h = s.push_local(LocalDecl { name: s.name("_lin_h"), info: .Default, ty: na[0] })
+        hyps.push((na[0], h))
+        let bot = lin_derive_false(mut s, mut cache, carrier, hyps, nonlinear, stx)?
+        let lam = mk_lambda(mut s, [h], bot)?
+        s.ctx = old_ctx
+        return lam
+    }
+    if tactic_app_of(mut s, target, "Ne", 3) is .Some(na) {
+        let eq_ty = tactic_constant_app(mut s, "Eq", [term_type_level(mut s, na[0])?], [na[0], na[1], na[2]])?
+        let old_ctx = s.ctx
+        let h = s.push_local(LocalDecl { name: s.name("_lin_h"), info: .Default, ty: eq_ty })
+        hyps.push((eq_ty, h))
+        let bot = lin_derive_false(mut s, mut cache, carrier, hyps, nonlinear, stx)?
+        let lam = mk_lambda(mut s, [h], bot)?
+        s.ctx = old_ctx
+        return lam
+    }
+    let neg_ty = tactic_constant_app(mut s, "Not", [], [target])?
+    let old_ctx = s.ctx
+    let h = s.push_local(LocalDecl { name: s.name("_lin_nh"), info: .Default, ty: neg_ty })
+    hyps.push((neg_ty, h))
+    let bot = lin_derive_false(mut s, mut cache, carrier, hyps, nonlinear, stx)?
+    let lam = mk_lambda(mut s, [h], bot)?
+    s.ctx = old_ctx
+    tactic_constant_app(mut s, "Classical.byContradiction", [], [target, lam])?
+}
+
+/// Entry point for `linarith` / `nlinarith`.
+priv fn native_linarith_run(mut s: State, mut f: TacticFrame, stx: u64, nonlinear: bool) fails { ElabError } {
+    if !native_has_const(mut s, "Mathlib.Tactic.Linarith.lt_irrefl")?
+        || !native_has_const(mut s, "Mathlib.Tactic.Ring.of_eq")? {
+        fail .Unsupported("native linarith: Mathlib.Tactic.Linarith/Ring not imported")
+    }
+    // `syntax "linarith" "!"? linarithArgsRest` -> arg 2 is `linarithArgsRest` (`optConfig "only"? ("[" term,* "]")?`).
+    let rest = s.stx_arg(stx, 2)
+    let cfg = s.stx_arg(rest, 0)
+    if cfg != 0 && tactic_arity(s, s.stx_arg(cfg, 0)) != 0 {
+        fail .Unsupported("native linarith: custom config")
+    }
+    let only_node = s.stx_arg(rest, 1)
+    let is_only = only_node != 0 && tactic_arity(s, only_node) != 0
+    if is_only { fail .Unsupported("native linarith: only mode") }
+    let g = tactic_main(s, f, stx)?
+    let d = s.mvars[tactic_id(s, g)?]
+    let old_ctx = s.ctx
+    defer s.ctx = old_ctx
+    s.ctx = d.ctx
+
+    let extra_hyps: Vec<(u64, u64)> = []
+    let args_opt = s.stx_arg(rest, 2)
+    if args_opt != 0 && tactic_arity(s, args_opt) != 0 {
+        let list_node = s.stx_arg(args_opt, 1)
+        let n = tactic_arity(s, list_node)
+        let i = 0u64
+        while i < n {
+            let item = s.stx_arg(list_node, i)
+            let pr = elab_term(mut s, item, .None)?
+            let pty = instantiate_mvars(mut s, infer_type(mut s, pr)?)?
+            extra_hyps.push((pty, pr))
+            i += 2
+        }
+    }
+
+    meta_begin(mut s)
+    defer meta_end(mut s)
+    let cache: Map<u64, u64> = Map.new()
+    let target = instantiate_mvars(mut s, d.ty)?
+    let proof = lin_prove_target(mut s, mut cache, target, extra_hyps, nonlinear, stx)?
+    native_close_goal(mut s, mut f, g, proof, stx)?
+}
