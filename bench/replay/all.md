@@ -44,30 +44,46 @@ measurement only, the kernel accepts all declarations of the five.
 
 ## Steps and memory
 
-The kernel gets 6,000,000 steps for a declaration. 15 modules have declarations that need more,
-and ran again with 100,000,000. This is not the largest number of Lean and Mathlib: the first pass
-reads only the public part of the imports, where fewer definitions unfold.
-`PresheafOfModules.freeObj._proof_2` needs 1,395,883 steps there and 45,589,145 with the private
-parts. A run of all modules with the private parts is under way.
+One more pass measured the steps of the kernel: all 11,595 modules, with the private parts of the
+imports and 100,000,000 steps for a declaration. No declaration ran out of steps.
 
-Eight modules need more than 3 GB:
+| More steps than | Declarations |
+| ---: | ---: |
+| 6,000,000 (the limit of `loeb check`) | 52, in 15 modules |
+| 10,000,000 | 16 |
+| 20,000,000 | 8 |
+| 30,000,000 | 4 |
+| 50,000,000 | 1 |
 
-| Module | Peak, MiB |
-| --- | ---: |
-| Mathlib.NumberTheory.NumberField.Cyclotomic.Ideal | 4,577 |
-| Mathlib.NumberTheory.FLT.Three | 4,257 |
-| Mathlib.NumberTheory.NumberField.Cyclotomic.Three | 4,190 |
-| Mathlib.NumberTheory.NumberField.CMField | 3,910 |
-| Mathlib.NumberTheory.Height.NumberField | 3,802 |
-| Mathlib.NumberTheory.NumberField.Ideal.Asymptotics | 3,739 |
-| Mathlib.AlgebraicGeometry.Sites.ElladicCohomology | 3,797 |
-| Mathlib.NumberTheory.NumberField.Units.DirichletTheorem | 3,442 |
+The eight largest, each in its own module:
+
+| Steps | Declaration | Module |
+| ---: | --- | --- |
+| 51,933,606 | `CategoryTheory.instIsIsoIndCoimageImageComparison` | Mathlib.CategoryTheory.Abelian.Indization |
+| 45,589,145 | `PresheafOfModules.freeObj._proof_2` | Mathlib.Algebra.Category.ModuleCat.Presheaf.Free |
+| 41,186,533 | `AlgebraicGeometry.Proj.awayι_comp_map` | Mathlib.AlgebraicGeometry.ProjectiveSpectrum.Functor |
+| 32,104,419 | `Polynomial.iterate_derivative_derivative_mul_X` | Mathlib.Algebra.Polynomial.Derivative |
+| 27,809,640 | `CategoryTheory.Sheaf.H.longSequence_exact` | Mathlib.CategoryTheory.Sites.SheafCohomology.ExactSequences |
+| 25,805,728 | `MayerVietorisSquare.biprodAddEquiv_symm_biprodIsoProd_hom_toBiprod_apply` | Mathlib.CategoryTheory.Sites.SheafCohomology.MayerVietoris |
+| 21,104,568 | `MayerVietorisSquare.sequenceIso._proof_5` | Mathlib.CategoryTheory.Sites.SheafCohomology.MayerVietoris |
+| 21,098,370 | `MayerVietorisSquare.sequenceIso._proof_2` | Mathlib.CategoryTheory.Sites.SheafCohomology.MayerVietoris |
+
+The names that start with `MayerVietorisSquare` are in `CategoryTheory.GrothendieckTopology`.
+The number depends on what the kernel sees of the imports. With only the public parts
+`PresheafOfModules.freeObj._proof_2` needs 1,395,883 steps.
+
+42 modules needed more than 3 GB. The largest was Mathlib.NumberTheory.NumberField.Cyclotomic.Galois
+with 4,356 MiB, and the limit was 5,120 MiB.
+
+The binary of this pass is for measurement only, and no branch has it: commit `4e2f80d` with a
+counter, and with the reader limit of the last section lifted. It accepted all 828,186 declarations
+in 14.3 hours of CPU. SHA-256: `a5f8e7fa14d84fbedbef614e8f96325689501222a300a858872ca211e687a722`.
 
 ## How it ran
 
 Six passes, each over what the one before it left: `--public` over all modules, the private parts
 of the imports, the modules with unsafe or partial declarations, those with mutual inductive types
-(after `2de06a2`), more memory, more steps. The CPU time is the sum of the passes.
+(after `2de06a2`), more memory, more steps. The CPU time is the sum of the passes, without the one that measured steps.
 
 | Passes | Commit of the binary | SHA-256 |
 | --- | --- | --- |
