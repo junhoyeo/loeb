@@ -221,24 +221,49 @@ priv fn heap_raw_values(mut r: std.bytes.Reader) -> Vec<Value> fails { RtError }
 }
 
 /// Whether packed object word `w` is either a Tagged immediate or points to the exact start of a
-/// live heap slot, live array, or live pool block (`pool_kind[off] == 2`).
-priv fn heap_valid_word(w: u64, heap: Vec<Slot>, arrays: Vec<ArrSlot>, pool_kind: Vec<u8>) -> bool {
+/// live heap slot, live array, or live pool block (`pool_kind[off] == 2`), tallying incoming refs.
+priv fn heap_count_word(w: u64, heap: Vec<Slot>, arrays: Vec<ArrSlot>, pool_kind: Vec<u8>,
+                        mut in_heap: Vec<u64>, mut in_arr: Vec<u64>, mut in_pool: Vec<u64>) -> bool {
     if (w & 1) != 0 { return true }
     let id = w >> 1
-    if id < heap.len() { return heap[id].rc != 0 }
+    if id < heap.len() {
+        if heap[id].rc == 0 { return false }
+        in_heap[id] += 1
+        return true
+    }
     let aidx = arr_idx(id)
-    if aidx < arrays.len() { return arrays[aidx].rc != 0 }
+    if aidx < arrays.len() {
+        if arrays[aidx].rc == 0 { return false }
+        in_arr[aidx] += 1
+        return true
+    }
     let off = pool_off(id)
-    if off < pool_kind.len() { return pool_kind[off] == 2 }
+    if off < pool_kind.len() {
+        if pool_kind[off] != 2 { return false }
+        in_pool[off] += 1
+        return true
+    }
     false
 }
 
-priv fn heap_valid_value(v: Value, heap: Vec<Slot>, arrays: Vec<ArrSlot>, pool_kind: Vec<u8>) -> bool {
+priv fn heap_count_value(v: Value, heap: Vec<Slot>, arrays: Vec<ArrSlot>, pool_kind: Vec<u8>,
+                         mut in_heap: Vec<u64>, mut in_arr: Vec<u64>, mut in_pool: Vec<u64>) -> bool {
     match v {
         .Tagged { .. } => true,
-        .Ref { id } => heap_valid_word(id << 1, heap, arrays, pool_kind),
+        .Ref { id } => heap_count_word(id << 1, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool),
         .Bits { .. } => false,
     }
+}
+
+/// Find the 1-based index of two-component string name `a.b` in `name_specs` without mutating `vm`.
+priv fn heap_find_name2(name_specs: Vec<HeapNameSpec>, a: str, b: str) -> Option<u64> {
+    let parent = for i in 0..name_specs.len() {
+        if name_specs[i] is .Str { parent: p, text } && p == 0 && text == a { break i + 1 }
+    } else { return .None }
+    for j in 0..name_specs.len() {
+        if name_specs[j] is .Str { parent: p, text } && p == parent && text == b { return .Some(j + 1) }
+    }
+    .None
 }
 
 priv enum HeapNameSpec { Str { parent: u64, text: str }, Num { parent: u64, value: u64 } }
@@ -329,8 +354,12 @@ priv fn heap_validate_pool(pool: Vec<u64>, heads: Vec<u64>) -> Vec<u8> fails { R
     kind
 }
 
-/// Validate every reference word in live pool blocks, live arrays, live heap slots, and constants.
+/// Validate every reference word in live pool blocks, live arrays, live heap slots, and constants,
+/// and enforce `incoming_refs <= rc` on every non-immortal live object.
 priv fn heap_validate_refs(pool: Vec<u64>, pool_kind: Vec<u8>, arrays: Vec<ArrSlot>, heap: Vec<Slot>, raw_consts: Vec<(u64,bool,Value)>) fails { RtError } {
+    let in_pool = Vec.filled(pool.len(), 0u64)
+    let in_arr = Vec.filled(arrays.len(), 0u64)
+    let in_heap = Vec.filled(heap.len(), 0u64)
     let off = 0u64
     while off < pool.len() {
         let h = pool[off]
@@ -338,7 +367,7 @@ priv fn heap_validate_refs(pool: Vec<u64>, pool_kind: Vec<u8>, arrays: Vec<ArrSl
         if pool_kind[off] == 2 {
             let nf = (h >> 48) & 0xff
             for j in 0..nf {
-                if !heap_valid_word(pool[off + 1 + j], heap, arrays, pool_kind) { fail heap_bad() }
+                if !heap_count_word(pool[off + 1 + j], heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() }
             }
         }
         off += words
@@ -346,22 +375,40 @@ priv fn heap_validate_refs(pool: Vec<u64>, pool_kind: Vec<u8>, arrays: Vec<ArrSl
     for a in arrays {
         if a.rc == 0 { continue }
         for w in a.items {
-            if !heap_valid_word(w, heap, arrays, pool_kind) { fail heap_bad() }
+            if !heap_count_word(w, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() }
         }
     }
     for s in heap {
         if s.rc == 0 { continue }
         match s.obj {
-            .Ctor { fields, .. } => { for v in fields { if !heap_valid_value(v, heap, arrays, pool_kind) { fail heap_bad() } } },
-            .Closure { captures, .. } => { for v in captures { if !heap_valid_value(v, heap, arrays, pool_kind) { fail heap_bad() } } },
-            .Array { items } => { for v in items { if !heap_valid_value(v, heap, arrays, pool_kind) { fail heap_bad() } } },
-            .Thunk { value, .. } | .Reference { value } => { if !heap_valid_value(value, heap, arrays, pool_kind) { fail heap_bad() } },
-            .Task { result } => { if !heap_valid_value(result, heap, arrays, pool_kind) { fail heap_bad() } },
+            .Ctor { fields, .. } => { for v in fields { if !heap_count_value(v, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() } } },
+            .Closure { captures, .. } => { for v in captures { if !heap_count_value(v, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() } } },
+            .Array { items } => { for v in items { if !heap_count_value(v, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() } } },
+            .Thunk { value, .. } | .Reference { value } => { if !heap_count_value(value, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() } },
+            .Task { result } => { if !heap_count_value(result, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() } },
             _ => {},
         }
     }
     for c in raw_consts {
-        if !c.1 && !heap_valid_value(c.2, heap, arrays, pool_kind) { fail heap_bad() }
+        if !c.1 && !heap_count_value(c.2, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() }
+    }
+    let check_off = 0u64
+    while check_off < pool.len() {
+        let h = pool[check_off]
+        let words = pool_class_words((h >> 40) & 0xff)
+        if pool_kind[check_off] == 2 {
+            let rc = h & 0xffff_ffff
+            if rc != POOL_IMMORTAL && in_pool[check_off] > rc { fail heap_bad() }
+        }
+        check_off += words
+    }
+    for i in 0..arrays.len() {
+        let rc = arrays[i].rc
+        if rc != 0 && rc != std.u64.MAX && in_arr[i] > rc { fail heap_bad() }
+    }
+    for i in 0..heap.len() {
+        let rc = heap[i].rc
+        if rc != 0 && rc != std.u64.MAX && in_heap[i] > rc { fail heap_bad() }
     }
 }
 
@@ -455,17 +502,29 @@ pub fn heap_decode(mut vm: Vm, bytes: [u8], move files: Vec<(str,loeb.elab.Modul
     }
     if free.len() != dead_slots { fail heap_bad() }
     let raw_consts: Vec<(u64,bool,Value)> = []
+    let seen_consts: Set<u64> = Set.new()
     for _ in 0..heap_count(mut r,13)? {
         let name = heap_name_idx(mut r,count)?
+        if !seen_consts.insert(name) { fail heap_bad() }
         let kind = heap_u8(mut r)?
         if kind == 0 { raw_consts.push((name,false,heap_raw_value(mut r)?)) }
         else if kind == 1 { raw_consts.push((name,true,Value.Bits(heap_u64(mut r)?))) }
         else { fail heap_bad() }
     }
     let raw_init: Vec<u64> = []
-    for _ in 0..heap_count(mut r,4)? { raw_init.push(heap_name_idx(mut r,count)?) }
+    let seen_init: Set<u64> = Set.new()
+    for _ in 0..heap_count(mut r,4)? {
+        let idx = heap_name_idx(mut r,count)?
+        if !seen_init.insert(idx) { fail heap_bad() }
+        raw_init.push(idx)
+    }
     let raw_exports: Vec<(str,u64)> = []
-    for _ in 0..heap_count(mut r,8)? { let symbol = heap_text(mut r)?; raw_exports.push((move symbol,heap_name_idx(mut r,count)?)) }
+    let seen_exports: Set<str> = Set.new()
+    for _ in 0..heap_count(mut r,8)? {
+        let symbol = heap_text(mut r)?
+        if !seen_exports.insert(symbol.clone()) { fail heap_bad() }
+        raw_exports.push((move symbol,heap_name_idx(mut r,count)?))
+    }
     let raw_parts: Vec<(u64,Vec<(u64,u64)>)> = []
     let seen_mods: Set<u64> = Set.new()
     for _ in 0..modules {
@@ -483,6 +542,15 @@ pub fn heap_decode(mut vm: Vm, bytes: [u8], move files: Vec<(str,loeb.elab.Modul
     let index = heap_bytes_of(mut r)?
     if r.remaining() != 0 || !index_valid(index,modules) { fail heap_bad() }
     heap_validate_refs(pool, pool_kind, arrays, heap, raw_consts)?
+    // Known global reference cells must still point to live `Object.Reference` slots.
+    let stdgen_idx = heap_find_name2(name_specs, "IO", "stdGenRef")
+    let modinits_idx = heap_find_name2(name_specs, "Lean", "interpretedModInits")
+    for c in raw_consts {
+        if stdgen_idx == .Some(c.0) || modinits_idx == .Some(c.0) {
+            let ok = !c.1 && c.2 is .Ref { id } && id < heap.len() && heap[id].obj is .Reference { .. }
+            if !ok { fail heap_bad() }
+        }
+    }
     // All checks succeeded: commit to `vm` atomically.
     let names: Vec<u64> = Vec.with_capacity(count+1)
     names.push(0)
