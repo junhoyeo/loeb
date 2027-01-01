@@ -272,7 +272,7 @@ private def newConstants (env ext : Environment) : Except Name (Array AuxTheorem
     index plus four. Every other local is new: zero, plus one when it is an implementation detail,
     plus two when it is a `let`. The new ones are returned too, with the values of the `let`s. -/
 private def residualLocals (xs : Array Expr) (g : MVarId) :
-    MetaM (Option (Array Expr × Array Nat × Array Expr)) := do
+    MetaM (Except String (Array Expr × Array Nat × Array Expr)) := do
   let outer ← getLCtx
   let mut extra : Array Expr := #[]
   let mut order := #[]
@@ -295,18 +295,19 @@ private def residualLocals (xs : Array Expr) (g : MVarId) :
     else
       if let some v := d.value? then
         let v ← instantiateMVars v
-        if v.hasMVar then return none
+        if v.hasMVar then return .error s!"residual goal with an open value of {d.userName}"
         let binders := xs ++ extra
         values := values.push <| binders.foldr (fun _ e => .lam `x (.sort .zero) e .default) (v.abstract binders)
       extra := extra.push d.toExpr
       order := order.push ((if d.isImplementationDetail then 1 else 0) + if d.isLet then 2 else 0)
-  return some (extra, order, values)
+  return .ok (extra, order, values)
 
 /-- Each residual goal becomes a typed argument of the closed proof: a function of the locals that
     the incoming goal does not have. Its binder name carries Lean's goal tag. A goal comes after the
-    goals that its statement mentions, and keeps its place in Lean's list. -/
+    goals that its statement mentions, and keeps its place in Lean's list. An error is the reason why
+    there is no such proof. -/
 private def abstractRemaining (xs : Array Expr) (goal : Expr) (rest : List MVarId) :
-    MetaM (Option (Expr × Array Residual)) :=
+    MetaM (Except String (Expr × Array Residual)) :=
   go rest.length (rest.toArray.zipIdx) #[] #[]
 where
   /-- The statement as a function of `extra`. A `let` variable is bound like any other, so its use
@@ -318,26 +319,31 @@ where
     extra.foldrM (init := t) fun x t => do
       let d ← x.fvarId!.getDecl
       return .forallE d.userName (← instantiateMVars d.type) (t.abstract #[x]) d.binderInfo
-  ready (g : MVarId) : MetaM (Option (Expr × Array Expr × Array Nat × Array Expr)) := do
-    if (← g.isAssigned) || (← g.isDelayedAssigned) then return none
-    let some (extra, order, values) ← residualLocals xs g | return none
-    let t ← statement g extra
-    if t.hasMVar then return none
-    return some (t, extra, order, values)
-  go : Nat → Array (MVarId × Nat) → Array Expr → Array Residual → MetaM (Option (Expr × Array Residual))
+  ready (g : MVarId) : MetaM (Except String (Expr × Array Expr × Array Nat × Array Expr)) := do
+    if (← g.isAssigned) || (← g.isDelayedAssigned) then return .error "residual goal is already solved"
+    match ← residualLocals xs g with
+    | .error why => return .error why
+    | .ok (extra, order, values) =>
+      let t ← statement g extra
+      if t.hasMVar then return .error s!"residual goal with open metavariables: {← ppExpr t}"
+      return .ok (t, extra, order, values)
+  go : Nat → Array (MVarId × Nat) → Array Expr → Array Residual → MetaM (Except String (Expr × Array Residual))
   | 0, _, hs, gs => do
     let p ← instantiateMVars goal
-    if p.hasMVar then return none
-    return some (← mkLambdaFVars hs p, gs)
+    if p.hasMVar then return .error "compiled proof with open metavariables"
+    return .ok (← mkLambdaFVars hs p, gs)
   | n+1, todo, hs, gs => do
+    let mut why := "residual goals"
     for h : i in [0:todo.size] do
       let (g, position) := todo[i]
-      if let some (t, extra, order, values) ← ready g then
+      match ← ready g with
+      | .error w => why := w
+      | .ok (t, extra, order, values) =>
         let natural := if (← g.getKind) matches .natural then 1 else 0
         return ← withLocalDeclD (← g.getTag) t fun h => do
           g.assign (mkAppN h extra)
           go n (todo.eraseIdxIfInBounds i) (hs.push h) (gs.push ⟨position, natural, order, values⟩)
-    return none
+    return .error why
 
 /-- Both term and tactic calls use the active attribute table. New theorems and matchers are returned
     with Lean's names for them. The constants of an `example` are inlined, and in a proof any other
@@ -363,8 +369,11 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
       else do
         let hole ← mkFreshExprMVar (if scope.lifted == 1 then Elab.Term.mkNoImplicitLambdaAnnotation body else body) .syntheticOpaque
         let (rest, _) ← Elab.runTactic hole.mvarId! stx ctx {levelNames := scope.universes}
-        let some r ← abstractRemaining xs hole rest | return none
-        pure r
+        match ← abstractRemaining xs hole rest with
+        | .ok r => pure r
+        | .error why =>
+          gap.set (some s!"{why} ({stx.getKind})")
+          return none
       let val ← instantiateMVars val
       let ty ← instantiateMVars (← inferType val)
       if hasExpected && goals.isEmpty then unless ← isDefEq ty body do
@@ -403,7 +412,7 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
       if c matches .axiomInfo _ && (old.find? n).isNone then gap.set (some s!"a tactic adds the axiom {n}")
     return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx, logged⟩
   if let some text ← gap.get then throw <| IO.Error.unsupportedOperation 0 text
-  let some answer := r | throw <| IO.Error.unsupportedOperation 0 s!"unhandled syntax or residual goals: {stx.getKind}"
+  let some answer := r | throw <| IO.Error.unsupportedOperation 0 s!"unhandled syntax: {stx.getKind}"
   return answer
 
 unsafe def runRegisteredMacro (env : Environment) (scope : DispatchScope) (decl : Name) (stx : Syntax) :
