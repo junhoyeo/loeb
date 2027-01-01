@@ -470,7 +470,8 @@ Other limits:
   as in Lean. The opaque constant of an imported `partial` function is an
   import like any other: counted, and checked with `--deep`.
 - For `loeb check`, a name inside an imported module means what that module
-  could see. Here Löb is stricter than Lean on purpose.
+  could see. When several modules below it declare that name and they are not
+  the same theorem, the file ends with `not supported yet` and exit status 3.
 - Different modules can prove a theorem of the same name. When a file sees
   several of them, `loeb check` names the axioms of all and `--deep` checks all.
 - A compiled tactic such as `omega` runs Lean's own code, from `.ir` files that

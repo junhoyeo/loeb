@@ -84,9 +84,12 @@ MIXED = {
     # and here only `P.free` became safe.
     "safety": "inductive False : Prop\naxiom P.f : False\ntheorem P.t : False := P.f\n"
               "theorem P.two.{u, v} (A : Sort u) (B : Sort v) (h : False) : False := h\ndef P.free (h : False) : False := h\n",
+    # Here only the import of B is missing.
+    "imports": "inductive False : Prop\naxiom P.f : False\ntheorem P.t : False := P.f\n"
+               "theorem P.two.{u, v} (A : Sort u) (B : Sort v) (h : False) : False := h\n",
     "nothing": "inductive E : Prop | a\n",
 }
-WRONG = {"universes": "P.two", "safety": "P.free"}
+WRONG = {"universes": "P.two", "safety": "P.free", "imports": "imports"}
 # Names that a file shares with modules, seen and not seen. Lean's kernel did not check `Hid.h` and
 # one of the two proofs of `Twin.h`.
 SKIPPED = """module
