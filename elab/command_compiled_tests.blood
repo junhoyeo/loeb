@@ -35,3 +35,113 @@ test "a command whose compiled tactic cannot run leaves state and kernel as they
         assert !s.tactics.compiled.enabled && b.admitted.is_empty()
     }
 }
+
+priv fn compiled_wrong_answer_fixture() -> (State, Bridge, u64, u64, u64) {
+    let s = State.new()
+    let prop = s.terms.mk(.Sort { level: 0 })
+    let p_name = s.name("P")
+    let q_name = s.name("Q")
+    let q_val_name = s.name("q")
+    let p_id = s.add_const(ConstInfo { name: p_name, params: [], ty: prop, kind: .Axiom })
+    let q_id = s.add_const(ConstInfo { name: q_name, params: [], ty: prop, kind: .Axiom })
+    let q_ty = s.terms.mk(.Const { name: q_name, levels: 0 })
+    let q_val_id = s.add_const(ConstInfo { name: q_val_name, params: [], ty: q_ty, kind: .Axiom })
+    let b = Bridge.new(10000)
+    (move s, move b, p_id, q_id, q_val_id)
+}
+
+test "compiled service path refuses a term of another type and leaves no kernel id behind" {
+    let (s, b, p_id, q_id, q_val_id) = compiled_wrong_answer_fixture()
+    let vm = loeb.rt.Vm {}
+    let p_ty = s.terms.mk(.Const { name: s.name("P"), levels: 0 })
+    let id_fn = s.terms.mk(.Lam { name: s.name("x"), info: .Default, ty: p_ty, body: s.terms.mk(.BVar(0)) })
+    let bmark = b.save()?
+    // Return `fun (x : P) => x` (type `P -> P`) for target `P`.
+    let res = try compiled_check_aux(mut s, mut b, vm, .Tagged(0), p_ty, id_fn)
+    assert res is .Err(.Kernel { error: .TypeMismatch, .. })
+    // Speculative check admitted `P` before failing; restore must remove every kernel id.
+    assert b.admitted.contains(p_id)
+    b.restore(bmark)?
+    assert b.admitted.is_empty() && !b.admitted.contains(p_id) && !b.admitted.contains(q_id)
+    // Subsequent valid admission works cleanly on the restored bridge.
+    let visiting: Set<u64> = Set.new()
+    command_admit_tree(mut b, mut s, q_val_id, mut visiting)?
+    assert b.admitted.len() == 2 && b.admitted.contains(q_id) && b.admitted.contains(q_val_id)
+}
+
+test "compiled service path refuses an unknown constant and leaves no kernel id behind" {
+    let (s, b, p_id, _, _) = compiled_wrong_answer_fixture()
+    let vm = loeb.rt.Vm {}
+    let p_ty = s.terms.mk(.Const { name: s.name("P"), levels: 0 })
+    let ghost = s.terms.mk(.Const { name: s.name("NoSuchConstant"), levels: 0 })
+    let bmark = b.save()?
+    let res = try compiled_check_aux(mut s, mut b, vm, .Tagged(0), p_ty, ghost)
+    assert res is .Err(.Unsupported(what)) && what.contains("NoSuchConstant")
+    b.restore(bmark)?
+    assert b.admitted.is_empty() && !b.admitted.contains(p_id)
+}
+
+priv fn compiled_vm_name(mut vm: loeb.rt.Vm, text: str) -> loeb.rt.Value fails { loeb.rt.RtError } {
+    let limb = vm.alloc(.String { text: text.clone() })
+    vm.ctor(1, [.Tagged(0), limb], 8)?
+}
+
+test "compiled service path refuses a proof of another statement with auxiliary theorem and leaves no kernel id behind" {
+    let (s, b, p_id, q_id, q_val_id) = compiled_wrong_answer_fixture()
+    let visiting: Set<u64> = Set.new()
+    command_admit_tree(mut b, mut s, p_id, mut visiting)?
+    assert b.admitted.len() == 1 && b.admitted.contains(p_id)
+    // Build a VM auxiliary theorem row `bad_aux : Q := q` (a valid proof of `Q`, NOT of `P`).
+    let vm = loeb.rt.Vm {}
+    let p_ty = s.terms.mk(.Const { name: s.name("P"), levels: 0 })
+    let aux_name = s.name("bad_aux")
+    let vm_q_ty = vm.ctor(4, [compiled_vm_name(mut vm, "Q")?, .Tagged(0)], 8)?
+    let vm_q_val = vm.ctor(4, [compiled_vm_name(mut vm, "q")?, .Tagged(0)], 8)?
+    let empty_data = vm.alloc(.Array { items: [] })
+    let row = vm.ctor(0, [
+        compiled_vm_name(mut vm, "bad_aux")?,
+        .Tagged(0),
+        vm_q_ty,
+        vm_q_val,
+        .Tagged(0),
+        empty_data,
+    ], 0)?
+    let rows = vm.alloc(.Array { items: [row] })
+    let bad_proof = s.terms.mk(.Const { name: aux_name, levels: 0 })
+    let bmark = b.save()?
+    let res = try compiled_check_aux(mut s, mut b, vm, rows, p_ty, bad_proof)
+    assert res is .Err(.Kernel { error: .TypeMismatch, .. })
+    // `compiled_check_aux` admitted `Q`, `q`, and `bad_aux` into `b` before checking `bad_aux : P`.
+    assert b.admitted.len() > 1 && b.admitted.contains(q_id) && b.admitted.contains(q_val_id)
+    b.restore(bmark)?
+    // Restore removes every speculative id while preserving pre-save `P`, and `bad_aux` is absent.
+    assert b.admitted.len() == 1 && b.admitted.contains(p_id)
+    assert !b.admitted.contains(q_id) && !b.admitted.contains(q_val_id)
+    assert find_const(mut s, aux_name)?.is_none()
+    // Reusing `bmark` fails cleanly and a real declaration still admits on the restored bridge.
+    assert (try b.restore(bmark)).is_err()
+    let v2: Set<u64> = Set.new()
+    command_admit_tree(mut b, mut s, q_val_id, mut v2)?
+    assert b.admitted.len() == 3 && b.admitted.contains(p_id) && b.admitted.contains(q_id) && b.admitted.contains(q_val_id)
+    vm.dec(rows, 1)?
+}
+
+test "bridge save and restore enforce LIFO ordering and single use" {
+    let (s, b, p_id, q_id, _) = compiled_wrong_answer_fixture()
+    let m1 = b.save()?
+    let v1: Set<u64> = Set.new()
+    command_admit_tree(mut b, mut s, p_id, mut v1)?
+    let m2 = b.save()?
+    let v2: Set<u64> = Set.new()
+    command_admit_tree(mut b, mut s, q_id, mut v2)?
+    assert b.admitted.len() == 2
+    // Out-of-order restore of outer mark must fail without dropping state.
+    assert (try b.restore(m1)).is_err()
+    assert b.admitted.len() == 2
+    b.restore(m2)?
+    assert b.admitted.len() == 1 && b.admitted.contains(p_id) && !b.admitted.contains(q_id)
+    // Restoring m2 twice must fail.
+    assert (try b.restore(m2)).is_err()
+    b.restore(m1)?
+    assert b.admitted.is_empty()
+}
