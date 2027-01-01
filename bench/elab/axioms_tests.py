@@ -115,6 +115,40 @@ SHARED = {
     "Twin2": SKIPPED.format("Twin.h", "True", "Nat.zero"),
     "Twin3": "module\npublic theorem Twin.h : True := True.intro\n",
     "Twin3Mid": "module\nimport Twin3\npublic theorem Twin3Mid.t : True := Twin.h\n",
+    "TwinS1": "module\npublic theorem TwinS.h : True := True.intro\n",
+    "TwinS2": "module\npublic theorem TwinS.h : True := sorry\n",
+    "Param1": "module\npublic theorem Param.h.{u, v} (A : Sort u) (B : Sort v) : True := trivial\n",
+    "Param2": "module\npublic theorem Param.h.{v, u} (A : Sort u) (B : Sort v) : True := trivial\n",
+    "Param2Mid": "module\nimport Param2\npublic theorem Param2Mid.t : True := Param.h Nat Nat\n",
+    "Type1": "module\npublic theorem SameType.h : 1 = 1 := rfl\n",
+    "Type2": "module\npublic theorem SameType.h : 2 = 2 := rfl\n",
+    "Type2Mid": "module\nimport Type2\npublic theorem Type2Mid.t : 2 = 2 := SameType.h\n",
+    "PropA": "module\npublic axiom SharedP : Prop\n",
+    "PropB": "module\npublic axiom SharedP : Prop\n",
+    "Nest1": "module\npublic import PropA\npublic theorem Nest.h (h : SharedP) : SharedP := h\n",
+    "Nest2": "module\npublic import PropB\npublic theorem Nest.h (h : SharedP) : SharedP := h\n",
+    "Nest2Mid": "module\nimport Nest2\npublic theorem Nest2Mid.t : True := (fun _ => trivial) Nest.h\n",
+    "LitA": "module\nprelude\npublic axiom Nat : Sort 1\n",
+    "LitAMid": "module\nprelude\nimport LitA\npublic inductive LitT : Prop | intro\npublic theorem LitAMid.t : LitT := LitT.intro\n",
+    "Lit1": """module
+public meta import Lean
+public import Init
+open Lean Elab Command
+set_option debug.skipKernelTC true
+run_cmd liftCoreM do
+  let ty := Expr.app (Expr.lam `x (Expr.sort .zero) (Expr.const ``True []) .default) (Expr.lit (.natVal 0))
+  addDecl (.thmDecl { name := `Lit.h, levelParams := [], type := ty, value := Expr.const ``True.intro [], all := [`Lit.h] })
+""",
+    "Lit2": """module
+public meta import Lean
+public import Init
+open Lean Elab Command
+set_option debug.skipKernelTC true
+run_cmd liftCoreM do
+  let ty := Expr.app (Expr.lam `x (Expr.sort .zero) (Expr.const ``True []) .default) (Expr.lit (.natVal 0))
+  addDecl (.thmDecl { name := `Lit.h, levelParams := [], type := ty, value := Expr.const ``True.intro [], all := [`Lit.h] })
+""",
+    "Lit2Mid": "module\nimport Lit2\nset_option debug.skipKernelTC true\npublic theorem Lit2Mid.t : True := (fun _ => trivial) Lit.h\n",
 }
 DUPLICATE = "a non-private declaration `{}` has already been declared"
 # name: source, then the exit status and a text of the output, without and with --deep
@@ -144,6 +178,16 @@ SHARING = {
 REPLAYED = {
     "TwinsReplay": "module\nimport Twin1\nimport Twin3\npublic theorem TwinsReplay.t : True := Twin.h\n",
     "TwinsBelow": "module\nimport Twin1\nimport Twin3Mid\npublic theorem TwinsBelow.t : True ∧ True := ⟨Twin.h, Twin3Mid.t⟩\n",
+}
+REPLAYED_SORRY = {
+    "ReplayTwinA": "module\nimport TwinS1\nimport TwinS2\npublic theorem ReplayTwinA.t : True := TwinS.h\n",
+    "ReplayTwinB": "module\nimport TwinS2\nimport TwinS1\npublic theorem ReplayTwinB.t : True := TwinS.h\n",
+}
+REPLAYED_REFUSED = {
+    "ReplayDiffParams": "module\nimport Param1\nimport Param2Mid\npublic theorem ReplayDiffParams.t : True ∧ True := ⟨Param.h Nat Nat, Param2Mid.t⟩\n",
+    "ReplayDiffTypes": "module\nimport Type1\nimport Type2Mid\npublic theorem ReplayDiffTypes.t : 1 = 1 ∧ 2 = 2 := ⟨SameType.h, Type2Mid.t⟩\n",
+    "ReplayDiffNested": "module\nimport Nest1\nimport Nest2Mid\npublic theorem ReplayDiffNested.t : True ∧ True := ⟨(fun _ => trivial) Nest.h, Nest2Mid.t⟩\n",
+    "ReplayDiffLiterals": "module\nimport Lit1\nimport Lit2Mid\nimport LitAMid\nset_option debug.skipKernelTC true\npublic theorem ReplayDiffLiterals.t : True ∧ True := ⟨(fun _ => trivial) Lit.h, Lit2Mid.t⟩\n",
 }
 PARTS = [".olean", ".olean.server", ".olean.private"]
 
@@ -301,7 +345,7 @@ def public_view(folder, replay, lib):
 
 
 def replayed(folder, replay, lib):
-    """A theorem that several modules prove is one theorem for the replay."""
+    """A theorem that several modules prove is one theorem for the replay, and its axioms combine."""
     failed = []
     for module, text in REPLAYED.items():
         lean(folder, module, text)
@@ -310,6 +354,22 @@ def replayed(folder, replay, lib):
             if status != 0:
                 failed.append(f"replay {module}")
                 print(f"replay {module} {view}: exit {status}\n{out}")
+    for module, text in REPLAYED_SORRY.items():
+        lean(folder, module, text)
+        for view in ([], ["--public"], ["--deep"]):
+            status, out = run([replay, module, "--search", ".", "--search", lib, *view], folder)
+            rows = [json.loads(line) for line in out.splitlines()]
+            totals = rows[-1]["totals"]["axioms"] if rows and "totals" in rows[-1] else {}
+            if status != 0 or totals.get("sorryAx", 0) < 1:
+                failed.append(f"replay sorry {module} {view}")
+                print(f"replay sorry {module} {view}: exit {status}\n{out}")
+    for module, text in REPLAYED_REFUSED.items():
+        lean(folder, module, text)
+        for view in ([], ["--public"], ["--deep"]):
+            status, out = run([replay, module, "--search", ".", "--search", lib, *view], folder)
+            if status == 0:
+                failed.append(f"replay refused {module} {view}")
+                print(f"replay refused {module} {view}: exit {status}\n{out}")
     return failed
 
 

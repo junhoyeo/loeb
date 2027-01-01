@@ -26,3 +26,8 @@ a name that only one module declares. It asks the same question, whether that mo
 
 For a declaration of the checked file, the elaborator has already found the constant among the
 modules that it loaded. The same comparison applies when several of these modules declare the name.
+
+**Inductive blocks and quotients belong to one module.** Every member of an inductive block (all
+mutual types, their constructors and their recursors, including nested recursors) and all four
+`Quot` declarations (`Quot`, `Quot.mk`, `Quot.lift`, `Quot.ind`) must come from the same module as
+the declaration being admitted. Otherwise admission fails with exit 3.
