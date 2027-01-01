@@ -98,7 +98,7 @@ def main():
     simprocs = [(c["name"], c["status"]) for c in run(sys.argv[1], "Simprocs.lean") if c["status"] != "ok"]
     if simprocs:
         sys.exit(f"Simprocs.lean: {simprocs}")
-    for name in ["Options.lean", "Namespaces.lean"]:
+    for name in ["Options.lean", "Namespaces.lean", "CongrNames.lean"]:
         odd = [(c["name"], c["status"]) for c in run(sys.argv[1], name) if c["status"] != "ok"]
         if odd:
             sys.exit(f"{name}: {odd}")
