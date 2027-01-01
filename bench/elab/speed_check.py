@@ -4,12 +4,15 @@
     python3 bench/elab/speed_check.py try --loeb LOEB --mathlib MATHLIB --out DIR
     python3 bench/elab/speed_check.py measure --loeb LOEB --mathlib MATHLIB --out DIR      (quiet machine)
     python3 bench/elab/speed_check.py report --out DIR
+    python3 bench/elab/speed_check.py reasons --before DIR --out DIR
 
 `try` runs `loeb check` on every candidate. A file counts as accepted only if the exit status is 0 and
 the output says `checked`. An accepted file is checked again without the code of Lean's compiled
 tactics: if that fails, the file needs them. `measure` times the accepted files, from the start of the
 program to its exit. Loeb and Lean run in turns and swap their order each time, after one run of each that is
 not counted. The medians count. A file that takes over 4 s is measured once in each order. `report` prints the tables.
+`reasons` counts what stops the files that are not accepted, for two binaries side by side. Lean runs on
+every file that `loeb check` rejects with exit status 1: if Lean accepts it, the rejection is wrong.
 
 The candidates are the small files of speed-check.json and the 180 library files that speed_sample.py
 draws with a fixed seed, so the share that is accepted is that of a sample. The long files of speed.json
@@ -31,6 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -53,6 +57,24 @@ def candidates():
 
 def accepted(code, output):
     return code == 0 and any(line.startswith("checked") for line in output.splitlines())
+
+
+def reason(output):
+    """(exit status, what stopped the check, line), without the names that differ from file to file."""
+    found = re.match(r"exit (\d+): (.*)", output, re.S)
+    if not found:
+        return None, output, None
+    code, text = int(found[1]), found[2]
+    if at := re.match(r"\S+?\.lean:(\d+):\d+: (.*)", text, re.S):
+        return code, re.sub(r"[`'][^`']*[`']", "…", at[2]), int(at[1])
+    at = re.search(r" at (\d+):\d+$", text)
+    what = re.sub(r" at \d+:\d+$", "", text.split("not supported yet: ", 1)[-1])
+    # What a generated declaration lacks is the reason, not its name.
+    what = re.sub(r"^missing .*?: unsupported: ", "", what)
+    what = re.sub(r"^(registration of linter option|kernel admission of unsafe implementation:|simproc:|"
+                  r"file runtime: declaration mismatch:) .*", lambda m: m[1].rstrip(":"), what)
+    what = re.sub(r"^\(deterministic\) timeout.*", "heartbeat limit", what)
+    return code, what, int(at[1]) if at else None
 
 
 class Check:
@@ -91,6 +113,9 @@ class Check:
             if ok:
                 with tempfile.TemporaryDirectory() as nothing:
                     row["tactics"] = not self.once(entry, {**self.env, "LOEB_RUNTIME_DIR": nothing})[0]
+            elif reason(last)[0] == 1:
+                p = subprocess.run(self.programs(entry)["lean"], capture_output=True, env=self.env)
+                row["lean_accepts"] = p.returncode == 0
             saved.parent.mkdir(parents=True, exist_ok=True)
             saved.write_text(json.dumps(row, ensure_ascii=False) + "\n")
         return json.loads(saved.read_text())
@@ -138,6 +163,43 @@ def table(rows):
     return out
 
 
+def reasons(before, out):
+    """What stops the files, the wrong rejections first."""
+    groups, dirs = candidates(), (before, out)
+    def read(d, entry):
+        p = d / "tried" / f"{Path(entry).name}.json"
+        return json.loads(p.read_text()) if p.exists() else None
+    tried = {e: [read(d, e) for d in dirs] for es in groups.values() for e in es}
+    names = [d.parent.name for d in dirs]
+    text = f"| Files | Accepted on {names[0]} | Accepted on {names[1]} |\n| --- | --- | --- |\n"
+    for g, es in groups.items():
+        n = [[t["accepted"] for e in es if (t := tried[e][i])] for i in (0, 1)]
+        text += f"| {g} | " + " | ".join(f"{sum(x)} of {len(x)}" for x in n) + " |\n"
+    rows = {}
+    for g in ("sample", "small", "long"):
+        for e in groups[g]:
+            for i, t in enumerate(tried[e]):
+                if t and not t["accepted"]:
+                    code, what, line = reason(t["output"])
+                    wrong = bool(t.get("lean_accepts"))
+                    row = rows.setdefault((code, wrong, what), {"n": {(h, j): 0 for h in groups for j in (0, 1)}, "at": {}})
+                    row["n"][g, i] += 1
+                    row["at"].setdefault(i, f"{Path(e).name}:{line}" if line else Path(e).name)
+    order = lambda item: (not item[0][1], item[0][0] != 1, -item[1]["n"]["sample", 1], -sum(item[1]["n"].values()), item[0][2])
+    text += f"\n| Reason | Exit | Sample {names[0]} | Sample {names[1]} | Other files {names[0]} | Other files {names[1]} | Example |\n"
+    text += "| --- " * 7 + "|\n"
+    for (code, wrong, what), row in sorted(rows.items(), key=order):
+        n, label = row["n"], f"{'**Wrong rejection:** ' if wrong else ''}{what}".replace("|", "\\|").replace("\n", " ")
+        cells = [n["sample", 0], n["sample", 1], *(n["small", i] + n["long", i] for i in (0, 1))]
+        text += f"| {label} | {code} | " + " | ".join(map(str, cells)) + f" | {row['at'].get(1, row['at'].get(0))} |\n"
+    text += f"\n## The files\n\n| File | {names[0]} | {names[1]} |\n| --- | --- | --- |\n"
+    for g in groups:
+        for e in groups[g]:
+            cell = lambda t: "" if t is None else "accepted" if t["accepted"] else "{1}, line {2}".format(*reason(t["output"]))
+            text += f"| {Path(e).name} | " + " | ".join(cell(t).replace("|", "\\|").replace("\n", " ") for t in tried[e]) + " |\n"
+    return text
+
+
 def report(out):
     groups, small = candidates(), json.loads((HERE / "speed-check.json").read_text())
     read = lambda kind, entry: json.loads(p.read_text()) if (p := out / kind / f"{Path(entry).name}.json").exists() else None
@@ -169,16 +231,20 @@ def report(out):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("action", choices=("try", "measure", "report"))
+    ap.add_argument("action", choices=("try", "measure", "report", "reasons"))
     ap.add_argument("--loeb", type=lambda s: str(Path(s).resolve()))
     ap.add_argument("--mathlib", type=absolute)
     ap.add_argument("--out", required=True, type=lambda s: Path(s).resolve())
     ap.add_argument("--group", choices=("small", "sample", "long"), action="append", help="all when left out")
+    ap.add_argument("--before", type=lambda s: Path(s).resolve(), help="for reasons: DIR of the older binary")
     ap.add_argument("--jobs", type=int, default=4, help="for try")
     ap.add_argument("--repeats", type=int, default=6, help="for measure; an even number runs both orders equally often")
     args = ap.parse_args()
     if args.action == "report":
         print(report(args.out), end="")
+        return
+    if args.action == "reasons":
+        print(reasons(args.before or args.out, args.out), end="")
         return
     if not args.loeb or not args.mathlib or args.repeats % 2:
         ap.error("needs --loeb, --mathlib and an even number of repeats")
