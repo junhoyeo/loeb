@@ -303,9 +303,10 @@ Lean, and four files of Mathlib. Wider samples are in
 
 What is not there yet:
 
-- Where Löb does not follow Lean yet, it refuses a file that Lean accepts. In
-  a few places, such as the visibility rules of modules, it accepts a file
-  that Lean refuses. The kernel checks what it is given in both cases.
+- Löb refuses files that Lean accepts, because it does not follow Lean
+  everywhere yet. In a few places, such as the visibility rules of modules, it
+  accepts a file that Lean refuses. The kernel checks what it is given in both
+  cases.
 - In a few files Löb gives a declaration another type than Lean does, so it
   checks a statement that is not the one Lean reads from the same source: 26
   declarations in 5 of 280 sampled library files on 2027-01-01.
