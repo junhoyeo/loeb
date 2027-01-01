@@ -345,7 +345,8 @@ where
     to other statements, so there it is no answer. -/
 unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Bool)
     (scope : DispatchScope) (stx : Syntax) (isTerm : Bool) (hasExpected : Bool) : IO Answer := do
-  let odd ← IO.mkRef (none : Option Name)
+  -- Why the bridge has no answer. That is not an error of the tactic, which would reject the file.
+  let gap ← IO.mkRef (none : Option String)
   let r ← scopedMeta env scope do
     let ctx : Elab.Term.Context := {declName? := if scope.declName.isAnonymous then none else some scope.declName}
     if isTerm then
@@ -366,14 +367,17 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
         pure r
       let val ← instantiateMVars val
       let ty ← instantiateMVars (← inferType val)
-      if hasExpected && goals.isEmpty then unless ← isDefEq ty body do throwError "compiled result has wrong type"
+      if hasExpected && goals.isEmpty then unless ← isDefEq ty body do
+        gap.set (some "compiled result has wrong type")
+        return none
       let val ← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false)
       let ty ← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false)
       if val.hasMVar || ty.hasMVar || val.hasFVar || ty.hasFVar || val.hasSorry || ty.hasSorry then
         -- Lean's tactics log an error of a nested proof and go on with `sorry`.
         for msg in (← Core.getMessageLog).toList do
           if msg.severity matches .error then throwError "incomplete compiled result: {msg.data}"
-        throwError "incomplete compiled result"
+        gap.set (some "incomplete compiled result")
+        return none
       let error? := (← Core.getMessageLog).toList.find? (·.severity matches .error)
       let logged ← match error? with
         | some msg => do
@@ -386,15 +390,19 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
     if !scope.declName.isAnonymous then
       match newConstants (← getEnv) ext with
       | .ok aux =>
-        if aux.any fun d => d.type.hasSorry || d.value.hasSorry then throwError "incomplete compiled result"
+        if aux.any fun d => d.type.hasSorry || d.value.hasSorry then
+          gap.set (some "incomplete compiled result")
+          return none
         return some ⟨val, ty, goals, aux, auxIdx, logged⟩
       | .error n =>
         unless ← isProp ty do
-          odd.set (some n)
+          gap.set (some s!"{stx.getKind} made the constant {n}")
           return none
+    let old := (← getEnv).toKernelEnv
+    for (n, c) in ext.toKernelEnv.constants.map₂.toList do
+      if c matches .axiomInfo _ && (old.find? n).isNone then gap.set (some s!"a tactic adds the axiom {n}")
     return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx, logged⟩
-  if let some n ← odd.get then
-    throw <| IO.Error.unsupportedOperation 0 s!"{stx.getKind} made the constant {n}"
+  if let some text ← gap.get then throw <| IO.Error.unsupportedOperation 0 text
   let some answer := r | throw <| IO.Error.unsupportedOperation 0 s!"unhandled syntax or residual goals: {stx.getKind}"
   return answer
 
