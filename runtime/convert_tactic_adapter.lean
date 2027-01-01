@@ -381,8 +381,9 @@ where
 private def openLevels (scope : DispatchScope) (target : Expr) :
     MetaM (List (Name × Level) × DispatchScope × Expr) := do
   let (opened, universes) := scope.universes.partition (· matches .num (.str .anonymous "_runtimeUniverse") _)
-  let levels ← opened.mapM fun u => return (u, ← mkFreshLevelMVar)
-  return (levels, { scope with universes }, target.instantiateLevelParams opened (levels.map (·.2)))
+  -- The newest name is the first, and Lean orders metavariables by age.
+  let levels ← opened.reverse.mapM fun u => return (u, ← mkFreshLevelMVar)
+  return (levels, { scope with universes }, target.instantiateLevelParams (levels.map (·.1)) (levels.map (·.2)))
 
 /-- A level that stayed open gets its parameter back. -/
 private def closeLevels (levels : List (Name × Level)) : MetaM Unit := do
