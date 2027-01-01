@@ -62,10 +62,12 @@ def main():
         sys.exit(f"Accept.lean: {len(accept)} commands, {bad}")
     if broken["declarations"] or "omega could not prove the goal" not in broken["status"]:
         sys.exit(f"Reject.lean: {broken['status']}")
-    simprocs = [(c["name"], c["status"]) for c in run(sys.argv[1], "Simprocs.lean") if c["status"] != "ok"]
-    if simprocs:
-        sys.exit(f"Simprocs.lean: {simprocs}")
-    print("ok: five declarations accepted, the false goal refused, simprocs accepted")
+    for name, count in (("Simprocs.lean", None), ("Auxiliaries.lean", 13)):
+        rows = run(sys.argv[1], name)
+        failed = [(c["name"], c["status"]) for c in rows if c["status"] != "ok"]
+        if failed or not rows or (count and len(rows) != count):
+            sys.exit(f"{name}: {len(rows)} commands, {failed}")
+    print("ok: five declarations accepted, the false goal refused, simprocs and auxiliaries accepted")
     check_logged(sys.argv[1])
 
 
