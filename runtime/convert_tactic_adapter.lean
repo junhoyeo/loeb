@@ -104,6 +104,8 @@ structure Answer where
   remaining : Array Residual
   aux : Array AuxTheorem
   auxIdx : Nat
+  /-- The first error that the code logged without an exception, or the empty string. -/
+  logged : String
 
 /-- The reserved name that Lean makes `n` for: `n` itself, or a prefix as in `m.splitter._sparseCasesOn_1`. -/
 def reservedOwner? (env : Environment) : Name → Option Name
@@ -372,19 +374,25 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
         for msg in (← Core.getMessageLog).toList do
           if msg.severity matches .error then throwError "incomplete compiled result: {msg.data}"
         throwError "incomplete compiled result"
-      return some (val,ty,goals)) #[] hidden.size
-    let some (val,ty,goals) := out | return none
+      let error? := (← Core.getMessageLog).toList.find? (·.severity matches .error)
+      let logged ← match error? with
+        | some msg => do
+          let text ← msg.data.toString
+          pure (if text.isEmpty then "error without a text" else text)
+        | none => pure ""
+      return some (val,ty,goals,logged)) #[] hidden.size
+    let some (val,ty,goals,logged) := out | return none
     let auxIdx := (← getDeclNGen).idx
     if !scope.declName.isAnonymous then
       match newConstants (← getEnv) ext with
       | .ok aux =>
         if aux.any fun d => d.type.hasSorry || d.value.hasSorry then throwError "incomplete compiled result"
-        return some ⟨val, ty, goals, aux, auxIdx⟩
+        return some ⟨val, ty, goals, aux, auxIdx, logged⟩
       | .error n =>
         unless ← isProp ty do
           odd.set (some n)
           return none
-    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx⟩
+    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx, logged⟩
   if let some n ← odd.get then
     throw <| IO.Error.unsupportedOperation 0 s!"{stx.getKind} made the constant {n}"
   let some answer := r | throw <| IO.Error.unsupportedOperation 0 s!"unhandled syntax or residual goals: {stx.getKind}"
