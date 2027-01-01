@@ -237,7 +237,9 @@ private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := I
   let lemmas := (auxLemmasExt.getState ext).lemmas
   let mut out := #[]
   for (n,c) in ext.toKernelEnv.constants.map₂.toList do
-    if (old.find? n).isSome then continue
+    -- The kernel also knows what the proof of an earlier theorem made on its own branch. This one
+    -- made it again when it is on the branch of `ext` only.
+    if (old.find? n).isSome && (env.containsOnBranch n || !ext.containsOnBranch n) then continue
     if let .defnInfo d := c then
       unless d.hints matches .abbrev && d.safety matches .safe && (reservedOwner? ext n).isSome do return none
       out := out.push ⟨n, d.levelParams, d.type, d.value, 2, #[]⟩
