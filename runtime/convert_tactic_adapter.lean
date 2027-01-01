@@ -107,10 +107,25 @@ structure Answer where
   /-- The first error that the code logged without an exception, or the empty string. -/
   logged : String
 
-/-- The reserved name that Lean makes `n` for: `n` itself, or a prefix as in `m.splitter._sparseCasesOn_1`. -/
+/-- The private matcher that `n` is an equation or the splitter of. Lean makes these on demand too, but
+    `isReservedName` looks for the matcher without its private prefix and does not find it. -/
+private def privateMatcher? (env : Environment) : Name → Option Name
+  | .str p s =>
+    if isPrivateName p && (s == "splitter" || isEqnReservedNameSuffix s || Match.isCongrEqnReservedNameSuffix s) && isMatcherCore env p
+    then some p else none
+  | _ => none
+
+/-- The name that Lean makes `n` for on demand: `n` itself, or a prefix as in `m.splitter._sparseCasesOn_1`. -/
 def reservedOwner? (env : Environment) : Name → Option Name
   | .anonymous => none
-  | n@(.str p _) | n@(.num p _) => reservedOwner? env p <|> if isReservedName env n then some n else none
+  | n@(.str p _) | n@(.num p _) =>
+    reservedOwner? env p <|> if isReservedName env n || (privateMatcher? env n).isSome then some n else none
+
+/-- Let Lean make the constant `owner` that `reservedOwner?` found. -/
+private def makeReserved (owner : Name) : CoreM Unit := do
+  let some m := privateMatcher? (← getEnv) owner | executeReservedNameAction owner
+  if Match.isCongrEqnReservedNameSuffix owner.getString! then discard <| (Match.genMatchCongrEqns m).run'
+  else discard <| (Match.getEquationsFor m).run'
 
 /-- Add a declaration that the native side made. Lean makes a reserved one, as `f.hcongr_2` or
     `f.eq_1`, on demand and registers data with it, so it has to come from Lean's own action. -/
@@ -118,7 +133,7 @@ def addNative (d : Declaration) (add : Declaration → CoreM Unit) : CoreM Unit 
   if let [n] := d.getNames then
     if let some owner := reservedOwner? (← getEnv) n then
       if (← getEnv).containsOnBranch n then return
-      executeReservedNameAction owner
+      makeReserved owner
       if (← getEnv).containsOnBranch n then return
   add d
 
