@@ -39,6 +39,33 @@ A tactic that looks into the proof of an earlier theorem sees `sorryAx`. If it f
 worker takes over and runs the command without open proofs. If it succeeds with another term, the output
 differs from the sequential run. That is not unsound, and only the comparison of both outputs finds it.
 
+## What an undone attempt puts back
+
+Three attempts can be undone: the statement of a theorem that has to wait, a proof that fails in a worker,
+and a command that fails ahead of its turn. The state must then be the one before the attempt, or differ
+only where nobody can see it.
+
+| Part of the state | How it comes back |
+| --- | --- |
+| Constants, attributes, instances, namespaces, scopes, syntax, simp rules, translations | `command_undo`. An undone constant keeps its index, is in `env.dropped`, and has no name any more |
+| Metavariable values, postponed constraints, logged errors, `let rec` helpers | `command_undo`, through the trail of `MetaState` |
+| Limits, `terms.highest`, the message of a limit, the numbers for binders without a name and for macro scopes | `State.start_command` |
+| `terms_elab`, `used_contexts` | `ParallelMark` |
+| `open_proofs`, `open_values`, `open_trusted`, `proof_later` | The attempt itself |
+| `gaps`, `unsupported`, `failed_source`, `matching.lost`, `matching.realized`, a `protected` name | `parallel_forget_failure`. `command_failed` leaves them for later commands, and the second attempt is not a later command |
+| `missing_generated`, `incomplete_aux`, `generators`, `pending_instance`, `attr_aux` | Every command clears them when it starts |
+| Names, terms, syntax, free and metavariables, contexts, `meta.level_depth` | They keep the new entries. No old entry changes, and no old entry refers to a new one |
+| `instance_typed`, `matching.inaccessible`, `parser.registry.resolutions` | They keep entries for the new metavariables and syntax only |
+| Imported constants, the instance index, `proof_keys`, the indexes of tactics, `matching.smart`, `matching.carried` | They are caches. The entries of undone constants are removed, or are made again before they are read |
+| The real kernel | No attempt gets it |
+| `run.settled` | `Bridge.emptied` when it has accepted an undone constant. It loads the others again on demand |
+| The mirror | `file_runtime_discard`. If that stops the machine, the run is abandoned |
+
+## Equal output
+
+`bench/elab/parallel_rows.py` compares the rows of both programs without their times. It refuses a file when
+the sequential run did not go through all of it: two runs that stop at the imports print the same rows.
+
 ## Tests
 
 In `parallel_tests.blood`:
@@ -49,3 +76,6 @@ In `parallel_tests.blood`:
 | `b` takes no open proof | "a theorem with an open proof has the statement of the finished one" |
 | A failed proof fails what uses it | "a worker whose proof fails takes over, and the rows are those of the sequential run" |
 | The mirror is marked and cannot be saved | "a mirror with open proofs is marked and cannot be saved" |
+| An undone attempt leaves no numbers | "a second attempt gives the same names to binders without a name" |
+| An undone attempt leaves no failure | "a command that fails ahead of its turn gives the row of the sequential run" |
+| Two failed runs are not equal | `bench/elab/parallel_rows_tests.py` |
