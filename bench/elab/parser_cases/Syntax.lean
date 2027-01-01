@@ -73,3 +73,10 @@ syntax (priority := (default + 1)) "zz " num : term
 #check zz 1 ;;
 #check_failure `(yy x y)
 end
+section
+open Lean Parser
+-- An alias goes before its declaration: `ppSpace` adds no node, so there is no group.
+syntax kmArgs := num (ppSpace ident)*
+syntax "km " kmArgs : term
+#check_failure `(km 1 a b)
+end

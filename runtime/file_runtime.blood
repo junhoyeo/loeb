@@ -5,6 +5,11 @@ namespace loeb.elab
 @derive(Copy)
 priv struct FileCommand { cmd:u64, first:u64, last:u64, partial:bool = false, scope:u64 }
 
+/// As Lean's `maxHeartbeats`, this limit is for one command: for its replay, and for one tactic call in it.
+/// The largest valid command seen so far needs 778 million steps (`bracket_leibniz_lie` in Mathlib's
+/// Algebra.Lie.BaseChange).
+priv const FILE_STEPS: u64 = 4000000000
+
 pub struct FileRuntime {
     vm:loeb.rt.Vm = loeb.rt.Vm {}, env:loeb.rt.Value = .Tagged(0),
     session:Option<loeb.rt.Value> = .None, source_value:loeb.rt.Value = .Tagged(0),
@@ -99,19 +104,49 @@ priv fn fr_bundle() -> str needs {std.sys.Fs,std.sys.Env,std.os.Libc} fails {loe
     fail .Missing("no runtime/compiled beside the program in $dir; set LOEB_RUNTIME_DIR")
 }
 
-priv fn fr_start(mut rt:FileRuntime,s:State)
+priv fn fr_roots(rt:FileRuntime) -> Vec<str> needs {std.sys.Fs,std.sys.Env,std.os.Libc} fails {loeb.rt.RtError} {
+    let bundle = if rt.bundle == "" { fr_bundle()? } else { rt.bundle.clone() }
+    let roots:Vec<str> = [bundle]
+    roots.append_cloned(rt.search)
+    roots
+}
+
+priv fn fr_reset_vm(mut rt:FileRuntime) {
+    let files = std.mem.replace(mut rt.vm.ir.files,ModuleFiles {})
+    let shared = std.mem.replace(mut rt.vm.shared_files,Map.new())
+    rt.vm = loeb.rt.Vm {}
+    rt.vm.ir.files = move files
+    rt.vm.shared_files = move shared
+    rt.session = .None
+    rt.env = .Tagged(0)
+    rt.source_value = .Tagged(0)
+    rt.applied = 0
+    rt.restored = false
+}
+
+priv fn fr_error_reason(vm:loeb.rt.Vm,e:loeb.rt.RtError) -> str {
+    match e {
+        .Missing {name} => "file runtime: $name", .Timeout => "file runtime: step limit",
+        .Lean {value} => {
+            if (try vm.field(value,0)) is .Ok(msg) && (try rt_macro_text(vm,msg)) is .Ok(t) { "file runtime: $t" }
+            else { "file runtime Lean exception" }
+        },
+        .Panic => "file runtime VM panic: ${vm.ir.names.show(vm.last_function)}",
+    }
+}
+
+priv fn fr_start(mut rt:FileRuntime,s:State,use_saved:bool = true)
     needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
     // Bundled code is loaded from a separate search root. The module under
     // elaboration is never added to the interpreted environment.
-    let bundle = if rt.bundle == "" { fr_bundle()? } else { rt.bundle.clone() }
-    let roots:Vec<str> = [bundle.clone()]
-    roots.append_cloned(rt.search)
+    let roots = fr_roots(rt)?
+    let bundle = roots[0].clone()
     let ir_start = std.time.Timer.start()
     rt.vm.stdout_taken = true
-    rt.vm.fuel = 1000000000
+    rt.vm.fuel = FILE_STEPS
     rt.vm.aot_stack()
     if std.sys.Env.var("LOEB_AOT") is .Some(n) { rt.vm.aot.limit = std.num.parse_u64(n) ?? rt.vm.aot.limit; rt.vm.aot.off = rt.vm.aot.limit == 0 }
-    rt.restored = rt.vm.load_saved(roots,rt.started)
+    rt.restored = use_saved && rt.vm.load_saved(roots,rt.started)
     if !rt.restored { rt.vm.import_ir(roots,"FileRuntime")? }
     let own = rt.vm.ir.init_parts.len()
     for mod in rt.imports {
@@ -195,14 +230,18 @@ priv fn fr_commit(mut rt:FileRuntime,s:State,row:FileCommand,direct:u64)
     let candidate = if direct != 0 {
         let ds:Vec<loeb.rt.Value> = []
         let reused:Vec<loeb.rt.Value> = []
+        let rules:Vec<loeb.rt.Value> = []
         for i in 0..direct {
             ds.push(fr_direct_decl(mut rt.vm,s,ids[i])?)
             let n = s.env.consts[ids[i]].name
             if (s.scope.proof_cache.values_view().any { v => v == n }) { reused.push(rt.vm.lean_name(s.names,n)?) }
+            if s.tactics.rule_lemmas.contains(n) { rules.push(rt.vm.lean_name(s.names,n)?) }
         }
         let cached = rt.vm.alloc(.Array {items:move reused})
+        let marked = rt.vm.alloc(.Array {items:move rules})
         let arr = rt.vm.alloc(.Array {items:move ds})
-        let cmd = fr_command(s,row.cmd)
+        let sets:Vec<u64> = []
+        let cmd = fr_command(s,row.cmd,mut sets)
         let mods = s.stx_arg(cmd,0)
         let main = rt.vm.lean_name(s.names,s.env.consts[ids[direct-1]].name)?
         let attrs = fr_syntax(mut rt,s,s.stx_arg(s.stx_arg(mods,1),0))?
@@ -223,7 +262,10 @@ priv fn fr_commit(mut rt:FileRuntime,s:State,row:FileCommand,direct:u64)
             let row_mode = rt.vm.ctor(0,[fr_flag(abbreviation),fr_flag(command_present(s,s.stx_arg(mods,4))),fr_flag(hidden)],0)?
             mode = rt.vm.ctor(1,[row_mode],0)?
         }
-        fr_io(mut rt.vm,"Loeb.FileRuntime.add",[saved,pos,arr,main,cached,prot,attrs,inst,rfl,mode])?
+        let options:Vec<loeb.rt.Value> = []
+        for x in sets { options.push(fr_syntax(mut rt,s,x)?) }
+        let under = rt.vm.alloc(.Array {items:move options})
+        fr_io(mut rt.vm,"Loeb.FileRuntime.add",[saved,pos,arr,main,cached,marked,prot,attrs,inst,rfl,mode,under])?
     } else if fr_direct_variables(s,row.cmd) {
         let input = fr_syntax(mut rt,s,row.cmd)?
         fr_io(mut rt.vm,"Loeb.FileRuntime.addVariables",[saved,pos,input,.Tagged(row.scope)])?
@@ -269,10 +311,18 @@ priv fn fr_syntax(mut rt:FileRuntime,s:State,stx:u64) -> loeb.rt.Value fails {lo
     input
 }
 
-/// The command after `variable ... in`, which matters only for the elaboration.
-priv fn fr_command(s:State,stx:u64) -> u64 {
+/// The command after `variable ... in`, which matters only for the elaboration, and after
+/// `set_option ... in`. The latter go to `sets`, the outer one first.
+priv fn fr_command(s:State,stx:u64,mut sets:Vec<u64>) -> u64 {
     let cmd = stx
-    while s.names.show(s.stx_kind(cmd)) == "Lean.Parser.Command.in" && s.names.show(s.stx_kind(s.stx_arg(cmd,0))) == "Lean.Parser.Command.variable" {cmd = s.stx_arg(cmd,2)}
+    while s.names.show(s.stx_kind(cmd)) == "Lean.Parser.Command.in" {
+        match s.names.show(s.stx_kind(s.stx_arg(cmd,0))) {
+            "Lean.Parser.Command.variable" => {},
+            "Lean.Parser.Command.set_option" => sets.push(s.stx_arg(cmd,0)),
+            _ => break,
+        }
+        cmd = s.stx_arg(cmd,2)
+    }
     cmd
 }
 
@@ -357,7 +407,8 @@ priv fn fr_is_rfl(s:State,stx:u64) -> bool {
 /// The matchers in a proof have no use outside of it: Lean drops their cache with the branch of the
 /// proof, and nothing calls their code. A statement or an attribute could look at one.
 priv fn fr_direct(s:State,row:FileCommand,ids:Vec<u64>) -> u64 {
-    let cmd = fr_command(s,row.cmd)
+    let sets:Vec<u64> = []
+    let cmd = fr_command(s,row.cmd,mut sets)
     let kind = s.names.show(s.stx_kind(cmd))
     let d = s.stx_arg(cmd,1)
     if kind != "lemma" {
@@ -415,16 +466,17 @@ priv fn fr_reads_statement(s:State,attrs:u64) -> bool {
     true
 }
 
-priv fn fr_update(mut rt:FileRuntime,s:State)
+priv fn fr_update(mut rt:FileRuntime,s:State,use_saved:bool = true)
     needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
     if rt.session.is_none() {
         let start = std.time.Timer.start()
-        fr_start(mut rt,s)?
+        fr_start(mut rt,s,use_saved)?
         rt.initialized_ns = start.elapsed_ns()
     }
     while rt.applied < rt.journal.len() {
         let row = rt.journal[rt.applied]
         let start = std.time.Timer.start()
+        rt.vm.fuel = FILE_STEPS
         let count = fr_direct(s,row,rt.ids.slice(row.first,row.last))
         fr_commit(mut rt,s,row,count)?
         rt.synchronized_ns += start.elapsed_ns()
@@ -432,20 +484,35 @@ priv fn fr_update(mut rt:FileRuntime,s:State)
     }
 }
 
+/// Evict the saved heap file and rebuild `rt` cleanly from `.ir` once when a restored VM faults.
+pub fn file_runtime_recover_heap(mut rt:FileRuntime,s:State) -> bool
+    needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} {
+    if !rt.restored { return false }
+    if (try fr_roots(rt)) is .Ok(roots) { loeb.rt.heap_remove(roots) }
+    fr_reset_vm(mut rt)
+    rt.blocked = .None
+    let rebuilt = try fr_update(mut rt,s,false)
+    rt.vm.fuel = FILE_STEPS
+    if rebuilt is .Err(e) {
+        let reason = fr_error_reason(rt.vm,e)
+        file_runtime_unavailable(mut rt,reason)
+        return false
+    }
+    true
+}
+
 pub fn file_runtime_prepare(mut rt:FileRuntime,s:State)
     needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {ElabError} {
     if rt.blocked is .Some(reason) {fail .Unsupported(reason.clone())}
-    rt.vm.fuel = 1000000000
-    let result = try { fr_update(mut rt,s)?; rt.vm.undo_begin()? }
+    let result = try { fr_update(mut rt,s,true)?; rt.vm.undo_begin()? }
+    if result is .Err(_) && rt.restored {
+        if (try fr_roots(rt)) is .Ok(roots) { loeb.rt.heap_remove(roots) }
+        fr_reset_vm(mut rt)
+        result = try { fr_update(mut rt,s,false)?; rt.vm.undo_begin()? }
+    }
+    rt.vm.fuel = FILE_STEPS
     if result is .Err(e) {
-        let reason = match e {
-            .Missing {name} => "file runtime: $name", .Timeout => "file runtime timeout",
-            .Lean {value} => {
-                if (try rt.vm.field(value,0)) is .Ok(msg) && (try rt_macro_text(rt.vm,msg)) is .Ok(t) { "file runtime: $t" }
-                else { "file runtime Lean exception" }
-            },
-            .Panic => "file runtime VM panic: ${rt.vm.ir.names.show(rt.vm.last_function)}",
-        }
+        let reason = fr_error_reason(rt.vm,e)
         file_runtime_unavailable(mut rt,reason)
         fail .Unsupported(move reason)
     }

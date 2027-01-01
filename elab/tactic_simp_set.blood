@@ -7,6 +7,8 @@ priv enum TacticSimpOrigin { Decl { name: u64, inv: bool }, Local { id: u64 }, T
 priv struct TacticSimpThm {
     proof: u64, params: Vec<u64> = [], priority: u64 = 1000, perm: bool = false, rfl: bool = false,
     origin: TacticSimpOrigin = .Term, dead: bool = false,
+    /// The index path, when the statement has `no_index` parts.
+    path: Vec<InstanceKey> = [],
 }
 
 /// Lean's Simp.Config, for the options that can change.
@@ -218,6 +220,7 @@ priv fn tactic_simp_insert(mut s: State, mut set: TacticSimpSet, move thm: Tacti
     if thm.origin is .Decl { name,inv } { let _ = set.erased.remove((name,inv)); if inv { let _ = set.erased.insert((name,false)) } }
     let ty = infer_type(mut s,thm.proof)?
     let (path,perm) = tactic_simp_keys(mut s,ty,indexed)?
+    if !thm.path.is_empty() { path = thm.path.clone() }
     thm.perm = perm
     thm.rfl = tactic_rfl_proof(mut s,ty,thm.proof,tactic_use_backward(mut s))
     // DiscrTree.insertVal replaces a theorem with the same proof.
@@ -264,33 +267,37 @@ priv fn tactic_simp_add_const(mut s: State, name: u64, inv: bool, post: bool, pr
     }
     let eq = tactic_app_of(mut s,body,"Eq",3).is_some()
     s.ctx = 0
-    if eq && !inv { return tactic_simp_insert(mut s,mut set,TacticSimpThm { proof: val,params: move params,priority,origin },true,post)? }
-    for p in tactic_simp_preprocess(mut s,val,inv)? {
-        let lemma = tactic_simp_lemma(mut s,p,params,inv && tactic_is_defeq(mut s,name))?
-        tactic_simp_insert(mut s,mut set,TacticSimpThm { proof: lemma,params: params.clone(),priority,origin },true,post)?
+    let paths = tactic_noindex_paths(mut s,name,inv)?
+    if eq && !inv { return tactic_simp_insert(mut s,mut set,TacticSimpThm { proof: val,params: move params,priority,origin,path: paths.get_cloned(0) ?? [] },true,post)? }
+    let rules = command_simp_split(mut s,val,s.env.consts[id].ty,inv)?
+    for i in 0..rules.len() {
+        let (p,statement) = rules[i]
+        let lemma = tactic_simp_lemma(mut s,p,statement,params,inv && tactic_is_defeq(mut s,name))?
+        tactic_simp_insert(mut s,mut set,TacticSimpThm { proof: lemma,params: params.clone(),priority,origin,path: paths.get_cloned(i) ?? [] },true,post)?
     }
 }
 
 /// mkAuxLemma: the same statement is declared once in a declaration.
-priv fn tactic_simp_lemma(mut s: State, value: u64, params: Vec<u64>, defeq: bool) -> u64 fails { ElabError } {
-    let ty = instantiate_mvars(mut s,infer_type(mut s,value)?)?
+priv fn tactic_simp_lemma(mut s: State, value: u64, ty: u64, params: Vec<u64>, defeq: bool) -> u64 fails { ElabError } {
     let levels = s.terms.list([s.terms.level(.Param { name: n }) for n in params])
     let owner = s.matching.decl_name
     if owner == 0 { return value }
-    let key = (owner,ty)
-    let known = s.tactics.simp_lemmas.get_cloned(key) ?? 0
-    // An earlier declaration can have made the same lemma, also in its header. No tactic block exports.
-    let shared = command_proof_key(mut s,ty)
-    if known == 0 { known = command_aux_known(s,shared,s.scope.module_mode,params) }
+    let shared = attr_rule_key(mut s,ty,defeq)
+    let key = (owner,shared)
+    // Only the block of an exposed value that is no proof exports: what it makes is public.
+    let hides = s.scope.module_mode && !scope_exports(s)
+    let known = if hides == s.scope.module_mode { s.tactics.simp_lemmas.get_cloned(key) ?? 0 } else { 0 }
+    // An earlier declaration can have made the same lemma, also in its header.
+    if known == 0 { known = command_aux_known(s,shared,hides,params) }
     if known == 0 || s.env.by_name.get_cloned(known).is_none() {
-        // A tactic block does not export, so its lemmas are private in a module.
-        let hidden = s.scope.module_mode && command_project(s.names,owner) != s.name("_private")
+        let hidden = hides && command_project(s.names,owner) != s.name("_private")
         let (name,index) = match_aux_name(mut s,if hidden { command_private_name(mut s,owner) } else { owner },"_simp")?
         known = name
         let id = s.add_const(ConstInfo { name: known,params: params.clone(),ty,kind: .Theorem { value } })
         match_aux_added(mut s,known,index,id,false)
-        s.tactics.simp_lemmas.insert(key,known)
-        s.scope.proof_cache.insert((shared,s.scope.module_mode),known)
+        if hides == s.scope.module_mode { s.tactics.simp_lemmas.insert(key,known) }
+        s.scope.proof_cache.insert((shared,hides),known)
+        attr_rule_made(mut s,known,defeq)
         if defeq { tactic_tag(mut s,"defeq",known) }
         command_infer_defeq(mut s,known)?
     }
@@ -363,6 +370,8 @@ priv fn tactic_simp_ident(mut s: State, id: u64, mut set: TacticSimpSet, post: b
     let target = s.terms_elab.preresolved.get_cloned(id) ?? 0
     if target == 0 {
         if term_local(mut s,name) is .Some(x) { return .Some(x) }
+        // A name of a macro with fields behind the declaration or variable is a term.
+        if s.terms_elab.section_fields.contains(id) || parser_ident_resolutions(s,id).any({ r => r is .Decl { fields, .. } && !fields.is_empty() }) { return .Some(0) }
         let found = [r.0 for r in resolve_global(mut s,name)? if r.1 == 0]
         if found.len() > 1 { fail .Unsupported("ambiguous simp argument") }
         if found.is_empty() {
