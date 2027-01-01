@@ -6,9 +6,11 @@ library in LEAN_PATH. Accept.lean must pass as a whole; the false goal must stay
 SetTerms.lean needs Mathlib: compare it with bench/elab/compare.py --strict.
 """
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 
@@ -31,6 +33,25 @@ def check_failed(binary):
     print("ok: failed commands leave no trace")
 
 
+def check_logged(binary):
+    """An error that a tactic logs makes the command fail, unless Lean went back behind the tactic."""
+    lean = ["elan", "run", "leanprover/lean4:v4.35.0", "lean"]
+    cases = {"a": ("logs", False), "b": ("first | logs | trivial", False), "c": ("first | logs_and_throws | trivial", True), "d": ("trivial", True)}
+    with tempfile.TemporaryDirectory() as d:
+        subprocess.run([*lean, "-o", f"{d}/Logged.olean", str(HERE/"Logged.lean")], check=True)
+        file = Path(d, "Case.lean")
+        file.write_text("import Logged\n" + "".join(f"theorem {n} : True := by {t}\n" for n, (t, _) in cases.items()))
+        path = [d, *os.environ["LEAN_PATH"].split(":")]
+        p = subprocess.run([binary, str(file), *(a for x in path if x for a in ("--search", x))], text=True, capture_output=True)
+        rows = {c["name"]: c["status"] for c in map(json.loads, p.stdout.splitlines()[1:])}
+        q = subprocess.run([*lean, str(file)], env={**os.environ, "LEAN_PATH": ":".join(path)}, text=True, capture_output=True)
+        refused = {int(line.split(":")[1]) for line in q.stdout.splitlines() if ": error: " in line}
+    for i, (n, (_, good)) in enumerate(cases.items()):
+        if (i + 2 in refused) == good or (rows.get(n) == "ok") != good or (not good and "logged" not in rows[n]):
+            sys.exit(f"Logged.lean: {n}: {rows.get(n)}, Lean: {q.stdout}")
+    print("ok: a logged error makes the command fail")
+
+
 def main():
     if sys.argv[2:] == ["failed"]:
         return check_failed(sys.argv[1])
@@ -45,6 +66,7 @@ def main():
     if simprocs:
         sys.exit(f"Simprocs.lean: {simprocs}")
     print("ok: five declarations accepted, the false goal refused, simprocs accepted")
+    check_logged(sys.argv[1])
 
 
 if __name__ == "__main__":
