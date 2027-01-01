@@ -370,11 +370,10 @@ where
           go n (todo.eraseIdxIfInBounds i) (hs.push h) (gs.push ⟨position, natural, order, values⟩)
     return none
 
-/-- The open universe levels of the native side arrive as parameters `_runtimeUniverse.i`. The
-    elaborator of a term may assign them, so they are metavariables while it runs. -/
-private def openLevels (isTerm : Bool) (scope : DispatchScope) (target : Expr) :
+/-- The open universe levels of the native side arrive as parameters `_runtimeUniverse.i`. An
+    elaborator may assign them and sorts them behind parameters, so they are metavariables while it runs. -/
+private def openLevels (scope : DispatchScope) (target : Expr) :
     MetaM (List (Name × Level) × DispatchScope × Expr) := do
-  unless isTerm do return ([], scope, target)
   let (opened, universes) := scope.universes.partition (· matches .num (.str .anonymous "_runtimeUniverse") _)
   let levels ← opened.mapM fun u => return (u, ← mkFreshLevelMVar)
   return (levels, { scope with universes }, target.instantiateLevelParams opened (levels.map (·.2)))
@@ -400,7 +399,7 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
     else
       unless !(Elab.Tactic.tacticElabAttribute.getEntries (← getEnv) stx.getKind).isEmpty do
         return none
-    let (levels, scope, target) ← openLevels isTerm scope target
+    let (levels, scope, target) ← openLevels scope target
     let (out, ext) ← withoutModifyingEnv' <| withLocals target hidden (fun xs body => do
       let (val, goals) ← if isTerm then do
         let v ← Elab.Term.TermElabM.run' (Elab.Term.elabTermAndSynthesize stx (if hasExpected then some body else none))
@@ -409,15 +408,18 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
       else do
         let hole ← mkFreshExprMVar (if scope.lifted == 1 then Elab.Term.mkNoImplicitLambdaAnnotation body else body) .syntheticOpaque
         let (rest, _) ← Elab.runTactic hole.mvarId! stx ctx {levelNames := scope.universes}
+        closeLevels levels
         let some r ← abstractRemaining xs hole rest | return none
         pure r
       closeLevels levels
       let val ← instantiateMVars val
       let ty ← instantiateMVars (← inferType val)
+      let solved := hasExpected && !isTerm && goals.isEmpty
       -- For a term the expected type is a hint, as for `elabTerm`; the caller compares the types.
-      if hasExpected && !isTerm && goals.isEmpty then unless ← isDefEq ty body do
+      if solved then unless ← isDefEq ty body do
         gap.set (some "compiled result has wrong type")
         return none
+      let ty ← if solved then instantiateMVars body else pure ty
       let val ← instantiateMVars (← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false))
       let ty ← instantiateMVars (← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false))
       if val.hasMVar || ty.hasMVar || val.hasFVar || ty.hasFVar || val.hasSorry || ty.hasSorry then
