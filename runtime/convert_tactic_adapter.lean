@@ -105,6 +105,8 @@ structure Answer where
   remaining : Array Residual
   aux : Array AuxTheorem
   auxIdx : Nat
+  /-- The universe names afterwards, the oldest first: an elaborator as `Type*` adds one. -/
+  levels : Array Name
   /-- The first error that the code logged without an exception, or the empty string. -/
   logged : String
 
@@ -375,20 +377,23 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
       unless !(Elab.Tactic.tacticElabAttribute.getEntries (← getEnv) stx.getKind).isEmpty do
         return none
     let (out, ext) ← withoutModifyingEnv' <| withLocals target hidden (fun xs body => do
-      let (val, goals) ← if isTerm then do
-        let v ← Elab.Term.TermElabM.run' (Elab.Term.elabTermAndSynthesize stx (if hasExpected then some body else none))
+      let (val, goals, levels) ← if isTerm then do
+        let (v, s) ← Elab.Term.TermElabM.run (Elab.Term.elabTermAndSynthesize stx (if hasExpected then some body else none))
           ctx {levelNames := scope.universes}
-        pure (v, #[])
+        pure (v, #[], s.levelNames)
       else do
         let hole ← mkFreshExprMVar (if scope.lifted == 1 then Elab.Term.mkNoImplicitLambdaAnnotation body else body) .syntheticOpaque
-        let (rest, _) ← Elab.runTactic hole.mvarId! stx ctx {levelNames := scope.universes}
-        let some r ← abstractRemaining xs hole rest | return none
-        pure r
-      let val ← instantiateMVars val
-      let ty ← instantiateMVars (← inferType val)
-      if hasExpected && goals.isEmpty then unless ← isDefEq ty body do
+        let (rest, s) ← Elab.runTactic hole.mvarId! stx ctx {levelNames := scope.universes}
+        let some (v, goals) ← abstractRemaining xs hole rest | return none
+        pure (v, goals, s.levelNames)
+      let levels := levels.reverse.toArray
+      let ty ← inferType val
+      -- The expected type of a term is a hint: the caller adds the coercion.
+      if hasExpected && goals.isEmpty then unless (← isDefEq ty body) || isTerm do
         gap.set (some "compiled result has wrong type")
         return none
+      let val ← instantiateMVars val
+      let ty ← instantiateMVars ty
       let val ← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false)
       let ty ← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false)
       if val.hasMVar || ty.hasMVar || val.hasFVar || ty.hasFVar || val.hasSorry || ty.hasSorry then
@@ -403,8 +408,8 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
           let text ← msg.data.toString
           pure (if text.isEmpty then "error without a text" else text)
         | none => pure ""
-      return some (val,ty,goals,logged)) #[] hidden.size
-    let some (val,ty,goals,logged) := out | return none
+      return some (val,ty,goals,levels,logged)) #[] hidden.size
+    let some (val,ty,goals,levels,logged) := out | return none
     let auxIdx := (← getDeclNGen).idx
     if !scope.declName.isAnonymous then
       match newConstants (← getEnv) ext with
@@ -412,7 +417,7 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
         if aux.any fun d => d.type.hasSorry || d.value.hasSorry then
           gap.set (some "incomplete compiled result")
           return none
-        return some ⟨val, ty, goals, aux, auxIdx, logged⟩
+        return some ⟨val, ty, goals, aux, auxIdx, levels, logged⟩
       | .error n =>
         unless ← isProp ty do
           gap.set (some s!"{stx.getKind} made the constant {n}")
@@ -420,7 +425,7 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
     let old := (← getEnv).toKernelEnv
     for (n, c) in ext.toKernelEnv.constants.map₂.toList do
       if c matches .axiomInfo _ && (old.find? n).isNone then gap.set (some s!"a tactic adds the axiom {n}")
-    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx, logged⟩
+    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx, levels, logged⟩
   if let some text ← gap.get then throw <| IO.Error.unsupportedOperation 0 text
   let some answer := r | throw <| IO.Error.unsupportedOperation 0 s!"unhandled syntax or residual goals: {stx.getKind}"
   return answer
