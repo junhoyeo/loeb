@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from speed import environment, lean_commands, offsets, own_ratio, verdict
+from compare import HERE
 from measure import MODULES
 from speed_bases import flagged, kind, search
 from speed_commands import by_cause
@@ -72,6 +73,11 @@ class Speed(unittest.TestCase):
         self.assertEqual(kind("/-- a def -/\n@[simp, foo [a]] private\nnoncomputable abbrev x := 1"), "abbrev")
         self.assertEqual(kind("set_option a.b true in\n-- why\nopen Foo in theorem x : y := z"), "theorem")
         self.assertEqual(kind("open Foo\n\nlemma in_x"), "open")
+        self.assertEqual(kind("scoped[Foo] attribute [simp] x"), "attribute")
+
+    def test_no_file_twice(self):
+        modules = json.loads((HERE / "speed-bases.json").read_text())["modules"]
+        self.assertEqual(len(modules), len(set(modules)))
 
     def test_the_first_slow_commit(self):
         for first in range(5):
