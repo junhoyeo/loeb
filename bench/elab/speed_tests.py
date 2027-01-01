@@ -10,7 +10,7 @@ from unittest.mock import patch
 from speed import environment, lean_commands, offsets, own_ratio, verdict
 from compare import HERE
 from measure import MODULES
-from speed_bases import flagged, kind, search
+from speed_bases import flagged, kind, least, search
 from speed_commands import by_cause
 from speed_gate import GROUPS, judge
 from speed_report import mean
@@ -68,6 +68,13 @@ class Speed(unittest.TestCase):
         old = {k: {"ms": ms} for k, ms in {1: 80, 2: 100, 3: 20, 4: 9000}.items()}
         new = {k: {"ms": ms} for k, ms in {1: 120, 2: 149, 3: 90, 4: 8000, 5: 500}.items()}
         self.assertEqual(flagged(old, new), {1: (80, 120)})
+
+    def test_the_least_time_counts(self):
+        row = lambda ms: {"name": "x", "ms": ms}
+        full = {"ok": {1: row(5), 9: row(7)}, "starts": [1, 4, 9], "failed": {4: "why"}}
+        cut = {"ok": {1: row(3)}, "starts": [1], "failed": {}}
+        self.assertEqual(least([cut, full]), {**full, "ok": {1: row(3), 9: row(7)}})
+        self.assertEqual(full["ok"][1]["ms"], 5)
 
     def test_kind_of_a_command(self):
         self.assertEqual(kind("/-- a def -/\n@[simp, foo [a]] private\nnoncomputable abbrev x := 1"), "abbrev")
