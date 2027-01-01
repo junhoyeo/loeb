@@ -66,16 +66,21 @@ priv fn induct_contains(ts: Terms, t: u64, names: Vec<u64>, mut cache: Map<u64, 
     b
 }
 
-priv fn induct_indices(s: State, t: u64, names: Vec<u64>, params: Vec<u64>, levels: u64) -> (u64, Vec<u64>) fails { ElabError } {
-    let .Const { name, levels: us } = s.terms.at(s.terms.head(t)) else { fail .Unsupported("inductive application head") }
+/// The kernel's is_valid_ind_app: a type of the block at its parameters, whose indices do not mention
+/// the block. The result is the position of the type and the indices.
+priv fn induct_valid_app(s: State, t: u64, names: Vec<u64>, params: Vec<u64>, levels: u64, ms: Vec<InductMotive>, mut cache: Map<u64, bool>) -> Option<(u64, Vec<u64>)> {
+    let .Const { name, levels: us } = s.terms.at(s.terms.head(t)) else { return .None }
+    let .Some(i) = names.find_index({ n => n == name }) else { return .None }
     let args = s.terms.args(t)
-    if us != levels || args.len() < params.len() || args.slice(0, params.len()) != params {
-        fail .Unsupported("nonuniform inductive application")
-    }
-    for i in 0..names.len() {
-        if names[i] == name { return (i, args.slice(params.len(), args.len())) }
-    }
-    fail .Unsupported("constructor result or nested recursive occurrence")
+    if us != levels || args.len() != params.len() + ms[i].indices.len() || args.slice(0, params.len()) != params { return .None }
+    let indices = args.slice(params.len(), args.len())
+    for j in indices { if induct_contains(s.terms, j, names, mut cache) { return .None } }
+    .Some((i, move indices))
+}
+
+/// The kernel reduces a field only to find the block in it, so other types stay as they are.
+priv fn induct_whnf(mut s: State, t: u64) -> u64 fails { ElabError } {
+    if s.terms.at(t) is .Pi { .. } { t } else { whnf(mut s, t, .Irreducible)? }
 }
 
 priv struct InductMotive { indices: Vec<u64>, major: u64, motive: u64 }
@@ -87,22 +92,28 @@ priv fn induct_mk_minor(mut s: State, c: InductCtor, owner: u64, names: Vec<u64>
     let fields: Vec<u64> = []
     let ty = induct_apply_pi(mut s.terms, c.ty, params)?
     let result = induct_open(mut s, ty, mut fields, std.u64.MAX, true)
-    let (idx, js) = induct_indices(s, result, names, params, us)?
-    if idx != owner || js.len() != ms[idx].indices.len() { fail .Unsupported("constructor return indices") }
-    for j in js { if induct_contains(s.terms, j, names, mut cache) { fail .Unsupported("recursive constructor index") } }
+    let label = s.names.show(c.name)
     let ihs: Vec<InductIH> = []
     let bs = fields.clone()
-    for field in fields {
+    for i in 0..fields.len() {
+        let field = fields[i]
         let decl = induct_decl(s, field)?
         if !induct_contains(s.terms, decl.ty, names, mut cache) { continue }
+        // check_positivity
+        let arg = "arg #${params.len() + i + 1} of '$label'"
         let xs: Vec<u64> = []
-        let target = induct_open(mut s, decl.ty, mut xs, std.u64.MAX, true)
-        for x in xs {
-            if induct_contains(s.terms, induct_decl(s, x)?.ty, names, mut cache) { fail .Unsupported("negative inductive occurrence") }
+        let target = induct_whnf(mut s, decl.ty)?
+        while s.terms.at(target) is .Pi { name, info, ty: dom, body } {
+            if !induct_contains(s.terms, target, names, mut cache) { break }
+            if induct_contains(s.terms, dom, names, mut cache) { fail .Message { text: "$arg has a non positive occurrence of the datatypes being declared", pos: 0 } }
+            let x = induct_local(mut s, name, induct_consume_annotations(mut s, dom), info)
+            xs.push(x)
+            target = induct_whnf(mut s, s.terms.instantiate(body, [x]))?
         }
-        let (k, indices) = induct_indices(s, target, names, params, us)?
-        if indices.len() != ms[k].indices.len() { fail .Unsupported("partial recursive occurrence") }
-        for j in indices { if induct_contains(s.terms, j, names, mut cache) { fail .Unsupported("nested recursive index") } }
+        if !induct_contains(s.terms, target, names, mut cache) { continue }
+        let .Some((k, indices)) = induct_valid_app(s, target, names, params, us, ms, mut cache) else {
+            fail .Message { text: "$arg contains a non valid occurrence of the datatypes being declared", pos: 0 }
+        }
         let major = s.terms.apps(field, xs)
         let motive = s.terms.apps(ms[k].motive, indices)
         let ih_ty = s.terms.apps(motive, [major])
@@ -112,6 +123,8 @@ priv fn induct_mk_minor(mut s: State, c: InductCtor, owner: u64, names: Vec<u64>
         bs.push(binder)
         ihs.push(InductIH { target: k, args: move xs, indices: move indices, major, binder })
     }
+    let .Some((idx, js)) = induct_valid_app(s, result, names, params, us, ms, mut cache) else { fail .Message { text: "invalid return type for '$label'", pos: 0 } }
+    if idx != owner { fail .Message { text: "invalid return type for '$label'", pos: 0 } }
     let ctor = s.terms.mk(.Const { name: c.name, levels: us })
     let cp = s.terms.apps(ctor, params)
     let applied = s.terms.apps(cp, fields)
@@ -196,7 +209,9 @@ priv fn induct_recursors(mut s: State, specs: Vec<InductSpec>, universes: Vec<u6
         let body = induct_apply_pi(mut s.terms, specs[i].ty, params)?
         let result = induct_open(mut s, body, mut indices, std.u64.MAX, true)
         let .Sort(level) = s.terms.at(result) else { fail .Unsupported("inductive result sort") }
-        if result_level is .Some(l) && l != level { fail .Unsupported("mutual inductive result universes") }
+        if result_level is .Some(l) && l != level && !is_def_eq(mut s, s.terms.mk(.Sort(l)), result, .Irreducible)? {
+            fail .Message { text: "mutually inductive types must live in the same universe", pos: 0 }
+        }
         if i == 0 && induct_large_elim(mut s, specs, universes, params, level)? {
             let n = s.name("u")
             let j: u64 = 1

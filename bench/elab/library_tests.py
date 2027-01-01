@@ -109,6 +109,8 @@ class Survey(unittest.TestCase):
         root,stop=res["events"]
         self.assertEqual((root["name"],root["command"]),("Alpha",3))
         self.assertEqual((stop["name"],stop["command"],stop["unvisited_suffix"]),("Gamma",1,2))
+        self.assertEqual([(e["blocked"],len(e["names"])) for e in res["events"]],[(3,3),(3,3)])
+        self.assertIn("Alpha.aux",root["names"])
         ranked=ranked_causes([dict(module="Probe",roots=res)])
         self.assertEqual(sum(g["blocked"] for g in ranked),6)
         self.assertTrue(all(len(g["examples"])<=3 for g in ranked))
