@@ -60,9 +60,10 @@ REPLAY = [
      f"        let begun = {NOW}\n        let attempt = try elab_command(mut s,cmd)\n        if proofs != 0 {{ rt.t_again += {NOW}-begun }}\n"),
     ("        file_runtime_prepare(mut rt,baseline)?\n",
      "        let vk0 = rt.vm.t_kernel\n        let start0 = rt.t_start\n        file_runtime_prepare(mut rt,baseline)?\n        rt.t_vk_sync += rt.vm.t_kernel-vk0\n"),
-    ("        let trial_kernel = b.clone()\n",
-     f"        let c0 = {NOW}\n        let trial_kernel = b.clone()\n        let c1 = {NOW}\n        rt.t_copies += c1-c0\n        let vk1 = rt.vm.t_kernel\n"),
-    ("token)\n        if rt.vm.broken is", f"token)\n        rt.t_service += {NOW}-c1\n        rt.t_vk_service += rt.vm.t_kernel-vk1\n        if rt.vm.broken is"),
+    ("        let bmark = b.save()?\n",
+     f"        let c0 = {NOW}\n        let bmark = b.save()?\n        let c1 = {NOW}\n        rt.t_copies += c1-c0\n        let vk1 = rt.vm.t_kernel\n"),
+    ("        let restored = try b.restore(bmark)\n        if restored is .Err(_) {",
+     f"        let restored = try b.restore(bmark)\n        rt.t_service += {NOW}-c1\n        rt.t_vk_service += rt.vm.t_kernel-vk1\n        if restored is .Err(_) {{"),
     ("        module_continue(mut s,baseline.clone())?\n        s.tactics.compiled = move cache\n",
      f"        let c2 = {NOW}\n        module_continue(mut s,baseline.clone())?\n        s.tactics.compiled = move cache\n        rt.t_copies += {NOW}-c2\n"),
 ]

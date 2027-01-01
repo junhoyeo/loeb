@@ -145,3 +145,143 @@ test "bridge save and restore enforce LIFO ordering and single use" {
     b.restore(m1)?
     assert b.admitted.is_empty()
 }
+
+priv fn compiled_driver_stub_setup(const_name: str, ty_name: str) -> (State, Bridge, FileRuntime, u64)
+    needs { std.sys.Fs, std.sys.Env } fails { ElabError, loeb.rt.RtError } {
+    let src = "prelude\nimport Init.Omega\naxiom P : Prop\naxiom p : P\naxiom Q : Prop\naxiom q : Q\ntheorem ok1 : P := by omega\n"
+    let s = State.new()
+    s.fuel = 1000000
+    s.scope.main_module = s.name("DriverRollback")
+    s.parser.source = src.clone()
+    s.parser.prepare_runtime = false
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+    let (imports, at) = parse_header(mut s, src)?
+    for m in imports { import_module(mut s, [path.clone()], m)? }
+    parser_prepare_imports(mut s)?
+    let pos = at
+    let cmd = 0u64
+    for i in 0..5 {
+        let .Some((c, next)) = parse_command(mut s, src, pos)? else { fail ElabError.Unsupported("parse failed") }
+        pos = next
+        if i < 4 { elab_command(mut s, c)? } else { cmd = c }
+    }
+    let rt = file_runtime_new(s, src, "DriverRollback.lean", [], imports)
+    rt.session = .Some(.Tagged(0))
+    let val = rt.vm.ctor(4, [compiled_vm_name(mut rt.vm, const_name)?, .Tagged(0)], 8)?
+    let ty = rt.vm.ctor(4, [compiled_vm_name(mut rt.vm, ty_name)?, .Tagged(0)], 8)?
+    let goals = rt.vm.alloc(.Array { items: [] })
+    let aux = rt.vm.alloc(.Array { items: [] })
+    let logged = rt.vm.alloc(.String { text: "" })
+    let pair = rt.vm.ctor(0, [val, ty, goals, aux, .Tagged(1), logged], 0)?
+    let res_val = rt.vm.ctor(0, [pair, .Tagged(0)], 0)?
+    rt.vm.persist(res_val)?
+    let stub_const = rt.vm.ir.names.of("Loeb.Test.stubAnswer")
+    rt.vm.constants.insert(stub_const, res_val)
+    rt.vm.ir.decls.insert(stub_const, loeb.rt.IrDecl { params: [], types: [], result: 8, body: 0, image: 0, ext: .None })
+    let s0 = rt.vm.ir.code.len()
+    rt.vm.ir.code.push(.Let { x: 9, ty: 8, op: .Call { name: stub_const, args: [] }, next: s0 + 1, tail: false })
+    rt.vm.ir.linked.push(0)
+    rt.vm.ir.code.push(.Ret { x: 9 })
+    rt.vm.ir.linked.push(0)
+    rt.vm.ir.decoded.insert((0, s0), s0)
+    rt.vm.ir.decoded.insert((0, s0 + 1), s0 + 1)
+    let run_id = rt.vm.ir.names.of("Loeb.Runtime.runRegistered")
+    rt.vm.ir.decls.insert(run_id, loeb.rt.IrDecl {
+        params: [1, 2, 3, 4, 5, 6, 7, 8],
+        types: [8, 8, 8, 8, 8, 8, 8, 8],
+        result: 8,
+        body: s0,
+        image: 0,
+        ext: .None,
+    })
+    for (cname, ctag) in [("Lean.Name.str._override", 1u64), ("Lean.Name.num._override", 2u64), ("Lean.Expr.const._override", 4u64)] {
+        let cid = rt.vm.ir.names.of(cname)
+        let cs = rt.vm.ir.code.len()
+        rt.vm.ir.code.push(.Let {
+            x: 3, ty: 8,
+            op: .Make { ctor: loeb.rt.Ctor { tag: ctag, fields: 2, words: 0, bytes: 8 }, args: [1, 2] },
+            next: cs + 1, tail: false,
+        })
+        rt.vm.ir.linked.push(0)
+        rt.vm.ir.code.push(.Ret { x: 3 })
+        rt.vm.ir.linked.push(0)
+        rt.vm.ir.decoded.insert((0, cs), cs)
+        rt.vm.ir.decoded.insert((0, cs + 1), cs + 1)
+        rt.vm.ir.decls.insert(cid, loeb.rt.IrDecl {
+            params: [1, 2], types: [8, 8], result: 8, body: cs, image: 0, ext: .None,
+        })
+    }
+    let b = Bridge.new(100000)
+    (move s, move b, move rt, cmd)
+}
+
+test "command_replay_tactics rolls back bridge after success and keeps real kernel admission alive" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        let (s, b, rt, cmd) = compiled_driver_stub_setup("p", "P")?
+        let first = command_replay_tactics(mut s, mut b, mut rt, cmd)?
+        let .Some(ok_id) = find_const(mut s, s.name("ok1"))? else { assert false; return }
+        assert ok_id >= first
+        // Speculative admission of `P` and `p` during `compiled_service_request` must be rolled back.
+        assert b.admitted.is_empty()
+        // Real kernel admission afterwards must actually check and admit `ok1` and its dependencies.
+        let visiting: Set<u64> = Set.new()
+        command_admit_tree(mut b, mut s, ok_id, mut visiting)?
+        assert b.admitted.contains(ok_id)
+    }
+}
+
+test "command_replay_tactics rolls back bridge on service error and on broken VM" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        // Service error: stub returns `q : Q` for target `P`; compiled_check_aux admits P/Q/q then fails.
+        let (s1, b1, rt1, cmd1) = compiled_driver_stub_setup("q", "Q")?
+        let out1 = try command_replay_tactics(mut s1, mut b1, mut rt1, cmd1)
+        assert out1 is .Err(.Kernel { error: .TypeMismatch, .. })
+        assert b1.admitted.is_empty()
+        assert find_const(mut s1, s1.name("ok1"))?.is_none()
+
+        // Broken VM: stub returns valid `p : P` while `rt.vm.broken` is set; restore must run before exit.
+        let (s2, b2, rt2, cmd2) = compiled_driver_stub_setup("p", "P")?
+        rt2.vm.broken = .Some("injected fault")
+        let out2 = try command_replay_tactics(mut s2, mut b2, mut rt2, cmd2)
+        assert out2 is .Err(.Unsupported(what)) && what == "file runtime: injected fault"
+        assert b2.admitted.is_empty()
+        assert rt2.blocked.is_some()
+    }
+}
+
+test "command_restore_after_service resets bridge on restore failure and guards underflow" {
+    // 1. Failed restore resets `b` and propagates the restore error.
+    let (s, b, p_id, q_id, _) = compiled_wrong_answer_fixture()
+    let visiting: Set<u64> = Set.new()
+    command_admit_tree(mut b, mut s, p_id, mut visiting)?
+    let bmark = b.save()?
+    let v2: Set<u64> = Set.new()
+    command_admit_tree(mut b, mut s, q_id, mut v2)?
+    let _ = b.save()?
+    let rt = file_runtime_new(s, "", "RestoreErr.lean", [], [])
+    let r1 = try command_restore_after_service(mut b, mut rt, bmark, .Ok(()))
+    assert r1 is .Err(.Kernel { .. })
+    assert b.admitted.is_empty()
+
+    // 2. Failed restore with a broken VM still resets `b` BEFORE taking the broken-VM exit.
+    let v3: Set<u64> = Set.new()
+    command_admit_tree(mut b, mut s, p_id, mut v3)?
+    let bmark2 = b.save()?
+    let v4: Set<u64> = Set.new()
+    command_admit_tree(mut b, mut s, q_id, mut v4)?
+    let _ = b.save()?
+    rt.vm.broken = .Some("broken during restore failure")
+    let r2 = try command_restore_after_service(mut b, mut rt, bmark2, .Ok(()))
+    assert r2 is .Err(.Unsupported(what)) && what == "file runtime: broken during restore failure"
+    assert b.admitted.is_empty()
+
+    // 3. Bridge.restore underflow guard rejects a corrupted mark with admitted_len > b.admitted.len().
+    let (s3, b3, p3, _, _) = compiled_wrong_answer_fixture()
+    let v5: Set<u64> = Set.new()
+    command_admit_tree(mut b3, mut s3, p3, mut v5)?
+    let m_high = b3.save()?
+    let _ = b3.admitted.remove(p3)
+    let r3 = try b3.restore(m_high)
+    assert r3 is .Err(.Unsupported(what)) && what == "bridge rollback underflow"
+}
