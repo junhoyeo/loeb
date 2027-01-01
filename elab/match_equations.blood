@@ -1,5 +1,11 @@
 namespace loeb.elab
 
+/// The theorem of `match_equation`, for the branch of the current declaration.
+priv fn match_equation_fork(mut s: State, name: u64, thm: u64) {
+    if s.names.last(thm) != "eq_def" { for (n,anchor) in s.matching.equation_forks.get_cloned(name) ?? [] { match_aux_fork(mut s,n,anchor) } }
+    match_aux_realized(mut s,thm)
+}
+
 /// Realize a simple unfold equation (index 0) or a constructor equation (indices start at 1).
 /// The caller supplies the appropriately public/private theorem name from mkEqLikeNameFor.
 pub fn match_equation(mut s: State, name: u64, thm: u64, index: u64) -> u64 fails { ElabError } {
@@ -30,40 +36,76 @@ pub fn match_equation(mut s: State, name: u64, thm: u64, index: u64) -> u64 fail
         body = b
     }
     let lhs = s.terms.apps(fn_term,xs)
-    let binders = xs.clone()
-    let rewrite: Option<MatchEqnRewrite> = .None
-    if index!=0 {
-        let left=index
-        let .Some(q) = match_eqn_split(mut s,xs,lhs,body,mut left)? else { fail .Unsupported("absent equation number") }
-        s.ctx=q.ctx; binders=q.xs.clone(); lhs=q.lhs; body=q.rhs;rewrite=q.rewrite
+    if index != 0 {
+        let unfold_thm = if smart.is_none() { 0u64 } else if thm == natural { s.names.str(name,"eq_def") } else { command_private_name(mut s,s.names.str(name,"eq_def")) }
+        let types = match_eqn_types_of(mut s,ci,name,lhs,body,unfold_thm)?
+        if index > types.len() { fail .Unsupported("absent equation number") }
+        s.ctx = 0
+        body = types[index-1]
+        xs = []
+        while s.terms.at(body) is .Pi { .. } {
+            let (x,b) = match_open_pi(mut s,body)?
+            xs.push(x)
+            body = b
+        }
+        let .Some(sides) = tactic_app_of(mut s,body,"Eq",3) else { fail .Unsupported("equation type") }
+        lhs = sides[1]
+        body = sides[2]
     }
+    let branch = match_branch_enter(mut s,thm)
+    let result = try match_equation_make(mut s,name,thm,index,MatchEquationGoal { ci,xs: move xs,lhs,body,smart: smart.is_some() })
+    match_branch_leave(mut s,thm,move branch)
+    result?
+}
+
+priv struct MatchEquationGoal { ci: u64, xs: Vec<u64>, lhs: u64, body: u64, smart: bool }
+
+priv fn match_equation_make(mut s: State, name: u64, thm: u64, index: u64, g: MatchEquationGoal) -> u64 fails { ElabError } {
+    let natural = s.names.str(name,if index == 0 { "eq_def" } else { "eq_$index" })
+    let .Definition { value,.. } = s.env.consts[g.ci].kind else { fail .Unsupported("equations of a non-definition") }
+    let lhs = g.lhs
+    let body = g.body
     // Structural unfold equations may require reasoning by cases; use refl only when Lean's
     // first proof strategy succeeds. Do not publish a theorem with an unchecked proof.
-    let derived = false
-    if smart.is_some() && rewrite.is_none() {
-        let unfolded = meta_beta_apps(mut s.terms,value,s.terms.args(lhs))
-        derived = !match_eqn_same(mut s,unfolded,body)?
-    }
+    let derived = !match_eqn_same(mut s,meta_beta_apps(mut s.terms,value,s.terms.args(lhs)),body)?
+    if derived && index == 0 && !g.smart { fail .Unsupported("unfolding equation") }
     // Every equation of a recursive definition starts from the unfolding theorem (unfoldThmType),
     // also where the proof does not need it.
     let unfold_thm = 0u64
-    if smart.is_some() && index != 0 {
+    if g.smart && index != 0 {
         unfold_thm = if thm == natural { s.names.str(name,"eq_def") } else { command_private_name(mut s,s.names.str(name,"eq_def")) }
         let made = try match_equation(mut s,name,unfold_thm,0)
         if made is .Err(e) && (derived || !(e is .Unsupported(_))) { fail e.clone() }
+        match_aux_realized(mut s,unfold_thm)
     }
     let ty = infer_type(mut s,lhs)?
     let u=term_type_level(mut s,ty)?
-    let eq=mk_pi(mut s,binders,s.terms.apps(match_const(mut s,s.name("Eq"),s.terms.list([u])),[ty,lhs,body]))?
-    let pr=if rewrite is .Some(r) {
-        match_eqn_rewrite_proof(mut s,ty,lhs,body,r,smart.is_some())?
-    } else if derived { match_eqn_proof(mut s,name,ty,lhs,body,unfold_thm)?
-    } else { s.terms.apps(match_const(mut s,s.name("Eq.refl"),s.terms.list([u])),[ty,lhs]) }
-    let proof=mk_lambda(mut s,binders,pr)?
-    if derived { eq = let_to_have(mut s,eq)? }
+    let eq=mk_pi(mut s,g.xs,s.terms.apps(match_const(mut s,s.name("Eq"),s.terms.list([u])),[ty,lhs,body]))?
+    let pr=if derived { match_eqn_proof(mut s,name,ty,lhs,body,unfold_thm,g.smart)? }
+        else { s.terms.apps(match_const(mut s,s.name("Eq.refl"),s.terms.list([u])),[ty,lhs]) }
+    let proof=mk_lambda(mut s,g.xs,pr)?
+    if index != 0 { let pruned = match_eqn_prune(mut s,eq,proof)?; eq = pruned.0; proof = pruned.1 }
+    if derived && g.smart { eq = let_to_have(mut s,eq)? }
     if s.terms.facts[eq].fvar || s.terms.facts[proof].fvar || s.terms.facts[proof].mvar { fail .Unsupported("dependent equation parameters") }
-    let id = s.add_const(ConstInfo { name: thm,params: move params,ty: eq,kind: .Theorem { value: proof } })
-    if rewrite.is_some() || derived { return id }
+    let id = s.add_const(ConstInfo { name: thm,params: s.env.consts[g.ci].params.clone(),ty: eq,kind: .Theorem { value: proof } })
+    if derived { return id }
     command_infer_defeq(mut s,thm)?
     id
+}
+
+/// The types of all equations of the constant `owner`, which `match_equation` asks for one by one.
+priv fn match_eqn_types_of(mut s: State, owner: u64, name: u64, lhs: u64, body: u64, unfold_thm: u64) -> Vec<u64> fails { ElabError } {
+    let key = mk_lambda(mut s,s.terms.args(lhs),body)?
+    if s.matching.eqn_types is .Some(e) && e.owner == owner && e.body == key { return e.types.clone() }
+    let outer = std.mem.replace(mut s.matching.fork_log,.Some([]))
+    // unfoldThmType realizes the unfolding theorem first, and what its proof needs comes with it.
+    if unfold_thm != 0 {
+        let unfolded = try match_equation(mut s,name,unfold_thm,0)
+        match_aux_fork(mut s,unfold_thm,if unfolded is .Ok(_) { unfold_thm } else { name })
+    }
+    let made = try match_eqn_types(mut s,lhs,body)
+    s.matching.equation_forks.insert(name,std.mem.replace(mut s.matching.fork_log,move outer) ?? [])
+    let types = made?
+    s.matching.eqn_types = .Some(MatchEqnTypes { owner,body: key,types: types.clone() })
+    types
 }

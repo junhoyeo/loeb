@@ -1,0 +1,157 @@
+namespace loeb.rt
+
+priv fn heap_sample() -> Vm fails { RtError } {
+    let vm = Vm {}
+    let text = vm.alloc(.String { text:"é" })
+    let gone = vm.alloc(.String { text:"gone" })
+    let big = vm.alloc(.Big { negative:true,magnitude:loeb.BigNat.from_u64(5).shift_left(70) })
+    let captured = vm.ctor(3,[text,.Tagged(7),big],8)?
+    vm.put_scalar(captured,3,0,8,0x1122334455667788)?
+    let fun = vm.ir.names.num(vm.ir.names.of("Lean.f"),4)
+    let closure = vm.alloc(.Closure { fun,captures:[captured] })
+    let cell = vm.alloc(.Reference { value:closure })
+    vm.dec(gone,1)?
+    vm.persist(cell)?
+    vm.constants.insert(vm.ir.names.of("Lean.cell"),cell)
+    vm.constants.insert(vm.ir.names.of("Lean.bits"),.Bits(std.u64.MAX))
+    let _ = vm.initialized.insert(vm.ir.names.of("Lean.cell"))
+    vm.ir.exports.insert("lean_f",fun)
+    vm.steps = 12
+    vm
+}
+
+test "a saved heap keeps slots, counts and functions under other name numbers" {
+    let vm = heap_sample()?
+    let bytes = heap_encode(vm,b"key")?
+    assert std.text.from_utf8(heap_key(bytes)?)? == "key"
+    let other = Vm {}
+    let _ = other.ir.names.of("Something.else.first")
+    heap_decode(mut other,bytes,[])?
+    assert other.heap.len() == vm.heap.len() && other.free == vm.free && other.heartbeats == vm.heartbeats
+    assert other.steps == 12 && other.fuel == vm.fuel-12
+    for i in 0..vm.heap.len() { assert other.heap[i].rc == vm.heap[i].rc }
+    let .Some(cell) = other.constants.get_cloned(other.ir.names.of("Lean.cell")) else { fail RtError.Panic }
+    let .Reference { value } = other.heap[other.slot(cell)?].obj else { fail RtError.Panic }
+    let .Closure { fun,captures } = other.heap[other.slot(value)?].obj else { fail RtError.Panic }
+    assert other.ir.names.show(fun) == vm.ir.names.show(vm.ir.names.num(vm.ir.names.of("Lean.f"),4))
+    assert other.scalar(captures[0],3,0,8)? == 0x1122334455667788
+    assert other.ir.exports.get_cloned_str("lean_f") == .Some(fun)
+    // Written again from the copy, it is the same file.
+    assert heap_encode(other,b"key")? == bytes
+}
+
+test "a damaged heap is refused and leaves the VM empty" {
+    let good = heap_encode(heap_sample()?,b"key")?
+    for n in 0..good.len() {
+        let vm = Vm {}
+        assert (try heap_decode(mut vm,good[0..n],[])).is_err()
+        assert vm.heap.is_empty() && vm.constants.is_empty() && vm.steps == 0
+    }
+    for i in 0..good.len() {
+        for bit in [1u8,128] {
+            let bad = good.clone()
+            bad[i] = bad[i]^bit
+            let vm = Vm {}
+            assert (try heap_decode(mut vm,bad,[])).is_err()
+            // With a hash that fits, the reader has only its own checks. It must end in either way.
+            if i < 32 { continue }
+            bad.put_u64_le(24,std.hash.xxh64(bad[32..bad.len()],0))
+            if (try heap_decode(mut vm,bad,[])).is_err() { assert vm.heap.is_empty() && vm.constants.is_empty() }
+        }
+    }
+}
+
+test "a saved heap is for the same files, by their metadata or else by their contents" {
+    provide { std.sys.Host } {
+        let path = "/tmp/loeb-heap-key-${std.sys.Clock.wall().ns}"
+        defer { let _ = (try std.sys.Fs.remove(path)).is_ok() }
+        std.sys.Fs.write_atomic(path,b"first")?
+        let late = std.i64.MAX
+        // A file that is younger than the limit is not trusted.
+        assert (try heap_stamp(path,0)).is_err()
+        let old: Vec<HeapStamp> = [heap_stamp(path,late)?,heap_stamp("$path.absent",late)?]
+        old[0].digest = heap_digest(path)?
+        let key = heap_stamps_put(old,"root")
+        let same: Vec<HeapStamp> = [heap_stamp(path,late)?,heap_stamp("$path.absent",late)?]
+        assert heap_stamps_match(mut same,"root",key)? == .Some(false)
+        assert same[0].digest == old[0].digest
+        assert heap_stamps_match(mut same,"other root",key)? == .None
+
+        // Another file with the same contents, then one with the same size and other contents.
+        std.sys.Fs.write_atomic(path,b"first")?
+        let copied: Vec<HeapStamp> = [heap_stamp(path,late)?,heap_stamp("$path.absent",late)?]
+        assert heap_stamps_match(mut copied,"root",key)? == .Some(true)
+        std.sys.Fs.write_atomic(path,b"other")?
+        let changed: Vec<HeapStamp> = [heap_stamp(path,late)?,heap_stamp("$path.absent",late)?]
+        assert heap_stamps_match(mut changed,"root",key)? == .None
+
+        // A file that was missing and is there now.
+        let added: Vec<HeapStamp> = [old[0].clone(),heap_stamp(path,late)?]
+        added[1].path = "$path.absent"
+        assert heap_stamps_match(mut added,"root",key)? == .None
+    }
+}
+
+test "a new heap makes room: first the heaps of programs that are gone, then the oldest" {
+    provide { std.sys.Host } {
+        let folder = "/tmp/loeb-heap-prune-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.make_dir_all(folder)?
+        defer { let _ = (try std.sys.Fs.remove_tree(folder)).is_ok() }
+        std.sys.Fs.write_atomic("$folder/program",b"x")?
+        let sizes: Vec<u64> = []
+        for i in 0u64..4 {
+            let program = if i == 1 { "gone" } else { "program" }
+            let stamps: Vec<HeapStamp> = [HeapStamp { path:"$folder/$program" }]
+            let file = "$folder/heap-$i"
+            std.sys.Fs.write_atomic(file,heap_encode(heap_sample()?,heap_stamps_put(stamps,""))?)?
+            let at = std.sys.FileTime.At(std.time.Timestamp { ns:(10-i.to_i64())*1000000000 })
+            std.sys.Fs.set_times(file,at,at)?
+            sizes.push(std.sys.Fs.stat(file)?.len)
+        }
+        std.sys.Fs.write_atomic("$folder/heap-damaged",b"no heap")?
+        std.sys.Fs.write_atomic("$folder/notes",b"of the user")?
+        assert heap_program("$folder/heap-1")? == "$folder/gone"
+        // There is room for one of the three that are left, next to the new one.
+        heap_prune(folder,"$folder/heap-new",5,5+sizes[0])
+        assert [e.name.clone() for e in std.sys.Fs.list(folder)?] == ["heap-0","notes","program"]
+        // The file that is written again does not count, and it stays.
+        heap_prune(folder,"$folder/heap-0",5,5)
+        assert std.sys.Fs.exists("$folder/heap-0")?
+    }
+}
+
+test "the index of a saved heap finds each function and refuses a list that is not sorted" {
+    let store = IrStore {}
+    for i in 0u64..100 { store.hashed.insert((i*7919)%1009+1,(i%3,8*i+1)) }
+    let list = index_pack(store,2)?
+    assert index_valid(list,2) && !index_valid(list,1)
+    for i in 0u64..100 {
+        let want: Option<(u64,u64)> = if i%3 < 2 { .Some((i%3,8*i+1)) } else { .None }
+        assert index_find(list,(i*7919)%1009+1) == want
+    }
+    assert index_find(list,0) == .None && index_find(list,std.u64.MAX) == .None && index_find([],1) == .None
+    let first = list[0..16].to_vec()
+    for b in first { list.push(b) }
+    assert !index_valid(list,2) && !index_valid(list[0..20],2)
+}
+
+test "no heap is used when a folder before the one of Lean could have a module of Lean" {
+    provide { std.sys.Host,std.os.Libc } {
+        let base = "/tmp/loeb-heap-place-${std.sys.Clock.wall().ns}"
+        defer { let _ = (try std.sys.Fs.remove_tree(base)).is_ok() }
+        for d in ["bundle","other/Mathlib","lean/Init","late/Lean"] { std.sys.Fs.make_dir_all("$base/$d")? }
+        std.sys.Fs.write_atomic("$base/lean/Init.olean",b"x")?
+        let roots: Vec<str> = ["$base/bundle","$base/other","$base/lean","$base/late"]
+        let .Some(place) = heap_place(roots) else { fail RtError.Panic }
+        assert place.bundle == roots[0] && place.lean == roots[2]
+        assert heap_place(roots[0..2].to_vec()).is_none()
+        std.sys.Fs.make_dir_all("$base/other/Std")?
+        assert heap_place(roots).is_none()
+
+        let vm = Vm {}
+        for file in ["bundle/FileRuntime","lean/Lean/Meta/Basic","lean/Init"] { vm.ir.init_parts.push(IrInitPart { module:0,file:"$base/$file.olean",regular:[] }) }
+        assert heap_covers(vm,place,3)
+        vm.ir.init_parts.push(IrInitPart { module:0,file:"$base/lean/Mathlib/Order.olean",regular:[] })
+        assert heap_covers(vm,place,3) && !heap_covers(vm,place,4)
+    }
+}

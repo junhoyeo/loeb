@@ -1,7 +1,7 @@
 namespace loeb.elab
 
 pub enum ModuleParserEntry {
-    Token { text: str }, Kind { name: u64 }, Category { name: u64, decl: u64, behavior: u8 },
+    Token { text: str }, Category { name: u64, decl: u64, behavior: u8 },
     Parser { category: u64, decl: u64, priority: u64 },
 }
 
@@ -20,6 +20,10 @@ pub struct ModuleExtensions {
     descr_by_name: Map<u64,(bool,u64)> = Map.new(),
     descr_terms: Map<u64,u64> = Map.new(),
     simp: Vec<(u64,ModuleSimp)> = [],
+    /// The theorems that `pull fun _ ↦ _` rewrites with, which `to_fun` uses.
+    pull_fun: Vec<(u64,ModuleSimp)> = [],
+    /// The extensions of the simp sets that an imported module registers, with their attributes.
+    simp_attrs: Map<u64,u64> = Map.new(),
     attr_rules: Vec<ModuleAttrRule> = [],
     synth_order: Map<u64,Vec<u64>> = Map.new(),
     instance_keys: Map<u64,Vec<ModuleKey>> = Map.new(),
@@ -176,7 +180,6 @@ priv fn module_overlaps(img: ModuleImage, p: u64, alts: u64) -> Map<u64,Vec<u64>
 priv fn module_parser_entry(mut img: ModuleImage, mut ns: Names, o: ModuleObj) -> ModuleParserEntry fails { ElabError } {
     match o.tag {
         0 => .Token { text: module_string(img,module_child(img,o,0)?)? },
-        1 => .Kind { name: module_named(mut img,mut ns,o,0)? },
         2 => .Category { name: module_named(mut img,mut ns,o,0)?, decl: module_named(mut img,mut ns,o,1)?, behavior: module_byte(img,o,0)? },
         3 => .Parser { category: module_named(mut img,mut ns,o,0)?, decl: module_named(mut img,mut ns,o,1)?, priority: module_field_nat(img,o,2)? },
         _ => fail module_bad(o.at),
@@ -186,8 +189,8 @@ priv fn module_parser_entry(mut img: ModuleImage, mut ns: Names, o: ModuleObj) -
 @derive(Copy)
 priv enum ModuleExt {
     Class, Instance, DefaultInstance, Reducibility, Structure, Projection, ParentProjection, Namespace, Protected,
-    Alias, Matcher, Parser, Macro, TermHandler, TacticHandler, Simp, Defeq, Attr { attr: u64 }, Tag { attr: u64 },
-    UnifHint,
+    Alias, Matcher, Parser, Macro, TermHandler, TacticHandler, Simp, Pull, Defeq, Attr { attr: u64 }, Tag { attr: u64 },
+    ErrorName, UnifHint,
 }
 
 // Names.show is for display: a string limb containing a dot, a numeric limb,
@@ -232,11 +235,13 @@ priv fn module_extension_kind(mut ns: Names, name: u64) -> Option<ModuleExt> {
         "Lean.Elab.Tactic.tacticElabAttribute" => .Some(.TacticHandler),
         "Lean.Elab.macroAttribute" => .Some(.Macro),
         "Lean.Meta.simpExtension" => .Some(.Simp),
+        "Mathlib.Tactic.Push.pullExt" => .Some(.Pull),
         "Lean.Meta.Ext.extExtension" => .Some(.Attr { attr: ns.of("ext") }),
         "Lean.Meta.Rfl.reflExt" => .Some(.Attr { attr: ns.of("refl") }),
         "Lean.Meta.Symm.symmExt" => .Some(.Attr { attr: ns.of("symm") }),
         "Lean.defeqAttr" => .Some(.Defeq),
         "Lean.backwardDefeqAttr" => .Some(.Tag { attr: ns.of("backward_defeq") }),
+        "Lean.errorExplanationExt" => .Some(.ErrorName),
         "Lean.auxRecExt" => .Some(.Tag {attr:ns.of("Lean.auxRecExt")}),
         "Lean.Meta.coeDeclAttr" => .Some(.Tag { attr: ns.of("coe_decl") }),
         "Lean.matchPatternAttr" => .Some(.Tag { attr: ns.of("match_pattern") }),
@@ -257,7 +262,7 @@ priv fn module_extension(mut s: State, mut img: ModuleImage, k: ModuleExt, p: u6
         }
         return
     }
-    let scoped = k is .Instance | .UnifHint | .Attr { .. } | .Parser | .Macro | .TermHandler | .TacticHandler | .Simp
+    let scoped = k is .Instance | .UnifHint | .Attr { .. } | .Parser | .Macro | .TermHandler | .TacticHandler | .Simp | .Pull
     let (scope,o) = if scoped { module_scoped(mut img,mut s.names,p)? } else { (0u64,module_obj(img,p)?) }
     match k {
         .Class => {
@@ -294,6 +299,11 @@ priv fn module_extension(mut s: State, mut img: ModuleImage, k: ModuleExt, p: u6
                 s.env.reducibility.insert(n,mode)
             }
         },
+        .ErrorName => {
+            let name = module_named(mut img,mut s.names,o,0)?
+            let ext = s.name("Lean.errorExplanationExt")
+            module_push_attr(mut s,ext,name,0)
+        },
         .UnifHint => {
             let keys = module_keys(mut img,mut s.names,module_child(img,o,0)?)?
             if keys.is_empty() { fail module_bad(o.at) }
@@ -314,7 +324,7 @@ priv fn module_extension(mut s: State, mut img: ModuleImage, k: ModuleExt, p: u6
                 let .Constructor { induct, .. } = s.env.consts[id].kind else { fail module_bad(pi.at) }
                 induct
             } else {
-                let .Some(loc) = s.modules.constants.get_cloned(ctor) else { fail module_bad(pi.at) }
+                let .Some(loc) = module_imported(s,ctor) else { fail module_bad(pi.at) }
                 if loc.0 == s.modules.images.len() { module_ctor_induct(mut img,mut s.names,loc.1)? }
                 else { module_ctor_induct(mut s.modules.images[loc.0],mut s.names,loc.1)? }
             }
@@ -328,7 +338,8 @@ priv fn module_extension(mut s: State, mut img: ModuleImage, k: ModuleExt, p: u6
             s.env.aliases.insert(a,move names)
         },
         .Matcher => module_matcher(mut img,mut s,o)?,
-        .Parser => s.modules.extensions.parsers.push((scope,module_parser_entry(mut img,mut s.names,o)?)),
+        // Tag 1 declares a syntax kind. Nothing asks for one, so its name is not read.
+        .Parser => if o.tag != 1 { s.modules.extensions.parsers.push((scope,module_parser_entry(mut img,mut s.names,o)?)) },
         .TacticHandler => { let _ = s.modules.extensions.tactic_handlers.insert(module_named(mut img,mut s.names,o,0)?) },
         .TermHandler => {
             let key = module_named(mut img,mut s.names,o,0)?
@@ -352,6 +363,7 @@ priv fn module_extension(mut s: State, mut img: ModuleImage, k: ModuleExt, p: u6
             module_push_attr(mut s,attr,n,scope)
         },
         .Simp => module_simp(mut s,mut img,o,scope)?,
+        .Pull => push_import(mut s,mut img,o,scope)?,
         _ => {},
     }
 }

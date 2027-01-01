@@ -9,10 +9,14 @@ priv const AOT_OP: u64 = 8192
 pub struct AotState {
     /// Run Lean's code only in the interpreter, to compare the two.
     pub off: bool = false,
-    /// Nested calls of translated functions after which the interpreter takes over: its frames are
-    /// in the heap. With a round trip through the interpreter a call takes up to 9 KB of stack, and
-    /// the kernel needs the rest of the 8 MB.
-    pub limit: u64 = 384,
+    /// Nested calls of translated functions after which the interpreter takes over, for tests. The
+    /// real limit is the stack: the frames of the interpreter are in the heap.
+    pub limit: u64 = std.u64.MAX,
+    /// Translated functions run while the stack pointer is in `floor..floor+span`, see `Vm.aot_stack`.
+    /// Without that, 384 nested calls fit into 8 MB: one takes up to 9 KB.
+    floor: u64 = 0, span: u64 = 0,
+    /// The evaluator that runs has no stack for a translated function.
+    full: bool = false,
     ready: bool = false,
     /// The translated functions that are running.
     depth: u64 = 0,
@@ -26,6 +30,17 @@ pub struct AotState {
     /// For each name of the VM: one more than the arity in the high half and one more than the
     /// position of the translation in the low half, or 0 when unknown.
     entries: Vec<u64> = [],
+}
+
+/// Use the whole stack of this thread for translated functions, except for a part that the kernel and
+/// the externs need: 8 MB, or 4.5 of 8 MB.
+pub fn Vm.aot_stack(mut vm: Vm) needs { ThreadIdSys } {
+    let size = ThreadIdSys.stack()
+    let kept = std.num.min(8388608,size/16*9)
+    let here = ThreadIdSys.stack_pointer()
+    if here == 0 || size == 0 || here < size { return }
+    vm.aot.floor = here-size+kept
+    vm.aot.span = size-kept
 }
 
 priv fn aot_prepare(mut vm: Vm) {
@@ -95,15 +110,20 @@ priv fn aot_again(mut vm: Vm) fails { RtError } {
     vm.fuel -= 1
 }
 
-/// Every cycle of calls asks this once: in `AotCode`, `aot_apply` or the interpreter.
+/// Every cycle of calls asks this once: in `AotCode`, `aot_apply` or `run_io`. On another thread than the
+/// one of `Vm.aot_stack` the difference is too large.
 @inline
-priv fn aot_deep(vm: Vm) -> bool { vm.aot.depth >= vm.aot.limit }
+priv fn aot_deep(vm: Vm) -> bool needs { ThreadIdSys } {
+    if vm.aot.depth >= vm.aot.limit { return true }
+    if vm.aot.span == 0 { return vm.aot.depth >= 384 }
+    aot_wsub(ThreadIdSys.stack_pointer(),vm.aot.floor) >= vm.aot.span
+}
 
 @inline
 priv fn aot_leave(mut vm: Vm) { vm.aot.depth = aot_wsub(vm.aot.depth,1) }
 
 /// The interpreter calls translated functions with this. A failure leaves frames without `aot_leave`.
-priv fn aot_from_interpreter(mut vm: Vm, i: u64, args: Vec<Value>) -> Value needs { AotCode } fails { RtError } {
+priv fn aot_from_interpreter(mut vm: Vm, i: u64, args: [Value]) -> Value needs { AotCode } fails { RtError } {
     let depth = vm.aot.depth
     errdefer { vm.aot.depth = depth }
     AotCode.run(mut vm,i,args)?
@@ -169,20 +189,23 @@ priv fn aot_scalar_slow(mut vm: Vm, v: Value, word: u64, byte: u64, width: u64) 
 priv fn aot_put_scalar(mut vm: Vm, v: Value, word: u64, byte: u64, width: u64, bits: u64) fails { RtError } { vm.put_scalar(v,word,byte,width,bits)? }
 
 @inline
-priv fn aot_ctor(mut vm: Vm, tag: u64, move fields: Vec<Value>, scalar_bytes: u64) -> Value {
-    vm.alloc(.Ctor { tag,fields:move fields,scalars:if scalar_bytes == 0 { [] } else { Vec.zeroed_u8(scalar_bytes) } })
+priv fn aot_ctor(mut vm: Vm, tag: u64, fields: [Value], scalar_bytes: u64) -> Value {
+    let xs = value_buffer(mut vm,fields)
+    let scalars = scalar_buffer(mut vm,scalar_bytes,0)
+    vm.alloc(.Ctor { tag,fields:move xs,scalars:move scalars })
 }
 
 @inline
-priv fn aot_pap(mut vm: Vm, name: u64, move captures: Vec<Value>) -> Value {
+priv fn aot_pap(mut vm: Vm, name: u64, captures: [Value]) -> Value {
     let fun = vm.aot.names[name]
-    vm.alloc(.Closure { fun,captures:move captures })
+    let xs = value_buffer(mut vm,captures)
+    vm.alloc(.Closure { fun,captures:move xs })
 }
 
 @inline(never)
 priv fn aot_string(mut vm: Vm, text: str) -> Value { vm.alloc(.String { text:text.clone() }) }
 
-@inline
+@inline(never)
 priv fn aot_inc(mut vm: Vm, v: Value, n: u64) fails { RtError } {
     if v is .Ref { id } && id < vm.heap.len() {
         let rc = vm.heap[id].rc
@@ -192,7 +215,7 @@ priv fn aot_inc(mut vm: Vm, v: Value, n: u64) fails { RtError } {
     }
 }
 
-@inline
+@inline(never)
 priv fn aot_dec(mut vm: Vm, v: Value, n: u64) fails { RtError } {
     if v is .Ref { id } && id < vm.heap.len() {
         let rc = vm.heap[id].rc
@@ -200,7 +223,7 @@ priv fn aot_dec(mut vm: Vm, v: Value, n: u64) fails { RtError } {
         if rc > n { vm.heap[id].rc = rc-n; return }
         if rc != n { fail .Panic }
         vm.heap[id].rc = 1
-        aot_free(mut vm,v,id,16)?
+        release(mut vm,v,id,16)?
     }
 }
 
@@ -225,8 +248,8 @@ priv fn aot_reset(mut vm: Vm, v: Value, count: u64) -> Value needs { std.sys.Ran
     v
 }
 
-priv fn aot_reuse(mut vm: Vm, v: Value, tag: u64, new_tag: u64, move fields: Vec<Value>, scalar_bytes: u64) -> Value fails { RtError } {
-    if v is .Tagged { .. } { return vm.ctor(tag,move fields,scalar_bytes)? }
+priv fn aot_reuse(mut vm: Vm, v: Value, tag: u64, new_tag: u64, fields: [Value], scalar_bytes: u64) -> Value fails { RtError } {
+    if v is .Tagged { .. } { return aot_ctor(mut vm,tag,fields,scalar_bytes) }
     if !vm.exclusive(v)? { fail .Panic }
     let id = vm.object_id(v)?
     let .Ctor { tag: old,fields: kept,scalars } = std.mem.replace(mut vm.heap[id].obj,Object.Dead) else { fail .Panic }
@@ -268,7 +291,7 @@ priv fn aot_const_slow(mut vm: Vm, name: u64) -> Value needs { std.sys.Random,st
 }
 
 /// Call a function that has no translation, or an extern without code in line.
-priv fn aot_call(mut vm: Vm, name: u64, move args: Vec<Value>) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+priv fn aot_call(mut vm: Vm, name: u64, args: [Value]) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
     let fun = vm.aot.names[name]
     let known = vm.aot.externs[name]
     if known == 0 {
@@ -278,7 +301,7 @@ priv fn aot_call(mut vm: Vm, name: u64, move args: Vec<Value>) -> Value needs { 
         known = if id >= DELAY_OP { EXTERN_MISSING } else { id+1 }
         vm.aot.externs[name] = known
     }
-    if known == EXTERN_MISSING { return vm.call_io(fun,move args)? }
+    if known == EXTERN_MISSING { return vm.call_io(fun,args.to_vec())? }
     vm.last_function = fun
     delayed_effect(vm,known-1)?
     let v = host_extern(mut vm,known-1,args)?
@@ -288,7 +311,7 @@ priv fn aot_call(mut vm: Vm, name: u64, move args: Vec<Value>) -> Value needs { 
 
 /// Call an extern without its erased arguments. The generator knows the declaration, so nothing is
 /// looked up again. `id` is below the ids of the Lean host.
-priv fn aot_extern(mut vm: Vm, id: u64, name: u64, args: Vec<Value>) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+priv fn aot_extern(mut vm: Vm, id: u64, name: u64, args: [Value]) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
     let group = id/256
     if group != 8 && group != 9 && group != 16 && group != 17 && group != MATH_GROUP { return extern_dispatch(mut vm,id,args)? }
     vm.last_function = vm.aot.names[name]
@@ -315,39 +338,37 @@ priv fn aot_entry(mut vm: Vm, fun: u64) -> u64 fails { RtError } {
 }
 
 /// The IR instruction `ap`: consumes the closure and the arguments.
-priv fn aot_apply(mut vm: Vm, fnv: Value, move args: Vec<Value>) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+priv fn aot_apply(mut vm: Vm, fnv: Value, args: [Value]) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
     let slot = vm.slot(fnv)?
+    let few: [Value; 16] = [Value.Tagged(0); 16]
     let .Closure { fun,captures } = vm.heap[slot].obj else { fail .Panic }
-    let xs: Vec<Value> = Vec.with_capacity(captures.len()+args.len())
-    xs.append_copy(captures)
-    let own = xs.len()
-    let entry = aot_entry(mut vm,fun)?
-    for i in 0..own { aot_inc(mut vm,xs[i],1)? }
+    let own = captures.len()
+    let n = own+args.len()
+    if n > 16 {
+        let all = captures.clone()
+        for x in args { all.push(x) }
+        for i in 0..own { aot_inc(mut vm,all[i],1)? }
+        aot_dec(mut vm,fnv,1)?
+        return aot_apply_all(mut vm,fun,all)?
+    }
+    for i in 0..own { few[i] = captures[i] }
+    for i in 0..args.len() { few[own+i] = args[i] }
+    for i in 0..own { aot_inc(mut vm,few[i],1)? }
     aot_dec(mut vm,fnv,1)?
-    xs.append_copy(args)
-    let arity = (entry >> 32)-1
-    if xs.len() < arity { return vm.alloc(.Closure { fun,captures:move xs }) }
-    let extra: Vec<Value> = []
-    if xs.len() > arity { extra = xs.slice(arity,xs.len()); xs.truncate(arity) }
-    let k = entry & 0xffffffff
-    let v = if k != 0 && !aot_deep(vm) { AotCode.run(mut vm,k-1,xs)? } else { vm.call_io(fun,move xs)? }
-    if extra.is_empty() { v } else { aot_apply(mut vm,v,move extra)? }
+    aot_apply_all(mut vm,fun,few[0..n])?
 }
 
-/// Release an object that has one owner. A long chain goes to `Vm.dec`, which has no recursion.
-priv fn aot_free(mut vm: Vm, v: Value, id: u64, depth: u64) fails { RtError } {
-    if depth == 0 || !(vm.heap[id].obj is .Ctor { .. }) { return vm.dec(v,1)? }
-    let obj = std.mem.replace(mut vm.heap[id].obj,Object.Dead)
-    vm.heap[id].rc = 0
-    let .Ctor { fields, .. } = move obj else { fail .Panic }
-    for c in fields {
-        if c is .Ref { id: child } && child < vm.heap.len() {
-            let rc = vm.heap[child].rc
-            if rc == std.u64.MAX { continue }
-            if rc > 1 { vm.heap[child].rc = rc-1 } else if rc == 1 { aot_free(mut vm,c,child,depth-1)? } else { fail .Panic }
-        }
+/// Apply a function to owned arguments, which can be fewer or more than its parameters.
+priv fn aot_apply_all(mut vm: Vm, fun: u64, xs: [Value]) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let entry = aot_entry(mut vm,fun)?
+    let arity = (entry >> 32)-1
+    if xs.len() < arity {
+        let captures = value_buffer(mut vm,xs)
+        return vm.alloc(.Closure { fun,captures:move captures })
     }
-    vm.free.push(id)
+    let k = entry & 0xffffffff
+    let v = if k != 0 && !aot_deep(vm) { AotCode.run(mut vm,k-1,xs[0..arity])? } else { vm.call_io(fun,xs[0..arity].to_vec())? }
+    if xs.len() == arity { v } else { aot_apply(mut vm,v,xs[arity..xs.len()])? }
 }
 
 pub fn Vm.aot_count(vm: Vm) -> u64 { let _ = vm.steps; AOT_COUNT }

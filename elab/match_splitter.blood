@@ -1,0 +1,196 @@
+namespace loeb.elab
+
+priv struct MatchSplitter { name: u64, overlaps: Map<u64, Vec<u64>> }
+
+/// An opened matcher: `params` with the motive, and the variables of the discriminants and alternatives.
+priv struct MatchOpen { params: Vec<u64>, discrs: Vec<u64>, alts: Vec<u64>, arities: Vec<u64>, head: u64 }
+
+/// An alternative without its as-patterns: the remaining variables, the arguments for all of them,
+/// and the patterns.
+priv struct MatchAltShape { ys: Vec<u64>, args: Vec<u64>, pats: Vec<u64> }
+
+priv fn match_equation_base(mut s: State, matcher: u64) -> u64 {
+    command_private_name(mut s, matcher)
+}
+
+priv fn match_open_matcher(mut s: State, matcher: u64) -> MatchOpen fails { ElabError } {
+    let .Some((np, nd, arities, _)) = tactic_match_shape(s, matcher) else { fail .Unsupported("missing matcher") }
+    let id = find_const(mut s, matcher)? ?? (fail .Unsupported("missing matcher"))
+    let ls = s.terms.list([s.terms.level(.Param { name: p }) for p in s.env.consts[id].params.clone()])
+    let ty = s.env.consts[id].ty
+    let xs: Vec<u64> = []
+    for _ in 0..(np + 1 + nd + arities.len()) {
+        let (x, b) = match_open_pi(mut s, ty)?
+        xs.push(x)
+        ty = b
+    }
+    MatchOpen { params: xs.slice(0, np + 1), discrs: xs.slice(np + 1, np + 1 + nd), alts: xs.slice(np + 1 + nd, xs.len()), arities, head: match_const(mut s, matcher, ls) }
+}
+
+/// forallAltVarsTelescope.
+priv fn match_alt_shape(mut s: State, m: MatchOpen, i: u64) -> MatchAltShape fails { ElabError } {
+    let sig = infer_type(mut s, m.alts[i])?
+    let ys: Vec<u64> = []
+    let args: Vec<u64> = []
+    for _ in 0..m.arities[i] {
+        let (v, b) = match_open_pi(mut s, sig)?
+        sig = b
+        let named = match_relation(mut s, match_unannotate(mut s, infer_type(mut s, v)?), "Eq", 3, false)?
+        if named is .Some(eq) && ys.contains(eq[1]) && match_names_proof(mut s, sig, v) {
+            let refl = match_eq(mut s, eq[0], eq[2], .None)?
+            ys = [y for y in ys if y != eq[1]]
+            args = [match_replace_vars(mut s, a, [eq[1]], [eq[2]]) for a in args]
+            args.push(refl)
+            sig = match_replace_vars(mut s, sig, [eq[1], v], [eq[2], refl])
+        } else { ys.push(v); args.push(v) }
+    }
+    if s.terms.head(sig) != m.params[m.params.len() - 1] { fail .Unsupported("matcher equation with discriminant equalities") }
+    let pats = [match_unannotate(mut s, p) for p in s.terms.args(sig)]
+    if pats.len() != m.discrs.len() { fail .Unsupported("matcher equation discriminants") }
+    let unit = term_builtin(mut s, "Unit", [])?
+    if ys.len() == 1 && args.len() == 1 && infer_type(mut s, ys[0])? == unit && !match_depends(mut s, sig, ys)? {
+        ys = []
+        args = [term_builtin(mut s, "Unit.unit", [])?]
+    }
+    MatchAltShape { ys: move ys, args: move args, pats }
+}
+
+/// isNamedPatternProof
+priv fn match_names_proof(mut s: State, t: u64, h: u64) -> bool {
+    if match_as(mut s, t) is .Some(a) && a[3] == h { return true }
+    if s.terms.at(t) is .App { fun, arg } { match_names_proof(mut s, fun, h) || match_names_proof(mut s, arg, h) } else { false }
+}
+
+/// getEquationsFor makes the equations and the splitter together. The result is the prefix of their
+/// names. A failure here is ours: as an error it would look like a match that Lean does not split.
+priv fn match_realize_equations(mut s: State, matcher: u64) -> u64 fails { ElabError } {
+    let base = match_equation_base(mut s, matcher)
+    let splitter = s.names.str(base, "splitter")
+    if find_const(mut s, splitter)?.is_some() { return base }
+    let id = find_const(mut s, matcher)? ?? (fail .Unsupported("missing matcher"))
+    // realizeConst runs in the environment of the matcher: it does not see the case analyses that the
+    // current declaration made, and names its own after the splitter.
+    let imported = module_has(s,matcher)
+    let known: Map<(u64, Vec<u64>, bool), u64> = Map.new()
+    if !imported { for (k, v) in s.matching.sparse.entries() { if v < id { known.insert(k.clone(), v) } } }
+    let sparse = std.mem.replace(mut s.matching.sparse, move known)
+    let branch = match_branch_enter(mut s, splitter)
+    let result = try {
+        let staged = match_make_equations(mut s, matcher)?
+        match_make_splitter(mut s, matcher, splitter)?
+        for info in move staged { let _ = s.add_const(move info) }
+    }
+    s.matching.sparse = move sparse
+    match_branch_leave(mut s, splitter, move branch)
+    match move result {
+        .Ok(_) => base,
+        .Err(.Message { text, .. }) => fail .Unsupported("matcher equations: $text"),
+        .Err(e) => fail move e,
+    }
+}
+
+priv fn tactic_realize_splitter(mut s: State, matcher: u64) -> u64 fails { ElabError } {
+    s.names.str(match_realize_equations(mut s, matcher)?, "splitter")
+}
+
+priv fn match_make_equations(mut s: State, matcher: u64) -> Vec<ConstInfo> fails { ElabError } {
+    let base = match_equation_base(mut s, matcher)
+    let id = find_const(mut s, matcher)? ?? (fail .Unsupported("missing matcher"))
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = 0
+    let m = match_open_matcher(mut s, matcher)?
+    let ctx = s.ctx
+    let staged: Vec<ConstInfo> = []
+    let excluded: Vec<u64> = []
+    for i in 0..m.alts.len() {
+        s.ctx = ctx
+        let alt = match_alt_shape(mut s, m, i)?
+        let hs = match_conditions(mut s, excluded, match_overlapping(s, matcher, i), alt.pats)?
+        excluded.push(match_not_alt(mut s, m.discrs, alt.ys, alt.pats)?)
+        let args = m.params.clone()
+        args.append_copy(alt.pats)
+        args.append_copy(m.alts)
+        let lhs = s.terms.apps(m.head, args)
+        let ty = infer_type(mut s, lhs)?
+        let statement = match_eq(mut s, ty, lhs, .Some(s.terms.apps(m.alts[i], alt.args)))?
+        let j = hs.len()
+        while j > 0 { j -= 1; statement = s.terms.mk(.Pi { name: s.name("a"), info: .Default, ty: hs[j], body: statement }) }
+        let binders = m.params.clone()
+        binders.append_copy(alt.ys)
+        binders.append_copy(m.alts)
+        statement = match_unfold_named(mut s, mk_pi(mut s, binders, statement)?)
+        let value = match_conditional_proof(mut s, matcher, statement)?
+        if s.terms.facts[statement].fvar || s.terms.facts[value].fvar { fail .Unsupported("open matcher equation") }
+        staged.push(ConstInfo { name: s.names.str(base, "eq_${i + 1}"), params: s.env.consts[id].params.clone(), ty: statement, kind: .Theorem { value } })
+        match_aux_skip(mut s, 1)
+    }
+    staged
+}
+
+/// unfoldNamedPattern, also below binders.
+priv fn match_unfold_named(mut s: State, t: u64) -> u64 {
+    if match_as(mut s, t) is .Some(a) { return match_unfold_named(mut s, a[2]) }
+    match s.terms.at(t) {
+        .App { fun, arg } => s.terms.mk(.App { fun: match_unfold_named(mut s, fun), arg: match_unfold_named(mut s, arg) }),
+        .Pi { name, info, ty, body } => s.terms.mk(.Pi { name, info, ty: match_unfold_named(mut s, ty), body: match_unfold_named(mut s, body) }),
+        _ => t,
+    }
+}
+
+/// The splitter of getEquationsFor: the matcher itself, or a matcher whose overlapping
+/// alternatives also take the conditions of their equations.
+priv fn match_make_splitter(mut s: State, matcher: u64, name: u64) fails { ElabError } {
+    let id = find_const(mut s, matcher)? ?? (fail .Unsupported("missing matcher"))
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = 0
+    let m = match_open_matcher(mut s, matcher)?
+    let overlaps: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..m.alts.len() {
+        let js = match_overlapping(s, matcher, i)
+        if !js.is_empty() { overlaps.insert(i, js) }
+    }
+    let ty = s.env.consts[id].ty
+    if overlaps.is_empty() && match_unfold_named(mut s, ty) == ty {
+        let _ = s.add_const(ConstInfo { name, params: s.env.consts[id].params.clone(), ty, kind: .Definition { value: m.head, height: 0, abbreviation: true } })
+        return
+    }
+    let .Some((np, _, _, elim)) = tactic_match_shape(s, matcher) else { fail .Unsupported("missing matcher") }
+    let forced = if s.matching.rec_info.get_view(matcher) is .Some(info) { info.forced.clone() } else { [[] for _ in m.alts] }
+    let alts: Vec<MatchAlt> = []
+    let ctx = s.ctx
+    for i in 0..m.alts.len() {
+        s.ctx = ctx
+        let alt = match_alt_shape(mut s, m, i)?
+        let seen: Set<u64> = Set.new()
+        let pats: Vec<MatchPat> = []
+        for k in 0..alt.pats.len() { pats.push(match_pat_of_term(mut s, alt.pats[k], alt.ys, forced[i].contains(k), mut seen)?) }
+        alts.push(MatchAlt { vars: alt.ys.clone(), pats: move pats, pos: 0 })
+    }
+    let uelim = if elim is .Some(e) { s.terms.level(.Param { name: s.env.consts[id].params[e] }) } else { 0 }
+    let outer = match_goal_new(mut s, m.params.slice(0, np), 0).ctx
+    let locals = m.params.slice(0, np)
+    locals.append_copy(m.discrs)
+    s.ctx = match_goal_new(mut s, move locals, 0).ctx
+    let built = match_build(mut s, outer, m.discrs, [0u64 for _ in m.discrs], alts, uelim, 0, .Some(MatchSplitter { name, overlaps }))?
+    let .Const { levels, .. } = s.terms.at(m.head) else { fail .Unsupported("missing matcher") }
+    let expected = s.terms.apps(match_const(mut s, name, levels), m.params.slice(0, np))
+    if built != expected { fail .Unsupported("parameters of a splitter") }
+}
+
+/// The number of variables and conditions of each alternative of a splitter.
+priv fn match_splitter_arities(mut s: State, splitter: u64, np: u64, nd: u64, count: u64) -> Vec<u64> fails { ElabError } {
+    let id = find_const(mut s, splitter)? ?? (fail .Unsupported("missing splitter"))
+    let t = s.env.consts[id].ty
+    let out: Vec<u64> = []
+    for i in 0..(np + 1 + nd + count) {
+        let .Pi { ty, body, .. } = s.terms.at(t) else { fail .Unsupported("splitter type") }
+        t = body
+        if i < np + 1 + nd { continue }
+        let n = 0u64
+        while s.terms.at(ty) is .Pi { body: b, .. } { n += 1; ty = b }
+        out.push(n)
+    }
+    out
+}
