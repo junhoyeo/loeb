@@ -105,6 +105,8 @@ def damage_code(args, rng, tmp):
     lib = Path(subprocess.run(["lean", "--print-prefix"], capture_output=True, text=True, check=True).stdout.strip()) / "lib/lean"
     source = tmp / "Fuzz.lean"
     source.write_text(SOURCE)
+    # A changed constant or variable can still be well-formed code. Then no check can name the file.
+    unnamed = []
 
     def case(i, name, pos, bit):
         root = tmp / f"lib{i}"
@@ -127,13 +129,16 @@ def damage_code(args, rng, tmp):
             fault = "crash or timeout"
         elif r["status"].get("wrong") == "ok":
             fault = "accepted the false theorem"
+        elif "VM panic" in (r["status"].get("good") or ""):
+            unnamed.append(name)
         return {"file": name, "at": at, "bit": bit, "good": r["status"].get("good"), "fault": fault, "code": r["code"],
                 "err": r["err"] if fault else ""}
 
     plan = [(i, rng.choice(CODE), rng.random(), 1 << rng.randrange(8)) for i in range(args.ir)]
     with ThreadPoolExecutor(args.jobs) as pool:
         rows = list(pool.map(lambda c: case(*c), plan))
-    print(f"{len(rows)} damaged code files:", dict(Counter("accepted" if r["good"] == "ok" else "refused" for r in rows)))
+    print(f"{len(rows)} damaged code files:", dict(Counter("accepted" if r["good"] == "ok" else "refused" for r in rows)),
+          f"{len(unnamed)} of them without the name of a file")
     return rows
 
 
