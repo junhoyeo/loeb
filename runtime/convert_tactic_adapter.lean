@@ -83,6 +83,8 @@ structure DispatchScope where
   aux : Array AuxTheorem
   /-- 1 inside the tactic `classical`. -/
   classical : Nat
+  /-- 1 when the goal comes from `refine_lift`, whose `no_implicit_lambda%` annotates its type. -/
+  lifted : Nat
 
 /-- A goal that the tactic left. -/
 structure Residual where
@@ -340,7 +342,7 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
           ctx {levelNames := scope.universes}
         pure (v, #[])
       else do
-        let hole ← mkFreshExprMVar body .syntheticOpaque
+        let hole ← mkFreshExprMVar (if scope.lifted == 1 then Elab.Term.mkNoImplicitLambdaAnnotation body else body) .syntheticOpaque
         let (rest, _) ← Elab.runTactic hole.mvarId! stx ctx {levelNames := scope.universes}
         let some r ← abstractRemaining xs hole rest | return none
         pure r
