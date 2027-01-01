@@ -21,7 +21,7 @@ import subprocess
 from compare import CHECKED, HERE
 from library_report import type_rows
 from render_report import table
-from type_audit import ALARM, EQUAL
+from type_audit import ALARM, EQUAL, UNKNOWN
 
 DATA = HERE/"wrong-types.json"
 ORDER, NOT_COMPARED = "order of universe parameters", "not compared"
@@ -64,7 +64,7 @@ def state(name, unmatched, types):
 
 def record(directories, known=()):
     """The findings of a run, and the state of every declaration in `known` whose file it verified."""
-    verified, other, found, states = [], {}, [], []
+    verified, other, found, states, undecided = [], {}, [], [], []
     for p in sorted(p for d in directories for p in Path(d).rglob("[A-Z]*.json")):
         r = json.loads(p.read_text())
         if r["status"] != "ok" or r.get("unverified"):
@@ -74,9 +74,10 @@ def record(directories, known=()):
         found += [dict(module=r["module"], name=x["name"], kernel=x["kernel"], difference=x.get("difference", NOT_COMPARED))
                   for x in type_rows(r) if x["category"] == ALARM]
         types = {x["name"]: x["category"] for x in type_rows(r)}
+        undecided += [dict(module=r["module"], name=n) for n, c in types.items() if c == UNKNOWN]
         names = {n for m, n in known if m == r["module"]} | {x["name"] for x in found if x["module"] == r["module"]}
         states += [dict(module=r["module"], name=n, state=state(n, r["unmatched"], types) if "unmatched" in r else NO_STATE) for n in sorted(names)]
-    return dict(verified=verified, other=other, wrong=found, states=states)
+    return dict(verified=verified, other=other, wrong=found, states=states, undecided=undecided)
 
 
 def read_kinds(text):
@@ -125,21 +126,22 @@ def summary(runs, ranked):
 
 def count(runs, commit):
     """N declarations in M of K files on one commit, the files without a verdict, N by kind, and the earlier
-    findings that the commit no longer produces."""
+    findings that the commit no longer produces, and the types for which Lean's kernel gave no verdict."""
     here = [r for r in runs if r["commit"] == commit]
     wrong = {(w["module"], w["name"]): w["difference"] for r in here for w in r["wrong"]}
     verified = {m for r in here for m in r["verified"]}
     absent = {(x["module"], x["name"]) for r in here for x in r["states"] if x["state"].startswith(ABSENT)}
-    return len(wrong), len({m for m, _ in wrong}), len(verified), len({m for r in here for m in r["other"]}-verified), Counter(wrong.values()), len(absent)
+    return len(wrong), len({m for m, _ in wrong}), len(verified), len({m for r in here for m in r["other"]}-verified), Counter(wrong.values()), len(absent), len({(x["module"], x["name"]) for r in here for x in r["undecided"]})
 
 
 def sentence(runs, commit):
-    n, m, k, without, kinds, absent = count(runs, commit)
+    n, m, k, without, kinds, absent, undecided = count(runs, commit)
     return (f"{n} declaration{'s' * (n != 1)} in {m} of {k} sampled files on commit {commit[:8]} {'has' if n == 1 else 'have'} "
             "a type that differs from Lean's"
             + (f"; {kinds[ORDER]} of them only in the order of their universe parameters" if n else "")
             + (f"; for {kinds[NOT_COMPARED]} the kind of difference was not compared" if kinds[NOT_COMPARED] else "")
             + (f"; {absent} more that had one on an earlier commit {'is' if absent == 1 else 'are'} no longer produced (failed or rejected)" if absent else "")
+            + (f"; for {undecided} more Lean's kernel gave no verdict on the type" if undecided else "")
             + (f"; {without} more files have no verdict." if without else "."))
 
 
@@ -159,8 +161,8 @@ def render(data):
              f"**{sentence(runs, newest)}** All {len(rows)} that any recorded run ever found are below. When their "
              "file was last measured: "+", ".join(f"{len(groups[s])} {s}" for s, _, _ in ended if groups[s])+".",
              "## What was measured",
-             table([["Commit", "Sample", "Files with a verdict", "Files without", "Wrong types", "Earlier ones no longer produced"],
-                    *[[f"`{r['commit'][:8]}`", r["sample"], len(r["verified"]), len(r["other"]), len(r["wrong"]), sum(x["state"].startswith(ABSENT) for x in r["states"])]
+             table([["Commit", "Sample", "Files with a verdict", "Files without", "Wrong types", "Earlier ones no longer produced", "Types without a verdict"],
+                    *[[f"`{r['commit'][:8]}`", r["sample"], len(r["verified"]), len(r["other"]), len(r["wrong"]), sum(x["state"].startswith(ABSENT) for x in r["states"]), len(r["undecided"])]
                       for r in sorted(data["runs"], key=lambda r: (-ranked.index(r["commit"]), r["sample"]))]])]
     for key, title, text in ended:
         if groups[key]:
