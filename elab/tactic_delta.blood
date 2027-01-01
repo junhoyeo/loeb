@@ -60,7 +60,8 @@ priv fn tactic_delta_names(mut s: State, vars: u64, unfold: bool) -> (Map<u64,u6
         let name = term_id(s, arg)?
         if unfold && term_local(mut s, name) is .Some(x) {
             let .FVar { id } = s.terms.at(x) else { fail .Unsupported("unfold local") }
-            let .Some(v) = s.fvars[id].value else { fail tactic_err(s, arg, "variable has no definition") }
+            let v = s.fvars[id].value ?? 0
+            if v == 0 || s.fvars[id].nondep { fail tactic_err(s, arg, "variable has no definition") }
             locals.insert(id,v)
         } else {
             let found = resolve_global(mut s, name)?
@@ -74,32 +75,83 @@ priv fn tactic_delta_names(mut s: State, vars: u64, unfold: bool) -> (Map<u64,u6
     (move globals,move locals)
 }
 
-priv fn tactic_delta(mut s: State, mut f: TacticFrame, goal: u64, d: MVarDecl, stx: u64, unfold: bool) fails { ElabError } {
-    if tactic_arity(s, s.stx_arg(stx, 2)) != 0 { fail .Unsupported("delta or unfold at") }
-    let vars = s.stx_arg(stx, 1)
-    if unfold && tactic_arity(s,vars) > 1 {
-        for arg in command_args(s,vars) {
-            let subvars = s.stx_node(s.name("null"),[arg],0,0)
-            let sub = s.stx_node(s.stx_kind(stx),[s.stx_arg(stx,0),subvars,s.stx_arg(stx,2)],s.stx[stx].start,s.stx[stx].end)
-            let g = tactic_main(s,f,sub)?
-            tactic_delta(mut s,mut f,g,s.mvars[tactic_id(s,g)?],sub,true)?
+/// evalDelta and evalUnfold: `delta` takes all names at once, `unfold` one after the other.
+priv fn tactic_delta(mut s: State, mut f: TacticFrame, stx: u64, unfold: bool) fails { ElabError } {
+    let loc = s.stx_arg(s.stx_arg(stx,2),0)
+    let old = s.ctx
+    defer s.ctx = old
+    let groups: Vec<u64> = [s.stx_arg(stx,1)]
+    if unfold {
+        groups = []
+        for arg in command_args(s,s.stx_arg(stx,1)) { groups.push(s.stx_node(s.name("null"),[arg],0,0)) }
+    }
+    for vars in groups {
+        s.ctx = s.mvars[tactic_id(s,tactic_main(s,f,stx)?)?].ctx
+        let (globals,locals) = tactic_delta_names(mut s,vars,unfold)?
+        tactic_delta_location(mut s,mut f,loc,globals,locals,stx,unfold)?
+    }
+}
+
+/// withLocation
+priv fn tactic_delta_location(mut s: State, mut f: TacticFrame, loc: u64, globals: Map<u64,u64>, locals: Map<u64,u64>, stx: u64, unfold: bool) fails { ElabError } {
+    if loc == 0 { return tactic_delta_at(mut s,mut f,.None,globals,locals,stx,unfold)? }
+    let where = s.stx_arg(loc,1)
+    if term_kind(s,where) == "Lean.Parser.Tactic.locationWildcard" {
+        let worked = tactic_delta_attempt(mut s,mut f,.None,globals,locals,stx,unfold)?
+        let ids = s.locals(s.mvars[tactic_id(s,tactic_main(s,f,stx)?)?].ctx)
+        ids.reverse()
+        for id in ids {
+            if s.fvars[id].hidden { continue }
+            if tactic_delta_attempt(mut s,mut f,.Some(id),globals,locals,stx,unfold)? { worked = true }
         }
+        if !worked { fail tactic_err(s,stx,"no occurrence to unfold") }
         return
     }
-    let (globals,locals) = tactic_delta_names(mut s,vars,unfold)?
-    let target = instantiate_mvars(mut s, d.ty)?
-    let memo: Map<u64,u64> = Map.new()
-    let new_ty = target
+    if term_kind(s,where) != "Lean.Parser.Tactic.locationHyp" { fail .Unsupported("delta or unfold location") }
+    let refs = s.stx_arg(where,0)
+    let target = false
+    for i in 0..tactic_arity(s,refs) {
+        let ref = s.stx_arg(refs,i)
+        if term_kind(s,ref) == "Lean.Parser.Tactic.locationType" { target = true; continue }
+        s.ctx = s.mvars[tactic_id(s,tactic_main(s,f,stx)?)?].ctx
+        let .FVar { id } = s.terms.at(term_head(mut s,ref)?) else { fail tactic_err(s,ref,"local hypothesis expected") }
+        tactic_delta_at(mut s,mut f,.Some(id),globals,locals,stx,unfold)?
+    }
+    if target { tactic_delta_at(mut s,mut f,.None,globals,locals,stx,unfold)? }
+}
+
+priv fn tactic_delta_attempt(mut s: State, mut f: TacticFrame, local: Option<u64>, globals: Map<u64,u64>, locals: Map<u64,u64>, stx: u64, unfold: bool) -> bool fails { ElabError } {
+    let point = save(mut s)?
+    let frame = f.clone()
+    let terms = s.terms_elab.clone()
+    try { tactic_delta_at(mut s,mut f,local,globals,locals,stx,unfold)?; true }
+    catch {
+        ElabError.Message { .. } => { restore(mut s,point)?; f = move frame; s.terms_elab = move terms; false },
+        _ => ?,
+    }
+}
+
+/// One hypothesis, or the target of the main goal.
+priv fn tactic_delta_at(mut s: State, mut f: TacticFrame, local: Option<u64>, globals: Map<u64,u64>, locals: Map<u64,u64>, stx: u64, unfold: bool) fails { ElabError } {
+    let g = tactic_main(s,f,stx)?
+    let d = s.mvars[tactic_id(s,g)?]
+    s.ctx = d.ctx
+    let ty = instantiate_mvars(mut s,if local is .Some(id) { s.fvars[id].ty } else { d.ty })?
+    let r = TacticSimpStep { expr: ty }
     if unfold && globals.len() == 1 {
-        for name in globals.keys_view() {
-            let r = tactic_unfold_const(mut s,target,name)?
-            if r.proof.is_some() { return tactic_replace(mut f,[tactic_simp_retarget(mut s,goal,target,r,stx)?]) }
-            new_ty = r.expr
-        }
-    } else { new_ty = tactic_delta_visit(mut s, target, globals, locals, mut memo)? }
-    if new_ty == target { fail tactic_err(s, stx, "no occurrence to unfold") }
-    let sub = mk_mvar(mut s, new_ty, .SyntheticOpaque, d.user)?
-    let hint = tactic_constant_app(mut s, "id", [term_type_level(mut s, target)?], [target, sub])?
-    tactic_assign(mut s, goal, hint, stx)?
-    tactic_replace(mut f, [sub])
+        for name in globals.keys_view() { r = tactic_unfold_const(mut s,ty,name)? }
+    } else {
+        let memo: Map<u64,u64> = Map.new()
+        r.expr = tactic_delta_visit(mut s,ty,globals,locals,mut memo)?
+    }
+    if r.expr == ty { fail tactic_err(s,stx,"no occurrence to unfold") }
+    let .Some(id) = local else { return tactic_replace(mut f,[tactic_simp_retarget(mut s,g,ty,r,stx)?]) }
+    let .Some(h) = r.proof else {
+        let (sub,_,_) = tactic_retype_local(mut s,mut f,g,id,r.expr,stx)?
+        return tactic_replace(mut f,[sub])
+    }
+    let x = s.terms.mk(.FVar { id })
+    let value = tactic_constant_app(mut s,"Eq.mp",[term_type_level(mut s,ty)?],[ty,r.expr,h,x])?
+    let (sub,_) = tactic_assert_all(mut s,mut f,g,[s.fvars[id].name],[r.expr],[value],[id],stx)?
+    tactic_replace(mut f,[sub])
 }

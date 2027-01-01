@@ -24,9 +24,11 @@ that decides the design: **a file gives the same output, byte for byte, as in a 
   that is free at the start are used, and nothing starts while less than one such amount is free. One process
   always runs. Löb writes a line to stderr when the memory holds a file back. `-j N` starts N processes and
   looks at no memory.
-- Löb does not read `leanOptions` in a lakefile. `-D` gives an option to every file, and Löb accepts
-  `autoImplicit`, `relaxedAutoImplicit` and `maxSynthPendingDepth`. A check of Mathlib needs
-  `-D autoImplicit=false -D maxSynthPendingDepth=3`.
+- Each module gets the options that Lake gives to `lean` (`project_options.blood`): `leanOptions`, `moreLeanArgs`
+  and `weakLeanArgs` of the package and the library in a `lakefile.toml`. Löb follows `autoImplicit`,
+  `relaxedAutoImplicit` and `maxSynthPendingDepth`, and skips `linter.*` and `pp.*`. A module with another option is
+  "not supported yet". `-D NAME=VALUE` wins over them. Löb does not run a `lakefile.lean` and says so; a check of
+  Mathlib needs `-D autoImplicit=false -D maxSynthPendingDepth=3`. stderr has the options of the run.
 - The output is printed in the order of the plan, whatever finishes first.
 - A module that fails, is in a cycle or is missing has an error of its own. What imports it, also
   through a module that is not checked, is reported as `not checked`. The exit code is 1 when a file
