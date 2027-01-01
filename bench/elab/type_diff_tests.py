@@ -1,7 +1,8 @@
 """The kinds of differences between two types."""
 import unittest
 
-from type_diff import same, verdict
+from compare import verdict
+from type_diff import same
 
 
 def record(params, nodes):
