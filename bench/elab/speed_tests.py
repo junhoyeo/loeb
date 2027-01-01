@@ -10,7 +10,8 @@ from unittest.mock import patch
 from speed import environment, lean_commands, offsets, own_ratio, verdict
 from compare import HERE
 from measure import MODULES
-from speed_bases import flagged, kind, least, search
+from speed_bases import flagged, kind, least, moved, search, spent
+from speed_check import accepted, five, ratio
 from speed_commands import by_cause
 from speed_gate import GROUPS, judge
 from speed_report import mean
@@ -75,6 +76,35 @@ class Speed(unittest.TestCase):
         cut = {"ok": {1: row(3)}, "starts": [1], "failed": {}}
         self.assertEqual(least([cut, full]), {**full, "ok": {1: row(3), 9: row(7)}})
         self.assertEqual(full["ok"][1]["ms"], 5)
+
+    def test_failed_commands_have_times_too(self):
+        run = {"ok": {1: {"name": "x", "ms": 5}}, "starts": [1, 4], "failed": {4: "why"}, "failed_ms": {4: 20}}
+        older = {"ok": {1: {"name": "x", "ms": 3}}, "starts": [1, 4], "failed": {4: "why"}}
+        best = least([older, run, {**run, "failed_ms": {4: 12}}])
+        self.assertEqual((best["ok"][1]["ms"], best["failed_ms"]), (3, {4: 12}))
+        self.assertEqual([spent(best, k) for k in (1, 4)], [3, 15])
+
+    def test_a_cost_that_moved(self):
+        # An earlier command started the machine and failed; now it does not need it.
+        self.assertTrue(moved({"old_ms": 3000, "new_ms": 10000, "spent_ms": [10500, 10100]}))
+        self.assertFalse(moved({"old_ms": 300, "new_ms": 2900, "spent_ms": [9000, 11500]}))
+
+    def test_accepted_needs_the_word_and_the_exit_code(self):
+        self.assertTrue(accepted(0, "axioms: a\nchecked: F.lean\n"))
+        self.assertFalse(accepted(0, "not checked: F.lean\n"))
+        self.assertFalse(accepted(3, "checked: F.lean\n"))
+
+    def test_five_numbers(self):
+        row = lambda file, group, tactics, ms, first=False: {
+            "file": file, "group": group, "tactics": tactics, "first": first,
+            "median": {"loeb_check": {"wall_s": ms, "instructions": 1}, "lean": {"wall_s": 1, "instructions": 2}}}
+        rows = [row("a", "small", False, 2, True), row("b", "small", True, 9), row("Mathlib.C", "sample", True, 3),
+                row("D", "sample", False, .5), row("E", "long", False, .1)]
+        n = five(rows)
+        self.assertEqual((n["small"]["file"], n["tactics_least"]["file"], n["tactics_most"]["file"]), ("a", "Mathlib.C", "b"))
+        # The long files were chosen because Loeb finishes them.
+        self.assertEqual([r["file"] for r in n["library"]], ["D"])
+        self.assertEqual((ratio(rows[0], "instructions"), ratio(rows[2], "instructions")), (.5, None))
 
     def test_kind_of_a_command(self):
         self.assertEqual(kind("/-- a def -/\n@[simp, foo [a]] private\nnoncomputable abbrev x := 1"), "abbrev")
