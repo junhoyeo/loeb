@@ -38,3 +38,9 @@ theorem first {f : Type → Type} (_ : f Nat) : True := trivial
 
 example (x : Pairs) : True := by
   apply first (f := _) x
+
+-- `?motive =?= fun x => ?motive x` is true without an assignment.
+def change {α : Type} {β : α → Type} (f : ∀ a, β a) (_ : α) : ∀ a, β a := f
+
+theorem eliminator {α : Type} {β : Option α → Type} (f : β none) (g : ∀ a, β (some a)) (a : α) :
+    change (Option.rec f g) (some a) = (Option.rec f g : ∀ a, β a) := rfl
