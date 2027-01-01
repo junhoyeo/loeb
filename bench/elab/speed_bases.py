@@ -164,7 +164,11 @@ class Bases:
         best = {c: {} for c in commits}
         for i in range(repeats):
             for c in commits:
-                run = self.kept(self.args.work / name / c / f"{module}.{i}.json", lambda: self.run(c, module, until))
+                path = self.args.work / name / c / f"{module}.{i}.json"
+                run = self.kept(path, lambda: self.run(c, module, until))
+                if until not in run["starts"]:  # kept from a shorter run
+                    path.unlink()
+                    run = self.kept(path, lambda: self.run(c, module, until))
                 for k, row in run["ok"].items():
                     best[c][k] = min(row["ms"], best[c].get(k, row["ms"]))
         return best

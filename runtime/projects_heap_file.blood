@@ -11,7 +11,7 @@ priv const HEAP_RELEASE: str = "Lean 4.35.0 eb6cafb7290e8bd5f2937522d8d804f58f02
 /// A file that changed this short before the start could change again within the same time stamp.
 priv const HEAP_SETTLED: i64 = 2000000000
 
-/// The most that the folder holds. Each program has a heap of its own, of about 9 MB.
+/// The most that the folder holds. Each program has a heap of its own, of about 15 MB.
 priv const HEAP_FOLDER_SIZE: u64 = 200000000
 
 /// The metadata and the digest of one file. A module does not have every file, and that is part of the key.
@@ -103,29 +103,98 @@ priv fn heap_folder() -> Option<str> needs { std.sys.Fs,std.sys.Env } {
     if made is .Ok(s) && s.kind == .Dir && s.mode & 511 == 448 { .Some(folder) } else { .None }
 }
 
-/// Initialize the first `count` modules, those of Lean and of the bundle, from the saved heap of an
-/// earlier run when there is a good one, and say whether there was. `started` is the time before the
-/// first module file was opened; with 0 the initializers run, and no file is read or written.
-pub fn Vm.initialize_saved(mut vm: Vm, count: u64, started: std.time.Timestamp) -> bool needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { RtError } {
-    if started.ns == 0 { vm.initialize_first(count)?; return false }
-    let .Some(folder) = heap_folder() else { vm.initialize_first(count)?; return false }
+/// Where the heap of a program is, and what its key depends on apart from files.
+priv struct HeapPlace { path: str, setting: str, bundle: str, lean: str }
+
+/// The place for the modules of Lean and of the bundle, the first of `roots`. A heap belongs to these
+/// two folders. So nothing before the one of Lean may have a module of Lean: then the search finds the
+/// files that the heap is for, without looking for each of them.
+priv fn heap_place(roots: Vec<str>) -> Option<HeapPlace> needs { std.sys.Fs,std.sys.Env,std.os.Libc } {
+    if roots.is_empty() { return .None }
+    let lean = for root in roots {
+        if heap_there(std.path.join(root,"Init.olean")) { break root.clone() }
+        for top in ["Init","Std","Lean"] { if heap_there(std.path.join(root,top)) || heap_there(std.path.join(root,"$top.olean")) { return .None } }
+    } else { return .None }
+    let .Some(folder) = heap_folder() else { return .None }
+    let .Ok(program) = (try std.os.self_path()) else { return .None }
     // The only variable that an initializer reads.
     let setting = std.sys.Env.var("LEAN_MANUAL_ROOT") ?? ""
-    let known = try heap_stamps(vm,count,started.ns-HEAP_SETTLED)
-    let .Ok(stamps) = move known else { vm.initialize_first(count)?; return false }
     let which = std.hash.Xxh64.new(0)
-    which.update(std.bytes.of_str(setting))
-    for s in stamps { which.update(std.bytes.of_str(s.path)); which.update(b"\0") }
-    let path = std.path.join(folder,"heap-${which.finish()}")
-    if saved_load(mut vm,mut stamps,setting,path)? { return true }
-    vm.initialize_first(count)?
-    // Without the file the next run takes longer, and nothing else changes.
-    let stored = try {
-        for i in 0..stamps.len() { if stamps[i].there { stamps[i].digest = heap_digest(stamps[i].path)? } }
-        saved_store(vm,stamps,setting,path)?
+    for text in [setting.clone(),program,roots[0].clone(),lean.clone()] { which.update(std.bytes.of_str(text)); which.update(b"\0") }
+    .Some(HeapPlace { path:std.path.join(folder,"heap-${which.finish()}"),setting,bundle:roots[0].clone(),lean })
+}
+
+/// Also when it cannot be looked at: then no heap is used.
+priv fn heap_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? true }
+
+/// Whether each of the first `count` modules is in one of the two folders, and is not another module
+/// than one of Lean in the one of Lean.
+priv fn heap_covers(vm: Vm, place: HeapPlace, count: u64) -> bool {
+    for i in 0..count {
+        let file = vm.ir.init_parts[i].file
+        let own = ["Init","Std","Lean"].any({ top => file == "${place.lean}/$top.olean" || file.starts_with("${place.lean}/$top/") })
+        if !own && !file.starts_with("${place.bundle}/") { return false }
     }
-    if stored is .Err(.Timeout) { fail .Timeout }
-    false
+    true
+}
+
+/// Give `vm`, which is empty, the modules of Lean and of the bundle with the state after their
+/// initializers, when an earlier run has saved it. `started` is the time before the first module file
+/// was opened; with 0 no file is read.
+pub fn Vm.load_saved(mut vm: Vm, roots: Vec<str>, started: std.time.Timestamp) -> bool needs { std.sys.Fs,std.sys.Env,std.os.Libc } {
+    if started.ns == 0 { return false }
+    let .Some(place) = heap_place(roots) else { return false }
+    // Any other file there is as good as none.
+    (try saved_load(mut vm,place,started.ns-HEAP_SETTLED)).is_ok()
+}
+
+priv fn saved_load(mut vm: Vm, place: HeapPlace, before: i64) needs { std.sys.Fs } fails { RtError } {
+    let bytes = std.sys.Fs.read(place.path) catch { _ => fail heap_bad() }
+    let key = heap_key(bytes)?
+    let known = heap_stamps_of(key)?
+    let files: Vec<(str,loeb.elab.ModuleImage)> = []
+    for i in 0..known.len()/3 {
+        let m = known[1+3*i]
+        if !m.path.ends_with(".olean") { fail heap_bad() }
+        let parts = [known[j].path.clone() for j in 2+3*i..4+3*i if known[j].there]
+        let img = try { loeb.elab.rt_open_image(mut vm.ir.files,m.path,parts)? } catch { _ => fail heap_bad() }
+        files.push((m.path.clone(),move img))
+    }
+    // After the files are open: one that changes now is newer than `before`.
+    let stamps = [heap_stamp(s.path,before)? for s in known]
+    let .Some(moved) = heap_stamps_match(mut stamps,place.setting,key)? else { fail heap_bad() }
+    heap_decode(mut vm,bytes,move files)?
+    if moved { let _ = (try saved_store(vm,stamps,place.setting,place.path)).is_ok() }
+}
+
+/// The paths of a key, and whether the files were there: the program, then three for each module.
+priv fn heap_stamps_of(key: [u8]) -> Vec<HeapStamp> fails { RtError } {
+    let r = std.bytes.Reader.new(key)
+    if heap_text(mut r)? != HEAP_RELEASE { fail heap_bad() }
+    let _ = heap_text(mut r)?
+    let n = heap_count(mut r,13)?
+    if n%3 != 1 { fail heap_bad() }
+    let out: Vec<HeapStamp> = []
+    for _ in 0..n {
+        let path = heap_text(mut r)?
+        let there = heap_u8(mut r)? == 1
+        if r.skip(if there { 56 } else { 8 }).is_none() { fail heap_bad() }
+        out.push(HeapStamp { path:move path,there })
+    }
+    out
+}
+
+/// Keep the state of `vm` after the initializers of its first `count` modules for the next run.
+/// Without the file the next run takes longer, and nothing else changes.
+pub fn Vm.save_initialized(vm: Vm, count: u64, roots: Vec<str>, started: std.time.Timestamp) needs { std.sys.Fs,std.sys.Env,std.os.Libc } {
+    if started.ns == 0 { return }
+    let .Some(place) = heap_place(roots) else { return }
+    if !heap_covers(vm,place,count) { return }
+    let _ = (try {
+        let stamps = heap_stamps(vm,count,started.ns-HEAP_SETTLED)?
+        for i in 0..stamps.len() { if stamps[i].there { stamps[i].digest = heap_digest(stamps[i].path)? } }
+        saved_store(vm,stamps,place.setting,place.path)?
+    }).is_ok()
 }
 
 priv fn saved_store(vm: Vm, stamps: Vec<HeapStamp>, setting: str, path: str) needs { std.sys.Fs } fails { RtError } {
@@ -183,20 +252,8 @@ priv fn heap_orphan(file: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Whether `vm` has the heap of `path` now. Any other file there is as good as none.
-priv fn saved_load(mut vm: Vm, mut stamps: Vec<HeapStamp>, setting: str, path: str) -> bool needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { RtError } {
-    let read = try std.sys.Fs.read(path)
-    let .Ok(bytes) = move read else { return false }
-    let found = try { heap_stamps_match(mut stamps,setting,heap_key(bytes)?)? }
-    let .Ok(.Some(moved)) = found else { return false }
-    if (try heap_decode(mut vm,bytes)).is_err() { return false }
-    if moved { let _ = (try saved_store(vm,stamps,setting,path)).is_ok() }
-    heap_seed(mut vm)?
-    true
-}
-
-/// Lean seeds its random generator from random bytes at each start.
-priv fn heap_seed(mut vm: Vm) needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { RtError } {
+/// Lean seeds its random generator from random bytes at each start, so a saved heap needs a new seed.
+pub fn heap_seed(mut vm: Vm) needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { RtError } {
     let name = vm.ir.names.of("IO.stdGenRef")
     let .Some(old) = vm.constants.get_cloned(name) else { return }
     let init: Option<u64> = .None

@@ -83,6 +83,8 @@ structure DispatchScope where
   aux : Array AuxTheorem
   /-- 1 inside the tactic `classical`. -/
   classical : Nat
+  /-- 1 when the goal comes from `refine_lift`, whose `no_implicit_lambda%` annotates its type. -/
+  lifted : Nat
 
 /-- A goal that the tactic left. -/
 structure Residual where
@@ -101,6 +103,8 @@ structure Answer where
   remaining : Array Residual
   aux : Array AuxTheorem
   auxIdx : Nat
+  /-- The first error that the code logged without an exception, or the empty string. -/
+  logged : String
 
 /-- The private matcher of this module that has `n` as its splitter or as one of its equations. Lean makes them
     on demand too, but `isReservedName` takes the private prefix away and then finds no such matcher. -/
@@ -348,7 +352,7 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
           ctx {levelNames := scope.universes}
         pure (v, #[])
       else do
-        let hole ← mkFreshExprMVar body .syntheticOpaque
+        let hole ← mkFreshExprMVar (if scope.lifted == 1 then Elab.Term.mkNoImplicitLambdaAnnotation body else body) .syntheticOpaque
         let (rest, _) ← Elab.runTactic hole.mvarId! stx ctx {levelNames := scope.universes}
         let some r ← abstractRemaining xs hole rest | return none
         pure r
@@ -362,14 +366,20 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
         for msg in (← Core.getMessageLog).toList do
           if msg.severity matches .error then throwError "incomplete compiled result: {msg.data}"
         throwError "incomplete compiled result"
-      return some (val,ty,goals)) #[] hidden.size
-    let some (val,ty,goals) := out | return none
+      let error? := (← Core.getMessageLog).toList.find? (·.severity matches .error)
+      let logged ← match error? with
+        | some msg => do
+          let text ← msg.data.toString
+          pure (if text.isEmpty then "error without a text" else text)
+        | none => pure ""
+      return some (val,ty,goals,logged)) #[] hidden.size
+    let some (val,ty,goals,logged) := out | return none
     let auxIdx := (← getDeclNGen).idx
     if !scope.declName.isAnonymous then
       if let some aux := newTheorems (← getEnv) ext then
         if aux.any fun d => d.type.hasSorry || d.value.hasSorry then throwError "incomplete compiled result"
-        return some ⟨val, ty, goals, aux, auxIdx⟩
-    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx⟩
+        return some ⟨val, ty, goals, aux, auxIdx, logged⟩
+    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx, logged⟩
   let some answer := r | throw <| IO.Error.unsupportedOperation 0 s!"unhandled syntax or residual goals: {stx.getKind}"
   return answer
 
