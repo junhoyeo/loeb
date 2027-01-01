@@ -1,6 +1,6 @@
 # Many files
 
-`loeb check (FILE.lean | DIR)... [-j N] [--old] [--search DIR]...` checks several files. The rule
+`loeb check (FILE.lean | DIR)... [-j N] [--old] [-D NAME=VALUE]... [--search DIR]...` checks several files. The rule
 that decides the design: **a file gives the same output, byte for byte, as in a run of its own.**
 
 ## Level A: a process for each file
@@ -18,6 +18,15 @@ that decides the design: **a file gives the same output, byte for byte, as in a 
   time. Each is a `loeb check --one`, today's check of one file. The system shares the mapped `.olean`
   files between the processes. The loop uses no threads: only `main` could provide Blood's pool, and
   `main.blood` belongs to the trusted program.
+- Without `-j`, the memory limits the number of processes too (`project_memory.blood`). A file that starts
+  Lean's runtime needs up to 5.4 GB, and no file says that it will, so Löb expects 5.5 GB for each until
+  four checks have finished, and then the largest amount that a check has needed. Nine tenths of the memory
+  that is free at the start are used, and nothing starts while less than one such amount is free. One process
+  always runs. Löb writes a line to stderr when the memory holds a file back. `-j N` starts N processes and
+  looks at no memory.
+- Löb does not read `leanOptions` in a lakefile. `-D` gives an option to every file, and Löb accepts
+  `autoImplicit`, `relaxedAutoImplicit` and `maxSynthPendingDepth`. A check of Mathlib needs
+  `-D autoImplicit=false -D maxSynthPendingDepth=3`.
 - The output is printed in the order of the plan, whatever finishes first.
 - A module that fails, is in a cycle or is missing has an error of its own. What imports it, also
   through a module that is not checked, is reported as `not checked`. The exit code is 1 when a file
