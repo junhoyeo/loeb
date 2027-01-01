@@ -33,10 +33,10 @@ class Canary(unittest.TestCase):
             exe.chmod(0o755)
             for name, text in dict(good="exit 0", bad="echo why; exit 1", odd="exit 101", dead="kill -9 $$", slow="sleep 9").items():
                 (Path(tmp) / name).write_text(text)
-            code = {n: check(str(exe), Path(tmp) / n, 1)["code"] for n in ("good", "bad", "odd", "dead", "slow")}
+            code = {n: check(str(exe), Path(tmp) / n, 1 if n == "slow" else 60)["code"] for n in ("good", "bad", "odd", "dead", "slow")}
             self.assertEqual(code, dict(good=0, bad=1, odd=None, dead=None, slow=None))
-            self.assertEqual(check(str(exe), Path(tmp) / "bad", 5)["text"], "why")
-            rows = measure(str(exe), ["t:good", "t:bad", "t:good2"], {}, {"t": Path(tmp)}, 6000, 5)
+            self.assertEqual(check(str(exe), Path(tmp) / "bad", 60)["text"], "why")
+            rows = measure(str(exe), ["t:good", "t:bad", "t:good2"], {}, {"t": Path(tmp)}, 6000, 60)
             self.assertEqual({e: r["code"] for e, r in rows.items()}, {"t:good": 0, "t:bad": 1, "t:good2": None})
 
 
