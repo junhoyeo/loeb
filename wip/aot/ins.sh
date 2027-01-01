@@ -1,0 +1,2 @@
+# ins.sh BIN FILE.. : instructions and CPU of the default (translated) mode, status
+. ~/loeb-work/aot-env.sh; b=$1; shift; for f in $*; do /usr/bin/time -l $b $f > /tmp/ins.o 2>/tmp/ins.e; awk -v n="$(basename $f) $(grep -o '"status":"[^"]*"' /tmp/ins.o | sort | uniq -c | tr '\n' ' ')" '/user/{u=$3+$5} /instructions/{i=$1} END{printf "%s %.1f G %.1f s\n",n,i/1e9,u}' /tmp/ins.e; sed -E 's/"[a-z]+_ms":[0-9.e-]+//g' /tmp/ins.o | md5; done
