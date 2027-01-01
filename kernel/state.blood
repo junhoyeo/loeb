@@ -11,8 +11,10 @@ pub struct Kernel {
     priv env: Vec<Declaration>,
     priv instances: Vec<Instance>,
     priv instance_index: Index,
-    /// The instances that got a type or a value, in that order.
-    priv unfolded: Vec<u64>,
+    /// The instances that got a cached type or a cached value, logged separately so restoring a
+    /// newer value does not drop a pre-save cached type.
+    priv unfolded_ty: Vec<u64>,
+    priv unfolded_val: Vec<u64>,
     /// The declaration of each name.
     priv names: Map<str, u64>,
     priv known: Map<Known, u64>,
@@ -41,6 +43,9 @@ pub struct Kernel {
     /// The fuel of one admission or query: the number of its steps and of its new terms.
     priv budget: u64,
     priv remaining: u64,
+    /// Monotonic token counter and active LIFO save-point stack for `Kernel.save`/`restore`.
+    priv save_seq: u64,
+    priv saves: Vec<SaveEntry>,
     /// The number of nested calls of the type checker.
     priv depth: u64,
     // The caches of Lean's `type_checker::state`. They live for one admission or one query.
@@ -66,10 +71,10 @@ pub fn Kernel.new(budget: u64) -> Kernel {
     let _ = zero(mut levels)
     Kernel {
         nodes: [], facts: [], term_index: new_index(), levels: move levels, level_facts: [], level_index: new_index(),
-        env: [], instances: [], instance_index: new_index(), unfolded: [], names: Map.new(), known: Map.new(), trust_names: false,
+        env: [], instances: [], instance_index: new_index(), unfolded_ty: [], unfolded_val: [], names: Map.new(), known: Map.new(), trust_names: false,
         inductives: [], constructors: [], recursors: [], builtins: [], pending: .None,
         nats: [], strings: [], nat_terms: Map.new(), str_terms: Map.new(), fvars: [], locals: [], opened: [],
-        arity: .None, eager: false, budget, remaining: budget, depth: 0,
+        arity: .None, eager: false, budget, remaining: budget, save_seq: 0, saves: [], depth: 0,
         inferred: new_cache(), checked: new_cache(), whnf_core_cache: new_cache(), whnf_cache: new_cache(),
         equal: new_cache(), unequal: new_cache(), rule_cache: new_cache(),
         walks: 0, visits: [], results: [], memos: [],
@@ -177,20 +182,69 @@ priv fn tick(mut k: Kernel) fails { Error } {
 }
 
 /// The sizes of a kernel, to go back to.
+@derive(Eq)
 priv struct Mark {
-    nodes: u64, facts: u64, levels: u64, level_facts: u64, env: u64, instances: u64, unfolded: u64,
+    nodes: u64, facts: u64, levels: u64, level_facts: u64, env: u64, instances: u64,
+    unfolded_ty: u64, unfolded_val: u64,
     builtins: u64, fvars: u64, nats: u64, strings: u64,
     inductives: u64, constructors: u64, recursors: u64,
+    saves: u64,
 }
 
 priv fn mark(k: Kernel) -> Mark {
     Mark {
         nodes: k.nodes.len(), facts: k.facts.len(), levels: k.levels.len(), level_facts: k.level_facts.len(),
-        env: k.env.len(), instances: k.instances.len(), unfolded: k.unfolded.len(),
+        env: k.env.len(), instances: k.instances.len(),
+        unfolded_ty: k.unfolded_ty.len(), unfolded_val: k.unfolded_val.len(),
         builtins: k.builtins.len(), fvars: k.fvars.len(),
         nats: k.nats.len(), strings: k.strings.len(), inductives: k.inductives.len(),
         constructors: k.constructors.len(), recursors: k.recursors.len(),
+        saves: k.saves.len(),
     }
+}
+
+@derive(Eq)
+priv struct SaveEntry {
+    token: u64,
+    mark: Mark,
+    remaining: u64,
+}
+
+/// An opaque rollback point returned by `Kernel.save`. Save points form a strict LIFO stack,
+/// each one can be restored at most once, and a kernel restores only to a state that it recorded
+/// itself. Dropping a save point without restoring it blocks restoring any older save point and
+/// leaves one entry on the save stack.
+pub struct SavePoint {
+    priv token: u64,
+    priv mark: Mark,
+    priv remaining: u64,
+}
+
+/// Saves the current kernel state for O(delta) rollback. Refuses inside an unfinished inductive
+/// block or with active locals. Dropping the returned save point without calling `Kernel.restore`
+/// blocks restoring every older save point and grows the save stack by one entry.
+pub fn Kernel.save(mut k: Kernel) -> SavePoint fails { Error } {
+    if k.pending.is_some() || !k.locals.is_empty() { fail .BadDeclaration }
+    let m = mark(k)
+    k.save_seq += 1
+    let token = k.save_seq
+    let entry = SaveEntry { token, mark: m.clone(), remaining: k.remaining }
+    k.saves.push(move entry)
+    SavePoint { token, mark: move m, remaining: k.remaining }
+}
+
+/// Restores the kernel to `sp` in O(delta), removing all declarations, terms, levels, instances,
+/// literals, caches, and budget changes made since `sp` was saved. A kernel restores only to a
+/// state that it recorded itself at the top of its save stack; fails without mutating the kernel
+/// if `sp` was already restored, is out of LIFO order, comes from another kernel or diverged
+/// clone, or if locals are active.
+pub fn Kernel.restore(mut k: Kernel, sp: SavePoint) fails { Error } {
+    if !k.locals.is_empty() || k.saves.is_empty() { fail .BadDeclaration }
+    let top = k.saves[k.saves.len() - 1].clone()
+    if top.token != sp.token || top.mark != sp.mark || top.remaining != sp.remaining { fail .BadDeclaration }
+    if k.pending.is_some() { abort_pending(mut k) }
+    rollback(mut k, top.mark)
+    k.remaining = top.remaining
 }
 
 /// Removes everything that is newer than the mark. The time depends only on how much that is.
@@ -217,14 +271,15 @@ priv fn rollback(mut k: Kernel, m: Mark) {
     for i in m.instances..k.instances.len() {
         index_remove(mut k.instance_index, instance_hash(k.instances[i].decl, k.instances[i].us), i)
     }
-    // An older instance can have got its type or value since. Even when that is an older term,
-    // it goes: the log forgets the instance, and an older mark must not find it later.
-    for j in m.unfolded..k.unfolded.len() {
-        let i = k.unfolded[j]
-        if i < m.instances {
-            k.instances[i].ty = .None
-            k.instances[i].value = .None
-        }
+    // Clear only the cached type or cached value that was populated after the mark so a pre-mark
+    // cached type survives when only the value was unfolded later.
+    for j in m.unfolded_ty..k.unfolded_ty.len() {
+        let i = k.unfolded_ty[j]
+        if i < m.instances { k.instances[i].ty = .None }
+    }
+    for j in m.unfolded_val..k.unfolded_val.len() {
+        let i = k.unfolded_val[j]
+        if i < m.instances { k.instances[i].value = .None }
     }
     k.nodes.truncate(m.nodes)
     k.facts.truncate(m.facts)
@@ -232,7 +287,8 @@ priv fn rollback(mut k: Kernel, m: Mark) {
     k.level_facts.truncate(m.level_facts)
     k.env.truncate(m.env)
     k.instances.truncate(m.instances)
-    k.unfolded.truncate(m.unfolded)
+    k.unfolded_ty.truncate(m.unfolded_ty)
+    k.unfolded_val.truncate(m.unfolded_val)
     k.builtins.truncate(m.builtins)
     k.fvars.truncate(m.fvars)
     k.nats.truncate(m.nats)
@@ -240,6 +296,7 @@ priv fn rollback(mut k: Kernel, m: Mark) {
     k.inductives.truncate(m.inductives)
     k.constructors.truncate(m.constructors)
     k.recursors.truncate(m.recursors)
+    k.saves.truncate(m.saves)
 }
 
 /// The types of a `begin_inductive` that no `finish_inductive` completed yet.
