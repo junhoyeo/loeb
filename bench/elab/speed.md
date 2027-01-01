@@ -1,5 +1,8 @@
 # The speed of Löb against Lean
 
+Every number here is of `loeb-elab`, the internal driver, and "Löb" means it. `loeb check`, the command for users, is
+slower: see `speed-check.md`.
+
 Bases 8e29d78 and 86ec84a (which maps files into memory), Lean 4.35.0, Mathlib v4.35.0, Blood 0.0.28
 (`--release`). MacBook Pro with M1 Pro (10 cores, 32 GB), macOS 26.6.2. `A → B` means the first and the second base.
 
@@ -48,12 +51,12 @@ What is not equal work:
   compiler for files without `module`. Löb does none of this.
 - Lean uses several threads and Löb one. Compare the wall time for the user, the CPU time for the work.
 - Löb's kernel also checks the imported declarations that a term depends on. Lean trusts them.
-- `loeb-elab` prints every term as JSON. `loeb check` does not, and is as fast on these files.
+- `loeb-elab` prints every term as JSON and does not report the axioms and the unchecked imports.
 - On both bases Löb scans every object of every imported `.olean` file. Lean reads what it needs.
 
 ## Files without compiled tactics
 
-| File | Löb wall | Lean wall | Wall, ratio | CPU, ratio | Instructions, ratio | Löb footprint | Lean footprint | Löb resident | Lean resident |
+| File | `loeb-elab` wall | Lean wall | Wall, ratio | CPU, ratio | Instructions, ratio | `loeb-elab` footprint | Lean footprint | `loeb-elab` resident | Lean resident |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Apply.lean | 0.255 → 0.246 s | 0.177 s | 1.34 → 1.39 | 1.35 → 1.38 | 1.85 → 1.75 | 435 → 134 MB | 78 MB | 465 → 168 MB | 399 MB |
 | Dependencies.lean | 0.250 → 0.244 s | 0.183 s | 1.35 → 1.33 | 1.33 → 1.34 | 1.85 → 1.73 | 435 → 131 MB | 79 MB | 465 → 166 MB | 402 MB |
@@ -109,7 +112,7 @@ Löb / lean_reduced, geometric mean: wall_s 0.97 → 0.96 (25 → 26 of 44 below
 Four small files of five theorems each, and the one Mathlib file that qualifies on both bases, whose only heavy proof is
 one `nlinarith`. Löb runs `simp` and `decide` itself; the other tactics start the machine.
 
-| File | Löb wall | Lean wall | Wall, ratio | CPU, ratio | Instructions, ratio | Löb footprint | Lean footprint | Löb resident | Lean resident |
+| File | `loeb-elab` wall | Lean wall | Wall, ratio | CPU, ratio | Instructions, ratio | `loeb-elab` footprint | Lean footprint | `loeb-elab` resident | Lean resident |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Mathlib.FieldTheory.IntermediateField.Algebraic | 35.733 → 34.657 s | 2.025 s | 17.52 → 17.11 | 9.62 → 9.35 | 13.96 → 13.48 | 6289 → 4710 MB | 336 MB | 6582 → 6700 MB | 1205 MB |
 | Decide.lean | 0.265 → 0.257 s | 0.184 s | 1.44 → 1.39 | 1.38 → 1.34 | 1.88 → 1.78 | 441 → 134 MB | 80 MB | 471 → 175 MB | 403 MB |
@@ -133,7 +136,7 @@ Init, Std, Lean and Mathlib. So they are files that Löb can do, not a sample of
 
 Without compiled tactics (18 files, in sum 4.8 s against 9.4 s):
 
-| File | Lines | Wall, Löb / Lean | Ratio | Ratio, Lean reduced | CPU | Footprint |
+| File | Lines | Wall, `loeb-elab` / Lean | Ratio | Ratio, Lean reduced | CPU | Footprint |
 | --- | --- | --- | --- | --- | --- | --- |
 | Std.Time.Format.Modifier | 809 | 0.17 / 0.87 s | 0.20 | 0.49 | 0.16 | 1.02 |
 | Init.Prelude | 6160 | 0.29 / 1.05 s | 0.27 | 0.29 | 0.15 | 1.12 |
@@ -157,7 +160,7 @@ Without compiled tactics (18 files, in sum 4.8 s against 9.4 s):
 
 With compiled tactics (2 files, in sum 57.9 s against 3.6 s):
 
-| File | Lines | Wall, Löb / Lean | Ratio | Ratio, Lean reduced | CPU | Footprint |
+| File | Lines | Wall, `loeb-elab` / Lean | Ratio | Ratio, Lean reduced | CPU | Footprint |
 | --- | --- | --- | --- | --- | --- | --- |
 | Mathlib.Analysis.SpecialFunctions.Trigonometric.Deriv | 781 | 18.90 / 2.34 s | 8.06 | 8.20 | 3.74 | 14.64 |
 | Mathlib.Topology.Order.LocalExtr | 577 | 39.02 / 1.24 s | 31.53 | 34.56 | 13.12 | 13.72 |
