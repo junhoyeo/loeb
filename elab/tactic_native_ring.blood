@@ -1,0 +1,1040 @@
+namespace loeb.elab
+
+// Native Blood implementation of Mathlib's `ring` / `ring1` tactic (Horner normal form).
+//
+// Normalizes polynomial expressions over any `CommSemiring`, `CommRing`, or `Semifield`/`Field`
+// (`ℕ`, `ℤ`, `ℚ`, `ℝ`, `ℂ`, `ZMod`, `Polynomial`, etc.) directly in compiled Blood and emits
+// Mathlib's `Mathlib.Tactic.Ring.Common.*` + `Mathlib.Tactic.Ring.*` kernel proof terms.
+// Also exposes `native_ring_prove_eq` for native `linarith` / `nlinarith` certificate closure.
+
+priv const RING_MAX_EXP: u64 = 1024
+
+priv struct RingCtx {
+    ty: u64,
+    u: u64,
+    sa: u64,
+    amwo: u64,
+    ra: Option<u64>,
+    ring_inst: Option<u64>,
+    add_f: u64,
+    mul_f: u64,
+    pow_f: u64,
+    neg_f: Option<u64>,
+    zero_e: u64,
+    one_raw: u64,
+    nat_one_raw: u64,
+    is_nat: bool,
+}
+
+priv struct RingCoeff {
+    q: NativeRat,
+    expr: u64,
+    den_nz: Option<u64>,
+}
+
+@derive(Copy)
+priv enum RingBase {
+    Atom { atom_id: u64, expr: u64 },
+    Sum { sum_id: u64, expr: u64 },
+}
+
+priv enum RingProd {
+    Const { coeff: RingCoeff },
+    Mul { base_id: u64, exp_id: u64, rest_id: u64, expr: u64 },
+}
+
+@derive(Copy)
+priv enum RingSum {
+    Zero { expr: u64 },
+    Add { head_id: u64, tail_id: u64, expr: u64 },
+}
+
+@derive(Copy)
+priv enum RingOverlap {
+    Zero { is_nat_zero: u64 },
+    NonZero { prod_id: u64, proof: u64 },
+}
+
+priv struct RingArena {
+    atoms: Vec<u64> = [],
+    bases: Vec<RingBase> = [],
+    prods: Vec<RingProd> = [],
+    sums: Vec<RingSum> = [],
+    red: Reducibility = .Reducible,
+    nc: Option<RingCtx> = .None,
+    dsa_checked: bool = false,
+    dsa: Option<u64> = .None,
+}
+
+priv fn ring_get_nc(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, stx: u64) -> RingCtx fails { ElabError } {
+    if c.is_nat { return c }
+    if a.nc is .Some(nc) { return nc }
+    let nc = ring_mk_ctx(mut s, mut cache, meta_const(mut s, "Nat"), stx)?
+    let copy = RingCtx {
+        ty: nc.ty, u: nc.u, sa: nc.sa, amwo: nc.amwo, ra: nc.ra, ring_inst: nc.ring_inst,
+        add_f: nc.add_f, mul_f: nc.mul_f, pow_f: nc.pow_f, neg_f: nc.neg_f,
+        zero_e: nc.zero_e, one_raw: nc.one_raw, nat_one_raw: nc.nat_one_raw, is_nat: nc.is_nat,
+    }
+    a.nc = .Some(move copy)
+    nc
+}
+
+priv fn ring_has_semifield(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx) -> bool fails { ElabError } {
+    if c.is_nat { return false }
+    if !a.dsa_checked {
+        let sf_ty = tactic_constant_app(mut s, "Semifield", [c.u], [c.ty])?
+        a.dsa = native_synth_cached(mut s, mut cache, sf_ty)?
+        a.dsa_checked = true
+    }
+    a.dsa.is_some()
+}
+
+priv fn ring_base_expr(a: RingArena, id: u64) -> u64 {
+    match a.bases[id] { .Atom { expr, .. } | .Sum { expr, .. } => expr }
+}
+
+priv fn ring_prod_expr(a: RingArena, id: u64) -> u64 {
+    match a.prods[id] { .Const { coeff } => coeff.expr, .Mul { expr, .. } => expr }
+}
+
+priv fn ring_sum_expr(a: RingArena, id: u64) -> u64 {
+    match a.sums[id] { .Zero { expr } | .Add { expr, .. } => expr }
+}
+
+priv fn ring_mk_ctx(mut s: State, mut cache: Map<u64, u64>, ty: u64, stx: u64) -> RingCtx fails { ElabError } {
+    let _ = stx
+    let is_nat = tactic_is_const(mut s, ty, "Nat")
+    let u = native_type_u(mut s, ty)?
+    let cs_ty = tactic_constant_app(mut s, "CommSemiring", [u], [ty])?
+    let .Some(sa) = native_synth_cached(mut s, mut cache, cs_ty)? else {
+        fail .Unsupported("native ring: no CommSemiring")
+    }
+    let sr = tactic_constant_app(mut s, "CommSemiring.toSemiring", [u], [ty, sa])?
+    let nasr = tactic_constant_app(mut s, "Semiring.toNonAssocSemiring", [u], [ty, sr])?
+    let acmwo = tactic_constant_app(mut s, "NonAssocSemiring.toAddCommMonoidWithOne", [u], [ty, nasr])?
+    let amwo = tactic_constant_app(mut s, "AddCommMonoidWithOne.toAddMonoidWithOne", [u], [ty, acmwo])?
+    let ra: Option<u64> = if is_nat { .None } else {
+        let cr_ty = tactic_constant_app(mut s, "CommRing", [u], [ty])?
+        native_synth_cached(mut s, mut cache, cr_ty)?
+    }
+    let ring_inst: Option<u64> = if ra is .Some(r) {
+        .Some(tactic_constant_app(mut s, "CommRing.toRing", [u], [ty, r])?)
+    } else { .None }
+    let ha_ty = tactic_constant_app(mut s, "HAdd", [u, u, u], [ty, ty, ty])?
+    let .Some(ha_inst) = native_synth_cached(mut s, mut cache, ha_ty)? else { fail .Unsupported("native ring: no HAdd") }
+    let add_f = tactic_constant_app(mut s, "HAdd.hAdd", [u, u, u], [ty, ty, ty, ha_inst])?
+    let hm_ty = tactic_constant_app(mut s, "HMul", [u, u, u], [ty, ty, ty])?
+    let .Some(hm_inst) = native_synth_cached(mut s, mut cache, hm_ty)? else { fail .Unsupported("native ring: no HMul") }
+    let mul_f = tactic_constant_app(mut s, "HMul.hMul", [u, u, u], [ty, ty, ty, hm_inst])?
+    let nat_ty = meta_const(mut s, "Nat")
+    let hp_ty = tactic_constant_app(mut s, "HPow", [u, 0, u], [ty, nat_ty, ty])?
+    let .Some(hp_inst) = native_synth_cached(mut s, mut cache, hp_ty)? else { fail .Unsupported("native ring: no HPow") }
+    let pow_f = tactic_constant_app(mut s, "HPow.hPow", [u, 0, u], [ty, nat_ty, ty, hp_inst])?
+    let neg_f: Option<u64> = if ra.is_some() {
+        let ng_ty = tactic_constant_app(mut s, "Neg", [u], [ty])?
+        if native_synth_cached(mut s, mut cache, ng_ty)? is .Some(ng) {
+            .Some(tactic_constant_app(mut s, "Neg.neg", [u], [ty, ng])?)
+        } else { .None }
+    } else { .None }
+    let raw0 = native_raw_nat(mut s, nbi_zero())
+    let of0_ty = tactic_constant_app(mut s, "OfNat", [u], [ty, raw0])?
+    let .Some(of0_inst) = native_synth_cached(mut s, mut cache, of0_ty)? else { fail .Unsupported("native ring: no OfNat 0") }
+    let zero_e = tactic_constant_app(mut s, "OfNat.ofNat", [u], [ty, raw0, of0_inst])?
+    let raw1 = native_raw_nat(mut s, nbi_one())
+    let one_raw = tactic_constant_app(mut s, "Nat.rawCast", [u], [ty, amwo, raw1])?
+    let nat_one_raw = if is_nat { one_raw } else {
+        tactic_constant_app(mut s, "Nat.rawCast", [0], [nat_ty, meta_const(mut s, "Nat.instAddMonoidWithOne"), raw1])?
+    }
+    RingCtx { ty, u, sa, amwo, ra, ring_inst, add_f, mul_f, pow_f, neg_f, zero_e, one_raw, nat_one_raw, is_nat }
+}
+
+priv fn ring_mk_add(mut s: State, c: RingCtx, x: u64, y: u64) -> u64 {
+    s.terms.apps(c.add_f, [x, y])
+}
+
+priv fn ring_mk_mul(mut s: State, c: RingCtx, x: u64, y: u64) -> u64 {
+    s.terms.apps(c.mul_f, [x, y])
+}
+
+priv fn ring_mk_pow(mut s: State, c: RingCtx, x: u64, e: u64) -> u64 {
+    s.terms.apps(c.pow_f, [x, e])
+}
+
+priv fn ring_push_zero(mut a: RingArena, c: RingCtx) -> u64 {
+    let id = a.sums.len()
+    a.sums.push(.Zero { expr: c.zero_e })
+    id
+}
+
+priv fn ring_push_add(mut s: State, mut a: RingArena, c: RingCtx, head_id: u64, tail_id: u64) -> u64 {
+    let expr = ring_mk_add(mut s, c, ring_prod_expr(a, head_id), ring_sum_expr(a, tail_id))
+    let id = a.sums.len()
+    a.sums.push(.Add { head_id, tail_id, expr })
+    id
+}
+
+priv fn ring_push_const(mut a: RingArena, move coeff: RingCoeff) -> u64 {
+    let id = a.prods.len()
+    a.prods.push(.Const { coeff: move coeff })
+    id
+}
+
+priv fn ring_push_mul(mut s: State, mut a: RingArena, c: RingCtx, base_id: u64, exp_id: u64, rest_id: u64) -> u64 {
+    let bx = ring_base_expr(a, base_id)
+    let ex = ring_prod_expr(a, exp_id)
+    let rx = ring_prod_expr(a, rest_id)
+    let p = ring_mk_pow(mut s, c, bx, ex)
+    let expr = ring_mk_mul(mut s, c, p, rx)
+    let id = a.prods.len()
+    a.prods.push(.Mul { base_id, exp_id, rest_id, expr })
+    id
+}
+
+priv fn ring_prod_to_sum(mut s: State, mut a: RingArena, c: RingCtx, prod_id: u64) -> u64 {
+    let z = ring_push_zero(mut a, c)
+    ring_push_add(mut s, mut a, c, prod_id, z)
+}
+
+priv fn ring_add_atom(mut s: State, mut a: RingArena, e: u64) -> (u64, u64) fails { ElabError } {
+    for i in 0..a.atoms.len() {
+        if a.atoms[i] == e || is_def_eq(mut s, a.atoms[i], e, a.red)? {
+            return (i, a.atoms[i])
+        }
+    }
+    let idx = a.atoms.len()
+    a.atoms.push(e)
+    (idx, e)
+}
+
+// ------------------------------------------------------------ structural eq & cmp
+
+priv fn ring_base_eq(a: RingArena, x: u64, y: u64) -> bool {
+    match (a.bases[x], a.bases[y]) {
+        (.Atom { atom_id: i, .. }, .Atom { atom_id: j, .. }) => i == j,
+        (.Sum { sum_id: i, .. }, .Sum { sum_id: j, .. }) => ring_sum_eq(a, i, j),
+        _ => false,
+    }
+}
+
+priv fn ring_prod_eq(a: RingArena, x: u64, y: u64) -> bool {
+    match (a.prods[x], a.prods[y]) {
+        (.Const { coeff: ca }, .Const { coeff: cb }) => nrat_eq(ca.q, cb.q),
+        (.Mul { base_id: b1, exp_id: e1, rest_id: r1, .. }, .Mul { base_id: b2, exp_id: e2, rest_id: r2, .. }) =>
+            ring_base_eq(a, b1, b2) && ring_prod_eq(a, e1, e2) && ring_prod_eq(a, r1, r2),
+        _ => false,
+    }
+}
+
+priv fn ring_sum_eq(a: RingArena, x: u64, y: u64) -> bool {
+    match (a.sums[x], a.sums[y]) {
+        (.Zero { .. }, .Zero { .. }) => true,
+        (.Add { head_id: h1, tail_id: t1, .. }, .Add { head_id: h2, tail_id: t2, .. }) =>
+            ring_prod_eq(a, h1, h2) && ring_sum_eq(a, t1, t2),
+        _ => false,
+    }
+}
+
+priv fn ring_base_cmp(a: RingArena, x: u64, y: u64) -> std.Ordering {
+    match (a.bases[x], a.bases[y]) {
+        (.Atom { atom_id: i, .. }, .Atom { atom_id: j, .. }) => i.cmp(j),
+        (.Sum { sum_id: i, .. }, .Sum { sum_id: j, .. }) => ring_sum_cmp(a, i, j),
+        (.Atom { .. }, .Sum { .. }) => .Less,
+        (.Sum { .. }, .Atom { .. }) => .Greater,
+    }
+}
+
+priv fn ring_prod_cmp(a: RingArena, x: u64, y: u64) -> std.Ordering {
+    match (a.prods[x], a.prods[y]) {
+        (.Const { coeff: ca }, .Const { coeff: cb }) => nrat_cmp(ca.q, cb.q),
+        (.Mul { base_id: b1, exp_id: e1, rest_id: r1, .. }, .Mul { base_id: b2, exp_id: e2, rest_id: r2, .. }) => {
+            let c1 = ring_base_cmp(a, b1, b2)
+            if !(c1 is .Equal) { return c1 }
+            let c2 = ring_prod_cmp(a, e1, e2)
+            if !(c2 is .Equal) { return c2 }
+            ring_prod_cmp(a, r1, r2)
+        },
+        (.Const { .. }, .Mul { .. }) => .Less,
+        (.Mul { .. }, .Const { .. }) => .Greater,
+    }
+}
+
+priv fn ring_sum_cmp(a: RingArena, x: u64, y: u64) -> std.Ordering {
+    match (a.sums[x], a.sums[y]) {
+        (.Zero { .. }, .Zero { .. }) => .Equal,
+        (.Add { head_id: h1, tail_id: t1, .. }, .Add { head_id: h2, tail_id: t2, .. }) => {
+            let c1 = ring_prod_cmp(a, h1, h2)
+            if !(c1 is .Equal) { return c1 }
+            ring_sum_cmp(a, t1, t2)
+        },
+        (.Zero { .. }, .Add { .. }) => .Less,
+        (.Add { .. }, .Zero { .. }) => .Greater,
+    }
+}
+
+// ------------------------------------------------------------ coefficient arithmetic via NormNum
+
+priv fn ring_coeff_clone(c: RingCoeff) -> RingCoeff {
+    RingCoeff { q: NativeRat { num: c.q.num.clone(), den: c.q.den.clone() }, expr: c.expr, den_nz: c.den_nz }
+}
+
+priv fn ring_coeff_one(c: RingCtx) -> RingCoeff {
+    RingCoeff { q: nrat_one(), expr: c.one_raw, den_nz: .None }
+}
+
+priv fn ring_coeff_to_normval(mut s: State, mut cache: Map<u64, u64>, c: RingCtx, rc: RingCoeff, stx: u64) -> NormVal fails { ElabError } {
+    if rc.q.den == nbi_one() {
+        if !nbi_is_neg(rc.q.num) {
+            let raw = native_raw_nat(mut s, rc.q.num)
+            let pr = tactic_constant_app(mut s, "Mathlib.Meta.NormNum.IsNat.of_raw", [c.u], [c.ty, c.amwo, raw])?
+            return .Nat { n: rc.q.num.clone(), raw, proof: pr }
+        }
+        let raw = native_raw_int(mut s, rc.q.num)?
+        let pr = if c.ring_inst is .Some(ri) {
+            tactic_constant_app(mut s, "Mathlib.Meta.NormNum.IsInt.of_raw", [c.u], [c.ty, ri, raw])?
+        } else {
+            native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsInt.of_raw", [], [c.ty, raw], stx)?
+        }
+        return .Int { z: rc.q.num.clone(), raw, proof: pr }
+    }
+    let .Some(dnz) = rc.den_nz else { fail .Unsupported("native ring: rat coeff missing den_nz") }
+    let rn = native_raw_int(mut s, rc.q.num)?
+    let rd = native_raw_nat(mut s, rc.q.den)
+    let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsRat.of_raw", [], [c.ty, rn, rd, dnz], stx)?
+    .Rat { q: NativeRat { num: rc.q.num.clone(), den: rc.q.den.clone() }, raw_n: rn, raw_d: rd, proof: pr }
+}
+
+/// Convert a nonzero `NormVal` proving `IsNat/IsInt/IsRat e v` to `(RingCoeff, proof : e = coeff.expr)`.
+priv fn ring_normval_to_coeff(mut s: State, mut cache: Map<u64, u64>, c: RingCtx, a_expr: u64, v: NormVal, stx: u64) -> (RingCoeff, u64) fails { ElabError } {
+    match v {
+        .Nat { n, raw, proof } => {
+            if n.is_zero() { fail .Unsupported("native ring: zero coeff") }
+            let expr = tactic_constant_app(mut s, "Nat.rawCast", [c.u], [c.ty, c.amwo, raw])?
+            let eq = tactic_constant_app(mut s, "Mathlib.Meta.NormNum.IsNat.to_raw_eq", [c.u], [c.ty, a_expr, raw, c.amwo, proof])?
+            (RingCoeff { q: nrat_int(n), expr, den_nz: .None }, eq)
+        },
+        .Int { z, raw, proof } => {
+            if z.is_zero() { fail .Unsupported("native ring: zero int coeff") }
+            if c.ring_inst is .Some(ri) {
+                let expr = tactic_constant_app(mut s, "Int.rawCast", [c.u], [c.ty, ri, raw])?
+                let eq = tactic_constant_app(mut s, "Mathlib.Meta.NormNum.IsInt.to_raw_eq", [c.u], [c.ty, a_expr, raw, ri, proof])?
+                return (RingCoeff { q: nrat_int(z), expr, den_nz: .None }, eq)
+            }
+            let expr = native_mk_app_cached(mut s, mut cache, "Int.rawCast", [("α", c.ty)], [raw], stx)?
+            let eq = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsInt.to_raw_eq", [("α", c.ty)], [proof], stx)?
+            (RingCoeff { q: nrat_int(z), expr, den_nz: .None }, eq)
+        },
+        .Rat { q, raw_n, raw_d, proof } => {
+            if q.num.is_zero() { fail .Unsupported("native ring: zero rat coeff") }
+            let expr = native_mk_app_cached(mut s, mut cache, "Rat.rawCast", [("α", c.ty)], [raw_n, raw_d], stx)?
+            let eq = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsRat.to_raw_eq", [("α", c.ty)], [proof], stx)?
+            let dnz = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsRat.den_nz", [("α", c.ty)], [proof], stx)?
+            (RingCoeff { q: NativeRat { num: q.num.clone(), den: q.den.clone() }, expr, den_nz: .Some(dnz) }, eq)
+        },
+    }
+}
+
+priv fn ring_coeff_add(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, ca: RingCoeff, cb: RingCoeff, stx: u64) -> RingOverlap fails { ElabError } {
+    let sum_e = ring_mk_add(mut s, c, ca.expr, cb.expr)
+    let va = ring_coeff_to_normval(mut s, mut cache, c, ca, stx)?
+    let vb = ring_coeff_to_normval(mut s, mut cache, c, cb, stx)?
+    let vc = nn_eval_add(mut s, mut cache, c.ty, c.add_f, va, vb, stx)?
+    if vc is .Nat { n, proof, .. } && n.is_zero() {
+        return .Zero { is_nat_zero: proof }
+    }
+    let (cc, eq) = ring_normval_to_coeff(mut s, mut cache, c, sum_e, vc, stx)?
+    let pid = ring_push_const(mut a, move cc)
+    .NonZero { prod_id: pid, proof: eq }
+}
+
+priv fn ring_coeff_mul(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, ca: RingCoeff, cb: RingCoeff, stx: u64) -> (u64, u64) fails { ElabError } {
+    let prod_e = ring_mk_mul(mut s, c, ca.expr, cb.expr)
+    let va = ring_coeff_to_normval(mut s, mut cache, c, ca, stx)?
+    let vb = ring_coeff_to_normval(mut s, mut cache, c, cb, stx)?
+    let vc = nn_eval_mul(mut s, mut cache, c.ty, c.mul_f, va, vb, stx)?
+    let (cc, eq) = ring_normval_to_coeff(mut s, mut cache, c, prod_e, vc, stx)?
+    (ring_push_const(mut a, move cc), eq)
+}
+
+priv fn ring_coeff_neg(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, ca: RingCoeff, stx: u64) -> (u64, u64) fails { ElabError } {
+    let .Some(neg_f) = c.neg_f else { fail .Unsupported("native ring: no Neg") }
+    let neg_e = s.terms.apps(neg_f, [ca.expr])
+    let va = ring_coeff_to_normval(mut s, mut cache, c, ca, stx)?
+    let vc = match va {
+        .Nat { .. } | .Int { .. } => {
+            let (z, _, pr) = nn_to_int(mut s, mut cache, c.ty, va, stx)?
+            let nz = nbi_neg(z)
+            let raw = native_raw_int(mut s, nz)?
+            let out = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_neg", [("α", c.ty), ("f", neg_f), ("b", raw)], [0, pr, 0], stx)?
+            nn_norm_int(mut s, mut cache, c.ty, nz, raw, out, stx)
+        },
+        .Rat { q, raw_d, proof, .. } => {
+            let nq = nrat_neg(q)
+            let rn = native_raw_int(mut s, nq.num)?
+            let out = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_neg", [("α", c.ty), ("f", neg_f), ("n'", rn)], [0, proof, 0], stx)?
+            nn_norm_rat(mut s, mut cache, c.ty, nq, rn, raw_d, out, stx)
+        },
+    }
+    let (cc, eq) = ring_normval_to_coeff(mut s, mut cache, c, neg_e, vc, stx)?
+    (ring_push_const(mut a, move cc), eq)
+}
+
+priv fn ring_coeff_inv(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, ca: RingCoeff, stx: u64) -> Option<(u64, u64)> fails { ElabError } {
+    let inv_e = native_mk_app_cached(mut s, mut cache, "Inv.inv", [("α", c.ty)], [ca.expr], stx)?
+    let va = ring_coeff_to_normval(mut s, mut cache, c, ca, stx)?
+    let res = try nn_eval_inv(mut s, mut cache, c.ty, va, stx)
+    let .Ok(vc) = res else { return .None }
+    if vc is .Nat { n, .. } && n.is_zero() { return .None }
+    let .Ok((cc, eq)) = (try ring_normval_to_coeff(mut s, mut cache, c, inv_e, vc, stx)) else { return .None }
+    .Some((ring_push_const(mut a, move cc), eq))
+}
+
+// ------------------------------------------------------------ Horner polynomial operations
+
+priv fn ring_eval_add_overlap(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, pa: u64, pb: u64, stx: u64) -> Option<RingOverlap> fails { ElabError } {
+    s.tick()?
+    if a.prods[pa] is .Const { coeff: ca } && a.prods[pb] is .Const { coeff: cb } {
+        let ca2 = ring_coeff_clone(ca)
+        let cb2 = ring_coeff_clone(cb)
+        return .Some(ring_coeff_add(mut s, mut cache, mut a, c, ca2, cb2, stx)?)
+    }
+    if a.prods[pa] is .Mul { base_id: b1, exp_id: e1, rest_id: r1, .. } && a.prods[pb] is .Mul { base_id: b2, exp_id: e2, rest_id: r2, .. } {
+        if !ring_base_eq(a, b1, b2) || !ring_prod_eq(a, e1, e2) { return .None }
+        let .Some(ov) = ring_eval_add_overlap(mut s, mut cache, mut a, c, r1, r2, stx)? else { return .None }
+        let x = ring_base_expr(a, b1)
+        let e = ring_prod_expr(a, e1)
+        return match ov {
+            .Zero { is_nat_zero } => {
+                let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.add_overlap_pf_zero", [c.u], [c.ty, c.sa, ring_prod_expr(a, r1), ring_prod_expr(a, r2), x, e, is_nat_zero])?
+                .Some(.Zero { is_nat_zero: pf })
+            },
+            .NonZero { prod_id: rc_id, proof: p } => {
+                let pid = ring_push_mul(mut s, mut a, c, b1, e1, rc_id)
+                let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.add_overlap_pf", [c.u], [c.ty, c.sa, ring_prod_expr(a, r1), ring_prod_expr(a, r2), ring_prod_expr(a, rc_id), x, e, p])?
+                .Some(.NonZero { prod_id: pid, proof: pf })
+            },
+        }
+    }
+    .None
+}
+
+priv fn ring_eval_add(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, sa: u64, sb: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    match (a.sums[sa], a.sums[sb]) {
+        (.Zero { .. }, _) => {
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.add_pf_zero_add", [c.u], [c.ty, c.sa, ring_sum_expr(a, sb)])?
+            (sb, pf)
+        },
+        (_, .Zero { .. }) => {
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.add_pf_add_zero", [c.u], [c.ty, c.sa, ring_sum_expr(a, sa)])?
+            (sa, pf)
+        },
+        (.Add { head_id: ha, tail_id: ta, .. }, .Add { head_id: hb, tail_id: tb, .. }) => {
+            if ring_eval_add_overlap(mut s, mut cache, mut a, c, ha, hb, stx)? is .Some(ov) {
+                match ov {
+                    .NonZero { prod_id: hc, proof: pc1 } => {
+                        let (tc, pc2) = ring_eval_add(mut s, mut cache, mut a, c, ta, tb, stx)?
+                        let sid = ring_push_add(mut s, mut a, c, hc, tc)
+                        let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.add_pf_add_overlap", [c.u], [c.ty, c.sa, ring_prod_expr(a, ha), ring_sum_expr(a, ta), ring_prod_expr(a, hb), ring_sum_expr(a, tb), ring_prod_expr(a, hc), ring_sum_expr(a, tc), pc1, pc2])?
+                        return (sid, pf)
+                    },
+                    .Zero { is_nat_zero } => {
+                        let (tc, pc2) = ring_eval_add(mut s, mut cache, mut a, c, ta, tb, stx)?
+                        let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.add_pf_add_overlap_zero", [c.u], [c.ty, c.sa, ring_prod_expr(a, ha), ring_sum_expr(a, ta), ring_prod_expr(a, hb), ring_sum_expr(a, tb), ring_sum_expr(a, tc), is_nat_zero, pc2])?
+                        return (tc, pf)
+                    },
+                }
+            }
+            if ring_prod_cmp(a, ha, hb) is .Less {
+                let (tc, pc) = ring_eval_add(mut s, mut cache, mut a, c, ta, sb, stx)?
+                let sid = ring_push_add(mut s, mut a, c, ha, tc)
+                let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.add_pf_add_lt", [c.u], [c.ty, c.sa, ring_sum_expr(a, ta), ring_sum_expr(a, sb), ring_sum_expr(a, tc), ring_prod_expr(a, ha), pc])?
+                (sid, pf)
+            } else {
+                let (tc, pc) = ring_eval_add(mut s, mut cache, mut a, c, sa, tb, stx)?
+                let sid = ring_push_add(mut s, mut a, c, hb, tc)
+                let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.add_pf_add_gt", [c.u], [c.ty, c.sa, ring_sum_expr(a, sa), ring_sum_expr(a, tb), ring_sum_expr(a, tc), ring_prod_expr(a, hb), pc])?
+                (sid, pf)
+            }
+        },
+    }
+}
+
+priv fn ring_eval_mul_prod(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, pa: u64, pb: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    if a.prods[pa] is .Const { coeff: ca } && a.prods[pb] is .Const { coeff: cb } {
+        let ca2 = ring_coeff_clone(ca)
+        let cb2 = ring_coeff_clone(cb)
+        return ring_coeff_mul(mut s, mut cache, mut a, c, ca2, cb2, stx)?
+    }
+    if a.prods[pa] is .Mul { base_id: b1, exp_id: e1, rest_id: r1, .. } && a.prods[pb] is .Const { .. } {
+        let (rc, pc) = ring_eval_mul_prod(mut s, mut cache, mut a, c, r1, pb, stx)?
+        let pid = ring_push_mul(mut s, mut a, c, b1, e1, rc)
+        let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.mul_pf_left", [c.u], [c.ty, c.sa, ring_prod_expr(a, r1), ring_prod_expr(a, pb), ring_prod_expr(a, rc), ring_base_expr(a, b1), ring_prod_expr(a, e1), pc])?
+        return (pid, pf)
+    }
+    if a.prods[pa] is .Const { .. } && a.prods[pb] is .Mul { base_id: b2, exp_id: e2, rest_id: r2, .. } {
+        let (rc, pc) = ring_eval_mul_prod(mut s, mut cache, mut a, c, pa, r2, stx)?
+        let pid = ring_push_mul(mut s, mut a, c, b2, e2, rc)
+        let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.mul_pf_right", [c.u], [c.ty, c.sa, ring_prod_expr(a, pa), ring_prod_expr(a, r2), ring_prod_expr(a, rc), ring_base_expr(a, b2), ring_prod_expr(a, e2), pc])?
+        return (pid, pf)
+    }
+    let .Mul { base_id: b1, exp_id: e1, rest_id: r1, .. } = a.prods[pa] else { fail .Unsupported("native ring: mul_prod") }
+    let .Mul { base_id: b2, exp_id: e2, rest_id: r2, .. } = a.prods[pb] else { fail .Unsupported("native ring: mul_prod") }
+    if ring_base_eq(a, b1, b2) {
+        let nc = ring_get_nc(mut s, mut cache, mut a, c, stx)?
+        if ring_eval_add_overlap(mut s, mut cache, mut a, nc, e1, e2, stx)? is .Some(.NonZero { prod_id: ec, proof: pec }) {
+            let (rc, pc) = ring_eval_mul_prod(mut s, mut cache, mut a, c, r1, r2, stx)?
+            let pid = ring_push_mul(mut s, mut a, c, b1, ec, rc)
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.mul_pp_pf_overlap", [c.u], [c.ty, c.sa, ring_prod_expr(a, r1), ring_prod_expr(a, r2), ring_prod_expr(a, rc), ring_prod_expr(a, e1), ring_prod_expr(a, e2), ring_prod_expr(a, ec), ring_base_expr(a, b1), pec, pc])?
+            return (pid, pf)
+        }
+    }
+    let cmp_b = ring_base_cmp(a, b1, b2)
+    let lt = (cmp_b is .Less) || (cmp_b is .Equal && ring_prod_cmp(a, e1, e2) is .Less)
+    if lt {
+        let (rc, pc) = ring_eval_mul_prod(mut s, mut cache, mut a, c, r1, pb, stx)?
+        let pid = ring_push_mul(mut s, mut a, c, b1, e1, rc)
+        let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.mul_pf_left", [c.u], [c.ty, c.sa, ring_prod_expr(a, r1), ring_prod_expr(a, pb), ring_prod_expr(a, rc), ring_base_expr(a, b1), ring_prod_expr(a, e1), pc])?
+        (pid, pf)
+    } else {
+        let (rc, pc) = ring_eval_mul_prod(mut s, mut cache, mut a, c, pa, r2, stx)?
+        let pid = ring_push_mul(mut s, mut a, c, b2, e2, rc)
+        let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.mul_pf_right", [c.u], [c.ty, c.sa, ring_prod_expr(a, pa), ring_prod_expr(a, r2), ring_prod_expr(a, rc), ring_base_expr(a, b2), ring_prod_expr(a, e2), pc])?
+        (pid, pf)
+    }
+}
+
+priv fn ring_eval_mul1(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, pa: u64, sb: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    match a.sums[sb] {
+        .Zero { .. } => {
+            let z = ring_push_zero(mut a, c)
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.mul_zero", [c.u], [c.ty, c.sa, ring_prod_expr(a, pa)])?
+            (z, pf)
+        },
+        .Add { head_id: hb, tail_id: tb, .. } => {
+            let (hc, pc1) = ring_eval_mul_prod(mut s, mut cache, mut a, c, pa, hb, stx)?
+            let (tc, pc2) = ring_eval_mul1(mut s, mut cache, mut a, c, pa, tb, stx)?
+            let hc_sum = ring_prod_to_sum(mut s, mut a, c, hc)
+            let (sd, pd) = ring_eval_add(mut s, mut cache, mut a, c, hc_sum, tc, stx)?
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.mul_add", [c.u], [c.ty, c.sa, ring_prod_expr(a, pa), ring_prod_expr(a, hb), ring_sum_expr(a, tb), ring_prod_expr(a, hc), ring_sum_expr(a, tc), ring_sum_expr(a, sd), pc1, pc2, pd])?
+            (sd, pf)
+        },
+    }
+}
+
+priv fn ring_eval_mul(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, sa: u64, sb: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    match a.sums[sa] {
+        .Zero { .. } => {
+            let z = ring_push_zero(mut a, c)
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.zero_mul", [c.u], [c.ty, c.sa, ring_sum_expr(a, sb)])?
+            (z, pf)
+        },
+        .Add { head_id: ha, tail_id: ta, .. } => {
+            let (sc1, pc1) = ring_eval_mul1(mut s, mut cache, mut a, c, ha, sb, stx)?
+            let (sc2, pc2) = ring_eval_mul(mut s, mut cache, mut a, c, ta, sb, stx)?
+            let (sd, pd) = ring_eval_add(mut s, mut cache, mut a, c, sc1, sc2, stx)?
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.add_mul", [c.u], [c.ty, c.sa, ring_prod_expr(a, ha), ring_sum_expr(a, ta), ring_sum_expr(a, sb), ring_sum_expr(a, sc1), ring_sum_expr(a, sc2), ring_sum_expr(a, sd), pc1, pc2, pd])?
+            (sd, pf)
+        },
+    }
+}
+
+priv fn ring_eval_neg_prod(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, pa: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    if a.prods[pa] is .Const { coeff } {
+        let cc = ring_coeff_clone(coeff)
+        return ring_coeff_neg(mut s, mut cache, mut a, c, cc, stx)?
+    }
+    let .Mul { base_id, exp_id, rest_id, .. } = a.prods[pa] else { fail .Unsupported("native ring: neg_prod") }
+    let .Some(ra) = c.ra else { fail .Unsupported("native ring: no CommRing") }
+    let (rb, pb) = ring_eval_neg_prod(mut s, mut cache, mut a, c, rest_id, stx)?
+    let pid = ring_push_mul(mut s, mut a, c, base_id, exp_id, rb)
+    let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.neg_mul", [c.u], [c.ty, ra, ring_base_expr(a, base_id), ring_prod_expr(a, exp_id), ring_prod_expr(a, rest_id), ring_prod_expr(a, rb), pb])?
+    (pid, pf)
+}
+
+priv fn ring_eval_neg(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, sa: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    let .Some(ra) = c.ra else { fail .Unsupported("native ring: no CommRing") }
+    match a.sums[sa] {
+        .Zero { .. } => {
+            let z = ring_push_zero(mut a, c)
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.neg_zero", [c.u], [c.ty, ra])?
+            (z, pf)
+        },
+        .Add { head_id, tail_id, .. } => {
+            let (hb, pb1) = ring_eval_neg_prod(mut s, mut cache, mut a, c, head_id, stx)?
+            let (tb, pb2) = ring_eval_neg(mut s, mut cache, mut a, c, tail_id, stx)?
+            let sid = ring_push_add(mut s, mut a, c, hb, tb)
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.neg_add", [c.u], [c.ty, ra, ring_prod_expr(a, head_id), ring_sum_expr(a, tail_id), ring_prod_expr(a, hb), ring_sum_expr(a, tb), pb1, pb2])?
+            (sid, pf)
+        },
+    }
+}
+
+priv fn ring_eval_sub(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, sa: u64, sb: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    let .Some(ra) = c.ra else { fail .Unsupported("native ring: no CommRing") }
+    let (sc, pc) = ring_eval_neg(mut s, mut cache, mut a, c, sb, stx)?
+    let (sd, pd) = ring_eval_add(mut s, mut cache, mut a, c, sa, sc, stx)?
+    let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.sub_pf", [c.u], [c.ty, ra, ring_sum_expr(a, sa), ring_sum_expr(a, sb), ring_sum_expr(a, sc), ring_sum_expr(a, sd), pc, pd])?
+    (sd, pf)
+}
+
+// ------------------------------------------------------------ exponentiation
+
+priv fn ring_base_to_prod(mut s: State, mut a: RingArena, c: RingCtx, base_id: u64, exp_id: u64) -> (u64, u64) fails { ElabError } {
+    let one_id = ring_push_const(mut a, ring_coeff_one(c))
+    let pid = ring_push_mul(mut s, mut a, c, base_id, exp_id, one_id)
+    let pr = native_eq_refl(mut s, ring_prod_expr(a, pid))?
+    (pid, pr)
+}
+
+priv fn ring_eval_pow_atom(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, base_id: u64, exp_id: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    let (pid, pb) = ring_base_to_prod(mut s, mut a, c, base_id, exp_id)?
+    let sid = ring_prod_to_sum(mut s, mut a, c, pid)
+    let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.pow_atom", [("R", c.ty)], [ring_base_expr(a, base_id), ring_prod_expr(a, exp_id), pb], stx)?
+    (sid, pf)
+}
+
+priv fn ring_eval_pow_nat(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, sa: u64, n: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    if n == 1 {
+        let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.pow_one", [c.u], [c.ty, c.sa, ring_sum_expr(a, sa)])?
+        return (sa, pf)
+    }
+    let m = n >> 1
+    let (sb, pb) = ring_eval_pow_nat(mut s, mut cache, mut a, c, sa, m, stx)?
+    let (sc, pc) = ring_eval_mul(mut s, mut cache, mut a, c, sb, sb, stx)?
+    let km = native_raw_nat(mut s, nbi_u64(m))
+    if (n & 1) == 0 {
+        let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.pow_bit0", [c.u], [c.ty, c.sa, ring_sum_expr(a, sa), ring_sum_expr(a, sb), ring_sum_expr(a, sc), km, pb, pc])?
+        (sc, pf)
+    } else {
+        let (sd, pd) = ring_eval_mul(mut s, mut cache, mut a, c, sc, sa, stx)?
+        let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.pow_bit1", [c.u], [c.ty, c.sa, ring_sum_expr(a, sa), ring_sum_expr(a, sb), ring_sum_expr(a, sc), km, ring_sum_expr(a, sd), pb, pc, pd])?
+        (sd, pf)
+    }
+}
+
+priv fn ring_nat_extract_coeff(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, nc: RingCtx, pid: u64, stx: u64) -> (u64, u64, u64) fails { ElabError } {
+    if a.prods[pid] is .Const { coeff } {
+        let num = coeff.q.num.clone()
+        let k = num.to_u64_wrapping()
+        let k_raw = native_raw_nat(mut s, num)
+        let one_id = ring_push_const(mut a, ring_coeff_one(nc))
+        let refl1 = native_eq_refl(mut s, nc.one_raw)?
+        let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.coeff_one", [], [k_raw, refl1], stx)?
+        return (k, one_id, pf)
+    }
+    let .Mul { base_id, exp_id, rest_id, .. } = a.prods[pid] else { fail .Unsupported("native ring: extract_coeff") }
+    let (k, rc, pc) = ring_nat_extract_coeff(mut s, mut cache, mut a, nc, rest_id, stx)?
+    let out_id = ring_push_mul(mut s, mut a, nc, base_id, exp_id, rc)
+    let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.coeff_mul", [], [ring_base_expr(a, base_id), ring_prod_expr(a, exp_id), pc], stx)?
+    (k, out_id, pf)
+}
+
+priv fn ring_nat_prod_pos(mut s: State, mut cache: Map<u64, u64>, a: RingArena, pid: u64, stx: u64) -> Option<u64> fails { ElabError } {
+    match a.prods[pid] {
+        .Const { coeff } => {
+            if !nbi_is_pos(coeff.q.num) { return .None }
+            let raw = native_raw_nat(mut s, coeff.q.num)
+            let tr = native_bool_refl(mut s, true)?
+            .Some(native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.const_pos", [], [raw, tr], stx)?)
+        },
+        .Mul { base_id, exp_id, rest_id, .. } => {
+            let .Some(pa1) = ring_nat_base_pos(mut s, mut cache, a, base_id, stx)? else { return .None }
+            let .Some(pa2) = ring_nat_prod_pos(mut s, mut cache, a, rest_id, stx)? else { return .None }
+            .Some(native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.mul_exp_pos", [], [ring_prod_expr(a, exp_id), pa1, pa2], stx)?)
+        },
+    }
+}
+
+priv fn ring_nat_base_pos(mut s: State, mut cache: Map<u64, u64>, a: RingArena, bid: u64, stx: u64) -> Option<u64> fails { ElabError } {
+    match a.bases[bid] {
+        .Atom { .. } => .None,
+        .Sum { sum_id, .. } => ring_nat_sum_pos(mut s, mut cache, a, sum_id, stx)?,
+    }
+}
+
+priv fn ring_nat_sum_pos(mut s: State, mut cache: Map<u64, u64>, a: RingArena, sid: u64, stx: u64) -> Option<u64> fails { ElabError } {
+    match a.sums[sid] {
+        .Zero { .. } => .None,
+        .Add { head_id, tail_id, .. } => {
+            if ring_nat_prod_pos(mut s, mut cache, a, head_id, stx)? is .Some(p) {
+                return .Some(native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.add_pos_left", [], [ring_sum_expr(a, tail_id), p], stx)?)
+            }
+            if ring_nat_sum_pos(mut s, mut cache, a, tail_id, stx)? is .Some(p) {
+                return .Some(native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.add_pos_right", [], [ring_prod_expr(a, head_id), p], stx)?)
+            }
+            .None
+        },
+    }
+}
+
+priv fn ring_eval_pow_prod(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, nc: RingCtx, pa: u64, exp_id: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    if a.prods[pa] is .Const { coeff } {
+        let cc0 = ring_coeff_clone(coeff)
+        if nrat_eq(cc0.q, nrat_one()) {
+            let is1 = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsNat.of_raw", [], [c.ty, native_raw_nat(mut s, nbi_one())], stx)?
+            let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.one_pow", [("R", c.ty)], [ring_prod_expr(a, exp_id), is1], stx)?
+            return (pa, pf)
+        }
+        if a.prods[exp_id] is .Const { coeff: ecoeff } && ecoeff.q.num <= nbi_u64(RING_MAX_EXP) {
+            let ev_num = ecoeff.q.num.clone()
+            let ev = ev_num.to_u64_wrapping().to_u32()
+            let eraw = native_raw_nat(mut s, ev_num)
+            let pe = tactic_constant_app(mut s, "Mathlib.Meta.NormNum.IsNat.of_raw", [0], [nc.ty, nc.amwo, eraw])?
+            let pow_e = ring_mk_pow(mut s, c, cc0.expr, ring_prod_expr(a, exp_id))
+            let va = ring_coeff_to_normval(mut s, mut cache, c, cc0, stx)?
+            if (try nn_eval_pow(mut s, mut cache, c.ty, c.pow_f, va, ev, pe, stx)) is .Ok(vc) {
+                if (try ring_normval_to_coeff(mut s, mut cache, c, pow_e, vc, stx)) is .Ok((cc, eq)) {
+                    return (ring_push_const(mut a, move cc), eq)
+                }
+            }
+        }
+    } else if a.prods[pa] is .Mul { base_id, exp_id: ea1, rest_id: r2, .. } {
+        let (ec1, pc1) = ring_eval_mul_prod(mut s, mut cache, mut a, nc, ea1, exp_id, stx)?
+        let (rc2, pc2) = ring_eval_pow_prod(mut s, mut cache, mut a, c, nc, r2, exp_id, stx)?
+        let (rc3, pc3) = ring_base_to_prod(mut s, mut a, c, base_id, ec1)?
+        let (rd, pd) = ring_eval_mul_prod(mut s, mut cache, mut a, c, rc3, rc2, stx)?
+        let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.mul_pow_mul", [("R", c.ty)], [pc1, pc2, pc3, pd], stx)?
+        return (rd, pf)
+    }
+    let pa_sum = ring_prod_to_sum(mut s, mut a, c, pa)
+    let bid = a.bases.len()
+    a.bases.push(.Sum { sum_id: pa_sum, expr: ring_sum_expr(a, pa_sum) })
+    let (vc, pc) = ring_base_to_prod(mut s, mut a, c, bid, exp_id)?
+    let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.pow_prod_atom", [("R", c.ty)], [ring_prod_expr(a, pa), ring_prod_expr(a, exp_id), pc], stx)?
+    (vc, pf)
+}
+
+priv fn ring_eval_pow1(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, nc: RingCtx, sa: u64, exp_id: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    if a.prods[exp_id] is .Const { coeff } && nrat_eq(coeff.q, nrat_one()) {
+        let is1 = tactic_constant_app(mut s, "Mathlib.Meta.NormNum.IsNat.of_raw", [0], [nc.ty, nc.amwo, native_raw_nat(mut s, nbi_one())])?
+        let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.pow_one_cast_of_isNat", [c.u], [c.ty, c.sa, ring_sum_expr(a, sa), ring_prod_expr(a, exp_id), is1])?
+        return (sa, pf)
+    }
+    match a.sums[sa] {
+        .Zero { .. } => {
+            if ring_nat_prod_pos(mut s, mut cache, a, exp_id, stx)? is .Some(pos_pf) {
+                let z = ring_push_zero(mut a, c)
+                let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.zero_pow", [("R", c.ty)], [pos_pf], stx)?
+                return (z, pf)
+            }
+            let bid = a.bases.len()
+            a.bases.push(.Sum { sum_id: sa, expr: ring_sum_expr(a, sa) })
+            return ring_eval_pow_atom(mut s, mut cache, mut a, c, bid, exp_id, stx)?
+        },
+        .Add { head_id, tail_id, .. } if a.sums[tail_id] is .Zero { .. } => {
+            let (pc_id, pc) = ring_eval_pow_prod(mut s, mut cache, mut a, c, nc, head_id, exp_id, stx)?
+            let sid = ring_prod_to_sum(mut s, mut a, c, pc_id)
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.single_pow", [c.u], [c.ty, c.sa, ring_prod_expr(a, head_id), ring_prod_expr(a, pc_id), ring_prod_expr(a, exp_id), pc])?
+            return (sid, pf)
+        },
+        _ => {
+            let (k, vc, pc) = ring_nat_extract_coeff(mut s, mut cache, mut a, nc, exp_id, stx)?
+            if k > 1 && k <= RING_MAX_EXP {
+                let (vd, pd) = ring_eval_pow1(mut s, mut cache, mut a, c, nc, sa, vc, stx)?
+                let (ve, pe) = ring_eval_pow_nat(mut s, mut cache, mut a, c, vd, k, stx)?
+                let kn = native_raw_nat(mut s, nbi_u64(k))
+                let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.pow_nat", [c.u], [c.ty, c.sa, ring_sum_expr(a, sa), ring_prod_expr(a, exp_id), ring_prod_expr(a, vc), kn, ring_sum_expr(a, vd), ring_sum_expr(a, ve), pc, pd, pe])?
+                return (ve, pf)
+            }
+            let bid = a.bases.len()
+            a.bases.push(.Sum { sum_id: sa, expr: ring_sum_expr(a, sa) })
+            return ring_eval_pow_atom(mut s, mut cache, mut a, c, bid, exp_id, stx)?
+        },
+    }
+}
+
+priv fn ring_eval_pow(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, nc: RingCtx, sa: u64, sb_nat: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    match a.sums[sb_nat] {
+        .Zero { .. } => {
+            let one_id = ring_push_const(mut a, ring_coeff_one(c))
+            let sid = ring_prod_to_sum(mut s, mut a, c, one_id)
+            let refl1 = native_eq_refl(mut s, c.one_raw)?
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.pow_zero", [c.u], [c.ty, c.sa, ring_sum_expr(a, sa), c.one_raw, refl1])?
+            (sid, pf)
+        },
+        .Add { head_id, tail_id, .. } => {
+            let (sc1, pc1) = ring_eval_pow1(mut s, mut cache, mut a, c, nc, sa, head_id, stx)?
+            let (sc2, pc2) = ring_eval_pow(mut s, mut cache, mut a, c, nc, sa, tail_id, stx)?
+            let (sd, pd) = ring_eval_mul(mut s, mut cache, mut a, c, sc1, sc2, stx)?
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.pow_add", [c.u], [c.ty, c.sa, ring_sum_expr(a, sa), ring_sum_expr(a, sc1), ring_sum_expr(a, sc2), ring_prod_expr(a, head_id), ring_sum_expr(a, tail_id), ring_sum_expr(a, sd), pc1, pc2, pd])?
+            (sd, pf)
+        },
+    }
+}
+
+// ------------------------------------------------------------ inversion & division (Semifield)
+
+priv fn ring_eval_inv_atom(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, x: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    let inv_e = native_mk_app_cached(mut s, mut cache, "Inv.inv", [("α", c.ty)], [x], stx)?
+    let (aid, rep) = ring_add_atom(mut s, mut a, inv_e)?
+    let bid = a.bases.len()
+    a.bases.push(.Atom { atom_id: aid, expr: rep })
+    let pf = native_eq_refl(mut s, rep)?
+    (bid, pf)
+}
+
+priv fn ring_eval_inv_prod(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, pa: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    if a.prods[pa] is .Const { coeff } {
+        let cc = ring_coeff_clone(coeff)
+        if ring_coeff_inv(mut s, mut cache, mut a, c, cc, stx)? is .Some(pair) {
+            return pair
+        }
+        let (bid, pc) = ring_eval_inv_atom(mut s, mut cache, mut a, c, cc.expr, stx)?
+        let one_n = ring_push_const(mut a, RingCoeff { q: nrat_one(), expr: c.nat_one_raw, den_nz: .None })
+        let (pid, _) = ring_base_to_prod(mut s, mut a, c, bid, one_n)?
+        let refl1 = native_eq_refl(mut s, c.nat_one_raw)?
+        let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.toProd_pf", [("R", c.ty)], [pc, refl1], stx)?
+        return (pid, pf)
+    }
+    let .Mul { base_id, exp_id, rest_id, .. } = a.prods[pa] else { fail .Unsupported("native ring: inv_prod") }
+    let (vb1, pb1) = ring_eval_inv_atom(mut s, mut cache, mut a, c, ring_base_expr(a, base_id), stx)?
+    let (vb3, pb3) = ring_eval_inv_prod(mut s, mut cache, mut a, c, rest_id, stx)?
+    let (vb1p, _) = ring_base_to_prod(mut s, mut a, c, vb1, exp_id)?
+    let (vc, pc) = ring_eval_mul_prod(mut s, mut cache, mut a, c, vb3, vb1p, stx)?
+    let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.inv_mul", [("R", c.ty)], [pb1, pb3, pc], stx)?
+    (vc, pf)
+}
+
+priv fn ring_eval_inv(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, sa: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    match a.sums[sa] {
+        .Zero { .. } => {
+            let z = ring_push_zero(mut a, c)
+            let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.inv_zero", [("R", c.ty)], [], stx)?
+            (z, pf)
+        },
+        .Add { head_id, tail_id, .. } if a.sums[tail_id] is .Zero { .. } => {
+            let (vb, pb) = ring_eval_inv_prod(mut s, mut cache, mut a, c, head_id, stx)?
+            let sid = ring_prod_to_sum(mut s, mut a, c, vb)
+            let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.inv_single", [("R", c.ty)], [pb], stx)?
+            (sid, pf)
+        },
+        _ => {
+            let (bid, pb) = ring_eval_inv_atom(mut s, mut cache, mut a, c, ring_sum_expr(a, sa), stx)?
+            let one_n = ring_push_const(mut a, RingCoeff { q: nrat_one(), expr: c.nat_one_raw, den_nz: .None })
+            let (pid, pbp) = ring_base_to_prod(mut s, mut a, c, bid, one_n)?
+            let sid = ring_prod_to_sum(mut s, mut a, c, pid)
+            let refl1 = native_eq_refl(mut s, c.nat_one_raw)?
+            let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.atom_pf'", [("R", c.ty)], [pb, refl1, pbp], stx)?
+            (sid, pf)
+        },
+    }
+}
+
+priv fn ring_eval_div(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, sa: u64, sb: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    let (sc, pc) = ring_eval_inv(mut s, mut cache, mut a, c, sb, stx)?
+    let (sd, pd) = ring_eval_mul(mut s, mut cache, mut a, c, sa, sc, stx)?
+    let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.div_pf", [("R", c.ty)], [pc, pd], stx)?
+    (sd, pf)
+}
+
+// ------------------------------------------------------------ top-level expression normalizer
+
+priv fn ring_eval_atom(mut s: State, mut a: RingArena, c: RingCtx, e: u64) -> (u64, u64) fails { ElabError } {
+    let (aid, rep) = ring_add_atom(mut s, mut a, e)?
+    let bid = a.bases.len()
+    a.bases.push(.Atom { atom_id: aid, expr: rep })
+    let one_n = ring_push_const(mut a, RingCoeff { q: nrat_one(), expr: c.nat_one_raw, den_nz: .None })
+    let (pid, pb) = ring_base_to_prod(mut s, mut a, c, bid, one_n)?
+    let sid = ring_prod_to_sum(mut s, mut a, c, pid)
+    let refl1 = native_eq_refl(mut s, c.nat_one_raw)?
+    let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.atom_pf", [c.u], [c.ty, c.sa, ring_prod_expr(a, pid), rep, c.nat_one_raw, refl1, pb])?
+    (sid, pf)
+}
+
+priv fn ring_try_derive_const(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, e: u64, stx: u64) -> Option<(u64, u64)> fails { ElabError } {
+    if !nn_looks_numeric(s, e) { return .None }
+    let res = try nn_eval(mut s, mut cache, e, stx)
+    let .Ok(v) = res else { return .None }
+    match v {
+        .Nat { n, raw, proof } => {
+            if n.is_zero() {
+                let z = ring_push_zero(mut a, c)
+                if (try tactic_constant_app(mut s, "Mathlib.Tactic.Ring.cast_zero", [c.u], [c.ty, c.sa, e, proof])) is .Ok(pf) {
+                    return .Some((z, pf))
+                }
+                return .None
+            }
+            if (try tactic_constant_app(mut s, "Mathlib.Tactic.Ring.cast_pos", [c.u], [c.ty, c.sa, e, raw, proof])) is .Ok(pf) {
+                let expr = tactic_constant_app(mut s, "Nat.rawCast", [c.u], [c.ty, c.amwo, raw])?
+                let pid = ring_push_const(mut a, RingCoeff { q: nrat_int(n), expr, den_nz: .None })
+                return .Some((ring_prod_to_sum(mut s, mut a, c, pid), pf))
+            }
+            .None
+        },
+        .Int { z, raw, proof } => {
+            if c.ring_inst is .Some(ri) {
+                if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.cast_neg", [("R", c.ty)], [proof], stx)) is .Ok(pf) {
+                    let expr = tactic_constant_app(mut s, "Int.rawCast", [c.u], [c.ty, ri, raw])?
+                    let pid = ring_push_const(mut a, RingCoeff { q: nrat_int(z), expr, den_nz: .None })
+                    return .Some((ring_prod_to_sum(mut s, mut a, c, pid), pf))
+                }
+            }
+            .None
+        },
+        .Rat { q, raw_n, raw_d, proof } => {
+            if !ring_has_semifield(mut s, mut cache, mut a, c)? { return .None }
+            if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.cast_rat", [("R", c.ty)], [proof], stx)) is .Ok(pf) {
+                let expr = native_mk_app_cached(mut s, mut cache, "Rat.rawCast", [("α", c.ty)], [raw_n, raw_d], stx)?
+                let dnz = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsRat.den_nz", [("α", c.ty)], [proof], stx)?
+                let pid = ring_push_const(mut a, RingCoeff { q: NativeRat { num: q.num.clone(), den: q.den.clone() }, expr, den_nz: .Some(dnz) })
+                return .Some((ring_prod_to_sum(mut s, mut a, c, pid), pf))
+            }
+            .None
+        },
+    }
+}
+
+priv fn ring_bin_same_ty(mut s: State, ty: u64, k: u64, args: Vec<u64>) -> bool fails { ElabError } {
+    if k == 6 {
+        return (args[0] == ty || is_def_eq(mut s, args[0], ty, .SemiReducible)?)
+            && (args[1] == ty || is_def_eq(mut s, args[1], ty, .SemiReducible)?)
+    }
+    is_def_eq(mut s, infer_type(mut s, args[k - 2])?, ty, .SemiReducible)?
+        && is_def_eq(mut s, infer_type(mut s, args[k - 1])?, ty, .SemiReducible)?
+}
+
+/// Normalize expression `e : c.ty` into a canonical Horner `RingSum`, returning `(sum_id, proof : e = sum.expr)`.
+priv fn ring_eval(mut s: State, mut cache: Map<u64, u64>, mut a: RingArena, c: RingCtx, e0: u64, stx: u64) -> (u64, u64) fails { ElabError } {
+    s.tick()?
+    let e = instantiate_mvars(mut s, e0)?
+    let w = whnf(mut s, e, .Reducible)?
+    let head = s.terms.head(w)
+    if s.terms.at(head) is .Const { name, .. } {
+        let fname = s.names.show(name)
+        let args = s.terms.args(w)
+        let k = args.len()
+        // Addition: `a + b`.
+        if ((fname == "HAdd.hAdd" && k == 6) || (fname == "Add.add" && k == 4) || (fname == "Nat.add" && k == 2) || (fname == "Int.add" && k == 2))
+            && ring_bin_same_ty(mut s, c.ty, k, args)? {
+            let lhs_e = args[k - 2]; let rhs_e = args[k - 1]
+            let (sa, pa) = ring_eval(mut s, mut cache, mut a, c, lhs_e, stx)?
+            let (sb, pb) = ring_eval(mut s, mut cache, mut a, c, rhs_e, stx)?
+            let (sc, pc) = ring_eval_add(mut s, mut cache, mut a, c, sa, sb, stx)?
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.add_congr", [c.u], [c.ty, c.sa, lhs_e, ring_sum_expr(a, sa), rhs_e, ring_sum_expr(a, sb), ring_sum_expr(a, sc), pa, pb, pc])?
+            return (sc, pf)
+        }
+        // Multiplication: `a * b`.
+        if ((fname == "HMul.hMul" && k == 6) || (fname == "Mul.mul" && k == 4) || (fname == "Nat.mul" && k == 2) || (fname == "Int.mul" && k == 2))
+            && ring_bin_same_ty(mut s, c.ty, k, args)? {
+            let lhs_e = args[k - 2]; let rhs_e = args[k - 1]
+            let (sa, pa) = ring_eval(mut s, mut cache, mut a, c, lhs_e, stx)?
+            let (sb, pb) = ring_eval(mut s, mut cache, mut a, c, rhs_e, stx)?
+            let (sc, pc) = ring_eval_mul(mut s, mut cache, mut a, c, sa, sb, stx)?
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.mul_congr", [c.u], [c.ty, c.sa, lhs_e, ring_sum_expr(a, sa), rhs_e, ring_sum_expr(a, sb), ring_sum_expr(a, sc), pa, pb, pc])?
+            return (sc, pf)
+        }
+        // Power: `a ^ b` (`b : Nat`).
+        if ((fname == "HPow.hPow" && k == 6) || (fname == "Pow.pow" && k == 5) || (fname == "Nat.pow" && k == 2) || (fname == "Int.pow" && k == 2))
+            && (if k == 6 { (args[0] == c.ty || is_def_eq(mut s, args[0], c.ty, .SemiReducible)?) && tactic_is_const(mut s, args[1], "Nat") }
+                else { is_def_eq(mut s, infer_type(mut s, args[k - 2])?, c.ty, .SemiReducible)? && tactic_is_const(mut s, infer_type(mut s, args[k - 1])?, "Nat") }) {
+            let lhs_e = args[k - 2]; let rhs_e = args[k - 1]
+            let nc = ring_get_nc(mut s, mut cache, mut a, c, stx)?
+            let (sa, pa) = ring_eval(mut s, mut cache, mut a, c, lhs_e, stx)?
+            let (sb, pb) = ring_eval(mut s, mut cache, mut a, nc, rhs_e, stx)?
+            let (sc, pc) = ring_eval_pow(mut s, mut cache, mut a, c, nc, sa, sb, stx)?
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.pow_congr", [c.u], [c.ty, c.sa, lhs_e, ring_sum_expr(a, sa), ring_sum_expr(a, sc), rhs_e, ring_sum_expr(a, sb), pa, pb, pc])?
+            return (sc, pf)
+        }
+        // Negation: `-a` (requires CommRing).
+        if c.ra is .Some(ra) && ((fname == "Neg.neg" && k == 3) || (fname == "Int.neg" && k == 1)) {
+            let arg_e = args[k - 1]
+            let (sa, pa) = ring_eval(mut s, mut cache, mut a, c, arg_e, stx)?
+            let (sb, pb) = ring_eval_neg(mut s, mut cache, mut a, c, sa, stx)?
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.neg_congr", [c.u], [c.ty, ra, arg_e, ring_sum_expr(a, sa), ring_sum_expr(a, sb), pa, pb])?
+            return (sb, pf)
+        }
+        // Subtraction: `a - b` (requires CommRing).
+        if c.ra is .Some(ra) && ((fname == "HSub.hSub" && k == 6) || (fname == "Sub.sub" && k == 4) || (fname == "Int.sub" && k == 2))
+            && ring_bin_same_ty(mut s, c.ty, k, args)? {
+            let lhs_e = args[k - 2]; let rhs_e = args[k - 1]
+            let (sa, pa) = ring_eval(mut s, mut cache, mut a, c, lhs_e, stx)?
+            let (sb, pb) = ring_eval(mut s, mut cache, mut a, c, rhs_e, stx)?
+            let (sc, pc) = ring_eval_sub(mut s, mut cache, mut a, c, sa, sb, stx)?
+            let pf = tactic_constant_app(mut s, "Mathlib.Tactic.Ring.Common.sub_congr", [c.u], [c.ty, ra, lhs_e, ring_sum_expr(a, sa), rhs_e, ring_sum_expr(a, sb), ring_sum_expr(a, sc), pa, pb, pc])?
+            return (sc, pf)
+        }
+        // Inverse: `a⁻¹` (requires Semifield).
+        if fname == "Inv.inv" && k == 3 && ring_has_semifield(mut s, mut cache, mut a, c)? {
+            let (sa, pa) = ring_eval(mut s, mut cache, mut a, c, args[2], stx)?
+            let (sb, pb) = ring_eval_inv(mut s, mut cache, mut a, c, sa, stx)?
+            let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.inv_congr", [("R", c.ty)], [pa, pb], stx)?
+            return (sb, pf)
+        }
+        // Division: `a / b` (requires Semifield).
+        if ((fname == "HDiv.hDiv" && k == 6) || (fname == "Div.div" && k == 4))
+            && ring_bin_same_ty(mut s, c.ty, k, args)?
+            && ring_has_semifield(mut s, mut cache, mut a, c)? {
+            let (sa, pa) = ring_eval(mut s, mut cache, mut a, c, args[k - 2], stx)?
+            let (sb, pb) = ring_eval(mut s, mut cache, mut a, c, args[k - 1], stx)?
+            let (sc, pc) = ring_eval_div(mut s, mut cache, mut a, c, sa, sb, stx)?
+            let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.div_congr", [("R", c.ty)], [pa, pb, pc], stx)?
+            return (sc, pf)
+        }
+        // Scalar multiplication `r • x` when `r : c.ty` (same ring).
+        if (fname == "HSMul.hSMul" && k == 6) || (fname == "SMul.smul" && k == 4) {
+            let scalar = args[k - 2]
+            let elem = args[k - 1]
+            let scalar_ty = if k == 6 { args[0] } else { infer_type(mut s, scalar)? }
+            if scalar_ty == c.ty || is_def_eq(mut s, scalar_ty, c.ty, .SemiReducible)? {
+                let (sr, pr) = ring_eval(mut s, mut cache, mut a, c, scalar, stx)?
+                let (sx, px) = ring_eval(mut s, mut cache, mut a, c, elem, stx)?
+                let (sc, pc) = ring_eval_mul(mut s, mut cache, mut a, c, sr, sx, stx)?
+                let smul_eq = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.smul_eq_mul", [("α", c.ty)], [pr], stx)?
+                let pf = native_mk_app_cached(mut s, mut cache, "Mathlib.Tactic.Ring.Common.smul_congr", [("α", c.ty)], [px, smul_eq, pc], stx)?
+                return (sc, pf)
+            }
+        }
+    }
+    // Numeric constant via native `norm_num` -> `cast_zero`/`cast_pos`/`cast_neg`/`cast_rat`.
+    if ring_try_derive_const(mut s, mut cache, mut a, c, e, stx)? is .Some(pair) {
+        return pair
+    }
+    // Atomic expression `e = e ^ 1 * 1 + 0`.
+    ring_eval_atom(mut s, mut a, c, e)?
+}
+
+/// Prove `lhs = rhs` in a commutative (semi)ring `ty` directly in native Blood.
+/// Used both by `ring`/`ring1` and by native `linarith`/`nlinarith` to close the Farkas identity.
+priv fn native_ring_prove_eq(mut s: State, mut cache: Map<u64, u64>, ty: u64, lhs: u64, rhs: u64, bang: bool, stx: u64) -> u64 fails { ElabError } {
+    if !native_has_const(mut s, "Mathlib.Tactic.Ring.of_eq")? {
+        fail .Unsupported("native ring: Mathlib.Tactic.Ring not imported")
+    }
+    let c = ring_mk_ctx(mut s, mut cache, ty, stx)?
+    let arena = RingArena { red: if bang { .SemiReducible } else { .Reducible } }
+    let (sa, pa) = ring_eval(mut s, mut cache, mut arena, c, lhs, stx)?
+    let (sb, pb) = ring_eval(mut s, mut cache, mut arena, c, rhs, stx)?
+    if !ring_sum_eq(arena, sa, sb) {
+        fail .Unsupported("native ring: normal forms differ")
+    }
+    let eq_u = term_type_level(mut s, ty)?
+    tactic_constant_app(mut s, "Mathlib.Tactic.Ring.of_eq", [eq_u], [ty, lhs, rhs, ring_sum_expr(arena, sa), pa, pb])?
+}
+
+/// Entry point for `ring`, `ring!`, `ring1`, `ring1!`.
+priv fn native_ring_run(mut s: State, mut f: TacticFrame, stx: u64, bang: bool) fails { ElabError } {
+    let g = tactic_main(s, f, stx)?
+    let d = s.mvars[tactic_id(s, g)?]
+    let old_ctx = s.ctx
+    defer s.ctx = old_ctx
+    s.ctx = d.ctx
+    meta_begin(mut s)
+    defer meta_end(mut s)
+    let target = whnf(mut s, instantiate_mvars(mut s, d.ty)?, .Reducible)?
+    let .Some(eq_args) = tactic_app_of(mut s, target, "Eq", 3) else {
+        fail .Unsupported("native ring: target is not an equality")
+    }
+    let cache: Map<u64, u64> = Map.new()
+    let proof = native_ring_prove_eq(mut s, mut cache, eq_args[0], eq_args[1], eq_args[2], bang, stx)?
+    native_close_goal(mut s, mut f, g, proof, stx)?
+}
