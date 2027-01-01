@@ -18,8 +18,8 @@ kernel. The name honors Martin Löb. The executable is `loeb`.
 
 ## Try it
 
-`audit` needs version 0.1.1 or later. `import` of a `lean4export` file is
-newer than that release: build it from source. To build from source, use
+`audit` needs version 0.1.1 or later. `import` of a `lean4export` file and
+`check` with `.olean` imports are included in version 0.2.0. To build from source, use
 [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
 as pinned in [package.blood](package.blood). With the Blood launcher, run
 `blood toolchain install 0.0.28` first. `audit` and `import` need no other
@@ -161,12 +161,19 @@ follows Lean 4.35.0.
 
 ## Install a release
 
-Choose your platform on the [releases page](https://github.com/junhoyeo/loeb/releases)
-and compare the archive with `SHA256SUMS.txt`. For example, on Apple Silicon:
+Install the latest release on macOS (Apple silicon) or Linux (x86-64 or arm64):
 
 ```sh
-tar xzf loeb-0.1.1-macos-arm64.tar.gz
-cd loeb-0.1.1-macos-arm64
+curl -fsSL https://loeb.sh/install.sh | sh
+```
+
+Or download an archive for your platform from the
+[releases page](https://github.com/junhoyeo/loeb/releases) and compare it with
+`SHA256SUMS.txt`. For example, on Apple Silicon:
+
+```sh
+tar xzf loeb-0.2.0-macos-arm64.tar.gz
+cd loeb-0.2.0-macos-arm64
 ./loeb check examples/Tactic.lean
 ./loeb audit examples/via.ndjson --decl AuditDemo.via
 ```
@@ -286,23 +293,47 @@ each axiom beyond Lean's three and counts the imported proofs that were not
 checked again; `--deep` checks them. A file that needs a feature Löb does not
 have yet ends with `not supported yet` and exit status 3.
 
-This part is in development ([#27](https://github.com/junhoyeo/loeb/issues/27)),
-and it is in the source only: release 0.1.1 has an earlier `check` that reads
-one theorem in a small language without imports.
+Release 0.2.0 includes `loeb check` with `.olean` imports and `--deep` replay
+(earlier release 0.1.1 only checked single theorems in a small language without imports).
 
 Progress is measured against Lean 4.35.0 by the name, type and value of every
-declaration that Lean creates for a file. On 2027-01-01, 4,990 of the 5,020
-declarations of six files were identical: `Init.Prelude` and `Init.Core` of
-Lean, and four files of Mathlib. Wider samples are in
-[#27](https://github.com/junhoyeo/loeb/issues/27).
+declaration that Lean creates for a file:
+
+| Sample | Matched | Complete files | Wrong types |
+| --- | --- | --- | --- |
+| Six core and Mathlib files (`Init.Prelude`, `Init.Core`, four Mathlib modules) | **5,020 of 5,020** | 6 of 6 | 0 |
+| Guided 80-file library sample (`463c3078`) | 6,776 of 6,979 (97.1%) | 40 of 80 | 0 |
+| Fresh 400-file random library sample (`463c3078`) | 20,992 of 27,244 (77.1%, 95% CI 71.2%–82.2%) | 139 of 400 (22 empty excluded) | 40 in 9 files |
+
+Eight arithmetic and algebra tactics (`norm_num`, `omega`, `ring`, `linarith`,
+`nlinarith`, `positivity`, `bound`, `field_simp`) also have native Blood
+implementations that run inside direct-replayable plain `theorem` bodies without
+starting Lean's VM when the compiled runtime is active. On a 1,600-theorem
+comparison against Lean 4.35.0 (`f6e930a7` +
+`elab/native-arith`, all 1,600 kernel-checked with 0 VM startups): total CPU was
+**41.95 s vs Lean 62.35 s (1.49× faster overall)** and average peak RAM was
+**1,464 MB vs 1,670 MB (−12.3%)**:
+
+| Tactic (200 theorems each) | Löb CPU / RAM | Lean CPU / RAM | Ratio |
+| --- | --- | --- | --- |
+| `bound` | 3.08 s / 1,356 MB | 10.55 s / 1,824 MB | 3.43× CPU, −26% RAM |
+| `nlinarith` | 7.23 s / 1,812 MB | 14.88 s / 1,884 MB | 2.06× CPU, −4% RAM |
+| `omega` | 1.57 s / 362 MB | 3.21 s / 532 MB | 2.04× CPU, −32% RAM |
+| `linarith` | 6.10 s / 1,692 MB | 10.13 s / 1,875 MB | 1.66× CPU, −10% RAM |
+| `norm_num` | 3.15 s / 1,440 MB | 4.12 s / 1,752 MB | 1.31× CPU, −18% RAM |
+| `positivity` | 5.20 s / 1,521 MB | 6.18 s / 1,820 MB | 1.19× CPU, −16% RAM |
+| `ring` | 6.58 s / 1,643 MB | 6.19 s / 1,814 MB | 0.94× CPU, −9% RAM |
+| `field_simp` | 9.04 s / 1,885 MB | 7.09 s / 1,849 MB | 0.78× CPU, +2% RAM |
 
 What is not there yet:
 
 - Where Löb does not follow Lean yet, it refuses a file that Lean accepts. In
   a few places, such as the visibility rules of modules, it accepts a file
   that Lean refuses. The kernel checks every declaration in both cases.
-- Tactics that are written in Lean run from their compiled code in an
-  interpreter. A file that uses them takes much longer than in Lean.
+- In a small fraction of files, Löb can still produce another declaration type
+  than Lean does.
+- Other tactics written in Lean run from their compiled code in an interpreter
+  and take longer than in Lean. Do not check projects you do not trust.
 - Unsafe and partial declarations are elaborated, but the kernel does not
   check them.
 
@@ -312,7 +343,7 @@ Lean checks every `.lean` file in [examples](examples) as part of `make verify`.
 
 The package also has a small language for one theorem, with a stated
 proposition and a term or a `by` script. It needs no Lean toolchain. It was
-`check` up to release 0.1.1; in the source it is the function
+`check` up to release 0.1.1; in version 0.2.0 it is the function
 `loeb.check_source`, which the tests of the kernel and the
 [demo](examples/demo.blood) use. For example:
 

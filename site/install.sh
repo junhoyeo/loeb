@@ -37,6 +37,11 @@ main() {
   tar -xzf "$name.tar.gz" 2>/dev/null || fail "could not unpack $name.tar.gz"
   mkdir -p "$HOME/.loeb/bin"
   mv "$name/loeb" "$HOME/.loeb/bin/loeb"
+  if [ -d "$name/runtime/compiled" ]; then
+    mkdir -p "$HOME/.loeb/runtime"
+    rm -rf "$HOME/.loeb/runtime/compiled"
+    mv "$name/runtime/compiled" "$HOME/.loeb/runtime/compiled"
+  fi
   echo "installed Löb ${tag#v} to ~/.loeb/bin/loeb"
   case ":$PATH:" in
     *":$HOME/.loeb/bin:"*) ;;
