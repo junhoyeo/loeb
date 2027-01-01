@@ -27,14 +27,6 @@ end
 def rec1.{l} {m : List α → Sort l} (z : m []) (s : ∀ a l, m l → m (a :: l)) : ∀ l, m l
   | [] => z
   | a :: l => s a l (rec1 z s l)
-def body1.{l} (x : Sort l) (a : α) : Nat := go 3
-where go : Nat → Nat
-  | 0 => 1
-  | n+1 => go n
-def body2.{l} (x : Sort l) (a : α) (xs : List β) : List (α × β) := go xs
-where go : List β → List (α × β)
-  | [] => []
-  | y :: ys => (a, y) :: go ys
 def wf1.{l} (x : Sort l) (a : α) (n : Nat) : List α := if n = 0 then [] else a :: wf1 x a (n - 1)
 termination_by n
 partial def pa1.{l} (x : Sort l) (a : α) (n : Nat) : List α := a :: pa1 x a n
