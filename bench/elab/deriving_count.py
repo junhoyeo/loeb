@@ -28,8 +28,12 @@ def source(m):
     return (mathlib if m.startswith('Mathlib.') else src) / (m.replace('.', '/') + '.lean')
 
 
+TOKENS = re.compile(r"""/-.*?-/|--[^\n]*|'(?:\\[^']+|[^\\'\n])'|"(?:[^"\\]|\\.)*\"""", re.S)
+
+
 def plain(path):
-    return re.sub(r'/-.*?-/|--[^\n]*', '', path.read_text(errors='replace'), flags=re.S)
+    """The source text without comments, characters and strings."""
+    return TOKENS.sub(lambda m: '' if m[0][0] in '/-' else '0', path.read_text(errors='replace'))
 
 
 def expected(text):
@@ -38,7 +42,7 @@ def expected(text):
     for d in CLAUSE.finditer(text):
         classes = [re.sub(r'@\[expose\]\s*', '', k).split()[0].split('.')[-1] for k in d.group(2).split(',') if k.strip()]
         if d.group(1):
-            types = [x.strip().split('.')[-1] for x in (d.group(3) or '').split(',') if x.strip()]
+            types = [x.split()[0].split('.')[-1] for x in (d.group(3) or '').split(',') if x.strip()]
         else:
             heads = HEAD.findall(text[:d.start()])
             types = [heads[-1].split('.')[-1]] if heads else []
@@ -47,10 +51,10 @@ def expected(text):
 
 
 def instance_of(name, want):
-    """The expected instance with this name. Lean leaves out a type that names the namespace."""
+    """The expected instance with this name. Lean leaves out a type or a class that names the namespace."""
     parts = [re.sub(r'_[a-z]\w*$', '', p) if p.startswith('inst') else p for p in name.split('.')]
     for k, x in want:
-        if parts[-1] == f'inst{k}{x[0].upper()}{x[1:]}' or (parts[-1] == f'inst{k}' and len(parts) > 1 and parts[-2] == x):
+        if parts[-1] == f'inst{k}{x[0].upper()}{x[1:]}' or (len(parts) > 1 and (parts[-1], parts[-2]) in ((f'inst{k}', x), (f'inst{x}', k))):
             return k, x
     return None
 
