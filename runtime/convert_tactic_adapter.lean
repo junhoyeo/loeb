@@ -104,10 +104,22 @@ structure Answer where
   aux : Array AuxTheorem
   auxIdx : Nat
 
-/-- The reserved name that Lean makes `n` for: `n` itself, or a prefix as in `m.splitter._sparseCasesOn_1`. -/
+/-- The matcher with an equation or a splitter `n`, when the matcher is private. Lean does not reserve
+    these names: its predicate looks for the matcher without the private prefix. -/
+def privateMatcher? (env : Environment) : Name → Option Name
+  | .str p s => do
+    guard <| isPrivateName p && (isEqnReservedNameSuffix s || s == "splitter") && isMatcherCore env p
+    return p
+  | _ => none
+
+/-- Whether Lean makes `n` on demand. -/
+def isMadeOnDemand (env : Environment) (n : Name) : Bool :=
+  isReservedName env n || (privateMatcher? env n).isSome
+
+/-- The name that Lean makes `n` for: `n` itself, or a prefix as in `m.splitter._sparseCasesOn_1`. -/
 def reservedOwner? (env : Environment) : Name → Option Name
   | .anonymous => none
-  | n@(.str p _) | n@(.num p _) => reservedOwner? env p <|> if isReservedName env n then some n else none
+  | n@(.str p _) | n@(.num p _) => reservedOwner? env p <|> if isMadeOnDemand env n then some n else none
 
 /-- Add a declaration that the native side made. Lean makes a reserved one, as `f.hcongr_2` or
     `f.eq_1`, on demand and registers data with it, so it has to come from Lean's own action. -/
@@ -115,7 +127,8 @@ def addNative (d : Declaration) (add : Declaration → CoreM Unit) : CoreM Unit 
   if let [n] := d.getNames then
     if let some owner := reservedOwner? (← getEnv) n then
       if (← getEnv).containsOnBranch n then return
-      executeReservedNameAction owner
+      if let some m := privateMatcher? (← getEnv) owner then discard <| (Match.getEquationsFor m).run'
+      else executeReservedNameAction owner
       if (← getEnv).containsOnBranch n then return
   add d
 
