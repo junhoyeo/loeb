@@ -376,6 +376,20 @@ where
           go n (todo.eraseIdxIfInBounds i) (hs.push h) (gs.push ⟨position, natural, order, values⟩)
     return .error why
 
+/-- The open universe levels of the native side arrive as parameters `_runtimeUniverse.i`. The
+    elaborator of a term may assign them, so they are metavariables while it runs. -/
+private def openLevels (isTerm : Bool) (scope : DispatchScope) (target : Expr) :
+    MetaM (List (Name × Level) × DispatchScope × Expr) := do
+  unless isTerm do return ([], scope, target)
+  let (opened, universes) := scope.universes.partition (· matches .num (.str .anonymous "_runtimeUniverse") _)
+  let levels ← opened.mapM fun u => return (u, ← mkFreshLevelMVar)
+  return (levels, { scope with universes }, target.instantiateLevelParams opened (levels.map (·.2)))
+
+/-- A level that stayed open gets its parameter back. -/
+private def closeLevels (levels : List (Name × Level)) : MetaM Unit := do
+  for (u, l) in levels do
+    if let .mvar id ← instantiateLevelMVars l then assignLevelMVar id (.param u)
+
 /-- Both term and tactic calls use the active attribute table. New theorems and matchers are returned
     with Lean's names for them. The constants of an `example` are inlined, and in a proof any other
     new constant is. In data that would hide the helper proofs of the constant and give their names
@@ -392,6 +406,7 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
     else
       unless !(Elab.Tactic.tacticElabAttribute.getEntries (← getEnv) stx.getKind).isEmpty do
         return none
+    let (levels, scope, target) ← openLevels isTerm scope target
     let (out, ext) ← withoutModifyingEnv' <| withLocals target hidden (fun xs body => do
       let (val, goals) ← if isTerm then do
         let v ← Elab.Term.TermElabM.run' (Elab.Term.elabTermAndSynthesize stx (if hasExpected then some body else none))
@@ -405,14 +420,15 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
         | .error why =>
           gap.set (some s!"{why} ({stx.getKind})")
           return none
+      closeLevels levels
       let val ← instantiateMVars val
       let ty ← instantiateMVars (← inferType val)
       -- For a term the expected type is a hint, as for `elabTerm`; the caller compares the types.
       if hasExpected && !isTerm && goals.isEmpty then unless ← isDefEq ty body do
         gap.set (some "compiled result has wrong type")
         return none
-      let val ← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false)
-      let ty ← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false)
+      let val ← instantiateMVars (← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false))
+      let ty ← instantiateMVars (← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false))
       if val.hasMVar || ty.hasMVar || val.hasFVar || ty.hasFVar || val.hasSorry || ty.hasSorry then
         -- Lean's tactics log an error of a nested proof and go on with `sorry`.
         for msg in (← Core.getMessageLog).toList do
