@@ -68,32 +68,31 @@ priv fn check_job(k: Kernel, mut w: Kernel, job: Job) -> Option<Result<(), Error
     if w.starved { .None } else { .Some(checked) }
 }
 
-/// Fuel for `kernels` kernels that run at the same time. All of them together have half a budget: the
-/// allocator can keep that memory while the last round uses a whole one.
+/// Fuel for `kernels` kernels that run at the same time. All of them together have three quarters of
+/// a budget: the allocator can keep that memory while the last round uses a whole one.
 priv struct Pool {
-    credits: std.sync.Atomic<u64>,
-    /// What each kernel starts with. Half of the pool is left for checks that need more.
+    budget: u64,
+    /// What each kernel has from its start to its end: together a quarter of a budget.
     part: u64,
+    /// The rest of the pool, for checks that need more, and how much of it is free.
+    spare: u64,
+    free: std.sync.Semaphore,
     /// The `limb_budget` of each kernel.
     limbs: u64,
 }
 
 priv fn new_pool(budget: u64, kernels: u64) -> Pool {
-    Pool { credits: std.sync.Atomic.new(budget / 2), part: budget / (4 * kernels), limbs: limb_share(kernels) }
+    let spare = budget / 2
+    Pool { budget, part: budget / 4 / kernels, spare, free: std.sync.Semaphore.new(spare), limbs: limb_share(kernels) }
 }
 
-/// Takes `want` from the pool, or nothing.
-priv fn lease(pool: Pool, want: u64) -> bool {
-    let seen = pool.credits.load(.Relaxed)
-    while seen >= want {
-        let (now, done) = pool.credits.compare_exchange(seen, seen - want, .Relaxed, .Relaxed)
-        if done { return true }
-        seen = now
-    }
-    false
+/// The spare fuel for a check that needed more than `had`. The check starts again, so this is at least
+/// four times as much: then all the lost runs together cost at most a third of the last one. It is
+/// not much more than that, so that other checks get spare fuel too.
+priv fn next_step(pool: Pool, had: u64) -> u64 {
+    for part in [32u64, 8] { if pool.budget / part >= 4 * had { return pool.budget / part } }
+    pool.spare
 }
-
-priv fn give_back(pool: Pool, credits: u64) { let _ = pool.credits.fetch_add(credits, .Relaxed) }
 
 /// The jobs of one round, which all its workers share.
 priv struct Round {
@@ -111,41 +110,68 @@ priv fn new_round(move order: Vec<u64>) -> Round {
 /// The answers of one worker: the job and its result.
 priv struct Answers { rows: Vec<(u64, Result<(), Error>)> }
 
-/// The work of one thread in a round: checks jobs of `k` until none is left. A job that starved is
-/// checked again at once with four times the fuel, as long as the pool has it. Otherwise it stays
-/// without an answer, and so can a job after one that failed.
+/// The work of one thread in a round: checks jobs of `k` until none is left. A job that needs more
+/// than the part of this worker gets more at once if that is free, and otherwise it waits until
+/// the other jobs are done. A job that starved with all of the spare fuel stays without an answer,
+/// and so can a job after one that failed.
 priv fn check_some(k: Kernel, round: Round, pool: Pool) -> Answers {
     let out = Answers { rows: [] }
-    if !lease(pool, pool.part) { return out }
-    let credits = pool.part
-    let w = new_worker(k)
-    w.limb_budget = pool.limbs
+    let w = new_pool_worker(k, pool)
+    let late: Vec<u64> = []
     while true {
         let i = round.next.fetch_add(1, .Relaxed)
         if i >= round.order.len() { break }
         let j = round.order[i]
         if j > round.failed.load(.Relaxed) { continue }
-        w.allowance = credits
         let answer = check_job(k, mut w, k.jobs[j])
         // With no limbs left, more fuel does not help.
-        while answer.is_none() && w.limbs_left > 0 && lease(pool, 3 * credits) {
-            credits *= 4
-            w.allowance = credits
-            answer = check_job(k, mut w, k.jobs[j])
-        }
-        if credits > pool.part {
-            // The buffers of the worker go before what it leased for them.
-            w = new_worker(k)
-            w.limb_budget = pool.limbs
-            give_back(pool, credits - pool.part)
-            credits = pool.part
-        }
-        let .Some(r) = answer else { continue }
-        if r.is_err() { lower_to(round.failed, j) }
-        out.rows.push((j, r))
+        if answer.is_none() && w.limbs_left == 0 { continue }
+        if answer.is_none() { answer = check_with_more(k, j, pool, false) }
+        if answer is .Some(r) { add_answer(mut out, round, j, r) } else { late.push(j) }
     }
-    give_back(pool, credits)
+    for j in late {
+        if j > round.failed.load(.Relaxed) { continue }
+        if check_with_more(k, j, pool, true) is .Some(r) { add_answer(mut out, round, j, r) }
+    }
     out
+}
+
+priv fn add_answer(mut out: Answers, round: Round, j: u64, r: Result<(), Error>) {
+    if r.is_err() { lower_to(round.failed, j) }
+    out.rows.push((j, r))
+}
+
+/// Checks the job `j` with spare fuel, each time with more of it. With `wait` it waits for fuel that
+/// other threads have. It holds none of the spare fuel while it waits, and it never asks for more
+/// than there is, so the others always come to an end and give theirs back.
+priv fn check_with_more(k: Kernel, j: u64, pool: Pool, wait: bool) -> Option<Result<(), Error>> {
+    let had = pool.part
+    while had < pool.spare {
+        let more = next_step(pool, had)
+        if wait { pool.free.acquire(more) } else if !pool.free.try_acquire(more) { return .None }
+        let (answer, out_of_limbs) = check_once(k, j, pool, more)
+        pool.free.release(more)
+        if answer.is_some() || out_of_limbs { return answer }
+        had = more
+    }
+    .None
+}
+
+/// One check with `more` spare fuel by a worker of its own, whose memory is free again when this
+/// returns. The other worker of the thread still has its part. Also whether it was out of limbs.
+priv fn check_once(k: Kernel, j: u64, pool: Pool, more: u64) -> (Option<Result<(), Error>>, bool) {
+    let w = new_pool_worker(k, pool)
+    w.allowance = more
+    let answer = check_job(k, mut w, k.jobs[j])
+    (answer, w.limbs_left == 0)
+}
+
+/// A kernel over the rows of `k` with its part of the pool.
+priv fn new_pool_worker(k: view Kernel, pool: Pool) -> Kernel from { k } {
+    let w = new_worker(k)
+    w.allowance = pool.part
+    w.limb_budget = pool.limbs
+    w
 }
 
 priv fn lower_to(a: std.sync.Atomic<u64>, j: u64) {

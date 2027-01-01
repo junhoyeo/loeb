@@ -32,7 +32,7 @@ again on the sequential path, which finds the first error.
 ## Limits
 
 One declaration may use a budget of 6,000,000, about 1 GB. N workers with that budget could use N
-times the memory. So the workers of a round share one pool, which has half a budget (`Pool`). Steps
+times the memory. So the workers of a round share one pool, which has three quarters of a budget (`Pool`). Steps
 and new terms both come from it: a step can fill the caches without a new term.
 
 | Round | Workers | |
@@ -42,14 +42,19 @@ and new terms both come from it: a step can fill the caches without a new term.
 | ... | until one worker is left | |
 | last | 1 | the full budget and no pool, for those without an answer after all rounds |
 
-- A worker starts with a small part of the pool (`Kernel.allowance`). A check that needs more is done
-  again at once with four times as much, if the pool has it. Otherwise it waits for the next round.
+- A quarter of a budget is for the workers, in equal parts (`Kernel.allowance`). Half a budget is
+  spare. A check that needs more than its part starts again with spare fuel, each time with at least
+  four times as much if there is that much, up to all of it (`next_step`).
+- If that fuel is not free, the check waits until the worker has done its other jobs, and then for the
+  fuel. Threads cannot wait for each other for ever: a thread holds no spare fuel while it waits, and
+  it never asks for more than there is.
+- A check that needs more than all of the spare fuel waits for the next round.
 - **Each check counts its own fuel as the sequential run does.** `Kernel.remaining` starts at the
   whole budget of the declaration. When it is used up, the answer is `OutOfFuel`, as with `-j 1`.
 - **A check that reaches the end of its allowance gives no answer** (`Kernel.starved`), not even an
   error. How much the pool has depends on the other threads, so it must never decide.
-- A large allowance goes back to the pool after the worker dropped its kernel with the memory.
-- The pool has half a budget, because the allocator can keep memory of a round while the last one
+- Spare fuel goes back after the kernel that used it is gone, with its memory (`check_once`).
+- The pool has less than a budget, because the allocator can keep memory of a round while the last one
   uses a whole budget.
 
 Large numbers have a limit of their own, because a step pays for 1 KB of a number. The new numbers of
