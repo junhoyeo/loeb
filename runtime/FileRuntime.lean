@@ -59,13 +59,17 @@ def replay (s : Session) (pos : Nat) (stx : Syntax) : IO Session := runAt s pos 
     Command.elabCommand stx
 
 /-- `elabVariable` without the elaboration of the binders, which only checks them. Each binder has a
-    type, so none changes the annotation of an earlier one. -/
-def addVariables (s : Session) (pos : Nat) (binders : Syntax) : IO Session := runAt s pos do
-  for binder in binders.getArgs do
-    let ids ← Command.getBracketedBinderIds binder
-    let uids ← ids.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
-    Command.modifyScope fun scope =>
-      { scope with varDecls := scope.varDecls.push ⟨binder⟩, varUIds := scope.varUIds ++ uids }
+    type, so none changes the annotation of an earlier one. A quotation names a section variable with a
+    macro scope: `scope` is the first one that is free after that elaboration. -/
+def addVariables (s : Session) (pos : Nat) (stx : Syntax) (scope : Nat) : IO Session := runAt s pos <| withRef stx do
+  let text := stx.getSubstring? (withLeading := false) (withTrailing := false)
+  Command.withInitQuotContext (text.map (hash ·.toString.trimAscii.copy)) do
+    modify ({ · with nextMacroScope := scope })
+    for binder in stx[1].getArgs do
+      let ids ← Command.getBracketedBinderIds binder
+      let uids ← ids.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
+      Command.modifyScope fun scope =>
+        { scope with varDecls := scope.varDecls.push ⟨binder⟩, varUIds := scope.varUIds ++ uids }
 
 /-- The declarations that the statement of the last one needs, and the rest. -/
 private def splitStatement (ds : Array Declaration) : Array Declaration × Array Declaration := Id.run do
