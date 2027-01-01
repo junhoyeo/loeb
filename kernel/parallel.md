@@ -98,8 +98,8 @@ the *replica* (`add_delta`), which is the base for steps 2 and 3 above. No row i
 threads while one of them writes.
 
 - The replica has the same rows with the same ids, because rows are sent in order and only once. The
-  caller must not go back to before the last rows it sent, and must not send in the middle of an
-  inductive block; the second is an `assert`.
+  caller cannot go back to before the last rows it sent, and cannot send in the middle of an
+  inductive block: both stop the program (`keeps_sent`, `take_delta`).
 - The jobs are checked in the order in which they were sent, and after the first failure no more.
   So that failure is the first one of the file.
 - The base is in memory twice, and rows that wait in the channel a third time.
