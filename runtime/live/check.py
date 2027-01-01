@@ -3,7 +3,7 @@
 
 usage: python3 runtime/live/check.py LOEB_ELAB [failed | effects], from the root of the repository, with Lean's
 library in LEAN_PATH. Accept.lean must pass as a whole; the false goal must stay unproved.
-SetTerms.lean needs Mathlib: compare it with bench/elab/compare.py --strict.
+SetTerms.lean and TermElabs.lean need Mathlib: compare them with bench/elab/compare.py --strict.
 """
 import json
 import os
@@ -92,9 +92,17 @@ def main():
         sys.exit(f"Accept.lean: {len(accept)} commands, {bad}")
     if broken["declarations"] or "omega could not prove the goal" not in broken["status"]:
         sys.exit(f"Reject.lean: {broken['status']}")
+    suggestions = [(c["name"], c["status"]) for c in run(sys.argv[1], "Suggestions.lean") if c["status"] != "ok"]
+    if suggestions:
+        sys.exit(f"Suggestions.lean: {suggestions}")
     simprocs = [(c["name"], c["status"]) for c in run(sys.argv[1], "Simprocs.lean") if c["status"] != "ok"]
     if simprocs:
         sys.exit(f"Simprocs.lean: {simprocs}")
+    for name in ["Options.lean", "Namespaces.lean", "CongrNames.lean", "Definitions.lean", "Instances.lean", "Statement.lean",
+                 "Variables.lean", "Retry.lean"]:
+        odd = [(c["name"], c["status"]) for c in run(sys.argv[1], name) if c["status"] != "ok"]
+        if odd:
+            sys.exit(f"{name}: {odd}")
     print("ok: five declarations accepted, the false goal refused, simprocs accepted")
     check_logged(sys.argv[1])
     check_effects(sys.argv[1])
