@@ -3,7 +3,7 @@
 The 26 declarations of [fresh-2.md](fresh-2.md) whose type Lean's kernel does not find equal to Lean's own, measured again on `f6e29561`. All 26 are still wrong there. Written by `type_diff.py`.
 
 - **Order of universe parameters** (22): the statement is the same expression with the same universe names. Only the list of parameters has another order, so explicit universes `foo.{u, v}` mean something else.
-- **Another type** (4): the first subterms that differ are shown. Where only the names of universes differ there, the cause lies deeper: this run compared names, not positions.
+- **Another type** (4): the first subterms that differ are shown, after the universe parameters are matched by position. The three `_simp_1_N` of `LightProfinite.Sequence` look like one cause: Lean's `_4, _5, _6` begin with `GroupWithZero, InvolutiveInv, Add` and Löb's with `InvolutiveInv, Add, AddMonoidWithOne`, so Löb's numbers are one ahead, as if it had skipped the `GroupWithZero` lemma.
 
 ## Init.Data.Iterators.Lemmas.Combinators.FilterMap
 
@@ -234,9 +234,9 @@ Line 32. Difference: **another type**.
 Lean parameters: u_2
 Löb parameters:  u_3
 
-Lean: Sort (u_2+1)
+Lean: (GroupWithZero.{u_2} G₀)
 
-Löb:  Sort (u_3+1)
+Löb:  (InvolutiveInv.{u_2} G₀)
 ```
 
 ### `_private.Mathlib.Topology.Category.LightProfinite.Sequence.0.LightProfinite.isClosedEmbedding_natUnionInftyEmbedding._simp_1_5`
@@ -247,9 +247,9 @@ Line 32. Difference: **another type**.
 Lean parameters: u_3
 Löb parameters:  u_1
 
-Lean: Sort (u_3+1)
+Lean: (InvolutiveInv.{u_3} G)
 
-Löb:  Sort (u_1+1)
+Löb:  (Add.{u_3} G)
 ```
 
 ### `_private.Mathlib.Topology.Category.LightProfinite.Sequence.0.LightProfinite.isClosedEmbedding_natUnionInftyEmbedding._simp_1_6`
