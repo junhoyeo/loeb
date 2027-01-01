@@ -167,18 +167,20 @@ HEADER = '''namespace loeb
 /// `V L1 L2`: `V` is Lean's `is_equivalent(L1, L2)`.
 priv fn oracle_pair(line: str) needs {{ std.test.Asserts }} {{
     let ls: Vec<Level> = []
+    let room = full_room()
     let own = text_params(mut ls)
     let at: u64 = 2
     let a = level_from_text(mut ls, line, mut at, own)
     at += 1
     let b = level_from_text(mut ls, line, mut at, own)
-    std.test.assert_eq(line, level_eq(mut ls, a, b), line.starts_with("+"))
+    std.test.assert_eq(line, level_eq(mut ls, mut room, a, b), line.starts_with("+"))
 }}
 
 /// `V L A0 A1 A2 A3`: `V` is Lean's `is_equivalent(succ (instantiate L A), succ M)`, where `M`
 /// is `L` with the arguments in place of the parameters, as written.
 priv fn oracle_inst(line: str) needs {{ std.test.Asserts }} {{
     let ls: Vec<Level> = []
+    let room = full_room()
     let own = text_params(mut ls)
     let at: u64 = 2
     let l = level_from_text(mut ls, line, mut at, own)
@@ -189,10 +191,10 @@ priv fn oracle_inst(line: str) needs {{ std.test.Asserts }} {{
     }}
     at = 2
     let m = level_from_text(mut ls, line, mut at, us)
-    let i = level_instantiate(mut ls, l, us)
+    let i = level_instantiate(mut ls, mut room, l, us)
     let x = succ(mut ls, i)
     let y = succ(mut ls, m)
-    std.test.assert_eq(line, level_eq(mut ls, x, y), line.starts_with("+"))
+    std.test.assert_eq(line, level_eq(mut ls, mut room, x, y), line.starts_with("+"))
 }}
 '''
 
