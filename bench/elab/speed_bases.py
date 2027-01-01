@@ -4,16 +4,17 @@
     python3 bench/elab/speed_bases.py build OLD NEW --mathlib MATHLIB
     python3 bench/elab/speed_bases.py measure OLD NEW --mathlib MATHLIB      (quiet machine)
     python3 bench/elab/speed_bases.py compare OLD NEW --mathlib MATHLIB      (quiet machine)
-    python3 bench/elab/speed_bases.py blame OLD NEW --mathlib MATHLIB        (quiet machine)
+    python3 bench/elab/speed_bases.py blame OLD NEW --mathlib MATHLIB
     python3 bench/elab/speed_bases.py slower NEW --mathlib MATHLIB [--causes DIR]
 
 OLD and NEW are commits. speed-bases.json names the files. `build` compiles a commit in a worktree
 below --work. `measure` runs every file once per commit, and once in Lean, whose times are kept.
+The least time over all kept runs counts, because other load only adds time: `--run 1` adds a run.
 `compare` flags the commands that both commits finish, that take over 100 ms and at least 1.5 times
-as long as before. It runs their files again, alone and in turns, and reports a command only if the
-least times still say so. It also lists the commands that only one commit finishes; a new one that
-takes more than twice Lean's time is marked. `blame` searches the merges between the commits for the
-one that made a command slower. `slower` lists the commands above twice Lean's time.
+as long as before. It runs their files again, both commits in turns and at most three files at a
+time, and reports a command only if the least times still say so. It also lists the commands that
+only one commit finishes; a new one that takes more than twice Lean's time is marked. `blame` searches the merges between the commits for the
+one that made a command slower, or that broke it. `slower` lists the commands above twice Lean's time.
 
 A command finishes when the driver reports `ok` and no missing declaration. Whether the terms are
 Lean's is the question of compare.py. The first command of a file that needs compiled tactics pays
@@ -28,12 +29,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 
 from compare import HERE, MATHLIB_OPTIONS, absolute, frontend
 from speed import TOOLCHAIN, environment, lean_commands
 
 ROOT = HERE.parent.parent
-LIMIT = 300  # seconds for a file
+LIMIT = 900  # seconds for a file, on a busy machine too
 FLOOR_MS, SLOWER, LEAN = 100, 1.5, 2
 MODIFIERS = {"private", "protected", "public", "meta", "noncomputable", "unsafe", "partial", "nonrec", "scoped", "local"}
 
@@ -46,6 +48,15 @@ def flagged(old, new):
     """The commands that both finish and that got slower, as {start: (old ms, new ms)}."""
     return {k: (old[k]["ms"], c["ms"]) for k, c in new.items()
             if k in old and c["ms"] > FLOOR_MS and c["ms"] >= SLOWER * old[k]["ms"]}
+
+
+def least(runs):
+    """One result from several runs of a file, of which some can end early."""
+    longest = max(runs, key=lambda r: len(r["starts"]))
+    ok = {k: dict(c) for k, c in longest["ok"].items()}
+    for k, c in ok.items():
+        c["ms"] = min(r["ok"][k]["ms"] for r in runs if k in r["ok"])
+    return {**longest, "ok": ok}
 
 
 def kind(source):
@@ -63,7 +74,7 @@ def kind(source):
                 if c == "]" and depth == 0:
                     break
             source = source[end + 1:]
-        elif word in MODIFIERS:
+        elif word in MODIFIERS or word.startswith("scoped["):
             source = source[len(word):]
         elif word in ("set_option", "open", "universe", "variable", "include", "omit") and \
                 (scope := re.match(r"[^\n]*?\bin\b", source)):
@@ -84,7 +95,7 @@ def search(commits, slow):
 
 class Bases:
     def __init__(self, args):
-        self.args, self.env = args, environment(args.mathlib)
+        self.args, self.env, self.merged = args, environment(args.mathlib), {}
         prefix = Path(subprocess.check_output([*TOOLCHAIN, "--print-prefix"], text=True).strip())
         self.lean, self.source = str(prefix / "bin/lean"), prefix / "src/lean"
         self.modules = json.loads((HERE / "speed-bases.json").read_text())["modules"]
@@ -108,19 +119,30 @@ class Bases:
         print(f"built {commit}", flush=True)
         return home
 
-    def run(self, commit, module):
-        """The commands that this commit finishes, and the starts of all."""
+    def run(self, commit, module, until=None):
+        """The commands that this commit finishes, the starts of all, and why the others do not finish.
+        With `until`, the driver is stopped after the command that starts there."""
         home, (file, package) = self.build(commit), self.file(module)
-        command = frontend(str(home / "loeb-elab"), file, package)
-        env = {**self.env, "LOEB_RUNTIME_DIR": str(home / "runtime")}
-        try:
-            out = subprocess.run(command, capture_output=True, text=True, env=env, timeout=LIMIT).stdout
-        except subprocess.TimeoutExpired as e:
-            print(f"{module}: {commit} needs over {LIMIT} s, the rest of the file is missing", flush=True)
-            out = (e.stdout or b"").decode().rpartition("\n")[0]
-        rows = [r for r in map(json.loads, out.splitlines()) if "status" in r]
-        return {r["start"]: {"name": r["name"], "ms": round(r["elab_ms"] + r["kernel_ms"], 2)}
-                for r in rows if r["status"] == "ok" and not r.get("missing_generated")}, [r["start"] for r in rows]
+        env, rows = {**self.env, "LOEB_RUNTIME_DIR": str(home / "runtime")}, []
+        with subprocess.Popen(frontend(str(home / "loeb-elab"), file, package), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=env) as p:
+            timer = threading.Timer(LIMIT, p.kill)
+            timer.start()
+            for line in p.stdout:
+                row = json.loads(line) if line.endswith(b"\n") else {}
+                if "status" in row:
+                    rows.append(row)
+                    if row["start"] == until:
+                        p.kill()
+                        break
+            timer.cancel()
+        if p.returncode < 0 and (not rows or rows[-1]["start"] != until):
+            print(f"{module}: {commit} died or needs over {LIMIT} s, the rest of the file is missing", flush=True)
+        ok = [r for r in rows if r["status"] == "ok" and not r.get("missing_generated")]
+        return {"ok": {r["start"]: {"name": r["name"], "ms": round(r["elab_ms"] + r["kernel_ms"], 2)} for r in ok},
+                "starts": [r["start"] for r in rows],
+                "failed": {r["start"]: r["status"][:200] if r["status"] != "ok" else "missing declaration"
+                           for r in rows if r not in ok}}
 
     def kept(self, path, compute):
         if not path.exists():
@@ -129,8 +151,12 @@ class Bases:
         return json.loads(path.read_text(), object_hook=lambda d: {int(k) if k.isdigit() else k: v for k, v in d.items()})
 
     def times(self, commit, module):
-        return self.kept(self.args.work / commit / "times" / f"{module}.json",
-                         lambda: dict(zip(("ok", "starts"), self.run(commit, module))))
+        """The least time of each command over all kept runs: other load only adds time."""
+        if (commit, module) not in self.merged:
+            runs = [p for d in [self.args.work / commit / "times", *self.args.work.glob(f"again-*/{commit}")]
+                    for p in sorted(d.glob(f"{module}.[0-9]*.json"))]
+            self.merged[commit, module] = least([self.kept(p, None) for p in runs])
+        return self.merged[commit, module]
 
     def lean_times(self, module, starts=()):
         def compute():
@@ -142,20 +168,26 @@ class Bases:
         return self.kept(self.args.work / "lean" / f"{module}.json", compute)
 
     def measure(self, module):
+        """A further run per commit, and the first one in Lean."""
         for commit in self.args.commits:
-            starts = self.times(commit, module)["starts"]
+            path = self.args.work / commit / "times" / f"{module}.{self.args.run}.json"
+            starts = self.kept(path, lambda: self.run(commit, module))["starts"]
         self.lean_times(module, starts)
 
-    def alone(self, name, commits, module, repeats):
-        """The least time of each command over runs in turns, one program at a time."""
-        def compute():
-            best = {c: {} for c in commits}
-            for _ in range(repeats):
-                for c in commits:
-                    for k, row in self.run(c, module)[0].items():
-                        best[c][k] = min(row["ms"], best[c].get(k, row["ms"]))
-            return [best[c] for c in commits]
-        return dict(zip(commits, self.kept(self.args.work / name / f"{module}.json", compute)))
+    def alone(self, name, commits, module, repeats, until):
+        """The least time of each command over runs in turns, one program at a time. Every run is
+        kept, as a quiet period can end before the last one."""
+        best = {c: {} for c in commits}
+        for i in range(repeats):
+            for c in commits:
+                path = self.args.work / name / c / f"{module}.{i}.json"
+                run = self.kept(path, lambda: self.run(c, module, until))
+                if until not in run["starts"]:  # kept from a shorter run
+                    path.unlink()
+                    run = self.kept(path, lambda: self.run(c, module, until))
+                for k, row in run["ok"].items():
+                    best[c][k] = min(row["ms"], best[c].get(k, row["ms"]))
+        return best
 
     def row(self, commit, module, start, **more):
         source = self.file(module)[0].read_bytes()
@@ -166,13 +198,18 @@ class Bases:
 
     def compare(self, old, new):
         slower, added, lost, common = [], [], [], 0
+        def again(module):
+            if first := flagged(*(self.times(c, module)["ok"] for c in (old, new))):
+                self.alone(f"again-{old}-{new}", (old, new), module, self.args.repeats, max(first))
+        with ThreadPoolExecutor(min(self.args.jobs, 3)) as pool:
+            list(pool.map(again, self.modules))
         for module in self.modules:
             a, b = (self.times(c, module)["ok"] for c in (old, new))
             common += len(a.keys() & b.keys())
             lost += [self.row(old, module, k, old_ms=a[k]["ms"]) for k in a.keys() - b.keys()]
             added += [self.row(new, module, k, new_ms=b[k]["ms"]) for k in b.keys() - a.keys()]
             if first := flagged(a, b):
-                best = self.alone(f"again-{old}-{new}", (old, new), module, self.args.repeats)
+                best = self.alone(f"again-{old}-{new}", (old, new), module, self.args.repeats, max(first))
                 again = flagged(*({k: {"ms": ms} for k, ms in best[c].items()} for c in (old, new)))
                 total = [round(sum(best[c][k] for k in best[old].keys() & best[new].keys())) for c in (old, new)]
                 slower += [self.row(new, module, k, old_ms=again[k][0], new_ms=again[k][1], file_ms=total)
@@ -185,14 +222,30 @@ class Bases:
         """Every step runs the old and the new commit too, so a busy machine slows down all three."""
         old, new = report["old"], report["new"]
         merges = git("rev-list", "--first-parent", "--reverse", f"{old}..{new}").splitlines()
+        until = {}
+        for r in report["slower"] + report["lost"]:
+            until[r["module"]] = max(r["start"], until.get(r["module"], 0))
         for r in report["slower"]:
             def slow(commit):
                 commit = git("rev-parse", "--short=7", commit)
-                best = self.alone(f"blame-{old}-{new}-{commit}", (old, commit, new), r["module"], 2)
+                best = self.alone(f"blame-{old}-{new}-{commit}", (old, commit, new), r["module"], 2, until[r["module"]])
                 at = [best[c].get(r["start"]) for c in (old, commit, new)]
                 # A commit that does not finish the command has not made it slower yet.
                 return at[1] is not None and at[1] ** 2 > at[0] * at[2]
             r["merge"] = git("log", "-1", "--format=%h %s", search(merges, slow))
+        for r in report["lost"]:
+            def fails(commit):
+                # Not in `times`: that a command finishes does not need a quiet machine, its time does.
+                commit = git("rev-parse", "--short=7", commit)
+                run = self.kept(self.args.work / f"blame-{old}-{new}" / commit / f"{r['module']}.json",
+                                lambda: self.run(commit, r["module"], until[r["module"]]))
+                if r["start"] not in run["starts"]:
+                    raise SystemExit(f"{r['module']}: {commit} did not reach {r['name']}")
+                r["why"] = run["failed"].get(r["start"], r.get("why", ""))
+                return r["start"] in run["failed"]
+            first = search(merges, fails)
+            fails(first)
+            r["merge"] = git("log", "-1", "--format=%h %s", first)
 
     def slower(self, commit):
         rows = []
@@ -233,7 +286,8 @@ def show(report):
         out += table(marked, {"Now": lambda r: ms(r["new_ms"]), "Lean": lambda r: ms(r["lean_ms"])})
     out += f"\n## Do not finish any more: {len(report['lost'])}\n\n"
     if report["lost"]:
-        out += table(report["lost"], {"Before": lambda r: ms(r["old_ms"])})
+        out += table(report["lost"], {"Before": lambda r: ms(r["old_ms"]), "Why": lambda r: r.get("why", "").replace("|", "\\|"),
+                                       "Merge": lambda r: r.get("merge", "")})
     return out
 
 
@@ -243,7 +297,8 @@ def main():
     ap.add_argument("commits", nargs="+", type=lambda c: git("rev-parse", "--short=7", c + "^{commit}"))
     ap.add_argument("--mathlib", required=True, type=absolute)
     ap.add_argument("--work", type=lambda s: Path(s).resolve(), default=ROOT / ".build/bases")
-    ap.add_argument("--jobs", type=int, default=4, help="for measure")
+    ap.add_argument("--jobs", type=int, default=4, help="for measure and compare")
+    ap.add_argument("--run", type=int, default=0, help="for measure: 1, 2, ... add a run to the kept ones")
     ap.add_argument("--repeats", type=int, default=3, help="for compare")
     ap.add_argument("--causes", type=Path, help="results of speed_trace.py for this commit, for slower")
     args = ap.parse_args()

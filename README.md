@@ -455,6 +455,28 @@ Other limits:
   when they read it: its bounds, tag, size, text and backward pointers, but
   not that a pointer leads to the start of an object. Damage in a part that is
   never read is not reported. `loeb-replay-olean` checks the whole file first.
+- A compiled tactic such as `omega` runs Lean's own code, from `.ir` files that
+  are checked in the same way, object by object when they are read. The state of that
+  code after Lean's initializers is kept in `$XDG_CACHE_HOME/loeb`, or
+  `~/.cache/loeb`, and only in a folder that no other user can open. Löb uses
+  the file when the program, each module file of Lean that the state comes
+  from and its search order are the same: it compares size, times, inode and
+  device, and the contents where those differ. So it does not see a change
+  that keeps all of them. Whoever can write to that folder can make a tactic
+  fail or give another term, but the kernel checks every term that a tactic
+  gives, with or without the file. The folder holds at most 200 MB: a new
+  file replaces those of programs that are gone, then the oldest. Delete it
+  at any time.
+- Lean's code of a tactic can read files, environment variables, the clock and
+  random bytes, but it cannot change files, processes or the environment: such
+  a call gives the tactic an error. The only files that it writes are the
+  module files that Löb itself saves. What a tactic prints goes to stderr, after
+  `printed by a tactic:`. A tactic that adds an axiom is not supported, also
+  when nothing uses the axiom.
+- The Lean side of compiled tactics is in `runtime/compiled`. The program looks
+  for it in `LOEB_RUNTIME_DIR` if that is set, then beside the program, then
+  beside the folder of the program. It never looks in the current folder, which
+  can belong to the project that is checked.
 - Lean's kernel keeps a universe level as it is when an instantiation puts the
   same object back into it. Löb has no such object identity and always
   simplifies. A proof whose verdict depends on this can differ.

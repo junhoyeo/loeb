@@ -23,6 +23,11 @@ pub enum Object {
     Delayed { op: u64, fun: u64, args: Vec<Value>, born: u64 },
 }
 
+/// The buffers of released objects: by their number of values, and those of eight bytes; and the
+/// variables of frames that returned. Most objects of
+/// Lean are small and short-lived, so a new one takes its buffers from here.
+pub struct Spare { values: Vec<Vec<Vec<Value>>> = [[],[],[],[],[],[],[],[],[]], words: Vec<Vec<u8>> = [], frames: Vec<Vec<Value>> = [] }
+
 pub struct Slot { rc: u64, obj: Object, marked_linear: bool = false }
 
 pub struct Vm {
@@ -52,7 +57,7 @@ pub struct Vm {
     initialized_modules: u64 = 0,
     initialized: Set<u64> = Set.new(),
     init_failure: Option<RtError> = .None,
-    heap: Vec<Slot> = [], free: Vec<u64> = [],
+    heap: Vec<Slot> = [], free: Vec<u64> = [], spare: Spare = Spare {},
     /// Stable interned C symbol ids; the library resolves each symbol at load time.
     extern_names: Map<str,u64> = Map.new(),
     fuel: u64 = 10000000,
@@ -65,6 +70,10 @@ pub struct Vm {
     writes: u64 = 0, changed: Map<u64,u64> = Map.new(),
     /// Why nothing that this VM computes can be used any more.
     broken: Option<str> = .None,
+    /// The files that Lean's code may still write, see `projects_save`, and the last effect that it was refused.
+    saving: Vec<str> = [], refused: Option<str> = .None,
+    /// The output of the program is its verdict, so what Lean's code prints goes elsewhere.
+    stdout_taken: bool = false,
 }
 
 pub fn Vm.alloc(mut vm: Vm, move obj: Object) -> Value {
@@ -74,6 +83,31 @@ pub fn Vm.alloc(mut vm: Vm, move obj: Object) -> Value {
     let id = vm.heap.len()
     vm.heap.push(move slot)
     .Ref { id }
+}
+
+/// An owned copy of a few values.
+priv fn value_buffer(mut vm: Vm, xs: [Value]) -> Vec<Value> {
+    let n = xs.len()
+    if n < 9 && (try vm.spare.values[n].pop()) is .Ok(out) {
+        for i in 0..n { out[i] = xs[i] }
+        return move out
+    }
+    xs.to_vec()
+}
+
+/// The scalars of a constructor: `count` bytes, the first eight from `word`.
+priv fn scalar_buffer(mut vm: Vm, count: u64, word: u64) -> Vec<u8> {
+    if count == 0 { return [] }
+    if count == 8 && (try vm.spare.words.pop()) is .Ok(out) { for i in 0..8 { out[i] = ((word >> (8*i)) & 255).to_u8() }; return move out }
+    let out = Vec.zeroed_u8(count)
+    if count >= 8 { for i in 0..8 { out[i] = ((word >> (8*i)) & 255).to_u8() } }
+    out
+}
+
+@inline
+priv fn recycle(mut vm: Vm, move xs: Vec<Value>) {
+    let n = xs.len()
+    if n != 0 && n < 9 && vm.spare.values[n].len() < 1024 { vm.spare.values[n].push(move xs) }
 }
 
 pub fn Vm.object_id(vm: Vm, v: Value) -> u64 fails { RtError } {
@@ -99,7 +133,44 @@ pub fn Vm.inc(mut vm: Vm, v: Value, n: u64) fails { RtError } {
 
 pub fn Vm.dec(mut vm: Vm, v: Value, n: u64) fails { RtError } {
     if !(v is .Ref { .. }) || n == 0 { return }
-    let work: Vec<(Value,u64)> = [(v,n)]
+    let id = vm.object_id(v)?
+    if id >= MAPPED { return }
+    let rc = vm.heap[id].rc
+    if rc == std.u64.MAX { return }
+    if n > rc { fail .Panic }
+    if rc > n { vm.heap[id].rc = rc-n; return }
+    vm.heap[id].rc = 1
+    release(mut vm,v,id,16)?
+}
+
+/// Release an object that has one owner. A long chain goes to `dec_all`, which has no recursion.
+priv fn release(mut vm: Vm, v: Value, id: u64, depth: u64) fails { RtError } {
+    if depth == 0 || !(vm.heap[id].obj is .Ctor { .. } | .Closure { .. } | .Array { .. }) { return dec_all(mut vm,v)? }
+    let obj = std.mem.replace(mut vm.heap[id].obj,Object.Dead)
+    vm.heap[id].rc = 0
+    let xs: Vec<Value> = match move obj {
+        .Ctor { fields,scalars, .. } => {
+            if scalars.len() == 8 && vm.spare.words.len() < 1024 { vm.spare.words.push(move scalars) }
+            move fields
+        },
+        .Closure { captures, .. } => move captures,
+        .Array { items } => move items,
+        _ => fail .Panic,
+    }
+    for c in xs {
+        if c is .Ref { id: child } && child < vm.heap.len() {
+            let rc = vm.heap[child].rc
+            if rc == std.u64.MAX { continue }
+            if rc > 1 { vm.heap[child].rc = rc-1 } else if rc == 1 { release(mut vm,c,child,depth-1)? } else { fail .Panic }
+        }
+    }
+    recycle(mut vm,move xs)
+    vm.free.push(id)
+}
+
+/// Release an object that has one owner, and what it owns.
+priv fn dec_all(mut vm: Vm, v: Value) fails { RtError } {
+    let work: Vec<(Value,u64)> = [(v,1)]
     while !work.is_empty() {
         let (x,count) = work.pop() ?? (Value.Tagged(0),0u64)
         if !(x is .Ref { .. }) { continue }
@@ -133,7 +204,8 @@ pub fn Vm.dec(mut vm: Vm, v: Value, n: u64) fails { RtError } {
 pub fn Vm.ctor(mut vm: Vm, tag: u64, move fields: Vec<Value>, scalar_bytes: u64) -> Value fails { RtError } {
     if fields.is_empty() && scalar_bytes == 0 { return .Tagged { n: tag } }
     if tag > 243 || fields.len() > 255 || scalar_bytes > 1024 { fail .Panic }
-    vm.alloc(.Ctor { tag,fields: move fields,scalars: Vec.zeroed_u8(scalar_bytes) })
+    let scalars = scalar_buffer(mut vm,scalar_bytes,0)
+    vm.alloc(.Ctor { tag,fields: move fields,scalars: move scalars })
 }
 
 pub fn Vm.field(vm: Vm, v: Value, index: u64) -> Value fails { RtError } {

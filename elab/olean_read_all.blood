@@ -1,0 +1,121 @@
+namespace loeb.elab
+
+// Read whole .olean files with the checks of the default mode, where an object is checked when it is
+// read. Every file here is a good one that Lean wrote, so each refusal is a fault of the reader.
+
+pub struct ReadAllTotals { modules: u64 = 0, parts: u64 = 0, objects: u64 = 0, constants: u64 = 0, refused: Vec<str> = [] }
+
+/// Follow all pointers of each object, and decode each string and each large number.
+priv fn read_all_objects(img: ModuleImage, mut t: ReadAllTotals) fails { ElabError } {
+    for i in 0..img.parts.len() {
+        t.parts += 1
+        let at = 96u64
+        while at < img.parts[i].data.len() {
+            let o = module_obj(img,img.parts[i].base+at)?
+            t.objects += 1
+            if o.tag <= 243 { for j in 0..o.slots { read_all_pointer(img,module_child(img,o,j)?)? } }
+            else if o.tag == 246 { for j in 0..module_count(img,o) { read_all_pointer(img,module_item(img,o,j)?)? } }
+            else if o.tag == 249 { let _ = module_string(img,o.addr)? }
+            else if o.tag == 250 { let _ = module_nat_text(img,o.addr)? }
+            at += (rt_object_size(img.parts[i],at)?+7)/8*8
+        }
+    }
+}
+
+priv fn read_all_pointer(img: ModuleImage, p: u64) fails { ElabError } { if p%2 == 0 { let _ = module_obj(img,p)? } }
+
+/// Decode what an import of this module alone can decode: its constants and its extensions.
+priv fn read_all_tables(mut s: State, move read: ModuleImage, mut t: ReadAllTotals) fails { ElabError } {
+    let img = move read
+    module_index(mut s,mut img)?
+    module_extensions(mut s,mut img)?
+    s.modules.images.push(move img)
+    for n in module_constant_names(mut s,0)? {
+        let .Some(loc) = module_imported(s,n) else { fail module_error("lost constant ${s.names.show(n)}") }
+        let _ = module_constant(mut s.modules.images[loc.0],mut s.names,mut s.terms,loc.1,n)?
+        t.constants += 1
+    }
+    let absent = s.name("_no_such_name")
+    let _ = alias_recorded_kind(mut s.modules.images[0],mut s.names,absent)?
+    command_import_noncomputable(mut s)?
+}
+
+/// A message for a refusal. What Löb does not support is no fault of the reader, but it is shown.
+priv fn read_all_refusal(what: str, e: ElabError) -> str {
+    match e {
+        .Message { text,pos } => "REFUSED $what: $text at $pos",
+        .Unsupported(why) => "UNSUPPORTED $what: $why",
+        _ => "REFUSED $what: another failure",
+    }
+}
+
+/// One module in both views: the public part alone, and all its parts.
+pub fn read_all_module(mut files: ModuleFiles, path: str, mut t: ReadAllTotals) needs { std.sys.Fs } {
+    t.modules += 1
+    for private_parts in [false,true] {
+        let view = if private_parts { "all parts" } else { "public part" }
+        let img = ModuleImage { on_read: true,file: path.clone() }
+        if (try module_read_parts(mut img,mut files,path,private_parts)) is .Err(e) { t.refused.push(read_all_refusal("$path ($view, header)",e)); continue }
+        if private_parts {
+            if (try read_all_objects(img,mut t)) is .Err(e) { t.refused.push(read_all_refusal("$path ($view, objects)",e)) }
+            // A file without `module` has one part, whose tables the first round has read.
+            if img.parts.len() == 1 { continue }
+        }
+        let s = State.new()
+        s.modules.check_on_read = true
+        s.modules.import_mode = .Some(private_parts)
+        if (try read_all_tables(mut s,move img,mut t)) is .Err(e) { t.refused.push(read_all_refusal("$path ($view, tables)",e)) }
+    }
+}
+
+/// Import modules as a file does, and run every reader that waits for its first use.
+pub fn read_all_import(search: Vec<str>, names: Vec<str>, mut t: ReadAllTotals) needs { std.sys.Fs } {
+    let s = State.new()
+    s.fuel = 1000000
+    s.modules.check_on_read = true
+    module_search_path(mut s,search)
+    let imported = try {
+        for n in names { import_private_module(mut s,search,s.name(n))? }
+        parser_prepare_imports(mut s)?
+    }
+    let shown = std.text.join(names," ")
+    if imported is .Err(e) { t.refused.push(read_all_refusal("import $shown",e)); return }
+    t.modules = s.modules.images.len()
+    t.constants = s.modules.constants.len()
+    if (try command_import_noncomputable(mut s)) is .Err(e) { t.refused.push(read_all_refusal("noncomputable",e)) }
+    if (try tactic_choose_elim(mut s,0,true)) is .Err(e) { t.refused.push(read_all_refusal("eliminators",e)) }
+    if (try tactic_simp_index(mut s)) is .Err(e) { t.refused.push(read_all_refusal("simp index",e)); return }
+    let attrs: Set<u64> = Set.new()
+    let known = s.tactics.simp.named.keys_view().to_vec()
+    known.append_copy(s.modules.extensions.simp_attrs.values())
+    // The name of a set of simprocs is `attr.0`.
+    for a in known { let _ = attrs.insert(if s.names.node(a) is .Num { parent, .. } { parent } else { a }) }
+    for a in attrs.items_view() {
+        let set = TacticSimpSet {}
+        if (try tactic_simp_add_set(mut s,a,mut set)) is .Err(e) { t.refused.push(read_all_refusal("simp set ${s.names.show(a)}",e)) }
+    }
+    t.objects = attrs.len()
+}
+
+namespace loeb.olean_read_all
+
+/// olean_read_all files LIST: read each .olean file of a list, one path in a line.
+/// olean_read_all import ROOTS NAME...: import the modules together and run the late readers.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let t = loeb.elab.ReadAllTotals {}
+        if args.len() == 2 && args[0] == "files" {
+            let list = std.sys.Fs.read_text(args[1]) ?? ""
+            if list.is_empty() { std.sys.Stdio.eprintln("cannot read ${args[1]}"); return 2 }
+            let files = loeb.elab.ModuleFiles {}
+            for path in list.split("\n") { if !path.is_empty() { loeb.elab.read_all_module(mut files,path,mut t) } }
+            std.sys.Stdio.eprintln("${t.modules} modules, ${t.parts} parts, ${t.objects} objects, ${t.constants} constants decoded")
+        } else if args.len() > 2 && args[0] == "import" {
+            loeb.elab.read_all_import(args[1].split(":"),args.slice(2,args.len()),mut t)
+            std.sys.Stdio.eprintln("${t.modules} modules imported, ${t.constants} constants, ${t.objects} simp sets")
+        } else { std.sys.Stdio.eprintln("usage: files LIST | import ROOTS NAME..."); return 2 }
+        for r in t.refused { std.sys.Stdio.eprintln(r) }
+        if t.refused.any({ r => r.starts_with("REFUSED") }) { 1 } else { 0 }
+    }
+}

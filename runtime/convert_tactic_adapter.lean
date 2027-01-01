@@ -53,12 +53,14 @@ structure AuxTheorem where
   levelParams : List Name
   type : Expr
   value : Expr
-  /-- 1 when `mkAuxLemma` may reuse it, 2 for a definition, 3 for a matcher of the native side. -/
+  /-- 1 when `mkAuxLemma` may reuse it, 2 for a definition, 3 for a matcher, 4 for an eliminator that
+      a sparse matcher uses. -/
   cached : Nat
   /-- For a matcher: the numbers of parameters and discriminants, the position of the elimination
-      universe plus one, and twice the number of fields of each alternative, or 1 for the
-      artificial `Unit` argument. -/
-  matcher : Array Nat := #[]
+      universe plus one, the number of alternatives, and for each of them twice the number of its
+      fields, or 1 for the artificial `Unit` argument. In an answer the pairs of overlapping
+      alternatives follow, the later one first. For an eliminator: the positions of its constructors. -/
+  data : Array Nat := #[]
 
 def AuxTheorem.toDeclaration (d : AuxTheorem) : Declaration :=
   if d.cached >= 2 then
@@ -82,6 +84,8 @@ structure DispatchScope where
   aux : Array AuxTheorem
   /-- 1 inside the tactic `classical`. -/
   classical : Nat
+  /-- 1 when the goal comes from `refine_lift`, whose `no_implicit_lambda%` annotates its type. -/
+  lifted : Nat
 
 /-- A goal that the tactic left. -/
 structure Residual where
@@ -100,35 +104,61 @@ structure Answer where
   remaining : Array Residual
   aux : Array AuxTheorem
   auxIdx : Nat
+  /-- The first error that the code logged without an exception, or the empty string. -/
+  logged : String
 
 /-- The reserved name that Lean makes `n` for: `n` itself, or a prefix as in `m.splitter._sparseCasesOn_1`. -/
 def reservedOwner? (env : Environment) : Name → Option Name
   | .anonymous => none
   | n@(.str p _) | n@(.num p _) => reservedOwner? env p <|> if isReservedName env n then some n else none
 
-/-- Add a declaration that the native kernel accepted. Lean makes a reserved one, as `f.hcongr_2` or
+/-- Add a declaration that the native side made. Lean makes a reserved one, as `f.hcongr_2` or
     `f.eq_1`, on demand and registers data with it, so it has to come from Lean's own action. -/
-def addAccepted (d : Declaration) : CoreM Unit := do
+def addNative (d : Declaration) (add : Declaration → CoreM Unit) : CoreM Unit := do
   if let [n] := d.getNames then
     if let some owner := reservedOwner? (← getEnv) n then
       if (← getEnv).containsOnBranch n then return
       executeReservedNameAction owner
       if (← getEnv).containsOnBranch n then return
-  addDecl d
+  add d
 
 /-- `mkAuxLemma` may reuse this theorem for the same statement. -/
 def cacheLemma (n : Name) (levelParams : List Name) (type : Expr) : CoreM Unit := do
   let isPrivate := !(← getEnv).header.isModule || isPrivateName n
   modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert {type, isPrivate, defeq := false} (n, levelParams)⟩)
 
+/-- Remove the notes that the kernel ignores and that the native side does not keep. -/
+partial def eraseMData (e : Expr) : Expr :=
+  e.replace fun
+    | .mdata _ b => some (eraseMData b)
+    | _ => none
+
+/-- Whether Lean has made the constant that the native side has. -/
+def AuxTheorem.checkMade (d : AuxTheorem) : CoreM Unit := do
+  let some c := (← getEnv).find? d.name | throwError "Lean gives it another name"
+  unless c.levelParams == d.levelParams do throwError "Lean gives it other universes"
+  unless eraseMData c.type == d.type do throwError "Lean gives it another type"
+  unless c.value?.map eraseMData == some d.value do throwError "Lean gives it another value"
+
+/-- Let Lean make the eliminator of a sparse `match` again, under the same name. -/
+def addSparseCasesOn (d : AuxTheorem) : MetaM Unit := do
+  let .const (.str ind "rec") _ := d.value.getLambdaBody.getAppFn | throwError "no recursor"
+  let info ← getConstInfoInduct ind
+  let .str owner last := d.name | throwError "unexpected name"
+  let some idx := (last.splitOn "_").getLast?.bind String.toNat? | throwError "unexpected name"
+  let saved ← getDeclNGen
+  setDeclNGen {namePrefix := owner, idx}
+  try discard <| mkSparseCasesOn ind (d.data.map (info.ctors.toArray[·]!)) finally setDeclNGen saved
+  d.checkMade
+
 /-- Let Lean make a matcher of the native side again from its alternatives. So it has Lean's own
     overlaps, and a later `match` can reuse it. The result has to be the same constant. -/
 def addMatcher (d : AuxTheorem) : MetaM Unit := do
-  let numParams := d.matcher[0]!
-  let numDiscrs := d.matcher[1]!
-  let altInfos := d.matcher[3:].toArray.map fun n : Nat =>
+  let numParams := d.data[0]!
+  let numDiscrs := d.data[1]!
+  let altInfos := d.data[4:4 + d.data[3]!].toArray.map fun n : Nat =>
     ({numFields := n / 2, numOverlaps := 0, hasUnitThunk := n == 1} : Match.AltParamInfo)
-  let uElimPos? := if d.matcher[2]! == 0 then none else some (d.matcher[2]! - 1)
+  let uElimPos? := if d.data[2]! == 0 then none else some (d.data[2]! - 1)
   let env ← getEnv
   addDecl d.toDeclaration
   Match.addMatcherInfo d.name
@@ -136,9 +166,7 @@ def addMatcher (d : AuxTheorem) : MetaM Unit := do
   Match.withMkMatcherInput d.name (unfoldNamed := false) fun input => do
     setEnv env
     (← Match.mkMatcher input).addMatcher
-  let made := (← getEnv).find? d.name
-  unless made.any fun c => c.levelParams == d.levelParams && c.type == d.type && c.value? == some d.value do
-    throwError "another matcher"
+  d.checkMade
 
 private def optionsOf (scope : DispatchScope) : IO Options := do
   let decls ← getOptionDecls
@@ -163,13 +191,14 @@ private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM 
     for ns in scope.activeScopes do activateScoped ns
     if scope.classical == 1 then addInstance ``Classical.propDecidable .local 10
     for d in scope.aux do
-      if d.cached == 3 then
-        try addMatcher d
+      if d.cached >= 3 then
+        try if d.cached == 3 then addMatcher d else addSparseCasesOn d
         catch ex =>
           missing.set (some s!"matcher {d.name} of the native side: {← ex.toMessageData.toString}")
           throw ex
         continue
-      addAccepted d.toDeclaration
+      -- The driver has not checked the auxiliaries of the running command yet.
+      addNative d.toDeclaration addDecl
       if d.cached == 1 then cacheLemma d.name d.levelParams d.type
     withTheReader Core.Context (fun c => { c with quotContext := scope.quotation, currMacroScope := scope.nextScope }) do
       modifyThe Core.State fun st => { st with
@@ -204,24 +233,40 @@ private def dependencyOrder (ds : Array AuxTheorem) : Array AuxTheorem := Id.run
       stack := deps.toList.map (·, false) ++ (d, true) :: rest
   return out
 
-/-- The theorems of `ext` that `env` lacks and the definitions that Lean made on demand, or none when
-    it also has another new constant. -/
-private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := Id.run do
+private def matcherData (info : MatcherInfo) : Option (Array Nat) := do
+  guard <| info.altInfos.all (·.numOverlaps == 0) && info.discrInfos.all (·.hName?.isNone)
+  let uElim := info.uElimPos?.elim 0 (· + 1)
+  let alts := info.altInfos.map fun a => if a.hasUnitThunk then 1 else 2 * a.numFields
+  let overlaps := (Array.range alts.size).flatMap fun i => (info.overlaps.overlapping i).flatMap (#[i, ·])
+  return #[info.numParams, info.numDiscrs, uElim, alts.size] ++ alts ++ overlaps
+
+private def sparseData (env : Environment) (info : SparseCasesOnInfo) : Option (Array Nat) := do
+  let some (.inductInfo ind) := env.find? info.indName | none
+  info.insterestingCtors.mapM fun c => ind.ctors.idxOf? c
+
+/-- The theorems, matchers and eliminators of `ext` that `env` lacks and the definitions that Lean
+    made on demand, or the name of another new constant. -/
+private def newConstants (env ext : Environment) : Except Name (Array AuxTheorem) := do
   let old := env.toKernelEnv
   let lemmas := (auxLemmasExt.getState ext).lemmas
   let mut out := #[]
   for (n,c) in ext.toKernelEnv.constants.map₂.toList do
     if (old.find? n).isSome then continue
     if let .defnInfo d := c then
-      unless d.hints matches .abbrev && d.safety matches .safe && (reservedOwner? ext n).isSome do return none
-      out := out.push ⟨n, d.levelParams, d.type, d.value, 2, #[]⟩
+      unless d.hints matches .abbrev && d.safety matches .safe do throw n
+      let (kind, data) ←
+        if (reservedOwner? ext n).isSome then pure (2, #[])
+        else if let some data := getMatcherInfoCore? ext n >>= matcherData then pure (3, data)
+        else if let some data := getSparseCasesOnInfoCore ext n >>= sparseData ext then pure (4, data)
+        else throw n
+      out := out.push ⟨n, d.levelParams, d.type, d.value, kind, data⟩
       continue
-    let .thmInfo t := c | return none
+    let .thmInfo t := c | throw n
     let known (isPrivate : Bool) := match lemmas.find? {type := t.type, isPrivate, defeq := false} with
       | some (m,_) => m == n
       | none => false
     out := out.push ⟨n, t.levelParams, t.type, t.value, if known true || known false then 1 else 0, #[]⟩
-  return some (dependencyOrder (out.qsort fun a b => auxOrder a.name < auxOrder b.name))
+  return dependencyOrder (out.qsort fun a b => auxOrder a.name < auxOrder b.name)
 
 /-- The locals of a residual goal in order. An incoming local with the same declaration is its
     index plus four. Every other local is new: zero, plus one when it is an implementation detail,
@@ -294,10 +339,14 @@ where
           go n (todo.eraseIdxIfInBounds i) (hs.push h) (gs.push ⟨position, natural, order, values⟩)
     return none
 
-/-- Both term and tactic calls use the active attribute table. New theorems are returned with
-    Lean's names for them. Other new constants, and those of an `example`, are inlined. -/
+/-- Both term and tactic calls use the active attribute table. New theorems and matchers are returned
+    with Lean's names for them. The constants of an `example` are inlined, and in a proof any other
+    new constant is. In data that would hide the helper proofs of the constant and give their names
+    to other statements, so there it is no answer. -/
 unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Bool)
     (scope : DispatchScope) (stx : Syntax) (isTerm : Bool) (hasExpected : Bool) : IO Answer := do
+  -- Why the bridge has no answer. That is not an error of the tactic, which would reject the file.
+  let gap ← IO.mkRef (none : Option String)
   let r ← scopedMeta env scope do
     let ctx : Elab.Term.Context := {declName? := if scope.declName.isAnonymous then none else some scope.declName}
     if isTerm then
@@ -312,28 +361,48 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
           ctx {levelNames := scope.universes}
         pure (v, #[])
       else do
-        let hole ← mkFreshExprMVar body .syntheticOpaque
+        let hole ← mkFreshExprMVar (if scope.lifted == 1 then Elab.Term.mkNoImplicitLambdaAnnotation body else body) .syntheticOpaque
         let (rest, _) ← Elab.runTactic hole.mvarId! stx ctx {levelNames := scope.universes}
         let some r ← abstractRemaining xs hole rest | return none
         pure r
       let val ← instantiateMVars val
       let ty ← instantiateMVars (← inferType val)
-      if hasExpected && goals.isEmpty then unless ← isDefEq ty body do throwError "compiled result has wrong type"
+      if hasExpected && goals.isEmpty then unless ← isDefEq ty body do
+        gap.set (some "compiled result has wrong type")
+        return none
       let val ← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false)
       let ty ← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false)
       if val.hasMVar || ty.hasMVar || val.hasFVar || ty.hasFVar || val.hasSorry || ty.hasSorry then
         -- Lean's tactics log an error of a nested proof and go on with `sorry`.
         for msg in (← Core.getMessageLog).toList do
           if msg.severity matches .error then throwError "incomplete compiled result: {msg.data}"
-        throwError "incomplete compiled result"
-      return some (val,ty,goals)) #[] hidden.size
-    let some (val,ty,goals) := out | return none
+        gap.set (some "incomplete compiled result")
+        return none
+      let error? := (← Core.getMessageLog).toList.find? (·.severity matches .error)
+      let logged ← match error? with
+        | some msg => do
+          let text ← msg.data.toString
+          pure (if text.isEmpty then "error without a text" else text)
+        | none => pure ""
+      return some (val,ty,goals,logged)) #[] hidden.size
+    let some (val,ty,goals,logged) := out | return none
     let auxIdx := (← getDeclNGen).idx
     if !scope.declName.isAnonymous then
-      if let some aux := newTheorems (← getEnv) ext then
-        if aux.any fun d => d.type.hasSorry || d.value.hasSorry then throwError "incomplete compiled result"
-        return some ⟨val, ty, goals, aux, auxIdx⟩
-    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx⟩
+      match newConstants (← getEnv) ext with
+      | .ok aux =>
+        if aux.any fun d => d.type.hasSorry || d.value.hasSorry then
+          gap.set (some "incomplete compiled result")
+          return none
+        return some ⟨val, ty, goals, aux, auxIdx, logged⟩
+      | .error n =>
+        unless ← isProp ty do
+          gap.set (some s!"{stx.getKind} made the constant {n}")
+          return none
+    let old := (← getEnv).toKernelEnv
+    for (n, c) in ext.toKernelEnv.constants.map₂.toList do
+      if c matches .axiomInfo _ && (old.find? n).isNone then gap.set (some s!"a tactic adds the axiom {n}")
+    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx, logged⟩
+  if let some text ← gap.get then throw <| IO.Error.unsupportedOperation 0 text
   let some answer := r | throw <| IO.Error.unsupportedOperation 0 s!"unhandled syntax or residual goals: {stx.getKind}"
   return answer
 

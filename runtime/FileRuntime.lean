@@ -59,13 +59,17 @@ def replay (s : Session) (pos : Nat) (stx : Syntax) : IO Session := runAt s pos 
     Command.elabCommand stx
 
 /-- `elabVariable` without the elaboration of the binders, which only checks them. Each binder has a
-    type, so none changes the annotation of an earlier one. -/
-def addVariables (s : Session) (pos : Nat) (binders : Syntax) : IO Session := runAt s pos do
-  for binder in binders.getArgs do
-    let ids ← Command.getBracketedBinderIds binder
-    let uids ← ids.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
-    Command.modifyScope fun scope =>
-      { scope with varDecls := scope.varDecls.push ⟨binder⟩, varUIds := scope.varUIds ++ uids }
+    type, so none changes the annotation of an earlier one. A quotation names a section variable with a
+    macro scope: `scope` is the first one that is free after that elaboration. -/
+def addVariables (s : Session) (pos : Nat) (stx : Syntax) (scope : Nat) : IO Session := runAt s pos <| withRef stx do
+  let text := stx.getSubstring? (withLeading := false) (withTrailing := false)
+  Command.withInitQuotContext (text.map (hash ·.toString.trimAscii.copy)) do
+    modify ({ · with nextMacroScope := scope })
+    for binder in stx[1].getArgs do
+      let ids ← Command.getBracketedBinderIds binder
+      let uids ← ids.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
+      Command.modifyScope fun scope =>
+        { scope with varDecls := scope.varDecls.push ⟨binder⟩, varUIds := scope.varUIds ++ uids }
 
 /-- The declarations that the statement of the last one needs, and the rest. -/
 private def splitStatement (ds : Array Declaration) : Array Declaration × Array Declaration := Id.run do
@@ -80,6 +84,12 @@ private def splitStatement (ds : Array Declaration) : Array Declaration × Array
     else proof := proof.push d
   return (statement.reverse, proof.reverse)
 
+/-- The only way in without a kernel check, for what the kernel of the driver has accepted:
+    `file_runtime_accept` takes nothing else. No answer from here is trusted, because that kernel
+    checks each one against its own environment. -/
+private def addAccepted (d : Declaration) : CoreM Unit :=
+  Loeb.Runtime.addNative d fun d => withOptions (debug.skipKernelTC.set · true) <| addDecl d
+
 /-- As Lean does in `elabAsync`: a proof is elaborated on a branch of its own. A constant that Lean
     makes on demand for it is not on the main branch, so the next proof makes it again, and that
     takes a number of the name generator. The proof of an instance and the
@@ -88,7 +98,7 @@ private def addAll (ds : Array Declaration) (main : Name) (cached : Array Name) 
     (isHidden : Bool) : CoreM Unit := do
   let addOne (d : Declaration) :=
     withExporting (isExporting := !d.getNames.all isPrivateName && !(isHidden && d.getNames.contains main)) do
-      Loeb.Runtime.addAccepted d
+      addAccepted d
   let (statement, proof) := if onMain then (ds, #[]) else splitStatement ds
   for d in statement do
     addOne d
@@ -165,26 +175,32 @@ private def isSyntaxCode (c : ConstantInfo) : Bool :=
   c matches .defnInfo _ && [``ParserDescr, ``TrailingParserDescr, ``Macro,
     ``PrettyPrinter.Unexpander].any c.type.isConstOf
 
-/-- Lean makes these on demand, some more than the one asked for, and resolves their names before
-    they exist. So it does not matter when they come. -/
-private def isOnDemand (env : Environment) : Name → Bool
+private def hasOnDemandName (env : Environment) : Name → Bool
   | .anonymous => false
-  | .str p s => s == "_arg_pusher" || isReservedName env (.str p s) || isOnDemand env p
-  | .num p i => isReservedName env (.num p i) || isOnDemand env p
+  | n@(.str p _) | n@(.num p _) => isReservedName env n || hasOnDemandName env p
 
-/-- A constant in which the change differs from `expected`, apart from the theorems that Lean makes
-    on demand. With `kind` 1 the code of a syntax command may be new too, with 2 anything. -/
+/-- Lean makes these on demand, some more than the one asked for, and resolves their names before
+    they exist. So it does not matter when they come. None of them is an axiom. -/
+private def isOnDemand (env : Environment) (n : Name) : ConstantInfo → Bool
+  | .thmInfo _ => n matches .str _ "_arg_pusher" || hasOnDemandName env n
+  | .defnInfo _ => hasOnDemandName env n
+  | _ => false
+
+/-- A constant in which the change differs from `expected`, apart from those that Lean makes on
+    demand. With `kind` 1 the code of a syntax command may be new too, with 2 all but axioms. -/
 def difference (old new : Session) (expected : Array Name) (kind : Nat) : Option Name := Id.run do
   let before := old.cmd.env.toKernelEnv
   let after := new.cmd.env.toKernelEnv
   let env := new.cmd.env
   for n in expected do
-    if after.find? n |>.isNone then return n
-    if (before.find? n).isSome && !isOnDemand env n then return n
+    let some c := after.find? n | return n
+    if (before.find? n).isSome && !isOnDemand env n c then return n
   return after.constants.foldStage2 (s := none) fun found n c =>
-    if found.isSome || (before.find? n).isSome || expected.contains n || isOnDemand env n ||
-      kind == 2 || (kind == 1 && isSyntaxCode c) then found
+    if found.isSome || (before.find? n).isSome || expected.contains n || isOnDemand env n c ||
+      (kind == 2 && !(c matches .axiomInfo _)) || (kind == 1 && isSyntaxCode c) then found
     else some n
+
+def isAxiom (s : Session) (n : Name) : Bool := s.cmd.env.toKernelEnv.find? n matches some (.axiomInfo _)
 
 def makeDecl (n : Name) (us : List Name) (ty : Expr) (kind : Nat) (value : Option Expr)
     (height hint : Nat) : Option Declaration := do
