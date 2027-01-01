@@ -376,14 +376,14 @@ where
           go n (todo.eraseIdxIfInBounds i) (hs.push h) (gs.push ⟨position, natural, order, values⟩)
     return none
 
-/-- The open universe levels of the native side arrive as parameters `_runtimeUniverse.i`. The
-    elaborator of a term may assign them, so they are metavariables while it runs. -/
-private def openLevels (isTerm : Bool) (scope : DispatchScope) (target : Expr) :
+/-- The open universe levels of the native side arrive as parameters `_runtimeUniverse.i`. An
+    elaborator may assign them and sorts them behind parameters, so they are metavariables while it runs. -/
+private def openLevels (scope : DispatchScope) (target : Expr) :
     MetaM (List (Name × Level) × DispatchScope × Expr) := do
-  unless isTerm do return ([], scope, target)
   let (opened, universes) := scope.universes.partition (· matches .num (.str .anonymous "_runtimeUniverse") _)
-  let levels ← opened.mapM fun u => return (u, ← mkFreshLevelMVar)
-  return (levels, { scope with universes }, target.instantiateLevelParams opened (levels.map (·.2)))
+  -- The list starts with the newest name.
+  let levels ← opened.reverse.mapM fun u => return (u, ← mkFreshLevelMVar)
+  return (levels, { scope with universes }, target.instantiateLevelParams (levels.map (·.1)) (levels.map (·.2)))
 
 /-- A level that stayed open gets its parameter back. -/
 private def closeLevels (levels : List (Name × Level)) : MetaM Unit := do
@@ -406,7 +406,7 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
     else
       unless !(Elab.Tactic.tacticElabAttribute.getEntries (← getEnv) stx.getKind).isEmpty do
         return none
-    let (opened, scope, target) ← openLevels isTerm scope target
+    let (opened, scope, target) ← openLevels scope target
     let (out, ext) ← withoutModifyingEnv' <| withLocals target hidden (fun xs body => do
       let (val, goals, levels) ← if isTerm then do
         let (v, s) ← Elab.Term.TermElabM.run (Elab.Term.elabTermAndSynthesize stx (if hasExpected then some body else none))
@@ -415,17 +415,19 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
       else do
         let hole ← mkFreshExprMVar (if scope.lifted == 1 then Elab.Term.mkNoImplicitLambdaAnnotation body else body) .syntheticOpaque
         let (rest, s) ← Elab.runTactic hole.mvarId! stx ctx {levelNames := scope.universes}
+        closeLevels opened
         let some (v, goals) ← abstractRemaining xs hole rest | return none
         pure (v, goals, s.levelNames)
       let levels := levels.reverse.toArray
       let ty ← inferType val
+      let solved := hasExpected && !isTerm && goals.isEmpty
       -- The expected type of a term is a hint: the caller adds the coercion.
       if hasExpected && goals.isEmpty then unless (← isDefEq ty body) || isTerm do
         gap.set (some "compiled result has wrong type")
         return none
       closeLevels opened
       let val ← instantiateMVars val
-      let ty ← instantiateMVars ty
+      let ty ← instantiateMVars (if solved then body else ty)
       let val ← instantiateMVars (← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false))
       let ty ← instantiateMVars (← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false))
       if val.hasMVar || ty.hasMVar || val.hasFVar || ty.hasFVar || val.hasSorry || ty.hasSorry then
