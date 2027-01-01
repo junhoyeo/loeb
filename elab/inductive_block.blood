@@ -95,11 +95,10 @@ pub fn induct_block(mut s: State, cmds: Vec<u64>) fails { ElabError } {
     s.terms_elab.aux_owner = views[0].name
     s.scope.proof_owner = if s.scope.module_mode && command_project(s.names, views[0].name) != s.name("_private") { views[0].name } else { 0 }
     s.scope.proof_index = 1
-    s.terms_elab.level_names = s.scope.universes.clone()
-    let stars = term_section_stars(mut s)
+    let stars = term_section_stars(mut s, s.scope.universes.len())
     defer term_restore_stars(mut s, stars)
     let scope_levels = s.terms_elab.level_names.clone()
-    s.terms_elab.level_names.append_copy(views[0].levels)
+    term_explicit_levels(mut s, views[0].levels, s.stx[views[0].decl].start)?
     s.terms_elab.auto_bound_levels = (s.scope.options.get_cloned(s.name("autoImplicit")) ?? "true") == "true"
     // withDeclName: the matches of all headers and constructors belong to the first type.
     s.matching.decl_name = views[0].name
@@ -130,7 +129,7 @@ pub fn induct_block(mut s: State, cmds: Vec<u64>) fails { ElabError } {
     induct_settle(mut s, mut specs)?
     let promoted = induct_fixed_indices(mut s, specs, ps, families)?
     let vars = induct_used_vars(mut s, ctx, specs, bodies)?
-    induct_solve_universes(mut s, views, mut specs, bodies, vars, ps, families)?
+    induct_solve_universes(mut s, views, mut specs, bodies, vars, ps, promoted, families)?
     let us = induct_universes(mut s, vars, specs, scope_levels, user_levels)?
     let params = vars.clone()
     params.append_copy(ps)
@@ -149,6 +148,16 @@ pub fn induct_block(mut s: State, cmds: Vec<u64>) fails { ElabError } {
     s.inductives.block = block
     let out = induct_with_nested(mut s, specs, us, params.len() + promoted)?
     for c in out { induct_add(mut s, c.clone())?; let _ = added.insert(c.name) }
+    // addAuxRecs registers `T.rec_1`, `T.rec_2` and so on for every type, as long as the names exist.
+    for v in views {
+        let i: u64 = 1
+        while find_const(mut s, s.names.str(v.name, "rec_$i"))? is .Some(id) {
+            if !(s.env.consts[id].kind is .Recursor { .. }) {
+                fail command_fail(s, v.decl, "`${s.names.show(s.env.consts[id].name)}` is already declared, and it is not the auxiliary recursor that Lean expects")
+            }
+            i += 1
+        }
+    }
     let recs = [c.clone() for c in out if c.kind is .Recursor { .. }]
     let has_unit = (find_const(mut s, s.name("PUnit"))?).is_some()
     // Lean makes the auxiliary constructions without exporting when a constructor is private.
@@ -208,8 +217,13 @@ priv fn induct_headers(mut s: State, views: Vec<InductView>) -> (Vec<u64>, Vec<u
         s.ctx = outer
         if i > 0 { names = s.terms_elab.level_names.clone() }
         let sig = s.stx_arg(views[i].decl, 2)
-        let (ps, ann) = elab_term_header(mut s, term_children(s, s.stx_arg(sig, 0)), induct_sig_type(s, sig), s.terms_elab.auto_bound_levels)?
-        let result = if ann is .Some(t) { instantiate_mvars(mut s, t)? } else { s.terms.mk(.Sort(mk_level_mvar(mut s)?)) }
+        let auto = s.terms_elab.auto_bound_levels
+        let (ps, _) = elab_term_header(mut s, term_children(s, s.stx_arg(sig, 0)), 0, auto)?
+        let params_ctx = s.ctx
+        // The names that only the type binds automatically follow the parameters.
+        let (own, ann) = elab_term_header(mut s, [], induct_sig_type(s, sig), auto)?
+        let result = if ann is .Some(t) { mk_pi(mut s, own, instantiate_mvars(mut s, t)?)? } else { s.terms.mk(.Sort(mk_level_mvar(mut s)?)) }
+        s.ctx = params_ctx
         if views[i].structure {
             result = whnf(mut s, result, .SemiReducible)?
             if !(s.terms.at(result) is .Sort(_)) { fail command_fail(s, views[i].decl, "the resulting type of a structure must be a sort") }
@@ -263,6 +277,9 @@ priv fn induct_structure_ctor(mut s: State, v: InductView, mut body: InductField
     }
     let node = s.stx_arg(s.stx_arg(where_, 1), 0)
     let name = induct_struct_ctor_name(mut s, v.name, node, v.hidden, s.scope.module_mode && (views.any { f => f.private_field }))?
+    // applyVisibility of the constructor and of the fields.
+    command_undeclared(mut s, name, s.stx[if node != 0 { node } else { v.decl }].start)?
+    for f in views { command_undeclared(mut s, induct_visible(mut s, v.name, f.name, f.private_field), s.stx[f.ref].start)? }
     if (views.any { f => s.names.append(v.name, f.name) == name }) { fail command_fail(s, v.decl, "a field has the name of the constructor") }
     induct_parents(mut s, mut body, s.stx_arg(v.decl, 3), families, index)?
     induct_new_fields(mut s, mut body, views, ps)?
@@ -291,10 +308,19 @@ priv fn induct_settle(mut s: State, mut specs: Vec<InductSpec>) fails { ElabErro
 
 /// Universe inference for a block: the resulting universe, then the constructors, then the
 /// metavariables of the headers become parameters. The section variables belong to the headers.
-priv fn induct_solve_universes(mut s: State, views: Vec<InductView>, mut specs: Vec<InductSpec>, bodies: Vec<InductFields>, vars: Vec<u64>, ps: Vec<u64>,
-                               families: Vec<u64>) fails { ElabError } {
+priv fn induct_solve_universes(mut s: State, views: Vec<InductView>, mut specs: Vec<InductSpec>, bodies: Vec<InductFields>, vars: Vec<u64>, params: Vec<u64>,
+                               promoted: u64, families: Vec<u64>) fails { ElabError } {
     let ctx = s.ctx
     defer s.ctx = ctx
+    // An index that became a parameter is not a field of the constructors.
+    let ps = params.clone()
+    let rest = induct_apply_pi(mut s.terms, specs[0].ty, ps)?
+    for _ in 0..promoted {
+        let .Pi { name, info, ty, body } = s.terms.at(whnf(mut s, rest, .SemiReducible)?) else { fail .Unsupported("promoted index") }
+        let x = induct_local(mut s, name, ty, info)
+        ps.push(x)
+        rest = s.terms.instantiate(body, [x])
+    }
     let header = MatchClosure {}
     let domains: Vec<u64> = []
     for v in vars { domains.push(instantiate_mvars(mut s, induct_decl(s, v)?.ty)?) }
