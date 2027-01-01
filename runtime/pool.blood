@@ -1,0 +1,679 @@
+namespace loeb.rt
+
+// Lean-isomorphic flat word-pool for constructor objects, flat packed-word array table,
+// and 64-bit packed object words for AOT.
+//
+// An AOT object word (`u64`) encodes a non-Bits Lean object identically to Lean's `lean_object*`:
+//   - bit 0 == 1: Tagged immediate `n = o >> 1` (0 .. 2^63 - 1)
+//   - bit 0 == 0: Reference `id = o >> 1`:
+//       0 <= id < ARRAY_BASE:        slot in `vm.heap` (Closure, String, Big, Ref, Task, Delayed, huge Ctor)
+//       ARRAY_BASE <= id < POOL_BASE: index `id - ARRAY_BASE` in `vm.arrays` (compact packed-word Array)
+//       POOL_BASE <= id < MAPPED:    word offset `id - POOL_BASE` in `vm.pool` (compact Ctor)
+//       MAPPED <= id < LAZY:         mapped `.olean` region object
+//       LAZY <= id:                  virtual `LazyMap` object
+//
+// A pool constructor at `off = id - POOL_BASE` occupies `POOL_CLASS_WORDS[cls]` contiguous u64 words:
+//   pool[off]                      = rc(32) | (sbytes(8) << 32) | (cls(8) << 40) | (nf(8) << 48) | (tag(8) << 56)
+//   pool[off + 1 .. off + nf]      = `nf` packed 64-bit object words
+//   pool[off + 1 + nf ..]          = `ceil(sbytes / 8)` little-endian scalar words
+//
+// Freed pool blocks link intrusively through `pool[off + 1]` (with `pool[off] = 0`) onto the eight
+// per-class freelist heads stored at the top of `Vm` (one cache line, zero heap allocations).
+
+priv const ARRAY_BASE: u64 = 0x0040_0000_0000_0000u64
+priv const POOL_BASE: u64 = 0x0080_0000_0000_0000u64
+priv const POOL_IMMORTAL: u64 = 0xffff_ffffu64
+priv const POOL_NONE: u64 = std.u64.MAX
+priv const POOL_MAX_FIELDS: u64 = 15
+priv const POOL_MAX_SCALARS: u64 = 120
+priv const AOT_UNSET: u64 = 0xffff_ffff_ffff_fffeu64
+
+/// Compact packed-word Lean Array slot (32 bytes vs 80-byte Slot + 16-byte Value elements).
+/// Struct fields allow direct in-place `vm.arrays[idx].items[k] = v` with zero `std.mem.replace`.
+pub struct ArrSlot { rc: u64, linear: bool = false, items: Vec<u64> = [] }
+
+@inline
+@overflow(wrap)
+priv fn arr_idx(id: u64) -> u64 { id - ARRAY_BASE }
+
+@inline
+@overflow(wrap)
+priv fn arr_obj_idx(o: u64) -> u64 { (o >> 1) - ARRAY_BASE }
+
+@inline
+priv fn arr_alloc_words(mut vm: Vm, move items: Vec<u64>) -> u64 {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    if (try vm.arr_free.pop()) is .Ok(idx) {
+        vm.arrays[idx] = ArrSlot { rc: 1, linear: false, items: move items }
+        return (ARRAY_BASE + idx) << 1
+    }
+    let idx = vm.arrays.len()
+    vm.arrays.push(ArrSlot { rc: 1, linear: false, items: move items })
+    (ARRAY_BASE + idx) << 1
+}
+
+@inline
+priv fn arr_alloc_val(mut vm: Vm, move items: Vec<u64>) -> Value {
+    .Ref { id: arr_alloc_words(mut vm, move items) >> 1 }
+}
+
+priv fn arr_to_object(vm: Vm, idx: u64) -> Object fails { RtError } {
+    if vm.arrays[idx].rc == 0 { fail .Panic }
+    let items: Vec<Value> = Vec.with_capacity(vm.arrays[idx].items.len())
+    for w in vm.arrays[idx].items { items.push(aot_val(w)) }
+    .Array { items: move items }
+}
+
+/// Convert a non-Bits `Value` to its 64-bit packed object word.
+@inline
+priv fn aot_obj(v: Value) -> u64 fails { RtError } {
+    match v {
+        .Tagged { n } => (n << 1) | 1,
+        .Ref { id } => id << 1,
+        .Bits { .. } => fail .Panic,
+    }
+}
+
+/// Convert a known non-Bits `Value` to its 64-bit packed object word (Bits becomes Tagged(0)).
+@inline
+priv fn aot_obj_unchecked(v: Value) -> u64 {
+    match v {
+        .Tagged { n } => (n << 1) | 1,
+        .Ref { id } => id << 1,
+        .Bits { .. } => 1,
+    }
+}
+
+/// Convert a 64-bit packed object word back to a `Value`.
+@inline
+priv fn aot_val(o: u64) -> Value {
+    if (o & 1) != 0 { .Tagged { n: o >> 1 } } else { .Ref { id: o >> 1 } }
+}
+
+/// Whether `id` is an offset into `vm.pool`. Wrapping subtraction handles both `< POOL_BASE` and `>= MAPPED`.
+@inline
+@overflow(wrap)
+priv fn pool_off(id: u64) -> u64 { id - POOL_BASE }
+
+@inline
+@overflow(wrap)
+priv fn pool_obj_off(o: u64) -> u64 { (o >> 1) - POOL_BASE }
+
+@inline
+priv fn pool_header(tag: u64, nf: u64, cls: u64, sbytes: u64) -> u64 {
+    1u64 | (sbytes << 32) | (cls << 40) | (nf << 48) | (tag << 56)
+}
+
+@inline
+priv fn pool_class_for(total_words: u64) -> u64 {
+    if total_words <= 6 { total_words - 2 }
+    else if total_words <= 8 { 5 }
+    else if total_words <= 12 { 6 }
+    else if total_words <= 16 { 7 }
+    else { 8 }
+}
+
+@inline
+priv fn pool_class_words(cls: u64) -> u64 {
+    match cls {
+        0 => 2, 1 => 3, 2 => 4, 3 => 5, 4 => 6, 5 => 8, 6 => 12, _ => 16,
+    }
+}
+
+@inline
+priv fn pool_fits(nf: u64, sbytes: u64) -> bool {
+    nf <= POOL_MAX_FIELDS && sbytes <= POOL_MAX_SCALARS && (1 + nf + (sbytes + 7) / 8) <= 16
+}
+
+@inline
+priv fn pool_free_push(mut vm: Vm, cls: u64, off: u64) {
+    vm.pool[off] = 0
+    match cls {
+        0 => { vm.pool[off + 1] = vm.pool_h0; vm.pool_h0 = off },
+        1 => { vm.pool[off + 1] = vm.pool_h1; vm.pool_h1 = off },
+        2 => { vm.pool[off + 1] = vm.pool_h2; vm.pool_h2 = off },
+        3 => { vm.pool[off + 1] = vm.pool_h3; vm.pool_h3 = off },
+        4 => { vm.pool[off + 1] = vm.pool_h4; vm.pool_h4 = off },
+        5 => { vm.pool[off + 1] = vm.pool_h5; vm.pool_h5 = off },
+        6 => { vm.pool[off + 1] = vm.pool_h6; vm.pool_h6 = off },
+        _ => { vm.pool[off + 1] = vm.pool_h7; vm.pool_h7 = off },
+    }
+}
+
+@inline(never)
+priv fn pool_grow(mut vm: Vm, words: u64) -> u64 {
+    let off = vm.pool.len()
+    for _ in 0..words { vm.pool.push(0) }
+    off
+}
+
+@inline
+priv fn pool_pop(mut vm: Vm, cls: u64) -> u64 {
+    let off = match cls {
+        0 => { let h = vm.pool_h0; if h != POOL_NONE { vm.pool_h0 = vm.pool[h + 1] }; h },
+        1 => { let h = vm.pool_h1; if h != POOL_NONE { vm.pool_h1 = vm.pool[h + 1] }; h },
+        2 => { let h = vm.pool_h2; if h != POOL_NONE { vm.pool_h2 = vm.pool[h + 1] }; h },
+        3 => { let h = vm.pool_h3; if h != POOL_NONE { vm.pool_h3 = vm.pool[h + 1] }; h },
+        4 => { let h = vm.pool_h4; if h != POOL_NONE { vm.pool_h4 = vm.pool[h + 1] }; h },
+        5 => { let h = vm.pool_h5; if h != POOL_NONE { vm.pool_h5 = vm.pool[h + 1] }; h },
+        6 => { let h = vm.pool_h6; if h != POOL_NONE { vm.pool_h6 = vm.pool[h + 1] }; h },
+        _ => { let h = vm.pool_h7; if h != POOL_NONE { vm.pool_h7 = vm.pool[h + 1] }; h },
+    }
+    if off != POOL_NONE { off } else { pool_grow(mut vm, pool_class_words(cls)) }
+}
+
+@inline(never)
+priv fn pool_ctor1_grow(mut vm: Vm, tag: u64, a0: u64) -> u64 {
+    let at = vm.pool.len()
+    vm.pool.push(1u64 | (1u64 << 48) | (tag << 56))
+    vm.pool.push(a0)
+    (POOL_BASE + at) << 1
+}
+
+@inline(never)
+priv fn pool_ctor2_grow(mut vm: Vm, tag: u64, a0: u64, a1: u64) -> u64 {
+    let at = vm.pool.len()
+    vm.pool.push(1u64 | (1u64 << 40) | (2u64 << 48) | (tag << 56))
+    vm.pool.push(a0)
+    vm.pool.push(a1)
+    (POOL_BASE + at) << 1
+}
+
+/// Fast zero-Vec pool constructors for the hot AOT arities (returning packed 64-bit object word).
+@inline
+priv fn pool_ctor1(mut vm: Vm, tag: u64, a0: u64) -> u64 {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let off = vm.pool_h0
+    if off != POOL_NONE {
+        vm.pool_h0 = vm.pool[off + 1]
+        vm.pool[off] = 1u64 | (1u64 << 48) | (tag << 56)
+        vm.pool[off + 1] = a0
+        return (POOL_BASE + off) << 1
+    }
+    pool_ctor1_grow(mut vm, tag, a0)
+}
+
+@inline
+priv fn pool_ctor2(mut vm: Vm, tag: u64, a0: u64, a1: u64) -> u64 {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let off = vm.pool_h1
+    if off != POOL_NONE {
+        vm.pool_h1 = vm.pool[off + 1]
+        vm.pool[off] = 1u64 | (1u64 << 40) | (2u64 << 48) | (tag << 56)
+        vm.pool[off + 1] = a0
+        vm.pool[off + 2] = a1
+        return (POOL_BASE + off) << 1
+    }
+    pool_ctor2_grow(mut vm, tag, a0, a1)
+}
+
+@inline
+priv fn pool_ctor3(mut vm: Vm, tag: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let off = vm.pool_h2
+    if off != POOL_NONE {
+        vm.pool_h2 = vm.pool[off + 1]
+        vm.pool[off] = 1u64 | (2u64 << 40) | (3u64 << 48) | (tag << 56)
+        vm.pool[off + 1] = a0
+        vm.pool[off + 2] = a1
+        vm.pool[off + 3] = a2
+        return (POOL_BASE + off) << 1
+    }
+    let at = vm.pool.len()
+    vm.pool.push(1u64 | (2u64 << 40) | (3u64 << 48) | (tag << 56))
+    vm.pool.push(a0)
+    vm.pool.push(a1)
+    vm.pool.push(a2)
+    (POOL_BASE + at) << 1
+}
+
+@inline
+priv fn pool_ctor4(mut vm: Vm, tag: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let off = pool_pop(mut vm, 3)
+    vm.pool[off] = 1u64 | (3u64 << 40) | (4u64 << 48) | (tag << 56)
+    vm.pool[off + 1] = a0
+    vm.pool[off + 2] = a1
+    vm.pool[off + 3] = a2
+    vm.pool[off + 4] = a3
+    (POOL_BASE + off) << 1
+}
+
+@inline
+priv fn pool_ctor5(mut vm: Vm, tag: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let off = pool_pop(mut vm, 4)
+    vm.pool[off] = 1u64 | (4u64 << 40) | (5u64 << 48) | (tag << 56)
+    vm.pool[off + 1] = a0
+    vm.pool[off + 2] = a1
+    vm.pool[off + 3] = a2
+    vm.pool[off + 4] = a3
+    vm.pool[off + 5] = a4
+    (POOL_BASE + off) << 1
+}
+
+@inline
+priv fn pool_ctor0_s(mut vm: Vm, tag: u64, sbytes: u64) -> u64 {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let sw = (sbytes + 7) / 8
+    let cls = pool_class_for(1 + sw)
+    let off = pool_pop(mut vm, cls)
+    vm.pool[off] = pool_header(tag, 0, cls, sbytes)
+    for i in 0..sw { vm.pool[off + 1 + i] = 0 }
+    (POOL_BASE + off) << 1
+}
+
+@inline
+priv fn pool_ctor1_s(mut vm: Vm, tag: u64, a0: u64, sbytes: u64) -> u64 {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let sw = (sbytes + 7) / 8
+    let cls = pool_class_for(2 + sw)
+    let off = pool_pop(mut vm, cls)
+    vm.pool[off] = pool_header(tag, 1, cls, sbytes)
+    vm.pool[off + 1] = a0
+    for i in 0..sw { vm.pool[off + 2 + i] = 0 }
+    (POOL_BASE + off) << 1
+}
+
+@inline
+priv fn pool_ctor2_s(mut vm: Vm, tag: u64, a0: u64, a1: u64, sbytes: u64) -> u64 {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let sw = (sbytes + 7) / 8
+    let cls = pool_class_for(3 + sw)
+    let off = pool_pop(mut vm, cls)
+    vm.pool[off] = pool_header(tag, 2, cls, sbytes)
+    vm.pool[off + 1] = a0
+    vm.pool[off + 2] = a1
+    for i in 0..sw { vm.pool[off + 3 + i] = 0 }
+    (POOL_BASE + off) << 1
+}
+
+@inline
+priv fn pool_ctor3_s(mut vm: Vm, tag: u64, a0: u64, a1: u64, a2: u64, sbytes: u64) -> u64 {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let sw = (sbytes + 7) / 8
+    let cls = pool_class_for(4 + sw)
+    let off = pool_pop(mut vm, cls)
+    vm.pool[off] = pool_header(tag, 3, cls, sbytes)
+    vm.pool[off + 1] = a0
+    vm.pool[off + 2] = a1
+    vm.pool[off + 3] = a2
+    for i in 0..sw { vm.pool[off + 4 + i] = 0 }
+    (POOL_BASE + off) << 1
+}
+
+@inline
+priv fn pool_ctor4_s(mut vm: Vm, tag: u64, a0: u64, a1: u64, a2: u64, a3: u64, sbytes: u64) -> u64 {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let sw = (sbytes + 7) / 8
+    let cls = pool_class_for(5 + sw)
+    let off = pool_pop(mut vm, cls)
+    vm.pool[off] = pool_header(tag, 4, cls, sbytes)
+    vm.pool[off + 1] = a0
+    vm.pool[off + 2] = a1
+    vm.pool[off + 3] = a2
+    vm.pool[off + 4] = a3
+    for i in 0..sw { vm.pool[off + 5 + i] = 0 }
+    (POOL_BASE + off) << 1
+}
+
+/// Fast pool constructor for `Expr` nodes with precomputed 64-bit `data` (and optional binder byte).
+@inline
+priv fn pool_expr_1(mut vm: Vm, tag: u64, a0: u64, data: u64) -> Value {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let off = pool_pop(mut vm, 1) // 3 words: hdr + a0 + data
+    vm.pool[off] = pool_header(tag, 1, 1, 8)
+    vm.pool[off + 1] = a0
+    vm.pool[off + 2] = data
+    .Ref { id: POOL_BASE + off }
+}
+
+@inline
+priv fn pool_expr_2(mut vm: Vm, tag: u64, a0: u64, a1: u64, data: u64) -> Value {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let off = pool_pop(mut vm, 2) // 4 words: hdr + a0 + a1 + data
+    vm.pool[off] = pool_header(tag, 2, 2, 8)
+    vm.pool[off + 1] = a0
+    vm.pool[off + 2] = a1
+    vm.pool[off + 3] = data
+    .Ref { id: POOL_BASE + off }
+}
+
+@inline
+priv fn pool_expr_3(mut vm: Vm, tag: u64, a0: u64, a1: u64, a2: u64, data: u64, extra_byte: Option<u64>) -> Value {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    if extra_byte is .Some(b) {
+        let off = pool_pop(mut vm, 4) // 6 words: hdr + 3 fields + data + byte
+        vm.pool[off] = pool_header(tag, 3, 4, 9)
+        vm.pool[off + 1] = a0
+        vm.pool[off + 2] = a1
+        vm.pool[off + 3] = a2
+        vm.pool[off + 4] = data
+        vm.pool[off + 5] = b & 255
+        return .Ref { id: POOL_BASE + off }
+    }
+    let off = pool_pop(mut vm, 3) // 5 words: hdr + 3 fields + data
+    vm.pool[off] = pool_header(tag, 3, 3, 8)
+    vm.pool[off + 1] = a0
+    vm.pool[off + 2] = a1
+    vm.pool[off + 3] = a2
+    vm.pool[off + 4] = data
+    .Ref { id: POOL_BASE + off }
+}
+
+@inline
+priv fn pool_expr_4_b(mut vm: Vm, tag: u64, a0: u64, a1: u64, a2: u64, a3: u64, data: u64, extra_byte: u64) -> Value {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let off = pool_pop(mut vm, 5) // 8 words (fits 7 payload words: 4 fields + data + byte)
+    vm.pool[off] = pool_header(tag, 4, 5, 9)
+    vm.pool[off + 1] = a0
+    vm.pool[off + 2] = a1
+    vm.pool[off + 3] = a2
+    vm.pool[off + 4] = a3
+    vm.pool[off + 5] = data
+    vm.pool[off + 6] = extra_byte & 255
+    .Ref { id: POOL_BASE + off }
+}
+
+/// Allocate a constructor from `Value` fields into `vm.pool`. Caller must have checked `pool_fits`.
+priv fn pool_ctor_values(mut vm: Vm, tag: u64, fields: Vec<Value>, sbytes: u64) -> Value fails { RtError } {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let nf = fields.len()
+    let sw = (sbytes + 7) / 8
+    let cls = pool_class_for(1 + nf + sw)
+    let off = pool_pop(mut vm, cls)
+    vm.pool[off] = pool_header(tag, nf, cls, sbytes)
+    for i in 0..nf { vm.pool[off + 1 + i] = aot_obj(fields[i])? }
+    for i in 0..sw { vm.pool[off + 1 + nf + i] = 0 }
+    .Ref { id: POOL_BASE + off }
+}
+
+/// Allocate a constructor from packed `u64` fields into `vm.pool` or fall back to `vm.heap`.
+priv fn pool_ctor_words(mut vm: Vm, tag: u64, fields: Vec<u64>, sbytes: u64) -> u64 {
+    let nf = fields.len()
+    if pool_fits(nf, sbytes) {
+        vm.heartbeats = next_heartbeat(vm.heartbeats)
+        let sw = (sbytes + 7) / 8
+        let cls = pool_class_for(1 + nf + sw)
+        let off = pool_pop(mut vm, cls)
+        vm.pool[off] = pool_header(tag, nf, cls, sbytes)
+        for i in 0..nf { vm.pool[off + 1 + i] = fields[i] }
+        for i in 0..sw { vm.pool[off + 1 + nf + i] = 0 }
+        return (POOL_BASE + off) << 1
+    }
+    let vs: Vec<Value> = [aot_val(w) for w in fields]
+    let v = vm.alloc(.Ctor { tag, fields: move vs, scalars: if sbytes == 0 { [] } else { Vec.zeroed_u8(sbytes) } })
+    aot_obj_unchecked(v)
+}
+
+/// Read `width` little-endian scalar bytes from pool constructor at `off`.
+@inline
+priv fn pool_scalar_at(vm: Vm, off: u64, word: u64, byte: u64, width: u64) -> u64 fails { RtError } {
+    let h = vm.pool[off]
+    let nf = (h >> 48) & 0xff
+    let sbytes = (h >> 32) & 0xff
+    if (h & 0xffff_ffff) == 0 || word < nf || word > 1024 || byte > 1024 || width > 8 { fail .Panic }
+    let rel = (word - nf) * 8 + byte
+    if rel + width > sbytes { fail .Panic }
+    let wi = rel / 8
+    let bi = rel % 8
+    let w0 = vm.pool[off + 1 + nf + wi]
+    if bi + width <= 8 {
+        let shifted = w0 >> (bi * 8)
+        return if width == 8 { shifted } else { shifted & ((1u64 << (width * 8)) - 1) }
+    }
+    let lo_bits = (8 - bi) * 8
+    let w1 = vm.pool[off + 1 + nf + wi + 1]
+    let combined = (w0 >> (bi * 8)) | (w1 << lo_bits)
+    if width == 8 { combined } else { combined & ((1u64 << (width * 8)) - 1) }
+}
+
+/// Write `width` little-endian scalar bytes into exclusively-owned pool constructor at `off`.
+@inline
+priv fn pool_put_scalar_at(mut vm: Vm, off: u64, word: u64, byte: u64, width: u64, bits: u64) fails { RtError } {
+    let h = vm.pool[off]
+    if (h & 0xffff_ffff) != 1 { fail .Panic }
+    let nf = (h >> 48) & 0xff
+    let sbytes = (h >> 32) & 0xff
+    if word < nf || word > 1024 || byte > 1024 || width > 8 { fail .Panic }
+    let rel = (word - nf) * 8 + byte
+    if rel + width > sbytes { fail .Panic }
+    let wi = rel / 8
+    let bi = rel % 8
+    if bi == 0 && width == 8 {
+        vm.pool[off + 1 + nf + wi] = bits
+        return
+    }
+    if bi + width <= 8 {
+        let mask = ((1u64 << (width * 8)) - 1) << (bi * 8)
+        let cur = vm.pool[off + 1 + nf + wi]
+        vm.pool[off + 1 + nf + wi] = (cur & (mask ^ std.u64.MAX)) | ((bits << (bi * 8)) & mask)
+        return
+    }
+    let lo_bytes = 8 - bi
+    let hi_bytes = width - lo_bytes
+    let lo_mask = ((1u64 << (lo_bytes * 8)) - 1) << (bi * 8)
+    let hi_mask = (1u64 << (hi_bytes * 8)) - 1
+    let c0 = vm.pool[off + 1 + nf + wi]
+    let c1 = vm.pool[off + 1 + nf + wi + 1]
+    vm.pool[off + 1 + nf + wi] = (c0 & (lo_mask ^ std.u64.MAX)) | ((bits << (bi * 8)) & lo_mask)
+    vm.pool[off + 1 + nf + wi + 1] = (c1 & (hi_mask ^ std.u64.MAX)) | ((bits >> (lo_bytes * 8)) & hi_mask)
+}
+
+/// Copy the exact `sbytes` scalar bytes of a pool constructor into a `Vec<u8>`.
+priv fn pool_scalars_vec(vm: Vm, off: u64) -> Vec<u8> fails { RtError } {
+    let h = vm.pool[off]
+    if (h & 0xffff_ffff) == 0 { fail .Panic }
+    let nf = (h >> 48) & 0xff
+    let sbytes = (h >> 32) & 0xff
+    let out: Vec<u8> = Vec.with_capacity(sbytes)
+    for i in 0..sbytes {
+        let w = vm.pool[off + 1 + nf + i / 8]
+        out.push(((w >> ((i % 8) * 8)) & 255).to_u8())
+    }
+    out
+}
+
+/// Copy a pool constructor into a heap `Object.Ctor` (used by `Vm.open` and `delayed_finish`).
+priv fn pool_to_object(vm: Vm, off: u64) -> Object fails { RtError } {
+    let h = vm.pool[off]
+    if (h & 0xffff_ffff) == 0 { fail .Panic }
+    let tag = h >> 56
+    let nf = (h >> 48) & 0xff
+    let fields: Vec<Value> = Vec.with_capacity(nf)
+    for i in 0..nf { fields.push(aot_val(vm.pool[off + 1 + i])) }
+    let scalars = pool_scalars_vec(vm, off)?
+    .Ctor { tag, fields: move fields, scalars: move scalars }
+}
+
+/// Free a pool constructor whose RC just hit 0, iteratively releasing all descendants using `vm.dec_work`.
+@inline(never)
+priv fn pool_free_cascade(mut vm: Vm, first_off: u64) fails { RtError } {
+    let base = vm.dec_work.len()
+    let h0 = vm.pool[first_off]
+    let nf0 = (h0 >> 48) & 0xff
+    let cls0 = (h0 >> 40) & 0xff
+    for i in 0..nf0 {
+        let c = vm.pool[first_off + 1 + i]
+        if (c & 1) == 0 { vm.dec_work.push(c) }
+    }
+    pool_free_push(mut vm, cls0, first_off)
+    while vm.dec_work.len() > base {
+        let last = vm.dec_work.len() - 1
+        let w = vm.dec_work[last]
+        vm.dec_work.truncate(last)
+        let id = w >> 1
+        let off = pool_off(id)
+        if off < vm.pool.len() {
+            let h = vm.pool[off]
+            let rc = h & 0xffff_ffff
+            if rc == POOL_IMMORTAL { continue }
+            if rc == 0 { fail .Panic }
+            if rc > 1 { vm.pool[off] = h - 1; continue }
+            let nf = (h >> 48) & 0xff
+            let cls = (h >> 40) & 0xff
+            for i in 0..nf {
+                let c = vm.pool[off + 1 + i]
+                if (c & 1) == 0 { vm.dec_work.push(c) }
+            }
+            pool_free_push(mut vm, cls, off)
+        } else if id < MAPPED {
+            let aidx = arr_idx(id)
+            if aidx < vm.arrays.len() {
+                let rc = vm.arrays[aidx].rc
+                if rc == std.u64.MAX { continue }
+                if rc == 0 { fail .Panic }
+                if rc > 1 { vm.arrays[aidx].rc = rc - 1; continue }
+                vm.arrays[aidx].rc = 0
+                vm.arrays[aidx].linear = false
+                let items = std.mem.replace(mut vm.arrays[aidx].items, [])
+                for c in items { if (c & 1) == 0 { vm.dec_work.push(c) } }
+                vm.arr_free.push(aidx)
+                continue
+            }
+            if id >= vm.heap.len() || vm.heap[id].rc == 0 { fail .Panic }
+            let rc = vm.heap[id].rc
+            if rc == std.u64.MAX { continue }
+            if rc > 1 { vm.heap[id].rc = rc - 1; continue }
+            vm.heap[id].rc = 0
+            let obj = std.mem.replace(mut vm.heap[id].obj, Object.Dead)
+            heap_push_children(mut vm, move obj)?
+            vm.free.push(id)
+        }
+    }
+}
+
+/// Push all reference children of a dying heap `Object` onto `vm.dec_work` (packed object words).
+priv fn heap_push_children(mut vm: Vm, move obj: Object) fails { RtError } {
+    match move obj {
+        .Ctor { fields, .. } => { for c in fields { if c is .Ref { id } { vm.dec_work.push(id << 1) } } },
+        .Closure { captures, .. } => { for c in captures { if c is .Ref { id } { vm.dec_work.push(id << 1) } } },
+        .Delayed { args, .. } => { vm.delayed -= 1; for c in args { if c is .Ref { id } { vm.dec_work.push(id << 1) } } },
+        .Array { items } => { for c in items { if c is .Ref { id } { vm.dec_work.push(id << 1) } } },
+        .Thunk { value, .. } | .Reference { value } => { if value is .Ref { id } { vm.dec_work.push(id << 1) } },
+        .Task { result } => { if result is .Ref { id } { vm.dec_work.push(id << 1) } },
+        .TaskMap { source, fnv, .. } => {
+            if source is .Ref { id } { vm.dec_work.push(id << 1) }
+            if fnv is .Ref { id } { vm.dec_work.push(id << 1) }
+        },
+        .Promise { task } => {
+            let tid = vm.slot(task)?
+            if vm.heap[tid].obj is .PendingTask { vm.heap[tid].obj = .Task { result: .Tagged(0) }; vm.wake = true }
+            if task is .Ref { id } { vm.dec_work.push(id << 1) }
+        },
+        _ => {},
+    }
+}
+
+/// Decrement a packed object word `o` by `n` (handles pool, heap, mapped, tagged). Zero Vec allocations.
+@inline
+priv fn dec_obj(mut vm: Vm, o: u64, n: u64) fails { RtError } {
+    if (o & 1) != 0 || n == 0 { return }
+    let id = o >> 1
+    let off = pool_off(id)
+    if off < vm.pool.len() {
+        let h = vm.pool[off]
+        let rc = h & 0xffff_ffff
+        if rc == POOL_IMMORTAL { return }
+        if rc > n { vm.pool[off] = h - n; return }
+        if rc != n { fail .Panic }
+        pool_free_cascade(mut vm, off)?
+        return
+    }
+    if id >= MAPPED { return }
+    let aidx = arr_idx(id)
+    if aidx < vm.arrays.len() {
+        let rc = vm.arrays[aidx].rc
+        if rc == std.u64.MAX { return }
+        if rc > n { vm.arrays[aidx].rc = rc - n; return }
+        if rc != n { fail .Panic }
+        vm.arrays[aidx].rc = 0
+        vm.arrays[aidx].linear = false
+        let items = std.mem.replace(mut vm.arrays[aidx].items, [])
+        let base = vm.dec_work.len()
+        for c in items { if (c & 1) == 0 { vm.dec_work.push(c) } }
+        vm.arr_free.push(aidx)
+        while vm.dec_work.len() > base {
+            let last = vm.dec_work.len() - 1
+            let w = vm.dec_work[last]
+            vm.dec_work.truncate(last)
+            dec_obj_one(mut vm, w)?
+        }
+        return
+    }
+    if id >= vm.heap.len() || vm.heap[id].rc == 0 { fail .Panic }
+    let rc = vm.heap[id].rc
+    if rc == std.u64.MAX { return }
+    if rc > n { vm.heap[id].rc = rc - n; return }
+    if rc != n { fail .Panic }
+    vm.heap[id].rc = 0
+    let obj = std.mem.replace(mut vm.heap[id].obj, Object.Dead)
+    let base = vm.dec_work.len()
+    heap_push_children(mut vm, move obj)?
+    vm.free.push(id)
+    while vm.dec_work.len() > base {
+        let last = vm.dec_work.len() - 1
+        let w = vm.dec_work[last]
+        vm.dec_work.truncate(last)
+        dec_obj_one(mut vm, w)?
+    }
+}
+
+priv fn dec_obj_one(mut vm: Vm, w: u64) fails { RtError } {
+    let id = w >> 1
+    let off = pool_off(id)
+    if off < vm.pool.len() {
+        let h = vm.pool[off]
+        let rc = h & 0xffff_ffff
+        if rc == POOL_IMMORTAL { return }
+        if rc == 0 { fail .Panic }
+        if rc > 1 { vm.pool[off] = h - 1; return }
+        let nf = (h >> 48) & 0xff
+        let cls = (h >> 40) & 0xff
+        for i in 0..nf {
+            let c = vm.pool[off + 1 + i]
+            if (c & 1) == 0 { vm.dec_work.push(c) }
+        }
+        pool_free_push(mut vm, cls, off)
+    } else if id < MAPPED {
+        let aidx = arr_idx(id)
+        if aidx < vm.arrays.len() {
+            let rc = vm.arrays[aidx].rc
+            if rc == std.u64.MAX { return }
+            if rc == 0 { fail .Panic }
+            if rc > 1 { vm.arrays[aidx].rc = rc - 1; return }
+            vm.arrays[aidx].rc = 0
+            vm.arrays[aidx].linear = false
+            let items = std.mem.replace(mut vm.arrays[aidx].items, [])
+            for c in items { if (c & 1) == 0 { vm.dec_work.push(c) } }
+            vm.arr_free.push(aidx)
+            return
+        }
+        if id >= vm.heap.len() || vm.heap[id].rc == 0 { fail .Panic }
+        let rc = vm.heap[id].rc
+        if rc == std.u64.MAX { return }
+        if rc > 1 { vm.heap[id].rc = rc - 1; return }
+        vm.heap[id].rc = 0
+        let obj = std.mem.replace(mut vm.heap[id].obj, Object.Dead)
+        heap_push_children(mut vm, move obj)?
+        vm.free.push(id)
+    }
+}
+
+/// Delete an exclusively-owned constructor shell whose fields have already been moved out.
+@inline
+priv fn vm_del_obj(mut vm: Vm, o: u64) fails { RtError } {
+    if (o & 1) != 0 { return }
+    let id = o >> 1
+    let off = pool_off(id)
+    if off < vm.pool.len() {
+        let h = vm.pool[off]
+        if (h & 0xffff_ffff) != 1 { fail .Panic }
+        let cls = (h >> 40) & 0xff
+        pool_free_push(mut vm, cls, off)
+        return
+    }
+    if id >= vm.heap.len() || vm.heap[id].rc != 1 { fail .Panic }
+    vm.heap[id] = Slot { rc: 0, obj: .Dead }
+    vm.free.push(id)
+}

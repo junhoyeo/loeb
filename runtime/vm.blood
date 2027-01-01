@@ -40,14 +40,23 @@ priv fn make_ctor(mut vm: Vm, f: Frame, c: Ctor, ids: Vec<u64>) -> Value fails {
 
 priv fn apply_closure(mut vm: Vm, fnv: Value, move args: Vec<Value>, dest: u64, tail: bool) -> Action fails { RtError } {
     let id = vm.slot(fnv)?
-    let .Closure { fun,captures } = vm.heap[id].obj else { fail .Panic }
-    let xs = captures.clone()
-    for v in xs { vm.inc(v,1)? }
-    vm.dec(fnv,1)?
-    xs.append_move(move args)
+    let .Closure { fun, .. } = vm.heap[id].obj else { fail .Panic }
     ir_decl(mut vm,fun)?
     let .Some(d) = vm.ir.decls.get_view(fun) else { fail .Panic }
     let arity = d.params.len()
+    let xs: Vec<Value> = if vm.heap[id].rc == 1 {
+        vm.heap[id].rc = 0
+        let .Closure { captures, .. } = std.mem.replace(mut vm.heap[id].obj, Object.Dead) else { fail .Panic }
+        vm.free.push(id)
+        move captures
+    } else {
+        let .Closure { captures, .. } = vm.heap[id].obj else { fail .Panic }
+        let ys = captures.clone()
+        for v in ys { vm.inc(v,1)? }
+        vm.dec(fnv,1)?
+        move ys
+    }
+    xs.append_move(move args)
     if xs.len() < arity { return .Return { v: vm.alloc(.Closure { fun,captures: move xs }) } }
     let extra = xs.slice(arity,xs.len())
     xs.truncate(arity)
@@ -101,61 +110,66 @@ priv fn op_reads(f: Frame, op: Op) -> Value fails { RtError } {
 
 priv fn run_step(mut vm: Vm, mut f: Frame) -> Action fails { RtError } {
     vm.last_function = f.name
-    vm.last_pc = f.pc
-    let known = if f.link == 0 { 0 } else { vm.ir.linked[f.link-1] }
-    let id = if known != 0 { known-1 } else {
-        let found = ir_step(mut vm,f.image,f.pc)?
-        if f.link != 0 { vm.ir.linked[f.link-1] = found+1 }
-        found
-    }
-    f.link = 0
-    let step = vm.ir.code[id]
-    match step {
-        .Let { x,ty,op,next,tail } => {
-            if vm.delayed != 0 && delayed_slot(vm,op_reads(f,op)?) is .Some(slot) { return .Force { slot } }
-            f.pc = next; f.link = id+1
-            let result = expr(mut vm,f,op,ty,x,tail)?
-            if result is .Return { v } { put(mut f,x,v)? }
-            else { return move result }
-        },
-        .Join { j,next, .. } => { f.joins.insert(j,id); f.pc = next; f.link = id+1 },
-        .Set { x,i,y,next } => { vm_set(mut vm,reg(f,x)?,i,reg(f,y)?)?; f.pc = next; f.link = id+1 },
-        .SetTag { x,tag,next } => { vm_set_tag(mut vm,reg(f,x)?,tag)?; f.pc = next; f.link = id+1 },
-        .ScalarSet { x,i,offset,y,ty,next } => {
-            vm.put_scalar(reg(f,x)?,i,offset,scalar_width(ty)?,obj_bits(reg(f,y)?)?)?
-            f.pc = next; f.link = id+1
-        },
-        .Rc { x,n,inc,next } => {
-            let v = reg(f,x)?
-            if inc { vm.inc(v,n)? } else { vm.dec(v,n)? }
-            f.pc = next; f.link = id+1
-        },
-        .Del { x,next } => {
-            let obj = reg(f,x)?
-            if obj is .Tagged { .. } { f.pc = next; f.link = id+1; return .Next }
-            let slot = vm.object_id(obj)?
-            if !vm.exclusive(obj)? { fail .Panic }
-            // IR del has transferred ownership of the fields; do not decrement them.
-            vm.heap[slot] = Slot { rc: 0,obj: .Dead }
-            vm.free.push(slot)
-            f.pc = next; f.link = id+1
-        },
-        .Case { x,alts } => {
-            if vm.delayed != 0 && delayed_slot(vm,reg(f,x)?) is .Some(slot) { return .Force { slot } }
-            let tag = vm.tag(reg(f,x)?)?
-            for alt in alts { if alt.0 == tag || alt.0 == std.u64.MAX { f.pc = alt.1; return .Next } }
-            fail .Panic
-        },
-        .Ret { x } => return .Return { v: reg(f,x)? },
-        .Jump { j,args } => {
-            let .Some(jid) = f.joins.get_cloned(j) else { fail .Panic }
-            let .Join { params,body, .. } = vm.ir.code[jid] else { fail .Panic }
-            if params.len() != args.len() { fail .Panic }
-            let xs = arguments(f,args)?
-            for i in 0..params.len() { put(mut f,params[i],xs[i])? }
-            f.pc = body
-        },
-        .Unreachable => fail .Panic,
+    let first = true
+    while true {
+        if !first {
+            if vm.fuel == 0 { fail .Timeout }
+            vm.fuel -= 1
+            vm.steps += 1
+        }
+        first = false
+        vm.last_pc = f.pc
+        let known = if f.link == 0 { 0 } else { vm.ir.linked[f.link-1] }
+        let id = if known != 0 { known-1 } else {
+            let found = ir_step(mut vm,f.image,f.pc)?
+            if f.link != 0 { vm.ir.linked[f.link-1] = found+1 }
+            found
+        }
+        f.link = 0
+        let step = vm.ir.code[id]
+        match step {
+            .Let { x,ty,op,next,tail } => {
+                if vm.delayed != 0 && delayed_slot(vm,op_reads(f,op)?) is .Some(slot) { return .Force { slot } }
+                f.pc = next; f.link = id+1
+                let result = expr(mut vm,f,op,ty,x,tail)?
+                if result is .Return { v } { put(mut f,x,v)? }
+                else { return move result }
+            },
+            .Join { j,next, .. } => { f.joins.insert(j,id); f.pc = next; f.link = id+1 },
+            .Set { x,i,y,next } => { vm_set(mut vm,reg(f,x)?,i,reg(f,y)?)?; f.pc = next; f.link = id+1 },
+            .SetTag { x,tag,next } => { vm_set_tag(mut vm,reg(f,x)?,tag)?; f.pc = next; f.link = id+1 },
+            .ScalarSet { x,i,offset,y,ty,next } => {
+                vm.put_scalar(reg(f,x)?,i,offset,scalar_width(ty)?,obj_bits(reg(f,y)?)?)?
+                f.pc = next; f.link = id+1
+            },
+            .Rc { x,n,inc,next } => {
+                let v = reg(f,x)?
+                if inc { vm.inc(v,n)? } else { vm.dec(v,n)? }
+                f.pc = next; f.link = id+1
+            },
+            .Del { x,next } => {
+                let obj = reg(f,x)?
+                if obj is .Ref { id } { vm_del_obj(mut vm, id << 1)? }
+                else if !(obj is .Tagged { .. }) { fail .Panic }
+                f.pc = next; f.link = id+1
+            },
+            .Case { x,alts } => {
+                if vm.delayed != 0 && delayed_slot(vm,reg(f,x)?) is .Some(slot) { return .Force { slot } }
+                let tag = vm.tag(reg(f,x)?)?
+                let matched = for alt in alts { if alt.0 == tag || alt.0 == std.u64.MAX { f.pc = alt.1; break true } } else { false }
+                if !matched { fail .Panic }
+            },
+            .Ret { x } => return .Return { v: reg(f,x)? },
+            .Jump { j,args } => {
+                let .Some(jid) = f.joins.get_cloned(j) else { fail .Panic }
+                let .Join { params,body, .. } = vm.ir.code[jid] else { fail .Panic }
+                if params.len() != args.len() { fail .Panic }
+                let xs = arguments(f,args)?
+                for i in 0..params.len() { put(mut f,params[i],xs[i])? }
+                f.pc = body
+            },
+            .Unreachable => fail .Panic,
+        }
     }
     .Next
 }
