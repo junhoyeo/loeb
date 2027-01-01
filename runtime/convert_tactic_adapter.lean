@@ -53,12 +53,13 @@ structure AuxTheorem where
   levelParams : List Name
   type : Expr
   value : Expr
-  /-- 1 when `mkAuxLemma` may reuse it, 2 for a definition, 3 for a matcher of the native side. -/
+  /-- 1 when `mkAuxLemma` may reuse it, 2 for a definition, 3 for a matcher of the native side, 4 for
+      an eliminator that such a matcher uses. -/
   cached : Nat
   /-- For a matcher: the numbers of parameters and discriminants, the position of the elimination
       universe plus one, and twice the number of fields of each alternative, or 1 for the
-      artificial `Unit` argument. -/
-  matcher : Array Nat := #[]
+      artificial `Unit` argument. For an eliminator: the positions of its constructors. -/
+  data : Array Nat := #[]
 
 def AuxTheorem.toDeclaration (d : AuxTheorem) : Declaration :=
   if d.cached >= 2 then
@@ -121,14 +122,38 @@ def cacheLemma (n : Name) (levelParams : List Name) (type : Expr) : CoreM Unit :
   let isPrivate := !(← getEnv).header.isModule || isPrivateName n
   modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert {type, isPrivate, defeq := false} (n, levelParams)⟩)
 
+/-- Remove the notes that the kernel ignores and that the native side does not keep. -/
+partial def eraseMData (e : Expr) : Expr :=
+  e.replace fun
+    | .mdata _ b => some (eraseMData b)
+    | _ => none
+
+/-- Whether Lean has made the constant that the native side has. -/
+def AuxTheorem.checkMade (d : AuxTheorem) : CoreM Unit := do
+  let some c := (← getEnv).find? d.name | throwError "Lean gives it another name"
+  unless c.levelParams == d.levelParams do throwError "Lean gives it other universes"
+  unless eraseMData c.type == d.type do throwError "Lean gives it another type"
+  unless c.value?.map eraseMData == some d.value do throwError "Lean gives it another value"
+
+/-- Let Lean make the eliminator of a sparse `match` again, under the same name. -/
+def addSparseCasesOn (d : AuxTheorem) : MetaM Unit := do
+  let .const (.str ind "rec") _ := d.value.getLambdaBody.getAppFn | throwError "no recursor"
+  let info ← getConstInfoInduct ind
+  let .str owner last := d.name | throwError "unexpected name"
+  let some idx := (last.splitOn "_").getLast?.bind String.toNat? | throwError "unexpected name"
+  let saved ← getDeclNGen
+  setDeclNGen {namePrefix := owner, idx}
+  try discard <| mkSparseCasesOn ind (d.data.map (info.ctors.toArray[·]!)) finally setDeclNGen saved
+  d.checkMade
+
 /-- Let Lean make a matcher of the native side again from its alternatives. So it has Lean's own
     overlaps, and a later `match` can reuse it. The result has to be the same constant. -/
 def addMatcher (d : AuxTheorem) : MetaM Unit := do
-  let numParams := d.matcher[0]!
-  let numDiscrs := d.matcher[1]!
-  let altInfos := d.matcher[3:].toArray.map fun n : Nat =>
+  let numParams := d.data[0]!
+  let numDiscrs := d.data[1]!
+  let altInfos := d.data[3:].toArray.map fun n : Nat =>
     ({numFields := n / 2, numOverlaps := 0, hasUnitThunk := n == 1} : Match.AltParamInfo)
-  let uElimPos? := if d.matcher[2]! == 0 then none else some (d.matcher[2]! - 1)
+  let uElimPos? := if d.data[2]! == 0 then none else some (d.data[2]! - 1)
   let env ← getEnv
   addDecl d.toDeclaration
   Match.addMatcherInfo d.name
@@ -136,9 +161,7 @@ def addMatcher (d : AuxTheorem) : MetaM Unit := do
   Match.withMkMatcherInput d.name (unfoldNamed := false) fun input => do
     setEnv env
     (← Match.mkMatcher input).addMatcher
-  let made := (← getEnv).find? d.name
-  unless made.any fun c => c.levelParams == d.levelParams && c.type == d.type && c.value? == some d.value do
-    throwError "another matcher"
+  d.checkMade
 
 private def optionsOf (scope : DispatchScope) : IO Options := do
   let decls ← getOptionDecls
@@ -163,8 +186,8 @@ private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM 
     for ns in scope.activeScopes do activateScoped ns
     if scope.classical == 1 then addInstance ``Classical.propDecidable .local 10
     for d in scope.aux do
-      if d.cached == 3 then
-        try addMatcher d
+      if d.cached >= 3 then
+        try if d.cached == 3 then addMatcher d else addSparseCasesOn d
         catch ex =>
           missing.set (some s!"matcher {d.name} of the native side: {← ex.toMessageData.toString}")
           throw ex
