@@ -60,7 +60,8 @@ structure AuxTheorem where
       universe plus one, and twice the number of fields of each alternative, or 1 for the
       artificial `Unit` argument. For an eliminator: the positions of its constructors. A matcher
       that Lean returns has for each alternative the numbers of its fields and overlaps, 1 for the
-      `Unit` argument, and the alternatives that overlap it after their number. -/
+      `Unit` argument, and the alternatives that overlap it after their number. For a theorem: a 1
+      when its key for `mkAuxLemma` has `defeq`. -/
   data : Array Nat := #[]
 
 def AuxTheorem.toDeclaration (d : AuxTheorem) : Declaration :=
@@ -124,9 +125,10 @@ def addNative (d : Declaration) (add : Declaration → CoreM Unit) : CoreM Unit 
   add d
 
 /-- `mkAuxLemma` may reuse this theorem for the same statement. -/
-def cacheLemma (n : Name) (levelParams : List Name) (type : Expr) : CoreM Unit := do
+def cacheLemma (n : Name) (levelParams : List Name) (type : Expr) (defeq : Bool) : CoreM Unit := do
   let isPrivate := !(← getEnv).header.isModule || isPrivateName n
-  modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert {type, isPrivate, defeq := false} (n, levelParams)⟩)
+  modifyEnv (auxLemmasExt.modifyState · fun ⟨m⟩ => ⟨m.insert {type, isPrivate, defeq} (n, levelParams)⟩)
+  if defeq && !defeqAttr.hasTag (← getEnv) n then defeqAttr.setTag n
 
 /-- Remove the notes that the kernel ignores and that the native side does not keep. -/
 partial def eraseMData (e : Expr) : Expr :=
@@ -200,7 +202,7 @@ private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM 
         continue
       -- The driver has not checked the auxiliaries of the running command yet.
       addNative d.toDeclaration addDecl
-      if d.cached == 1 then cacheLemma d.name d.levelParams d.type
+      if d.cached == 1 then cacheLemma d.name d.levelParams d.type (!d.data.isEmpty)
     withTheReader Core.Context (fun c => { c with quotContext := scope.quotation, currMacroScope := scope.nextScope }) do
       modifyThe Core.State fun st => { st with
         nextMacroScope := scope.nextScope+1
@@ -264,10 +266,12 @@ private def newTheorems (env ext : Environment) : Option (Array AuxTheorem) := I
       out := out.push row
       continue
     let .thmInfo t := c | return none
-    let known (isPrivate : Bool) := match lemmas.find? {type := t.type, isPrivate, defeq := false} with
+    let known (defeq isPrivate : Bool) := match lemmas.find? {type := t.type, isPrivate, defeq} with
       | some (m,_) => m == n
       | none => false
-    out := out.push ⟨n, t.levelParams, t.type, t.value, if known true || known false then 1 else 0, #[]⟩
+    let isRule := known true true || known true false
+    out := out.push ⟨n, t.levelParams, t.type, t.value,
+      if isRule || known false true || known false false then 1 else 0, if isRule then #[1] else #[]⟩
   return some (dependencyOrder (out.qsort fun a b => auxOrder a.name < auxOrder b.name))
 
 /-- The locals of a residual goal in order. An incoming local with the same declaration is its
