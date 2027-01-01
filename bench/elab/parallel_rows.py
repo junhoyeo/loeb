@@ -49,9 +49,12 @@ def check(rows, code, errors, source):
         raise Refused("no row for the file")
     if not commands:
         raise Refused("no commands")
-    stop = next((c for c in commands if c["start"] == 0 or c["name"] == "parser"), None)
-    if stop:
-        raise Refused(f"stopped at {stop['name']}: {stop['status']}")
+    # A failed import is one row from the start of the file, and a failed parser an empty row. A file
+    # without imports has its first command at the start too.
+    first, last = commands[0], commands[-1]
+    for c, stopped in (first, len(commands) == 1 and first["start"] == 0), (last, last["start"] == last["end"]):
+        if stopped and c["status"] != "ok":
+            raise Refused(f"stopped at {c['name']}: {c['status']}")
     # Exit status 1 means that a command failed, and its row has to say so.
     if code != any(c["status"] != "ok" for c in commands):
         raise Refused(f"exit status {code} does not agree with the rows")
@@ -96,10 +99,12 @@ def main():
     p.add_argument("--limit", type=float, default=900)
     args = p.parse_args()
     bad = 0
-    for file in args.files:
+    # The programs take their options from the place of the file, which they only see in absolute paths.
+    args.mathlib = os.path.abspath(args.mathlib)
+    for file in map(Path.absolute, args.files):
         try:
             source = file.read_bytes()
-            inside = Path(args.mathlib).resolve() in file.resolve().parents
+            inside = Path(args.mathlib) in file.parents
             one = run([args.sequential, str(file), *(["--mathlib", args.mathlib] if inside else [])], args.limit)
         except (OSError, Refused) as e:
             print(f"REFUSED {file}: sequential: {e}", flush=True)

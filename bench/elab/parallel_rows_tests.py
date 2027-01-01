@@ -40,7 +40,7 @@ class Rows(unittest.TestCase):
     def test_two_equal_failures_are_refused(self):
         for run, why in [
                 (out(HEAD, STOP, code=1), "stopped at n: error: 0: module Init"),
-                (out(HEAD, A, dict(B, name="parser", status="error: expected term"), code=1), "stopped at parser"),
+                (out(HEAD, A, dict(B, name="parser", status="error: expected term", end=B["start"]), code=1), "stopped at parser"),
                 (out(HEAD, A, B, code=139), "ended with 139"), (out(HEAD, A, B, code=-9), "ended with -9"),
                 (out(), "no rows"), ((["trap"], 1, ""), "no JSON"), (out(HEAD), "no commands"), (out(A, B), "no row for the file"),
                 (out(HEAD, A), "no row for the source after"), (out(HEAD, A, B, code=1), "does not agree"),
@@ -55,6 +55,13 @@ class Rows(unittest.TestCase):
     def test_a_failed_command_is_a_result(self):
         run = out(HEAD, A, dict(B, status="unsupported: x", declarations=[]), code=1)
         self.assertEqual(compare(run, run, SOURCE), (2, 1, []))
+
+    def test_a_file_without_imports(self):
+        source = b"def a := 1\ndef b := 2\n"
+        a, b = dict(A, start=0, end=10), dict(B, start=11, end=21)
+        self.assertEqual(compare(out(HEAD, a, b), out(HEAD, a, b), source), (2, 2, []))
+        failed = out(HEAD, dict(a, status="error: x", declarations=[]), b, code=1)
+        self.assertEqual(compare(failed, failed, source), (2, 1, []))
 
     def test_comments(self):
         self.assertTrue(blank(b" \n-- def\n/- a /- b -/ -- c -/ "))
