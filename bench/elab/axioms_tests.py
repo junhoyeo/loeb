@@ -113,6 +113,8 @@ SHARED = {
     "OtherMid": "module\nimport Other\npublic theorem OtherMid.t : True := Good.h\n",
     "Twin1": "module\npublic theorem Twin.h : True := trivial\n",
     "Twin2": SKIPPED.format("Twin.h", "True", "Nat.zero"),
+    "Twin3": "module\npublic theorem Twin.h : True := True.intro\n",
+    "Twin3Mid": "module\nimport Twin3\npublic theorem Twin3Mid.t : True := Twin.h\n",
 }
 DUPLICATE = "a non-private declaration `{}` has already been declared"
 # name: source, then the exit status and a text of the output, without and with --deep
@@ -137,6 +139,11 @@ SHARING = {
     "DuplicateParent": ("module\nimport Other\nstructure C where\n  y : Nat\nstructure D extends C where\n  x : Nat\n",
                         *[(1, DUPLICATE.format("D.toC"))] * 2),
     "DuplicatePublic": ("module\nimport Other\npublic theorem f.g : 1 = 1 := rfl\n", *[(1, ": `f.g` has already been declared")] * 2),
+}
+# The replay has one constant for each name, here `Twin.h` of Twin1.
+REPLAYED = {
+    "TwinsReplay": "module\nimport Twin1\nimport Twin3\npublic theorem TwinsReplay.t : True := Twin.h\n",
+    "TwinsBelow": "module\nimport Twin1\nimport Twin3Mid\npublic theorem TwinsBelow.t : True ∧ True := ⟨Twin.h, Twin3Mid.t⟩\n",
 }
 PARTS = [".olean", ".olean.server", ".olean.private"]
 
@@ -293,6 +300,19 @@ def public_view(folder, replay, lib):
     return failed
 
 
+def replayed(folder, replay, lib):
+    """A theorem that several modules prove is one theorem for the replay."""
+    failed = []
+    for module, text in REPLAYED.items():
+        lean(folder, module, text)
+        for view in ([], ["--public"], ["--deep"]):
+            status, out = run([replay, module, "--search", ".", "--search", lib, *view], folder)
+            if status != 0:
+                failed.append(f"replay {module}")
+                print(f"replay {module} {view}: exit {status}\n{out}")
+    return failed
+
+
 def main():
     loeb, replay = str(Path(sys.argv[1]).resolve()), str(Path(sys.argv[2]).resolve())
     lib = subprocess.run([*LEAN, "--print-libdir"], check=True, capture_output=True, text=True).stdout.strip()
@@ -316,10 +336,10 @@ def main():
                 if code not in expected or any(x not in out for x in want) or any(x in out for x in gone):
                     failed.append(name)
                     print(f"{name} {deep}: exit {code}\n{out}")
-        failed += shared(folder, loeb, lib) + missing(folder, loeb) + several(folder, loeb, lib) + public_view(folder, replay, lib) + mixed(folder, loeb, replay, lib) + damaged(folder, loeb)
+        failed += shared(folder, loeb, lib) + missing(folder, loeb) + several(folder, loeb, lib) + public_view(folder, replay, lib) + replayed(folder, replay, lib) + mixed(folder, loeb, replay, lib) + damaged(folder, loeb)
     if failed:
         sys.exit(f"failed: {failed}")
-    print(f"ok: {len(FILES)} files, each with and without --deep, {len(SHARING)} with shared names, {len(MIXED)} mixed modules, damaged ones, several files and the public view")
+    print(f"ok: {len(FILES)} files, each with and without --deep, {len(SHARING)} with shared names, {len(MIXED)} mixed modules, damaged ones, several files, the public view and {len(REPLAYED)} replays")
 
 
 if __name__ == "__main__":
