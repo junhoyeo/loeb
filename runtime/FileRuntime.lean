@@ -16,6 +16,7 @@ unsafe def beginFile (src path : String) (moduleName : Name)
     (files : Array (Name × Array (Array System.FilePath))) : IO Session := do
   enableInitializersExecution
   let input := Parser.mkInputContext src path
+  Loeb.Runtime.sourceMap.set input.fileMap
   let (header, _, messages) ← Parser.parseHeader input
   -- Lean's frontend elaborates asynchronously, and the names of auxiliary theorems show it.
   let opts := Elab.async.set {} true
@@ -112,6 +113,12 @@ private def addAll (ds : Array Declaration) (main : Name) (cached rules : Array 
   async.commitConst (← getEnv)
   async.commitCheckEnv (← getEnv)
   setEnv async.mainEnv
+  -- `theorem a.b` is `namespace a theorem b`, so the main branch knows `a` too.
+  modifyEnv (registerPrefixes · (privateToUserName main))
+where
+  registerPrefixes (env : Environment) : Name → Environment
+    | .str p _ => if p.isAnonymous then env else registerPrefixes (env.registerNamespace p) p
+    | _ => env
 
 /-- How a definition goes in. -/
 structure DefMode where
@@ -132,13 +139,21 @@ private def impliedAttrs (attrs : Array Attribute) (inst : Syntax) (isRfl : Nat)
   if isRfl == 1 then attrs := #[{ name := `defeq }] ++ attrs.filter (·.name != `defeq)
   return attrs
 
+/-- Run `act` under the commands `set_option ... in`. Attributes, the compiler and the equations that
+    Lean makes later read the options. -/
+private def withSetOptions (sets : Array Syntax) (act : Command.CommandElabM Unit) : Command.CommandElabM Unit := do
+  let saved ← get
+  for stx in sets do Command.elabSetOption stx
+  act
+  modify ({ · with scopes := saved.scopes, maxRecDepth := saved.maxRecDepth })
+
 /-- Add declarations that the native kernel accepted, with the modifiers of the command. Lean compiles
     the code of a definition, because later commands can run it.
     `main` is the last of them, after its auxiliary theorems. Later commands may reuse `cached`, where `rules`
     are the lemmas whose key has `defeq`. -/
 def add (s : Session) (pos : Nat) (ds : Array Declaration) (main : Name) (cached rules : Array Name) (isProtected : Nat)
-    (attrs inst : Syntax) (isRfl : Nat) (mode : Option DefMode) : IO Session :=
-  runAt s pos <| Command.liftTermElabM do
+    (attrs inst : Syntax) (isRfl : Nat) (mode : Option DefMode) (sets : Array Syntax) : IO Session :=
+  runAt s pos <| withSetOptions sets <| Command.liftTermElabM do
     addAll ds main cached rules (!inst.isMissing || mode.isSome) (mode matches some ⟨_, _, 1⟩)
     if isProtected == 1 then modifyEnv (addProtected · main)
     withExporting (isExporting := !isPrivateName main) do
@@ -149,7 +164,8 @@ def add (s : Session) (pos : Nat) (ds : Array Declaration) (main : Name) (cached
         if let some mode := mode then
           if mode.isNoncomputable == 1 then modifyEnv (addNoncomputable · main)
           else compileDecls #[main] (logErrors := !(← read).isNoncomputableSection)
-        Meta.saveEqnAffectingOptions main
+        -- Lean elaborates the other theorems and axioms on a branch that this state does not leave.
+        if !inst.isMissing || mode.isSome then Meta.saveEqnAffectingOptions main
         enableRealizationsForConst main
         Term.applyAttributesAt main attrs .afterCompilation
 
