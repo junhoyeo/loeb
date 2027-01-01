@@ -23,6 +23,47 @@ priv fn can_wait(k: Kernel, name: str, arity: Option<u64>, ty: u64, kind: DeclKi
     !has_fvars(k, ty) && !has_fvars(k, value) && loose_range(k, ty) == 0 && loose_range(k, value) == 0
 }
 
+/// Lease up to `CREDIT_CHUNK` live-term credits from the global pool via lock-free CAS.
+priv const CREDIT_CHUNK: u64 = 4096
+
+priv fn take_credit_chunk(pool: std.sync.Atomic<u64>) -> u64 {
+    let cur = pool.load(.Relaxed)
+    while cur > 0 {
+        let want = std.num.min(cur, CREDIT_CHUNK)
+        let (now, ok) = pool.compare_exchange(cur, cur - want, .Relaxed, .Relaxed)
+        if ok { return want }
+        cur = now
+    }
+    0
+}
+
+priv fn give_back_credits(pool: std.sync.Atomic<u64>, n: u64) {
+    let _ = pool.fetch_add(n, .Relaxed)
+}
+
+/// Return all leased live-term credits to the global pool after rollback frees the worker's terms.
+priv fn release_term_credits(mut k: Kernel) {
+    if k.term_leased == 0 { return }
+    let n = k.term_leased
+    if k.term_pool is .Some(pool) { give_back_credits(pool, n) }
+    k.term_leased = 0
+    k.term_left = 0
+}
+
+/// A kernel over the rows of `k`, sharing the dynamic live-term credit pool `pool`.
+priv fn new_worker_pooled(k: view Kernel, pool: view std.sync.Atomic<u64>) -> Kernel from { k, pool } {
+    Kernel {
+        shared: .Some(k),
+        term_pool: .Some(pool),
+        nodes: Rows.over(k.nodes), facts: Rows.over(k.facts), levels: Rows.over(k.levels), level_facts: Rows.over(k.level_facts),
+        env: Rows.over(k.env), instances: Rows.over(k.instances),
+        inductives: Rows.over(k.inductives), constructors: Rows.over(k.constructors), recursors: Rows.over(k.recursors),
+        nats: Rows.over(k.nats), strings: Rows.over(k.strings), fvars: Rows.over(k.fvars),
+        term_index: index_over(k.term_index), level_index: index_over(k.level_index), instance_index: index_over(k.instance_index),
+        ..Kernel.new(k.budget)
+    }
+}
+
 /// A kernel over the rows of `k`, which shows none of them yet.
 priv fn new_worker(k: view Kernel) -> Kernel from { k } {
     Kernel {
@@ -56,33 +97,37 @@ priv fn show_mark(mut w: Kernel, m: Mark) {
     w.instance_index.split = m.instances
 }
 
-/// The check of `job` by the worker `w` of the kernel `k`, or `.None` when it needs more fuel than
-/// `budget`. With fuel left at the end the budget had no influence.
+/// The check of `job` by the worker `w` of the kernel `k`, or `.None` when the dynamic live-term
+/// credit pool was temporarily exhausted (deferring only that declaration to a lower-concurrency round).
 priv fn check_job(k: Kernel, mut w: Kernel, job: Job, budget: u64) -> Option<Result<(), Error>> {
     show_mark(mut w, job.start)
+    w.starved = false
     w.remaining = std.num.min(budget, job.budget)
     let d = k.env.at(job.decl)
     let checked = run_check(mut w, d.name, .Some(d.arity), d.ty, d.kind, job.start)
-    if w.remaining == 0 && budget < job.budget { .None } else { .Some(checked) }
+    let starved = w.starved
+    w.starved = false
+    if starved || (w.remaining == 0 && budget < job.budget) { .None } else { .Some(checked) }
 }
 
 /// The answers of one worker: the job and its result.
 priv struct Answers { rows: Vec<(u64, Result<(), Error>)> }
 
-/// Checks the jobs `order`, each with at most `budget`. A job after one that failed can stay
-/// without an answer.
-priv fn check_round(k: Kernel, order: Vec<u64>, workers: u64, budget: u64) -> Vec<Answers> needs { std.tasks.Tasks } {
+/// Checks the jobs `order` with full step budget while dynamically bounding total simultaneous
+/// live temporary terms across all workers to `k.budget` via `credits`.
+priv fn check_round(k: Kernel, order: Vec<u64>, workers: u64) -> Vec<Answers> needs { std.tasks.Tasks } {
     let next = std.sync.Atomic.new(0u64)
     let failed = std.sync.Atomic.new(std.u64.MAX)
+    let credits = std.sync.Atomic.new(k.budget)
     std.tasks.run_workers(workers) { _ =>
-        let w = new_worker(k)
+        let w = new_worker_pooled(k, credits)
         let out = Answers { rows: [] }
         while true {
             let i = next.fetch_add(1, .Relaxed)
             if i >= order.len() { break }
             let j = order[i]
             if j > failed.load(.Relaxed) { continue }
-            let .Some(r) = check_job(k, mut w, k.jobs[j], budget) else { continue }
+            let .Some(r) = check_job(k, mut w, k.jobs[j], k.budget) else { continue }
             if r.is_err() { lower_to(failed, j) }
             out.rows.push((j, r))
         }
@@ -101,7 +146,7 @@ priv fn lower_to(a: std.sync.Atomic<u64>, j: u64) {
 
 /// Checks every declaration that waits, on up to `workers` threads. The result is the first one in
 /// the order of the file that is wrong. Then the caller must drop it and everything after it. The
-/// budgets of all threads together are at most one budget.
+/// total live temporary terms across all threads never exceed one full budget.
 priv fn check_jobs(mut k: Kernel, workers: u64) -> Option<(Job, Error)> needs { std.tasks.Tasks } {
     let failure = first_failure(k, workers)
     let jobs = std.mem.take(mut k.jobs)
@@ -119,11 +164,13 @@ priv fn drop_from(mut k: Kernel, job: Job) -> str {
 /// The first job that fails.
 priv fn first_failure(k: Kernel, workers: u64) -> Option<(u64, Error)> needs { std.tasks.Tasks } {
     let answers = Vec.filled<Option<Result<(), Error>>>(k.jobs.len(), .None)
-    let count = std.num.min(workers, MAX_WORKERS)
+    // Cap workers to avoid OS thread oversubscription on tiny files (<= 256 nodes per worker).
+    let useful = std.num.max(1u64, k.nodes.len() / 256)
+    let count = std.num.min(std.num.min(workers, MAX_WORKERS), useful)
     while count > 1 {
         let order = open_jobs(k, answers)
         if order.is_empty() { break }
-        for a in check_round(k, order, std.num.min(count, order.len()), k.budget / count) {
+        for a in check_round(k, order, std.num.min(count, order.len())) {
             for (j, r) in a.rows { answers[j] = .Some(r) }
         }
         count /= 4
