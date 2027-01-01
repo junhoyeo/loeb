@@ -1,3 +1,4 @@
+-- lean: accept
 theorem x1 (h : 0 = 2) : 3 = 4 := by cases h
 theorem x2 (h : 2 = 0) : 3 = 4 := by cases h
 theorem x3 (n : Nat) (h : n + 1 = 0) : 3 = 4 := by cases h

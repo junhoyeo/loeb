@@ -1,3 +1,4 @@
+-- lean: accept
 theorem allOf {α : Type} {p q : α → Prop} (l : List α) (h : ∀ a, a ∈ l → p a → q a) (hp : ∀ a, a ∈ l → p a) : (∀ a, a ∈ l → q a) = True :=
   propext ⟨fun _ => trivial, fun _ a ha => h a ha (hp a ha)⟩
 

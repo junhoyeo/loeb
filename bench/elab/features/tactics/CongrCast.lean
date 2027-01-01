@@ -1,3 +1,4 @@
+-- lean: accept
 module
 public import Init.Data.List.Lemmas
 public import Init.PropLemmas

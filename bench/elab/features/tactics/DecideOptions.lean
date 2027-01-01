@@ -1,3 +1,4 @@
+-- lean: accept
 module
 public import Mathlib.Data.List.TFAE
 public import Mathlib.Data.Fin.Basic

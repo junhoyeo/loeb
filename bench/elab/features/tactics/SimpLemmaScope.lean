@@ -1,3 +1,4 @@
+-- lean: accept
 module
 @[expose] public section
 def add2 (f g : Nat → Nat) : Nat → Nat := fun x => f x * g x

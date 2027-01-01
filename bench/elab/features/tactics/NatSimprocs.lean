@@ -1,3 +1,4 @@
+-- lean: accept
 theorem n1 : Nat.log2 8 = 3 := by simp
 theorem n2 (x : Bool) (h : x = true) : ((3 : Nat) == 3) = x := by simp [h]
 theorem n3 (x : Bool) (h : x = false) : ((3 : Nat) == 4) = x := by simp [h]

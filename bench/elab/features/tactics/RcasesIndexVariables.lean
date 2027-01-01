@@ -1,3 +1,4 @@
+-- lean: accept
 axiom X : Type
 axiom G : X → Type
 axiom K : (x : X) → G x → Type

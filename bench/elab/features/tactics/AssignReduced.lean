@@ -1,3 +1,4 @@
+-- lean: accept
 /-! `?c =?= Fn.run 0 x`, where `x` is out of the scope of `?c`: Lean reduces the value completely, so
     `?c` becomes the projection of the instance and not `0`. -/
 structure Fn (α β : Type) where

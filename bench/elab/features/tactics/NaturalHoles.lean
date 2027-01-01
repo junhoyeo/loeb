@@ -1,3 +1,4 @@
+-- lean: accept
 theorem s1 (p q r : Prop) (h : p → q → r) (hp : p) (hq : q) : r := by
   specialize h _ hq
   · exact hp

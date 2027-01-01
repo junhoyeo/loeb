@@ -1,3 +1,4 @@
+-- lean: accept
 -- `ext` on a target that still has the hole of another goal
 @[ext] structure P2 (α : Type) where
   a : α

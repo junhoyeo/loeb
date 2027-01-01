@@ -1,3 +1,4 @@
+-- lean: accept
 @[elab_as_elim] def natCases {motive : Nat → Sort u} (n : Nat) (zero : motive 0) (succ : ∀ k, motive (k+1)) : motive n :=
   match n with | 0 => zero | k+1 => succ k
 theorem c1 (n : Nat) (h : n ≠ 0) : ∃ k, n = k + 1 := by

@@ -1,3 +1,4 @@
+-- lean: accept
 inductive Ev : Nat → Prop | z : Ev 0 | s (n) : Ev n → Ev (n + 2)
 inductive Vec (α : Type u) : Nat → Type u | nil : Vec α 0 | cons (a : α) (n) (v : Vec α n) : Vec α (n + 1)
 inductive Rel : (a b : Nat) → Prop | a (n) : Rel n 1 | b (n m) : Rel n m → Ev 1 → Rel (n + 1) m

@@ -1,3 +1,4 @@
+-- lean: accept
 def f1 (n : Nat) : Nat := match h : n with | 0 => (fun _ => 0) h | k+1 => k
 def f2 (n : Nat) : {m : Nat // m ≤ n} := match h : n with | 0 => ⟨0, Nat.le_refl 0⟩ | k+1 => ⟨k, Nat.le_succ k⟩
 def f3 (a b : Nat) : Bool := match h : a, k : b with | 0, 0 => true | 0, m+1 => false | n+1, _ => true

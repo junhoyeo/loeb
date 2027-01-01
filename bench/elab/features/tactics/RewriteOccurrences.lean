@@ -1,3 +1,4 @@
+-- lean: accept
 theorem firstOnly (a b : Nat) (h : a = b) : a + a = b + a := by
   rw (occs := [1]) [h]
 

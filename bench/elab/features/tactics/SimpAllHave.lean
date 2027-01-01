@@ -1,3 +1,4 @@
+-- lean: accept
 -- `have h := e` with a universe that unification finds
 theorem t1 {α : Type u} (f : α → Nat) (k : ∀ a, f a = 0 + 1) (a : α) : f a = 1 := by
   have h := k a

@@ -1,3 +1,4 @@
+-- lean: accept
 theorem s1 (p : Nat → Prop) (k : ∀ n, p n) : ∀ {n : Nat} (_ : n = n), p n := by
   suffices h : ∀ n : Nat, p n by
     intro n e
