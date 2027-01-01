@@ -131,7 +131,7 @@ interval and the causes. A drawn sample is used once.
 
 ## Canary
 
-`canary.sh BASE.json` checks thirteen library files by declaration name in about
+`canary.sh BASE.json` checks fourteen library files by declaration name in about
 two minutes with 14 GB, once Lean's references are cached. It needs a built
 `.build/loeb-elab`, `MATHLIB` and `LEAN_PATH`. Exit 1 means a lost declaration
 or a newly wrong type; exit 2 means that a file was not measured and says
