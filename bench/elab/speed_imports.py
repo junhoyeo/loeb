@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 from compare import MATHLIB_OPTIONS, absolute, frontend
 from speed import TOOLCHAIN, absolute_or_here, alternate, environment, medians
@@ -67,7 +68,7 @@ def main():
             samples, outputs = alternate(programs, env, args.repeats)
             if any(runs[0]["exit"] for runs in samples.values()):
                 raise SystemExit(f"{kind} {module}: {outputs}")
-            rows.append({"file": f"{kind}, {module or 'no import'}", "source": source.decode(), "load": [load, os.getloadavg()],
+            rows.append({"file": f"{kind}, {module or 'no import'}", "source": source.decode(), "load": [load, os.getloadavg()], "finished": time.time(),
                          "median": medians(samples), "samples": samples})
             args.out.write_text(json.dumps(rows, indent=1) + "\n")
     print("Every cell: " + " / ".join(rows[0]["median"]) + "\n")
