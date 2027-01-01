@@ -1,0 +1,213 @@
+namespace loeb.rt
+
+// Lean's own initializers read their code and nothing else, so their result is kept in a file of the
+// user. The key has the program and every module file that the initializers can read. A file is
+// compared by its metadata, and by a digest of its contents when the metadata differ.
+//
+// A wrong heap could make a tactic fail or give a wrong term. It cannot make Loeb accept a false
+// theorem: the driver's kernel checks each answer of a tactic.
+
+priv const HEAP_RELEASE: str = "Lean 4.35.0 eb6cafb7290e8bd5f2937522d8d804f58f02bafc"
+/// A file that changed this short before the start could change again within the same time stamp.
+priv const HEAP_SETTLED: i64 = 2000000000
+
+/// The most that the folder holds. Each program has a heap of its own, of about 9 MB.
+priv const HEAP_FOLDER_SIZE: u64 = 200000000
+
+/// The metadata and the digest of one file. A module does not have every file, and that is part of the key.
+@derive(Eq)
+priv struct HeapStamp { path: str, there: bool = false, meta: Vec<u64> = [], digest: u64 = 0 }
+
+priv fn heap_time(t: std.time.Timestamp) -> u64 { if t.ns < 0 { 0 } else { t.ns.to_u64() } }
+
+priv fn heap_stamp(path: str, before: i64) -> HeapStamp needs { std.sys.Fs } fails { RtError } {
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match found {
+        .Ok(s) => {
+            if s.changed.ns > before || s.modified.ns > before { fail heap_unsaved("new file $path") }
+            HeapStamp { path:path.clone(),there:true,meta:[s.len,heap_time(s.modified),heap_time(s.changed),s.inode,s.inode_hi,s.dev] }
+        },
+        .Err(e) => { if e.kind != .NotFound { fail heap_unsaved("file $path without metadata") }; HeapStamp { path:path.clone() } },
+    }
+}
+
+priv fn heap_digest(path: str) -> u64 needs { std.sys.Fs } fails { RtError } {
+    let opened = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))
+    match move opened {
+        .Ok(map) => {
+            let digest = std.hash.xxh64(map.view_of(),0)
+            if (try map.close()).is_err() { fail heap_unsaved("file $path that does not close") }
+            digest
+        },
+        .Err(_) => fail heap_unsaved("unreadable file $path"),
+    }
+}
+
+/// The program and the files of the first `count` modules.
+priv fn heap_stamps(vm: Vm, count: u64, before: i64) -> Vec<HeapStamp> needs { std.sys.Fs,std.os.Libc } fails { RtError } {
+    let program = std.os.self_path() catch { _ => fail heap_unsaved("unknown program") }
+    let out = [heap_stamp(program,before)?]
+    for i in 0..count {
+        let olean = vm.ir.init_parts[i].file
+        let stem = olean[0..olean.len()-6]
+        for path in [olean.clone(),"$stem.ir.sig","$stem.ir"] { out.push(heap_stamp(path,before)?) }
+    }
+    out
+}
+
+priv fn heap_stamps_put(stamps: Vec<HeapStamp>, setting: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    heap_put_text(mut out,HEAP_RELEASE)
+    heap_put_text(mut out,setting)
+    out.push_u32_le(stamps.len().to_u32())
+    for s in stamps {
+        heap_put_text(mut out,s.path)
+        out.push_byte(if s.there { 1u8 } else { 0u8 })
+        for w in s.meta { out.push_u64_le(w) }
+        out.push_u64_le(s.digest)
+    }
+    out.into_vec()
+}
+
+/// Give each stamp the digest that `key` has for it. The files are read only where the metadata
+/// differ. The result says whether any did; `.None` means that the key is for other contents.
+priv fn heap_stamps_match(mut stamps: Vec<HeapStamp>, setting: str, key: [u8]) -> Option<bool> needs { std.sys.Fs } fails { RtError } {
+    let r = std.bytes.Reader.new(key)
+    if heap_text(mut r)? != HEAP_RELEASE || heap_text(mut r)? != setting || heap_u32(mut r)? != stamps.len() { return .None }
+    let moved = false
+    for i in 0..stamps.len() {
+        if heap_text(mut r)? != stamps[i].path || (heap_u8(mut r)? == 1) != stamps[i].there { return .None }
+        let same = true
+        for w in stamps[i].meta { if heap_u64(mut r)? != w { same = false } }
+        let digest = heap_u64(mut r)?
+        if !same { moved = true; if heap_digest(stamps[i].path)? != digest { return .None } }
+        stamps[i].digest = digest
+    }
+    if r.remaining() != 0 { return .None }
+    .Some(moved)
+}
+
+/// A folder that only the user can open, or nothing.
+priv fn heap_folder() -> Option<str> needs { std.sys.Fs,std.sys.Env } {
+    let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !base.starts_with("/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !home.starts_with("/") { return .None }
+        base = std.path.join(home,".cache")
+    }
+    let folder = std.path.join(base,"loeb")
+    if (try std.sys.Fs.stat(folder)).is_err() {
+        if (try { std.sys.Fs.make_dir_all(base)?; std.sys.Fs.create_dir_mode(folder,448)? }) is .Err(e) && e.kind != .Exists { return .None }
+    }
+    let made = try std.sys.Fs.stat(folder)
+    if made is .Ok(s) && s.kind == .Dir && s.mode & 511 == 448 { .Some(folder) } else { .None }
+}
+
+/// Initialize the first `count` modules, those of Lean and of the bundle, from the saved heap of an
+/// earlier run when there is a good one, and say whether there was. `started` is the time before the
+/// first module file was opened; with 0 the initializers run, and no file is read or written.
+pub fn Vm.initialize_saved(mut vm: Vm, count: u64, started: std.time.Timestamp) -> bool needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { RtError } {
+    if started.ns == 0 { vm.initialize_first(count)?; return false }
+    let .Some(folder) = heap_folder() else { vm.initialize_first(count)?; return false }
+    // The only variable that an initializer reads.
+    let setting = std.sys.Env.var("LEAN_MANUAL_ROOT") ?? ""
+    let known = try heap_stamps(vm,count,started.ns-HEAP_SETTLED)
+    let .Ok(stamps) = move known else { vm.initialize_first(count)?; return false }
+    let which = std.hash.Xxh64.new(0)
+    which.update(std.bytes.of_str(setting))
+    for s in stamps { which.update(std.bytes.of_str(s.path)); which.update(b"\0") }
+    let path = std.path.join(folder,"heap-${which.finish()}")
+    if saved_load(mut vm,mut stamps,setting,path)? { return true }
+    vm.initialize_first(count)?
+    // Without the file the next run takes longer, and nothing else changes.
+    let stored = try {
+        for i in 0..stamps.len() { if stamps[i].there { stamps[i].digest = heap_digest(stamps[i].path)? } }
+        saved_store(vm,stamps,setting,path)?
+    }
+    if stored is .Err(.Timeout) { fail .Timeout }
+    false
+}
+
+priv fn saved_store(vm: Vm, stamps: Vec<HeapStamp>, setting: str, path: str) needs { std.sys.Fs } fails { RtError } {
+    let bytes = heap_encode(vm,heap_stamps_put(stamps,setting))?
+    heap_prune(std.path.parent(path) ?? ".",path,bytes.len(),HEAP_FOLDER_SIZE)
+    // Under another name first: a process that starts now reads the old file, a whole one or none.
+    if (try std.sys.Fs.write_atomic(path,bytes)).is_err() { fail heap_unsaved("unwritable file") }
+}
+
+/// The program that a heap file is for. This reads only the start of the file.
+priv fn heap_program(path: str) -> str needs { std.sys.Fs } fails { RtError } {
+    let head = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path,.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd,0,65536,mut head)?
+    } catch { _ => fail heap_bad() }
+    let r = std.bytes.Reader.new(head.view_of())
+    // The header, the size of the key, the release, the setting and the number of files.
+    if r.skip(36).is_none() || heap_text(mut r)? != HEAP_RELEASE { fail heap_bad() }
+    let _ = heap_text(mut r)?
+    let _ = heap_u32(mut r)?
+    heap_text(mut r)?
+}
+
+/// Make room for a heap of `size` bytes at `path`: remove the heaps of programs that are gone, then
+/// the oldest ones until all of them have at most `limit` bytes. A file that cannot be removed stays.
+priv fn heap_prune(folder: str, path: str, size: u64, limit: u64) needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(folder)).ok() ?? []
+    let kept: Vec<(i64,str,u64)> = []
+    let total = size
+    for e in entries {
+        let file = std.path.join(folder,e.name)
+        // A heap that is being written has a longer name.
+        if !e.name.contains("heap-") || file == path { continue }
+        let .Ok(s) = (try std.sys.Fs.stat(file)) else { continue }
+        if s.kind != .File { continue }
+        if e.name.starts_with("heap-") && heap_orphan(file) { let _ = (try std.sys.Fs.remove(file)).is_ok(); continue }
+        kept.push((s.modified.ns,file.clone(),s.len))
+        total += s.len
+    }
+    kept.sort()
+    for k in kept {
+        if total <= limit { return }
+        if (try std.sys.Fs.remove(k.1)).is_ok() { total -= k.2 }
+    }
+}
+
+/// Whether the file is no heap of this format, or its program is gone.
+priv fn heap_orphan(file: str) -> bool needs { std.sys.Fs } {
+    let program = try heap_program(file)
+    match program {
+        .Ok(p) => { let there = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)); there is .Err(e) && e.kind == .NotFound },
+        .Err(_) => true,
+    }
+}
+
+/// Whether `vm` has the heap of `path` now. Any other file there is as good as none.
+priv fn saved_load(mut vm: Vm, mut stamps: Vec<HeapStamp>, setting: str, path: str) -> bool needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { RtError } {
+    let read = try std.sys.Fs.read(path)
+    let .Ok(bytes) = move read else { return false }
+    let found = try { heap_stamps_match(mut stamps,setting,heap_key(bytes)?)? }
+    let .Ok(.Some(moved)) = found else { return false }
+    if (try heap_decode(mut vm,bytes)).is_err() { return false }
+    if moved { let _ = (try saved_store(vm,stamps,setting,path)).is_ok() }
+    heap_seed(mut vm)?
+    true
+}
+
+/// Lean seeds its random generator from random bytes at each start.
+priv fn heap_seed(mut vm: Vm) needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { RtError } {
+    let name = vm.ir.names.of("IO.stdGenRef")
+    let .Some(old) = vm.constants.get_cloned(name) else { return }
+    let init: Option<u64> = .None
+    for part in vm.ir.init_parts { for e in part.regular { if e.0 == name { init = .Some(e.1) } } }
+    let .Some(run) = init else { fail heap_unsaved("IO.stdGenRef without an initializer") }
+    let beats = vm.heartbeats
+    vm.run_init(name,run)?
+    let .Some(new) = vm.constants.get_cloned(name) else { fail .Panic }
+    let .Reference { value } = vm.heap[vm.slot(new)?].obj else { fail .Panic }
+    let slot = vm.slot(old)?
+    vm.heap[slot].obj = .Reference { value }
+    vm.constants.insert(name,old)
+    vm.heartbeats = beats
+}
