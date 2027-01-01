@@ -466,6 +466,16 @@ Other limits:
   gives, with or without the file. The folder holds at most 200 MB: a new
   file replaces those of programs that are gone, then the oldest. Delete it
   at any time.
+- Lean's code of a tactic can read files, environment variables, the clock and
+  random bytes, but it cannot change files, processes or the environment: such
+  a call gives the tactic an error. The only files that it writes are the
+  module files that Löb itself saves. What a tactic prints goes to stderr, after
+  `printed by a tactic:`. A tactic that adds an axiom is not supported, also
+  when nothing uses the axiom.
+- The Lean side of compiled tactics is in `runtime/compiled`. The program looks
+  for it in `LOEB_RUNTIME_DIR` if that is set, then beside the program, then
+  beside the folder of the program. It never looks in the current folder, which
+  can belong to the project that is checked.
 - Lean's kernel keeps a universe level as it is when an instantiation puts the
   same object back into it. Löb has no such object identity and always
   simplifies. A proof whose verdict depends on this can differ.
