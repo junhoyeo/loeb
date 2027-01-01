@@ -1,7 +1,11 @@
 namespace loeb.rt
 
-// What the generated code of Lean's functions calls, see aot.md. Each function has the fast case
-// of one IR instruction in line; every other case goes to the code that the interpreter uses.
+// What the generated code of Lean's functions calls, see aot.md.
+// All generated AOT functions represent Lean object values as 64-bit packed words (`u64`):
+//   bit 0 == 1 -> Tagged(o >> 1)
+//   bit 0 == 0 -> Ref(o >> 1)   (vm.pool for compact Ctors, vm.heap for other objects, MAPPED/LAZY for .olean)
+// Every hot operation stays inline on `vm.pool` (one cache line, zero heap Vec allocations) and
+// delegates cold cases (mapped/lazy/delayed/heap) to `@inline(never)` slow paths.
 
 /// Ids of translated functions, between the ids of the externs and those of the Lean host.
 priv const AOT_OP: u64 = 8192
@@ -25,8 +29,9 @@ pub struct AotState {
     shapes: Vec<u64> = [], shape_text: str = "",
     /// The modules of the translated functions, see aot_module.blood, and the module of each function.
     modules: Vec<AotModule> = [], module_of: Map<u64,u64> = Map.new(), homes: Vec<u64> = [],
-    /// For each name in `names`: its value when it is a constant, or one more than its extern.
-    values: Vec<Option<Value>> = [], externs: Vec<u64> = [],
+    /// For each name in `names`: its packed object value when it is a constant (or `AOT_UNSET`),
+    /// its raw scalar bits when it is a scalar constant, or one more than its extern.
+    values: Vec<u64> = [], scalar_values: Vec<Option<u64>> = [], externs: Vec<u64> = [],
     /// For each name of the VM: one more than the arity in the high half and one more than the
     /// position of the translation in the low half, or 0 when unknown.
     entries: Vec<u64> = [],
@@ -47,8 +52,9 @@ priv fn aot_prepare(mut vm: Vm) {
     vm.aot.ready = true
     if AOT_COUNT == 0 { return }
     vm.aot.names = aot_read_names(mut vm.ir.names,aot_names_text())
-    vm.aot.values = Vec.filled(vm.aot.names.len(),Option<Value>.None)
-    vm.aot.externs = Vec.filled(vm.aot.names.len(),0)
+    vm.aot.values = Vec.filled(vm.aot.names.len(), AOT_UNSET)
+    vm.aot.scalar_values = Vec.filled(vm.aot.names.len(), Option<u64>.None)
+    vm.aot.externs = Vec.filled(vm.aot.names.len(), 0)
     for k in 0..AOT_COUNT { vm.aot.index.insert(vm.aot.names[k],k) }
     aot_read_modules(mut vm.aot,aot_modules_text())
     for w in aot_homes_text().split(" ") { vm.aot.homes.push(std.num.parse_u64(w) ?? 0) }
@@ -97,6 +103,7 @@ priv fn aot_bind(mut vm: Vm, name: u64, mut d: IrDecl) {
 priv fn aot_translated(ext: Option<u64>) -> bool { if ext is .Some(id) { id >= AOT_OP && id < LEAN_OP } else { false } }
 
 @inline
+@overflow(wrap)
 priv fn aot_enter(mut vm: Vm) fails { RtError } {
     if vm.fuel == 0 { fail .Timeout }
     vm.fuel -= 1
@@ -135,159 +142,359 @@ priv fn aot_bits(v: Value) -> u64 fails { RtError } {
     fail .Panic
 }
 
-/// Whether an object is a constructor in the heap that has not been delayed.
+/// Read field `i` of object `o` (fast path: direct load from `vm.pool` in 1 cache line).
 @inline
-priv fn aot_field(mut vm: Vm, v: Value, i: u64) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
-    if v is .Ref { id } && id < vm.heap.len() && vm.heap[id].obj is .Ctor { fields, .. } && i < fields.len() { return fields[i] }
-    aot_field_slow(mut vm,v,i)?
+priv fn aot_field(mut vm: Vm, o: u64, i: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if (o & 1) == 0 {
+        let off = pool_obj_off(o)
+        if off < vm.pool.len() {
+            let h = vm.pool[off]
+            if i < ((h >> 48) & 0xff) { return vm.pool[off + 1 + i] }
+        }
+    }
+    aot_field_slow(mut vm,o,i)?
 }
 
 @inline(never)
-priv fn aot_field_slow(mut vm: Vm, v: Value, i: u64) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
-    aot_force(mut vm,v)?
-    vm.field(v,i)?
+priv fn aot_field_slow(mut vm: Vm, o: u64, i: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let v = aot_val(o)
+    aot_force_val(mut vm,v)?
+    aot_obj(vm.field(v,i)?)?
 }
 
 /// Compute a delayed state before its first use.
-priv fn aot_force(mut vm: Vm, v: Value) needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+priv fn aot_force_val(mut vm: Vm, v: Value) needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
     if vm.delayed != 0 && delayed_slot(vm,v) is .Some(slot) {
         let ev = Eval { action:.Force { slot } }
         let _ = run_io(mut vm,mut ev)?
     }
 }
 
+/// Tag of object `o` (fast path: bit test for Tagged, single word load for `vm.pool`).
 @inline
-priv fn aot_tag(mut vm: Vm, v: Value) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
-    if v is .Tagged { n } { return n }
-    if v is .Ref { id } && id < vm.heap.len() && vm.heap[id].obj is .Ctor { tag, .. } { return tag }
-    aot_tag_slow(mut vm,v)?
+priv fn aot_tag(mut vm: Vm, o: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if (o & 1) != 0 { return o >> 1 }
+    let off = pool_obj_off(o)
+    if off < vm.pool.len() {
+        let h = vm.pool[off]
+        if (h & 0xffff_ffff) != 0 { return h >> 56 }
+    }
+    aot_tag_slow(mut vm,o)?
 }
 
 @inline(never)
-priv fn aot_tag_slow(mut vm: Vm, v: Value) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
-    aot_force(mut vm,v)?
+priv fn aot_tag_slow(mut vm: Vm, o: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let v = aot_val(o)
+    aot_force_val(mut vm,v)?
     vm.tag(v)?
 }
 
+/// Read scalar bytes from object `o` (fast path: direct load from `vm.pool`).
 @inline
-priv fn aot_scalar(mut vm: Vm, v: Value, word: u64, byte: u64, width: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
-    if v is .Ref { id } && id < vm.heap.len() && vm.heap[id].obj is .Ctor { fields,scalars, .. } && word == fields.len() && byte+width <= scalars.len() {
-        if width == 1 { return scalars[byte].to_u64() }
-        if width == 8 { return std.bytes.load_u64_le(scalars,byte) }
-        if width == 4 { return std.bytes.load_u32_le(scalars,byte).to_u64() }
+priv fn aot_scalar(mut vm: Vm, o: u64, word: u64, byte: u64, width: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if (o & 1) == 0 {
+        let off = pool_obj_off(o)
+        if off < vm.pool.len() {
+            let h = vm.pool[off]
+            let nf = (h >> 48) & 0xff
+            if (h & 0xffff_ffff) != 0 && word == nf && byte + width <= ((h >> 32) & 0xff) {
+                if width == 8 && byte == 0 { return vm.pool[off + 1 + nf] }
+                if width == 1 { return (vm.pool[off + 1 + nf + byte / 8] >> ((byte % 8) * 8)) & 255 }
+                if width == 4 && byte % 4 == 0 { return (vm.pool[off + 1 + nf + byte / 8] >> ((byte % 8) * 8)) & 0xffff_ffff }
+            }
+        }
     }
-    aot_scalar_slow(mut vm,v,word,byte,width)?
+    aot_scalar_slow(mut vm,o,word,byte,width)?
 }
 
 @inline(never)
-priv fn aot_scalar_slow(mut vm: Vm, v: Value, word: u64, byte: u64, width: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
-    aot_force(mut vm,v)?
+priv fn aot_scalar_slow(mut vm: Vm, o: u64, word: u64, byte: u64, width: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let v = aot_val(o)
+    aot_force_val(mut vm,v)?
     vm.scalar(v,word,byte,width)?
 }
 
-@inline
-priv fn aot_put_scalar(mut vm: Vm, v: Value, word: u64, byte: u64, width: u64, bits: u64) fails { RtError } { vm.put_scalar(v,word,byte,width,bits)? }
+/// Write scalar bytes into exclusively-owned object `o` (fast path: direct store into `vm.pool`).
+priv fn aot_put_scalar(mut vm: Vm, o: u64, word: u64, byte: u64, width: u64, bits: u64) fails { RtError } {
+    if (o & 1) == 0 {
+        let off = pool_obj_off(o)
+        if off < vm.pool.len() {
+            let h = vm.pool[off]
+            let nf = (h >> 48) & 0xff
+            if (h & 0xffff_ffff) == 1 && word == nf && byte + width <= ((h >> 32) & 0xff) {
+                if width == 8 && byte == 0 { vm.pool[off + 1 + nf] = bits; return }
+                if width == 1 {
+                    let wi = off + 1 + nf + byte / 8
+                    let sh = (byte % 8) * 8
+                    let mask = 255u64 << sh
+                    vm.pool[wi] = (vm.pool[wi] & (mask ^ std.u64.MAX)) | ((bits & 255) << sh)
+                    return
+                }
+            }
+            pool_put_scalar_at(mut vm, off, word, byte, width, bits)?
+            return
+        }
+    }
+    vm.put_scalar(aot_val(o),word,byte,width,bits)?
+}
 
+/// Write field `i` of exclusively-owned object `o` (fast path: 1 direct store into `vm.pool`).
 @inline
-priv fn aot_ctor(mut vm: Vm, tag: u64, fields: [Value], scalar_bytes: u64) -> Value {
-    let xs = value_buffer(mut vm,fields)
-    let scalars = scalar_buffer(mut vm,scalar_bytes,0)
-    vm.alloc(.Ctor { tag,fields:move xs,scalars:move scalars })
+priv fn aot_set(mut vm: Vm, o: u64, i: u64, y: u64) fails { RtError } {
+    if (o & 1) == 0 {
+        let off = pool_obj_off(o)
+        if off < vm.pool.len() {
+            let h = vm.pool[off]
+            if (h & 0xffff_ffff) == 1 && i < ((h >> 48) & 0xff) {
+                vm.pool[off + 1 + i] = y
+                return
+            }
+        }
+    }
+    vm_set(mut vm, aot_val(o), i, aot_val(y))?
+}
+
+/// Change tag of exclusively-owned object `o` (fast path: 1 masked store into `vm.pool`).
+@inline
+priv fn aot_set_tag(mut vm: Vm, o: u64, tag: u64) fails { RtError } {
+    if (o & 1) == 0 {
+        let off = pool_obj_off(o)
+        if off < vm.pool.len() {
+            let h = vm.pool[off]
+            if (h & 0xffff_ffff) == 1 {
+                vm.pool[off] = (h & 0x00ff_ffff_ffff_ffff) | (tag << 56)
+                return
+            }
+        }
+    }
+    vm_set_tag(mut vm, aot_val(o), tag)?
+}
+
+/// Zero-Vec arity-specialized constructors.
+@inline priv fn aot_ctor1(mut vm: Vm, tag: u64, a0: u64) -> u64 { pool_ctor1(mut vm, tag, a0) }
+@inline priv fn aot_ctor2(mut vm: Vm, tag: u64, a0: u64, a1: u64) -> u64 { pool_ctor2(mut vm, tag, a0, a1) }
+priv fn aot_ctor3(mut vm: Vm, tag: u64, a0: u64, a1: u64, a2: u64) -> u64 { pool_ctor3(mut vm, tag, a0, a1, a2) }
+priv fn aot_ctor4(mut vm: Vm, tag: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { pool_ctor4(mut vm, tag, a0, a1, a2, a3) }
+priv fn aot_ctor5(mut vm: Vm, tag: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 { pool_ctor5(mut vm, tag, a0, a1, a2, a3, a4) }
+priv fn aot_ctor0_s(mut vm: Vm, tag: u64, sbytes: u64) -> u64 { pool_ctor0_s(mut vm, tag, sbytes) }
+priv fn aot_ctor1_s(mut vm: Vm, tag: u64, a0: u64, sbytes: u64) -> u64 { pool_ctor1_s(mut vm, tag, a0, sbytes) }
+priv fn aot_ctor2_s(mut vm: Vm, tag: u64, a0: u64, a1: u64, sbytes: u64) -> u64 { pool_ctor2_s(mut vm, tag, a0, a1, sbytes) }
+priv fn aot_ctor3_s(mut vm: Vm, tag: u64, a0: u64, a1: u64, a2: u64, sbytes: u64) -> u64 { pool_ctor3_s(mut vm, tag, a0, a1, a2, sbytes) }
+priv fn aot_ctor4_s(mut vm: Vm, tag: u64, a0: u64, a1: u64, a2: u64, a3: u64, sbytes: u64) -> u64 { pool_ctor4_s(mut vm, tag, a0, a1, a2, a3, sbytes) }
+
+priv fn aot_ctor(mut vm: Vm, tag: u64, fields: [u64], scalar_bytes: u64) -> u64 {
+    pool_ctor_words(mut vm, tag, fields, scalar_bytes)
 }
 
 @inline
-priv fn aot_pap(mut vm: Vm, name: u64, captures: [Value]) -> Value {
+priv fn aot_pap1(mut vm: Vm, name: u64, a0: u64) -> u64 {
     let fun = vm.aot.names[name]
-    let xs = value_buffer(mut vm,captures)
-    vm.alloc(.Closure { fun,captures:move xs })
+    let xs = value_buffer(mut vm, [aot_val(a0)])
+    aot_obj_unchecked(vm.alloc(.Closure { fun, captures: move xs }))
 }
 
-@inline(never)
-priv fn aot_string(mut vm: Vm, text: str) -> Value { vm.alloc(.String { text:text.clone() }) }
+@inline
+priv fn aot_pap2(mut vm: Vm, name: u64, a0: u64, a1: u64) -> u64 {
+    let fun = vm.aot.names[name]
+    let xs = value_buffer(mut vm, [aot_val(a0), aot_val(a1)])
+    aot_obj_unchecked(vm.alloc(.Closure { fun, captures: move xs }))
+}
 
-@inline(never)
-priv fn aot_inc(mut vm: Vm, v: Value, n: u64) fails { RtError } {
-    if v is .Ref { id } && id < vm.heap.len() {
-        let rc = vm.heap[id].rc
-        if rc == std.u64.MAX { return }
-        if rc == 0 || rc > 0xffffffffffff { fail .Panic }
-        vm.heap[id].rc = rc+n
+@inline
+priv fn aot_pap3(mut vm: Vm, name: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+    let fun = vm.aot.names[name]
+    let xs = value_buffer(mut vm, [aot_val(a0), aot_val(a1), aot_val(a2)])
+    aot_obj_unchecked(vm.alloc(.Closure { fun, captures: move xs }))
+}
+
+@inline
+priv fn aot_pap(mut vm: Vm, name: u64, captures: [u64]) -> u64 {
+    let fun = vm.aot.names[name]
+    let n = captures.len()
+    if n < 9 && (try vm.spare.values[n].pop()) is .Ok(out) {
+        for i in 0..n { out[i] = aot_val(captures[i]) }
+        return aot_obj_unchecked(vm.alloc(.Closure { fun, captures: move out }))
     }
+    let vs: Vec<Value> = [aot_val(w) for w in captures]
+    aot_obj_unchecked(vm.alloc(.Closure { fun, captures: move vs }))
 }
 
 @inline(never)
-priv fn aot_dec(mut vm: Vm, v: Value, n: u64) fails { RtError } {
-    if v is .Ref { id } && id < vm.heap.len() {
+priv fn aot_string(mut vm: Vm, text: str) -> u64 { aot_obj_unchecked(vm.alloc(.String { text:text.clone() })) }
+
+@inline
+priv fn aot_box_scalar(mut vm: Vm, st: u64, bits: u64) -> u64 fails { RtError } {
+    aot_obj(vm.box_scalar(st, .Bits(bits))?)?
+}
+
+@inline
+priv fn aot_lit(mut vm: Vm, digits: str) -> u64 fails { RtError } {
+    aot_obj(vm_lit(mut vm, digits, 7)?)?
+}
+
+@inline
+priv fn aot_inc(mut vm: Vm, o: u64, n: u64) fails { RtError } {
+    if (o & 1) != 0 || o >= (MAPPED << 1) { return }
+    let off = pool_obj_off(o)
+    if off < vm.pool.len() {
+        let h = vm.pool[off]
+        let rc = h & 0xffff_ffff
+        if rc == POOL_IMMORTAL { return }
+        if rc != 0 && rc < 0xf000_0000 { vm.pool[off] = h + n; return }
+    }
+    aot_inc_slow(mut vm, o, n)?
+}
+
+@inline(never)
+priv fn aot_inc_slow(mut vm: Vm, o: u64, n: u64) fails { RtError } {
+    let id = o >> 1
+    let off = pool_off(id)
+    if off < vm.pool.len() { fail .Panic }
+    let aidx = arr_idx(id)
+    if aidx < vm.arrays.len() {
+        let rc = vm.arrays[aidx].rc
+        if rc == std.u64.MAX { return }
+        if rc == 0 || rc > 0xffff_ffff_ffff { fail .Panic }
+        vm.arrays[aidx].rc = rc + n
+        return
+    }
+    if id < vm.heap.len() {
         let rc = vm.heap[id].rc
         if rc == std.u64.MAX { return }
-        if rc > n { vm.heap[id].rc = rc-n; return }
-        if rc != n { fail .Panic }
-        vm.heap[id].rc = 1
-        release(mut vm,v,id,16)?
+        if rc == 0 || rc > 0xffff_ffff_ffff { fail .Panic }
+        vm.heap[id].rc = rc + n
     }
 }
 
 @inline
-priv fn aot_shared(mut vm: Vm, v: Value) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
-    if vm.delayed != 0 { aot_force(mut vm,v)? }
+priv fn aot_dec(mut vm: Vm, o: u64, n: u64) fails { RtError } {
+    if (o & 1) != 0 || o >= (MAPPED << 1) { return }
+    let off = pool_obj_off(o)
+    if off < vm.pool.len() {
+        let h = vm.pool[off]
+        let rc = h & 0xffff_ffff
+        if rc == POOL_IMMORTAL { return }
+        if rc > n { vm.pool[off] = h - n; return }
+    }
+    aot_dec_slow(mut vm, o, n)?
+}
+
+@inline(never)
+priv fn aot_dec_slow(mut vm: Vm, o: u64, n: u64) fails { RtError } {
+    dec_obj(mut vm, o, n)?
+}
+
+@inline
+priv fn aot_shared(mut vm: Vm, o: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if (o & 1) != 0 || o >= (MAPPED << 1) { return 1 }
+    let off = pool_obj_off(o)
+    if off < vm.pool.len() {
+        let rc = vm.pool[off] & 0xffff_ffff
+        if rc != 0 { return if rc == 1 { 0 } else { 1 } }
+    }
+    aot_shared_slow(mut vm, o)?
+}
+
+@inline(never)
+priv fn aot_shared_slow(mut vm: Vm, o: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let v = aot_val(o)
+    if vm.delayed != 0 { aot_force_val(mut vm, v)? }
     if vm.exclusive(v)? { 0 } else { 1 }
 }
 
-priv fn aot_reset(mut vm: Vm, v: Value, count: u64) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
-    if aot_shared(mut vm,v)? != 0 { aot_dec(mut vm,v,1)?; return .Tagged(0) }
+priv fn aot_reset(mut vm: Vm, o: u64, count: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if aot_shared(mut vm, o)? != 0 { aot_dec(mut vm, o, 1)?; return 1 }
+    let off = pool_obj_off(o)
+    if off < vm.pool.len() {
+        let nf = (vm.pool[off] >> 48) & 0xff
+        if count > nf { fail .Panic }
+        for i in 0..count {
+            let old = vm.pool[off + 1 + i]
+            vm.pool[off + 1 + i] = 1
+            aot_dec(mut vm, old, 1)?
+        }
+        return o
+    }
+    let v = aot_val(o)
     let id = vm.object_id(v)?
     let .Ctor { tag,fields,scalars } = std.mem.replace(mut vm.heap[id].obj,Object.Dead) else { fail .Panic }
     if count > fields.len() { fail .Panic }
-    // An object is never below itself, so releasing a field does not come back to it.
     for i in 0..count {
         let old = fields[i]
         fields[i] = .Tagged(0)
-        aot_dec(mut vm,old,1)?
+        vm.dec(old,1)?
     }
     vm.heap[id].obj = .Ctor { tag,fields:move fields,scalars:move scalars }
-    v
+    o
 }
 
-priv fn aot_reuse(mut vm: Vm, v: Value, tag: u64, new_tag: u64, fields: [Value], scalar_bytes: u64) -> Value fails { RtError } {
-    if v is .Tagged { .. } { return aot_ctor(mut vm,tag,fields,scalar_bytes) }
+priv fn aot_reuse(mut vm: Vm, o: u64, tag: u64, new_tag: u64, fields: [u64], scalar_bytes: u64) -> u64 fails { RtError } {
+    if (o & 1) != 0 { return pool_ctor_words(mut vm, tag, fields, scalar_bytes) }
+    let off = pool_obj_off(o)
+    if off < vm.pool.len() {
+        let h = vm.pool[off]
+        if (h & 0xffff_ffff) != 1 || fields.len() > ((h >> 48) & 0xff) { fail .Panic }
+        for i in 0..fields.len() { vm.pool[off + 1 + i] = fields[i] }
+        if new_tag != std.u64.MAX { vm.pool[off] = (h & 0x00ff_ffff_ffff_ffff) | (new_tag << 56) }
+        return o
+    }
+    let v = aot_val(o)
     if !vm.exclusive(v)? { fail .Panic }
     let id = vm.object_id(v)?
     let .Ctor { tag: old,fields: kept,scalars } = std.mem.replace(mut vm.heap[id].obj,Object.Dead) else { fail .Panic }
     if fields.len() > kept.len() { fail .Panic }
-    for i in 0..fields.len() { kept[i] = fields[i] }
+    for i in 0..fields.len() { kept[i] = aot_val(fields[i]) }
     vm.heap[id].obj = .Ctor { tag:if new_tag == std.u64.MAX { old } else { new_tag },fields:move kept,scalars:move scalars }
-    v
-}
-
-priv fn aot_del(mut vm: Vm, v: Value) fails { RtError } {
-    if v is .Tagged { .. } { return }
-    let slot = vm.object_id(v)?
-    if !vm.exclusive(v)? { fail .Panic }
-    // The fields have moved out already.
-    vm.heap[slot] = Slot { rc:0,obj:.Dead }
-    vm.free.push(slot)
+    o
 }
 
 @inline
-priv fn aot_unbox(mut vm: Vm, ty: u64, v: Value) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
-    if ty == 1 || ty == 2 || ty == 3 { return obj_bits(v)? }
-    aot_scalar(mut vm,v,0,0,scalar_width(ty)?)?
+priv fn aot_del(mut vm: Vm, o: u64) fails { RtError } {
+    vm_del_obj(mut vm, o)?
 }
 
-/// The value of a constant. An initializer can still replace it while the VM starts.
 @inline
-priv fn aot_const(mut vm: Vm, name: u64) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
-    if vm.aot.values[name] is .Some(v) { return v }
+priv fn aot_unbox(mut vm: Vm, ty: u64, o: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if ty == 1 || ty == 2 || ty == 3 {
+        if (o & 1) != 0 { return o >> 1 }
+        fail .Panic
+    }
+    aot_scalar(mut vm, o, 0, 0, scalar_width(ty)?)?
+}
+
+/// The object value of a constant. An initializer can still replace it while the VM starts.
+@inline
+priv fn aot_const(mut vm: Vm, name: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let cached = vm.aot.values[name]
+    if cached != AOT_UNSET { return cached }
     aot_const_slow(mut vm,name)?
 }
 
 @inline(never)
-priv fn aot_const_slow(mut vm: Vm, name: u64) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+priv fn aot_const_slow(mut vm: Vm, name: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
     let id = vm.aot.names[name]
     let known = vm.constants.get_cloned(id)
     let v = known ?? vm.call_io(id,[])?
-    if !vm.startup { vm.aot.values[name] = .Some(v) }
-    v
+    let o = aot_obj(v)?
+    if !vm.startup { vm.aot.values[name] = o }
+    o
+}
+
+/// The scalar value of a constant.
+@inline
+priv fn aot_const_scalar(mut vm: Vm, name: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if vm.aot.scalar_values[name] is .Some(bits) { return bits }
+    aot_const_scalar_slow(mut vm,name)?
+}
+
+@inline(never)
+priv fn aot_const_scalar_slow(mut vm: Vm, name: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let id = vm.aot.names[name]
+    let known = vm.constants.get_cloned(id)
+    let v = known ?? vm.call_io(id,[])?
+    let bits = aot_bits(v)?
+    if !vm.startup { vm.aot.scalar_values[name] = .Some(bits) }
+    bits
 }
 
 /// Call a function that has no translation, or an extern without code in line.
@@ -337,27 +544,6 @@ priv fn aot_entry(mut vm: Vm, fun: u64) -> u64 fails { RtError } {
     e
 }
 
-/// The IR instruction `ap`: consumes the closure and the arguments.
-priv fn aot_apply(mut vm: Vm, fnv: Value, args: [Value]) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
-    let slot = vm.slot(fnv)?
-    let few: [Value; 16] = [Value.Tagged(0); 16]
-    let .Closure { fun,captures } = vm.heap[slot].obj else { fail .Panic }
-    let own = captures.len()
-    let n = own+args.len()
-    if n > 16 {
-        let all = captures.clone()
-        for x in args { all.push(x) }
-        for i in 0..own { aot_inc(mut vm,all[i],1)? }
-        aot_dec(mut vm,fnv,1)?
-        return aot_apply_all(mut vm,fun,all)?
-    }
-    for i in 0..own { few[i] = captures[i] }
-    for i in 0..args.len() { few[own+i] = args[i] }
-    for i in 0..own { aot_inc(mut vm,few[i],1)? }
-    aot_dec(mut vm,fnv,1)?
-    aot_apply_all(mut vm,fun,few[0..n])?
-}
-
 /// Apply a function to owned arguments, which can be fewer or more than its parameters.
 priv fn aot_apply_all(mut vm: Vm, fun: u64, xs: [Value]) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
     let entry = aot_entry(mut vm,fun)?
@@ -367,8 +553,80 @@ priv fn aot_apply_all(mut vm: Vm, fun: u64, xs: [Value]) -> Value needs { std.sy
         return vm.alloc(.Closure { fun,captures:move captures })
     }
     let k = entry & 0xffffffff
-    let v = if k != 0 && !aot_deep(vm) { AotCode.run(mut vm,k-1,xs[0..arity])? } else { vm.call_io(fun,xs[0..arity].to_vec())? }
-    if xs.len() == arity { v } else { aot_apply(mut vm,v,xs[arity..xs.len()])? }
+    let v = if k != 0 && !aot_deep(vm) { AotCode.run(mut vm,k-1,xs[0..arity])? } else { vm.call_io(fun,value_buffer(mut vm,xs[0..arity]))? }
+    if xs.len() == arity { v } else { aot_apply_slice(mut vm,v,xs[arity..xs.len()])? }
+}
+
+/// Apply closure `fnv` to `args` (consuming both). Uses a stack slice for <= 16 total arguments
+/// and steals exclusive closures (`rc == 1`) with zero capture inc/dec traffic.
+priv fn aot_apply_slice(mut vm: Vm, fnv: Value, args: [Value]) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let slot = vm.slot(fnv)?
+    let .Closure { fun, .. } = vm.heap[slot].obj else { fail .Panic }
+    let exclusive = vm.heap[slot].rc == 1
+    if exclusive {
+        vm.heap[slot].rc = 0
+        let .Closure { captures, .. } = std.mem.replace(mut vm.heap[slot].obj, Object.Dead) else { fail .Panic }
+        vm.free.push(slot)
+        let own = captures.len()
+        let n = own + args.len()
+        if n <= 16 {
+            let few: [Value; 16] = [Value.Tagged(0); 16]
+            for i in 0..own { few[i] = captures[i] }
+            for i in 0..args.len() { few[own + i] = args[i] }
+            recycle(mut vm, move captures)
+            return aot_apply_all(mut vm, fun, few[0..n])?
+        }
+        for x in args { captures.push(x) }
+        return aot_apply_all(mut vm, fun, captures)?
+    }
+    let .Closure { captures, .. } = vm.heap[slot].obj else { fail .Panic }
+    let own = captures.len()
+    let n = own + args.len()
+    if n > 16 {
+        let all = captures.clone()
+        for x in args { all.push(x) }
+        for i in 0..own { vm.inc(all[i], 1)? }
+        vm.dec(fnv, 1)?
+        return aot_apply_all(mut vm, fun, all)?
+    }
+    let few: [Value; 16] = [Value.Tagged(0); 16]
+    for i in 0..own { few[i] = captures[i] }
+    for i in 0..args.len() { few[own + i] = args[i] }
+    for i in 0..own { vm.inc(few[i], 1)? }
+    vm.dec(fnv, 1)?
+    aot_apply_all(mut vm, fun, few[0..n])?
+}
+
+/// Zero-Vec 1-arg closure application for host callbacks (`Expr.find?`, `Expr.replace`).
+priv fn aot_apply1_val(mut vm: Vm, fnv: Value, a0: Value) -> Value needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    aot_apply_slice(mut vm, fnv, [a0])?
+}
+
+priv fn aot_apply1(mut vm: Vm, fnv: u64, a0: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    aot_obj(aot_apply_slice(mut vm, aot_val(fnv), [aot_val(a0)])?)?
+}
+
+priv fn aot_apply2(mut vm: Vm, fnv: u64, a0: u64, a1: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    aot_obj(aot_apply_slice(mut vm, aot_val(fnv), [aot_val(a0), aot_val(a1)])?)?
+}
+
+priv fn aot_apply3(mut vm: Vm, fnv: u64, a0: u64, a1: u64, a2: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    aot_obj(aot_apply_slice(mut vm, aot_val(fnv), [aot_val(a0), aot_val(a1), aot_val(a2)])?)?
+}
+
+priv fn aot_apply4(mut vm: Vm, fnv: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    aot_obj(aot_apply_slice(mut vm, aot_val(fnv), [aot_val(a0), aot_val(a1), aot_val(a2), aot_val(a3)])?)?
+}
+
+/// The IR instruction `ap`: consumes the closure and the arguments.
+priv fn aot_apply(mut vm: Vm, fnv: u64, args: [u64]) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    if args.len() <= 16 {
+        let few: [Value; 16] = [Value.Tagged(0); 16]
+        for i in 0..args.len() { few[i] = aot_val(args[i]) }
+        return aot_obj(aot_apply_slice(mut vm, aot_val(fnv), few[0..args.len()])?)?
+    }
+    let vs: Vec<Value> = [aot_val(w) for w in args]
+    aot_obj(aot_apply_slice(mut vm, aot_val(fnv), vs)?)?
 }
 
 pub fn Vm.aot_count(vm: Vm) -> u64 { let _ = vm.steps; AOT_COUNT }
