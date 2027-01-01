@@ -63,6 +63,9 @@ FILES = {
     "FailAgain": ("theorem a : False := trivial\ntheorem a : True := trivial\n", 1, [], ["checked:"]),
     "FailTactic": ("theorem bad (n : Nat) : n < 5 := by omega\ntheorem good : True := trivial\n", (1, 3), [], ["checked:"]),
     "FailParse": ("theorem good : True := trivial\ntheorem bad : :=\n", (1, 3), [], ["checked:"]),
+    # The kernel checks the proof from `grind` while the command runs. It needs a theorem that two
+    # modules of Lean's library prove.
+    "TacticTwin": ("theorem t (a b c : Nat) (h : a = b) : a * c + 1 = b * c + 1 := by grind\n", 0, [], ["axioms: "]),
     # The kernel checks what `Nat.land` is made of, which uses this name.
     "SameName": ("module\nprelude\npublic import Init.Prelude\nimport Init.Data.Nat.Bitwise.Basic\n"
                  "theorem a0 : True := True.intro\npublic theorem Nat.zero_lt_of_ne_zero : True := True.intro\n"
