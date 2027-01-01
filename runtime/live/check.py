@@ -3,7 +3,7 @@
 
 usage: python3 runtime/live/check.py LOEB_ELAB [failed | effects], from the root of the repository, with Lean's
 library in LEAN_PATH. Accept.lean must pass as a whole; the false goal must stay unproved.
-SetTerms.lean needs Mathlib: compare it with bench/elab/compare.py --strict.
+SetTerms.lean and Irreducible.lean need Mathlib: compare them with bench/elab/compare.py --strict.
 """
 import json
 import os
