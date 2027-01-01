@@ -147,9 +147,9 @@ def addSparseCasesOn (d : AuxTheorem) : MetaM Unit := do
   let .const (.str ind "rec") _ := d.value.getLambdaBody.getAppFn | throwError "no recursor"
   let info ← getConstInfoInduct ind
   let .str owner last := d.name | throwError "unexpected name"
-  let some idx := (last.splitOn "_").getLast?.bind String.toNat? | throwError "unexpected name"
+  let idx :: parentIdxs := ((last.splitOn "_").filterMap String.toNat?).reverse | throwError "unexpected name"
   let saved ← getDeclNGen
-  setDeclNGen {namePrefix := owner, idx}
+  setDeclNGen {namePrefix := owner, idx, parentIdxs}
   try discard <| mkSparseCasesOn ind (d.data.map (info.ctors.toArray[·]!)) finally setDeclNGen saved
   d.checkMade
 
