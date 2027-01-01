@@ -21,7 +21,8 @@ as direct as the code from C would be.
 
 * **The list.** `aot_functions.txt` has the functions to translate, one per line. It comes from
   counting the steps of each function in `Mathlib/Data/List/Basic.lean` and in 20 files with goals for
-  tactics; the functions that save the most steps for each byte of generated code are first. The
+  tactics; the functions that save the most steps for each byte of generated code are first. 314 more come
+  from counting the steps that `grind` still took in the interpreter. The
   generator names the functions that it does not find or cannot translate. `aot_mathlib.txt` is the
   same for the tactics of Mathlib, Batteries, Aesop and Qq.
 * **The code.** Each function becomes one Blood function. Every register is a `u64`: a scalar
@@ -167,12 +168,17 @@ Whole files, in thousands of millions of instructions. The output is the same in
 | `Logic/Relation.lean` | 314.0 | 85.5 | 70.1 |
 | `Data/List/Basic.lean` | 613.3 | 147.0 | 132.7 |
 
+The 314 functions for `grind` came after these tables. On 0af164b4, without and with them: `grind1` 18,380 and
+17,623, `grind2` 6,525 and 5,252, the three files 47.3 and 46.5, 69.4 and 65.9, 131.3 and 126.8. The other goals that
+were measured stay within the noise.
+
 The first request in a file also pays for the start of Lean's session and for the earlier commands of the file, which
 the session gets then. In `Algebra/Lie/BaseChange.lean` this was 92 of the 107 thousand millions of the first
 `grind`.
 
-The build without any cache takes 65 s and 263 s of processor time on a machine with nothing else to do, and
-5.4 GB of memory. The limit is 6 GB. The peak is after the type check, when the compiler has the whole
+The build without any cache takes 305 s of processor time and 5.94 GB of memory on 0af164b4 with the functions
+for `grind`. The limit is 6 GB, so the list cannot grow before something else in the program gets smaller. Before
+these functions it was 263 s, 65 s on a machine with nothing else to do, and 5.4 GB. The peak is after the type check, when the compiler has the whole
 program in memory and makes the LLVM code: half as large files need 5.2 GB, and four workers in place
 of ten need 5.1 GB and half more time. With the tactics of Mathlib the build takes 48% more processor time and
 1.4 GB more, for 6% fewer instructions, so they are not in the default build.
