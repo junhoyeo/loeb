@@ -5,7 +5,7 @@ milliseconds, without the import. Lean's time is without parsing, compilation an
 
 ## What changed since 86ec84a
 
-7224 commands finish on both.
+7224 commands finish on both. Here a command that reports a missing generated declaration still counts as not finished.
 
 ### Slower: 7
 
@@ -56,13 +56,15 @@ files with the same `grind` theorem at the end (084f0c6, quiet, one run):
 
 They are in the list at the end.
 
-### Do not finish any more: 88, from three causes
+### Do not finish any more: 87, from two causes
 
 | Command | What stops it on 084f0c6 | Since | Lost | On 463c307 |
 | --- | --- | --- | --- | --- |
 | `structure Environment` (Lean.Environment:543) | `unknown identifier: VisibilityMap (private)` | 661ccc2 (`elab/commands`) | 77, all in this file | all 77 finish |
 | `ExteriorAlgebra.ιMulti` (Mathlib.LinearAlgebra.ExteriorAlgebra.Basic:266) | `unsupported: Mathlib.Tactic.wlog` | f8a56aa (`attr/simps`) | 10, this one and nine that use it | still lost |
-| Mathlib.Geometry.Convex.Cone.Pointed:30 | a declaration that Lean generates is missing | 3d058f9 (`elab/integration`) | 1 | still lost |
+
+`Mathlib.Geometry.Convex.Cone.Pointed`:30 is not lost. Since 3d058f9 the driver reports that it cannot make the pretty
+printer that `local notation3` generates; before, this gap passed without a message.
 
 ## Above twice Lean's time: 581
 
