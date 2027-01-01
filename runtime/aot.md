@@ -11,20 +11,23 @@ ahead of time: `aot_gen*.blood` turns IR into Blood source, and Löb is built wi
 | Objects | The heap of the VM through its accessors | Needs a heap with a C layout, so a new object model and new externs | Those of the VM |
 | Machine code | From LLVM; `needs` costs nothing, a failure comes back in a register, and `match pc` becomes plain branches | From clang | None |
 | Static binary | As today | Needs a C compiler in the build; no other change | As today |
-| A change of the object model | Changes `aot.blood` only | Changes the generated code and its runtime | Changes the interpreter |
+| A change of the object model | Changes `aot.blood`, `aot_inline.blood` and how registers are written | Changes the generated code and its runtime | Changes the interpreter |
 
-The objects decide it. A `Slot` is a Blood enum with vectors, which C cannot read. The code from
-Blood is as direct as the code from C would be.
+The objects decide it. Constructors and arrays are words now, as in C, but closures, strings, large numbers,
+tasks and references are still a `Slot`, a Blood enum with vectors, which C cannot read. The code from Blood is
+as direct as the code from C would be.
 
 ## How it works
 
 * **The list.** `aot_functions.txt` has the functions to translate, one per line. It comes from
   counting the steps of each function in `Mathlib/Data/List/Basic.lean` and in 20 files with goals for
-  tactics; the functions that save the most steps for each byte of generated code are first. The
+  tactics; the functions that save the most steps for each byte of generated code are first. 314 more come
+  from counting the steps that `grind` still took in the interpreter. The
   generator names the functions that it does not find or cannot translate. `aot_mathlib.txt` is the
   same for the tactics of Mathlib, Batteries, Aesop and Qq.
-* **The code.** Each function becomes one Blood function. A scalar register is a `u64`, any other a
-  `Value`. Join points and calls to itself become the blocks of a `match pc` in a loop. Every other
+* **The code.** Each function becomes one Blood function. Every register is a `u64`: a scalar
+  is its bits, an object is its word, see below. Join points and calls to itself become the blocks of a
+  `match pc` in a loop. Every other
   instruction is a call of a function in `aot.blood` or, for the externs on small numbers, names and
   arrays, `aot_inline.blood`. These have the common case in line and leave every other case to the
   function that the interpreter uses, so there is one definition of each result.
@@ -39,17 +42,41 @@ Blood is as direct as the code from C would be.
   the file. The same must hold for every module that the translated code calls into. This is asked
   once for a module, when its first function is needed, so it needs no import. Lean's IR stays callable under a second
   name.
-* **Memory.** `Vm.spare` keeps the buffers of released objects by their size, so most new objects
-  need no call of the allocator. The arguments of externs and closures are slices of the caller's stack.
+* **Memory.** A new constructor takes a free block of its size from the pool, and only when there is none
+  the pool grows, so it needs no call of the allocator. `Vm.spare` keeps the buffers of closures, of frames and
+  of arguments by their size. The arguments of externs and closures are slices of the caller's stack.
 * **From native code to the interpreter.** `aot_call` and `aot_apply` call what has no translation:
   constants, functions of Mathlib and of the file, and what the list does not have.
 * **From Löb's externs to Lean's functions.** `LeanCall` (`aot_call.blood`) has two layers: with the
   host the call uses the translation, and in `Vm.call`, which has no host, it is interpreted.
 
+## The objects
+
+`pool.blood` has the layout, for the interpreter and for translated code. An object is one word, as
+`lean_object*` is in Lean: an odd word is a small number or a constructor without fields, an even one is twice
+the id of an object. The range of the id says where the object is:
+
+| Object | Where | Size |
+| --- | --- | --- |
+| Constructor with up to 15 fields and 120 bytes of scalars, 16 words in all | `vm.pool`, one vector of words | a word with the count, the sizes and the tag, one word for each field, then the scalars |
+| Array | `vm.arrays` | 32 bytes, and one word for each item |
+| Larger constructor, closure, string, scalar array, large number, task, reference | `vm.heap`, a `Slot` | 80 bytes and the buffers of the object |
+| Object of an imported module | its mapped file | as Lean wrote it |
+
+The blocks of the pool have eight sizes, from 2 to 16 words. A free block keeps its size, because the saved
+heap walks the pool from block to block, and is in the list of its size. The interpreter has `Value` in its
+registers; `aot_obj` and `aot_val` are the way from one form to the other, and it happens where translated
+code calls the interpreter or an extern that takes values.
+
+Each access checks that the id is in its vector and that the index is inside of the object. An id outside is a
+`Panic`. The interpreter also checks that a block is in use; translated
+code does not.
+
 ## What must be equal
 
 * The objects and their reference counts: the instructions are the same and in the same order.
-* Heartbeats, which count allocations: every allocation goes through `Vm.alloc`.
+* Heartbeats, which count allocations: `Vm.alloc`, the constructors of the pool and the arrays all go
+  through `next_heartbeat`.
 * Delayed states (`projects_delayed.blood`): an instruction that reads an object computes a delayed
   one first, as the interpreter does.
 * Failures: `RtError` has the same meaning in both. `maxRecDepth` is Lean's own counter.
@@ -74,7 +101,7 @@ Blood is as direct as the code from C would be.
 ## What ends a call that is too long or too deep
 
 Lean's own limits, `maxHeartbeats` and `maxRecDepth`, are the same in both builds: allocations are
-counted in `Vm.alloc`, and the depth is a number in Lean's own objects. The VM has two more limits, for
+counted in `next_heartbeat`, and the depth is a number in Lean's own objects. The VM has two more limits, for
 code that Lean's limits do not stop. Both end a call with `Timeout`, and these are not the same:
 
 | Limit | Interpreter | Translated code |
@@ -105,8 +132,8 @@ limit of two translated calls. It compares the results with Lean and the heartbe
 
 Millions of instructions for one more theorem of the same kind, from files with different numbers
 of copies of the goals in `aot_goals.py`, so the start of the program and the imports are not in it. *Interpreted*
-is commit 0fee5de with `LOEB_AOT=0`, *translated* is 8cad85e0, and *flat pool* is 1b3212e9, the same with the
-objects as words in one vector (branch `exp/flat-pool-runtime`). Two runs differ by up to 3% for the large goals
+is commit 0fee5de with `LOEB_AOT=0`, *translated* is 8cad85e0, and *flat pool* is 1b3212e9, which has the objects as
+described above. Two runs differ by up to 3% for the large goals
 and by up to 20% for those below 300.
 
 | Goal | Lean | Interpreted | Translated | Flat pool |
@@ -141,12 +168,17 @@ Whole files, in thousands of millions of instructions. The output is the same in
 | `Logic/Relation.lean` | 314.0 | 85.5 | 70.1 |
 | `Data/List/Basic.lean` | 613.3 | 147.0 | 132.7 |
 
+The 314 functions for `grind` came after these tables. On 0af164b4, without and with them: `grind1` 18,380 and
+17,623, `grind2` 6,525 and 5,252, the three files 47.3 and 46.5, 69.4 and 65.9, 131.3 and 126.8. The other goals that
+were measured stay within the noise.
+
 The first request in a file also pays for the start of Lean's session and for the earlier commands of the file, which
 the session gets then. In `Algebra/Lie/BaseChange.lean` this was 92 of the 107 thousand millions of the first
 `grind`.
 
-The build without any cache takes 65 s and 263 s of processor time on a machine with nothing else to do, and
-5.4 GB of memory. The limit is 6 GB. The peak is after the type check, when the compiler has the whole
+The build without any cache takes 305 s of processor time and 5.94 GB of memory on 0af164b4 with the functions
+for `grind`. The limit is 6 GB, so the list cannot grow before something else in the program gets smaller. Before
+these functions it was 263 s, 65 s on a machine with nothing else to do, and 5.4 GB. The peak is after the type check, when the compiler has the whole
 program in memory and makes the LLVM code: half as large files need 5.2 GB, and four workers in place
 of ten need 5.1 GB and half more time. With the tactics of Mathlib the build takes 48% more processor time and
 1.4 GB more, for 6% fewer instructions, so they are not in the default build.
@@ -169,11 +201,9 @@ kernel in `command_replay_attempts`; *trial* is the check of the answer in the c
 | `gcongr1` | 63% | 0% | 14% | 14% | 2% | 3% | 4% |
 | `nlinarith2` | 84% | 0% | 8% | 1% | 2% | 1% | 2% |
 
-Inside of the tactic no single function is large any more. What remains is the price of each
-operation on an object: a `Value` has 16 bytes, an object is a slot of 80 bytes and one or two vectors, and
-each access checks the slot, the kind and the index. A small program that inserts into a tree and
-drops it takes 650 ms with this layout and 270 ms when the objects are words in one vector, with the
-same checks (2.4 times).
+These samples are from before the pool. Inside of the tactic no single function is large any more. The pool took
+the price of each operation on an object down: before it a field had 16 bytes and every object was a slot of 80 bytes
+with one or two vectors. The table above has the effect, 4% to 21% for the goals above 300 million instructions.
 
 ## Open
 
