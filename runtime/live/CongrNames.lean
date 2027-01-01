@@ -10,3 +10,6 @@ theorem byNative (a b : α) (n : Nat) (xs : List β) (h : xs ≠ []) (e : a = b)
   simp only [e]
 theorem byGrind (a b : α) (n : Nat) (xs : List β) (h : xs ≠ []) (e : a = b) : pick a n xs h = pick b n xs h := by
   grind
+theorem byBoth (a b c : α) (n : Nat) (xs : List β) (h : xs ≠ []) (e : a = b) (f : b = c) : pick a n xs h = pick c n xs h := by
+  simp only [e]
+  grind
