@@ -531,6 +531,8 @@ Other limits:
   counted, also with `--deep`. A safe declaration that uses one is an error,
   as in Lean. The opaque constant of an imported `partial` function is an
   import like any other: counted, and checked with `--deep`.
+- For `loeb check`, a name inside an imported module means what that module
+  could see. Here Löb is stricter than Lean on purpose.
 - Different modules can prove a theorem of the same name. When a file sees
   several of them, `loeb check` names the axioms of all and `--deep` checks all.
 - Lean's kernel keeps a universe level as it is when an instantiation puts the

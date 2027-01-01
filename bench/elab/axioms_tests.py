@@ -35,6 +35,8 @@ run_cmd liftCoreM do
   addDecl (.opaqueDecl { name := `Unchecked.n, levelParams := [], type := mkConst ``Nat, value := mkConst ``True.intro, isUnsafe := false, all := [`Unchecked.n] })
   addDecl (.thmDecl { name := `Unchecked.t, levelParams := [], type := mkConst ``False, value := mkConst ``True.intro, all := [`Unchecked.t] })
 """,
+    "Literal": "module\npublic theorem Literal.t : \"ab\".length = \"ab\".length := rfl\n",
+    "LiteralMid": "module\nimport Literal\npublic theorem LiteralMid.t : True := (fun _ => trivial) Literal.t\n",
     "FakePropext": "prelude\nset_option autoImplicit true\naxiom propext : (p : Prop) → p\n",
 }
 # name: source, exit status, texts that the output has, texts that it does not have
@@ -50,6 +52,8 @@ FILES = {
     "UseOpq": ("module\nimport Opq\ntheorem t : Opq.n = Opq.n := Opq.t\n", 0, ["not checked again: 1 theorem, 1 opaque constant ("], []),
     "UseUncheckedTheorem": ("module\nimport Unchecked\ntheorem t : False := Unchecked.t\n", (0, 1), ["not checked again: 1 theorem ("], []),
     "UseUncheckedOpaque": ("module\nimport Unchecked\ntheorem t : Unchecked.n = Unchecked.n := rfl\n", (0, 1), ["not checked again: 1 opaque constant ("], []),
+    # Only --deep reads the literal, in a module that the file does not see. No term there names `String`.
+    "UseLiteral": ("module\nimport LiteralMid\ntheorem t : True := LiteralMid.t\n", 0, ["not checked again: "], ["axioms:"]),
     "UseFake": ("prelude\nimport FakePropext\naxiom F : Prop\ntheorem t : F := propext F\n", 0, ["propext (not known to be Lean's) is used by: t"], []),
     "OwnAxiom": ("axiom own : False\ntheorem t : False := own\ntheorem u : True := trivial\n", 0, ["own is used by: t\n"], []),
     "Standard": ("theorem t (p q : Prop) (h : p ↔ q) : p = q := propext h\n", 0, [], ["axioms:", "not checked again"]),
@@ -120,6 +124,8 @@ SHARING = {
     # Nothing says which of the two proofs the file rests on.
     "Twins": ("module\nimport Twin1\nimport Twin2\ntheorem x : True := Twin.h\n",
               (0, "not checked again: 2 theorems ("), (1, "rejected by the kernel: Twin.h:")),
+    "TwinsTurned": ("module\nimport Twin2\nimport Twin1\ntheorem x : True := Twin.h\n",
+                    (0, "not checked again: 2 theorems ("), (1, "rejected by the kernel: Twin.h:")),
     "DuplicateWhere": ("module\nimport Other\ndef f : Nat := g 1 where g (n : Nat) : Nat := n\n", *[(1, DUPLICATE.format("f.g"))] * 2),
     "DuplicateField": ("module\nimport Other\nclass C (n : Nat) where\n  x : Nat\n", *[(1, DUPLICATE.format("C.x"))] * 2),
     "DuplicateParent": ("module\nimport Other\nstructure C where\n  y : Nat\nstructure D extends C where\n  x : Nat\n",

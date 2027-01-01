@@ -4,6 +4,43 @@ namespace loeb.elab
 // one, and so can a file and a module that it does not see. `ConstInfo.home` says where a constant
 // comes from, and a name inside an import means what that module sees.
 
+/// What the loaded modules of a file with the `module` keyword see of each other. Places are those
+/// in `ModuleState.images`, where a module comes after everything that it exports.
+pub struct ModuleSight {
+    at: Map<u64,u64> = Map.new(),
+    /// The names of all imports of each module, and the places of the modules that it exports, as bits.
+    imports: Vec<Vec<u64>> = [], exports: Vec<Vec<u64>> = [],
+}
+
+/// Add the next module, with the name, `importAll` and `isExported` of each import.
+pub fn ModuleSight.add(mut v: ModuleSight,module: u64,deps: Vec<(u64,bool,bool)>) {
+    let place = v.exports.len()
+    let bits: Vec<u64> = Vec.filled(place/64+1,0u64)
+    bits[place/64] = 1 << (place%64)
+    for dep in deps {
+        if !dep.2 { continue }
+        if v.at.get_cloned(dep.0) is .Some(i) { for j in 0..v.exports[i].len() { bits[j] = bits[j] | v.exports[i][j] } }
+    }
+    v.at.insert(module,place)
+    v.imports.push([dep.0 for dep in deps])
+    v.exports.push(move bits)
+}
+
+/// Whether loaded modules alone show that `home` sees `module`. It can see it in another way too.
+pub fn ModuleSight.shows(v: ModuleSight,home: u64,module: u64) -> bool {
+    if home == module { return true }
+    let Option.Some(from) = v.at.get_cloned(home) else { return false }
+    let Option.Some(to) = v.at.get_cloned(module) else { return false }
+    for dep in v.imports[from] {
+        if v.at.get_cloned(dep) is .Some(i) && to/64 < v.exports[i].len() && (v.exports[i][to/64] >> (to%64)) & 1 == 1 { return true }
+    }
+    false
+}
+
+/// Whether a name is enough to find an import: the importer saw every module, and it refuses two
+/// that declare one name, unless both prove the same theorem.
+priv fn module_by_name(s: State) -> bool { s.modules.import_mode != .Some(false) || s.modules.private_root_only }
+
 /// The modules below the source with their private parts, while a closure of imports is read.
 priv struct ModuleIndex {
     /// The modules that the source sees, by their place in `ModuleState.images`, and the others.
@@ -81,6 +118,7 @@ priv fn index_list(mut s: State,mut x: ModuleIndex,module: u64) needs { std.sys.
 /// Whether the module `home` sees `module`. As in Lean's `importModulesCore` it sees its imports and
 /// what these export, and all imports of an `import all`. A file without `module` sees everything.
 priv fn index_sees(mut s: State,mut x: ModuleIndex,home: u64,module: u64) -> bool needs { std.sys.Fs } fails { ElabError } {
+    if s.modules.sight.shows(home,module) { return true }
     index_view(mut s,mut x,home)?
     x.views.get_view(home) is .Some(view) && view.contains(module)
 }
@@ -111,32 +149,56 @@ priv fn index_view(mut s: State,mut x: ModuleIndex,home: u64) needs { std.sys.Fs
 priv fn index_find(mut s: State,mut x: ModuleIndex,home: u64,n: u64) -> Vec<(u64,u64)> needs { std.sys.Fs } fails { ElabError } {
     if !x.complete {
         if s.modules.constants.get_cloned(n) is .Some((image,at)) && s.modules.owners.get_cloned(image) is .Some(module) &&
-            (home == 0 || index_sees(mut s,mut x,home,module)?) { return [(module,at)] }
+            (home == 0 || module_by_name(s) || index_sees(mut s,mut x,home,module)?) { return [(module,at)] }
         if home != 0 { index_search(mut s,mut x,home,n)? }
     }
     let all = x.places.get_cloned(n) ?? []
     if all.len() < 2 { return all }
     let near: Vec<(u64,u64)> = []
     for p in all { if if home == 0 { x.images.contains(p.0) } else { index_sees(mut s,mut x,home,p.0)? } { near.push(p) } }
-    if near.is_empty() { all } else { near }
+    if near.is_empty() && home != 0 {
+        // Something between the two exports it without showing it. Only one of them can be meant.
+        for p in all { if index_below(mut s,mut x,home,p.0)? { near.push(p) } }
+        if near.len() > 1 { fail .Unsupported("${s.names.show(n)} in an import of several modules that have it") }
+    }
+    near
 }
 
-/// Read modules until one that `home` sees has `n`. A declaration can also name a private constant
-/// of a module that `home` does not see, because an exported type can have one.
+/// Whether `module` is below `home` in any way.
+priv fn index_below(mut s: State,mut x: ModuleIndex,home: u64,module: u64) -> bool needs { std.sys.Fs } fails { ElabError } {
+    let todo: Vec<u64> = [home]
+    let seen: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let m = todo.pop() ?? break
+        if m == module { return true }
+        if !seen.insert(m) { continue }
+        for dep in index_imports(mut s,mut x,m)? { todo.push(dep.0) }
+    }
+    false
+}
+
+/// Read modules until one that `home` sees has `n`. A declaration can also name a constant that
+/// `home` does not see, because an exported type can have one. Then all modules below it are read.
 priv fn index_search(mut s: State,mut x: ModuleIndex,home: u64,n: u64) needs { std.sys.Fs } fails { ElabError } {
     index_list(mut s,mut x,home)?
     index_view(mut s,mut x,home)?
     let near = if x.views.get_view(home) is .Some(view) { view.items_view().to_vec() } else { [] }
     for p in x.places.get_cloned(n) ?? [] { if near.contains(p.0) { return } }
+    // The name of a private constant has its module.
+    if module_private_home(mut s,n) is .Some(module) && (near.contains(module) || x.images.contains(module)) {
+        index_list(mut s,mut x,module)?
+        if (x.places.get_cloned(n) ?? []).any({ p => p.0 == module }) { return }
+    }
+    for module in near {
+        index_list(mut s,mut x,module)?
+        if (x.places.get_cloned(n) ?? []).any({ p => p.0 == module }) { return }
+    }
     let todo = near.clone()
     let seen: Set<u64> = Set.new()
-    let i = 0u64
-    while i < todo.len() {
-        let module = todo[i]
-        i += 1
+    while !todo.is_empty() {
+        let module = todo.pop() ?? break
         if !seen.insert(module) { continue }
         index_list(mut s,mut x,module)?
-        for p in x.places.get_cloned(n) ?? [] { if p.0 == module { return } }
         for dep in index_imports(mut s,mut x,module)? { todo.push(dep.0) }
     }
 }
@@ -182,11 +244,13 @@ priv fn index_refs(mut s: State,mut x: ModuleIndex,home: u64,n: u64) -> Vec<u64>
     }
     let out: Vec<u64> = []
     for (module,at) in index_find(mut s,mut x,home,n)? {
-        let id = index_const(mut s,mut x,module,at,n)?
-        out.push(id)
-        if visible == .Some(id) || (module == home && !(visible is .Some(v) && out[0] == v)) { out.swap(0,out.len()-1) }
+        out.push(index_const(mut s,mut x,module,at,n)?)
     }
+    if out.is_empty() { return out }
+    let known = bridge_const_id(s,n,home)
+    let first = (if known is .Some(id) { out.find_index { i => i == id } } else { Option<u64>.None }) ?? out.find_index { i => s.env.consts[i].home == home } ?? 0
+    out.swap(0,first)
     for i in 1..out.len() { let _ = s.modules.kernel_private.twins.insert(out[i]) }
-    if home != 0 && !out.is_empty() && visible != .Some(out[0]) { s.modules.kernel_private.refs.insert((home,n),out[0]) }
+    if home != 0 && known != .Some(out[0]) { s.modules.kernel_private.refs.insert((home,n),out[0]) }
     out
 }
