@@ -263,7 +263,9 @@ private def newConstants (env ext : Environment) : Except Name (Array AuxTheorem
   let lemmas := (auxLemmasExt.getState ext).lemmas
   let mut out := #[]
   for (n,c) in ext.toKernelEnv.constants.map₂.toList do
-    if (old.find? n).isSome then continue
+    -- The kernel also knows what the proof of an earlier theorem made on its own branch. This one
+    -- made it again when it is on the branch of `ext` only.
+    if (old.find? n).isSome && (env.containsOnBranch n || !ext.containsOnBranch n) then continue
     if let .defnInfo d := c then
       unless d.hints matches .abbrev && d.safety matches .safe do throw n
       let (kind, data) ←
