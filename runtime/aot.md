@@ -39,8 +39,12 @@ Blood is as direct as the code from C would be.
   the file. The same must hold for every module that the translated code calls into. This is asked
   once for a module, when its first function is needed, so it needs no import. Lean's IR stays callable under a second
   name.
+* **Memory.** `Vm.spare` keeps the buffers of released objects by their size, so most new objects
+  need no call of the allocator. The arguments of externs and closures are slices of the caller's stack.
 * **From native code to the interpreter.** `aot_call` and `aot_apply` call what has no translation:
   constants, functions of Mathlib and of the file, and what the list does not have.
+* **From Löb's externs to Lean's functions.** `LeanCall` (`aot_call.blood`) has two layers: with the
+  host the call uses the translation, and in `Vm.call`, which has no host, it is interpreted.
 
 ## What must be equal
 
@@ -97,66 +101,79 @@ runs. A second build after a change outside of the generated code reuses the com
 `loeb.aot_check.main` runs calls whose results Lean has written: translated, interpreted, and with a
 limit of two translated calls. It compares the results with Lean and the heartbeats with each other.
 
-## Measured (M1 Pro, Blood 0.0.28, base 86ec84a)
+## Measured (M1 Pro, Blood 0.0.28)
 
-The machine had other work, so compare the instructions. The output is the same in each pair.
+Millions of instructions for one more theorem of the same kind, from files with different numbers
+of copies of the goals in `aot_goals.py`, so the start of the program and the imports are not in it. *Interpreted*
+is commit 0fee5de with `LOEB_AOT=0`, *translated* is 8cad85e0, and *flat pool* is 1b3212e9, the same with the
+objects as words in one vector (branch `exp/flat-pool-runtime`). Two runs differ by up to 3% for the large goals
+and by up to 20% for those below 300.
 
-| File | Instructions translated | Interpreted | Lean | CPU translated | Interpreted | Lean |
-| --- | --- | --- | --- | --- | --- | --- |
-| `Mathlib/Logic/Function/Basic.lean` | 94.6 G | 233.3 G | 12.2 G | 11.8 s | 27.3 s | 2.9 s |
-| `Mathlib/Logic/Relation.lean` | 247.6 G | 550.3 G | 12.2 G | 33.9 s | 61.3 s | 2.8 s |
-| `Mathlib/Data/List/Basic.lean` | 333.5 G | 935.2 G | 26.5 G | 46.1 s | 87.3 s | 5.5 s |
+| Goal | Lean | Interpreted | Translated | Flat pool |
+| --- | ---: | ---: | ---: | ---: |
+| `omega1` | 87 | 1,519 | 446 | 407 |
+| `linarith1` | 140 | 3,235 | 732 | 679 |
+| `grind1` | 1,928 | 114,993 | 21,188 | 18,825 |
+| `grind2` | 799 | 68,132 | 8,571 | 6,740 |
+| `aesop1` | 47 | 554 | 251 | 242 |
+| `aesop2` | 88 | 1,533 | 517 | 485 |
+| `ring1` | 223 | 2,521 | 822 | 738 |
+| `ring2` | 247 | 1,904 | 824 | 756 |
+| `ring3` | 231 | 1,846 | 741 | 712 |
+| `normnum1` | 26 | 367 | 194 | 135 |
+| `normnum2` | 61 | 1,462 | 390 | 371 |
+| `normnum3` | 24 | 211 | 162 | 180 |
+| `gcongr1` | 100 | 3,666 | 715 | 649 |
+| `gcongr2` | 87 | 3,220 | 642 | 591 |
+| `positivity1` | 84 | 2,144 | 552 | 491 |
+| `positivity2` | 99 | 4,047 | 767 | 684 |
+| `fieldsimp1` | 107 | 2,674 | 680 | 619 |
+| `linarith2` | 176 | 5,528 | 1,114 | 963 |
+| `nlinarith1` | 311 | 10,602 | 2,062 | 1,689 |
+| `nlinarith2` | 949 | 25,899 | 5,227 | 4,647 |
+| `nlinarith3` | 322 | 11,160 | 2,087 | 1,847 |
 
-The interpreted runs are from the commit before the merge of the base. The list has 1,576 functions
-and covers 97% of the steps. They become 4.8 MB of Blood in 22 files. The build takes 62 s and
-3.0 GB, and the program has 12 MB instead of 5 MB.
+Whole files, in thousands of millions of instructions. The output is the same in every column.
 
-### What native tactics of Mathlib can win
+| File of Mathlib | Interpreted, flat pool | Translated | Flat pool |
+| --- | ---: | ---: | ---: |
+| `Logic/Function/Basic.lean` | 150.9 | 55.9 | 53.4 |
+| `Logic/Relation.lean` | 314.0 | 85.5 | 70.1 |
+| `Data/List/Basic.lean` | 613.3 | 147.0 | 132.7 |
 
-Lean interprets the tactics of Mathlib, and has its own library as machine code. The time in Lean's
-interpreter itself is the most that native tactics can save. Samples of Lean on files with 25 to 150
-theorems, without waiting threads: `nlinarith` 25% and 16%, `aesop` 21%, `linarith` 17%, `gcongr` 13%,
-`positivity` 9%, `ring` 9%, `norm_num` 9%. In Löb only 0 to 3.3% of the steps of a tactic are in
-functions from outside of Lean's library. So native tactics alone make at most 1.1 to 1.34 times
-Lean's speed, and only when everything else is as fast as in Lean.
+The first request in a file also pays for the start of Lean's session and for the earlier commands of the file, which
+the session gets then. In `Algebra/Lie/BaseChange.lean` this was 92 of the 107 thousand millions of the first
+`grind`.
 
-### One more theorem for each tactic
+The build without any cache takes 65 s and 263 s of processor time on a machine with nothing else to do, and
+5.4 GB of memory. The limit is 6 GB. The peak is after the type check, when the compiler has the whole
+program in memory and makes the LLVM code: half as large files need 5.2 GB, and four workers in place
+of ten need 5.1 GB and half more time. With the tactics of Mathlib the build takes 48% more processor time and
+1.4 GB more, for 6% fewer instructions, so they are not in the default build.
 
-`runtime/aot_goals.py` proves each goal in a file with few and with many copies. The difference is the
-cost of one theorem, without the start. Instructions; Lean and Löb prove all 20 goals. `simp1` is not
-in the table: Löb proves it without compiled code, and the cost is below what can be measured.
+### What the cost is made of
 
-| Goal | Lean | Löb, translated | Ratio |
-| --- | --- | --- | --- |
-| `aesop1` | 47 M | 446 M | 10 |
-| `aesop2` | 88 M | 823 M | 9 |
-| `fieldsimp1` | 107 M | 5473 M | 51 |
-| `gcongr1` | 100 M | 4989 M | 50 |
-| `gcongr2` | 87 M | 2036 M | 23 |
-| `linarith1` | 140 M | 6285 M | 45 |
-| `linarith2` | 176 M | 7441 M | 42 |
-| `nlinarith1` | 311 M | 9271 M | 30 |
-| `nlinarith2` | 949 M | 14570 M | 15 |
-| `nlinarith3` | 322 M | 9082 M | 28 |
-| `normnum1` | 26 M | 1186 M | 45 |
-| `normnum2` | 61 M | 5631 M | 92 |
-| `normnum3` | 24 M | 4881 M | 203 |
-| `omega1` | 87 M | 5284 M | 61 |
-| `positivity1` | 84 M | 5513 M | 66 |
-| `positivity2` | 99 M | 6476 M | 66 |
-| `ring1` | 223 M | 2912 M | 13 |
-| `ring2` | 247 M | 2876 M | 12 |
-| `ring3` | 231 M | 5047 M | 22 |
+Samples of the files with many copies, without the start, before the changes to the memory below.
+*Tactic* is Lean's code and the externs that it calls; *copies* are the copies of the `State` and the
+kernel in `command_replay_attempts`; *trial* is the check of the answer in the copied kernel.
 
-Most of this is not the tactic. After the start, 76 to 88% of the samples of `omega1`, `positivity1` and
-`linarith1` are in `kernel_add`: `add_value` (lean_add_decl.blood) makes a new kernel for each
-declaration that Lean's code adds, and this kernel checks all imported dependencies again. In
-`normnum2`, 64% is the same for a request: `command_replay_attempts` checks the answer in a copy of the
-kernel and drops the copy.
+| Goal | Tactic | Kernel in `addDecl` | Trial | Copies | Native elaboration | Mirror | Accept |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `omega1` | 40% | 11% | 9% | 20% | 2% | 7% | 7% |
+| `linarith1` | 63% | 0% | 3% | 18% | 3% | 4% | 4% |
+| `grind1` | 56% | 28% | 5% | 2% | 0% | 2% | 6% |
+| `grind2` | 91% | 1% | 0% | 6% | 0% | 2% | 1% |
+| `aesop2` | 64% | 0% | 1% | 26% | 4% | 3% | 1% |
+| `ring1` | 42% | 0% | 3% | 20% | 17% | 5% | 3% |
+| `normnum1` | 17% | 0% | 2% | 61% | 6% | 11% | 1% |
+| `gcongr1` | 63% | 0% | 14% | 14% | 2% | 3% | 4% |
+| `nlinarith2` | 84% | 0% | 8% | 1% | 2% | 1% | 2% |
 
-Five goals were also measured with the functions of `aot_mathlib.txt` translated: `linarith2`,
-`nlinarith1`, `nlinarith2` and `ring1` need 5 to 11% fewer instructions, and `aesop2` 40% fewer. That
-build takes 93 s.
+Inside of the tactic no single function is large any more. What remains is the price of each
+operation on an object: a `Value` has 16 bytes, an object is a slot of 80 bytes and one or two vectors, and
+each access checks the slot, the kind and the index. A small program that inserts into a tree and
+drops it takes 650 ms with this layout and 270 ms when the objects are words in one vector, with the
+same checks (2.4 times).
 
 ## Open
 
