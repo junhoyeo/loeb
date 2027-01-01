@@ -8,7 +8,8 @@
 
 `add` stores which files a run verified and what it found, in bench/elab/wrong-types.json, and renders
 wrong-types.md. Nothing in the two files is written by hand. A file without a verdict (limit, crash)
-is not evidence that it has no wrong type, so it does not count as sampled.
+is not evidence that it has no wrong type, so it does not count as sampled. A finding is over only when
+the declaration is identical to Lean's: one that fails or is rejected later is named apart.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -17,13 +18,15 @@ from pathlib import Path
 import re
 import subprocess
 
-from compare import HERE
+from compare import CHECKED, HERE
 from library_report import type_rows
 from render_report import table
-from type_audit import ALARM
+from type_audit import ALARM, EQUAL
 
 DATA = HERE/"wrong-types.json"
 ORDER, NOT_COMPARED = "order of universe parameters", "not compared"
+IDENTICAL, WRONG, ABSENT = "identical", "still another type", "no longer produced"
+RIGHT_TYPE, UNDECIDED, NO_STATE = "right type, not identical", "not decided", "not recorded"
 # Assigned by the orchestrator. Every other owner is a guess and carries a question mark.
 ASSIGNED = {"Init.Data.Slice.Lemmas": "do", "Init.Data.Iterators.Lemmas.Combinators.FilterMap": "do",
             "Mathlib.Computability.TuringMachine.StackTuringMachine": "inductive",
@@ -43,13 +46,25 @@ def owner(module, name, difference):
 
 
 def order(commits):
-    """The recorded commits from old to new, by commit time."""
-    time = {c: int(subprocess.check_output(["git", "-C", HERE, "log", "-1", "--format=%ct", c], text=True)) for c in commits}
-    return sorted(commits, key=lambda c: (time[c], c))
+    """The recorded commits from old to new; `commits` maps each one to its time, as a clone may not have them all."""
+    return sorted(commits, key=lambda c: (commits[c], c))
 
 
-def record(directories):
-    verified, other, found = [], {}, []
+def state(name, unmatched, types):
+    """What became of a declaration in one run: `unmatched` has its verdict, `types` the category of a different type."""
+    if name not in unmatched:
+        return IDENTICAL
+    result, reason = unmatched[name]
+    if types.get(name) == ALARM:
+        return WRONG
+    if result in ("error", "unsupported", "not reached"):
+        return ABSENT+(f" ({' '.join(reason.split())[:120]})" if reason else f" ({result})")
+    return RIGHT_TYPE if result == CHECKED or types.get(name) == EQUAL else UNDECIDED
+
+
+def record(directories, known=()):
+    """The findings of a run, and the state of every declaration in `known` whose file it verified."""
+    verified, other, found, states = [], {}, [], []
     for p in sorted(p for d in directories for p in Path(d).rglob("[A-Z]*.json")):
         r = json.loads(p.read_text())
         if r["status"] != "ok" or r.get("unverified"):
@@ -58,7 +73,10 @@ def record(directories):
         verified.append(r["module"])
         found += [dict(module=r["module"], name=x["name"], kernel=x["kernel"], difference=x.get("difference", NOT_COMPARED))
                   for x in type_rows(r) if x["category"] == ALARM]
-    return dict(verified=verified, other=other, wrong=found)
+        types = {x["name"]: x["category"] for x in type_rows(r)}
+        names = {n for m, n in known if m == r["module"]} | {x["name"] for x in found if x["module"] == r["module"]}
+        states += [dict(module=r["module"], name=n, state=state(n, r["unmatched"], types) if "unmatched" in r else NO_STATE) for n in sorted(names)]
+    return dict(verified=verified, other=other, wrong=found, states=states)
 
 
 def read_kinds(text):
@@ -97,48 +115,61 @@ def summary(runs, ranked):
     for run in runs:
         for m in run["verified"]:
             measured[m].add(run["commit"])
-    for (module, _), row in rows.items():
+    states = {(r["commit"], x["module"], x["name"]): x["state"] for r in runs for x in r["states"]}
+    for (module, name), row in rows.items():
         last = max(measured[module], key=ranked.index)
         row.update(samples=sorted(row["samples"]), wrong_on=sorted(row["wrong_on"], key=ranked.index), last_measured=last,
-                   wrong_now=last in row["wrong_on"], owner=owner(module, row["name"], row["difference"]))
+                   state=states.get((last, module, name), NO_STATE), owner=owner(module, row["name"], row["difference"]))
     return [rows[k] for k in sorted(rows)]
 
 
 def count(runs, commit):
-    """N declarations in M of K files on one commit, the files without a verdict, and N by kind."""
+    """N declarations in M of K files on one commit, the files without a verdict, N by kind, and the earlier
+    findings that the commit no longer produces."""
     here = [r for r in runs if r["commit"] == commit]
     wrong = {(w["module"], w["name"]): w["difference"] for r in here for w in r["wrong"]}
     verified = {m for r in here for m in r["verified"]}
-    return len(wrong), len({m for m, _ in wrong}), len(verified), len({m for r in here for m in r["other"]}-verified), Counter(wrong.values())
+    absent = {(x["module"], x["name"]) for r in here for x in r["states"] if x["state"].startswith(ABSENT)}
+    return len(wrong), len({m for m, _ in wrong}), len(verified), len({m for r in here for m in r["other"]}-verified), Counter(wrong.values()), len(absent)
 
 
 def sentence(runs, commit):
-    n, m, k, without, kinds = count(runs, commit)
+    n, m, k, without, kinds, absent = count(runs, commit)
     return (f"{n} declaration{'s' * (n != 1)} in {m} of {k} sampled files on commit {commit[:8]} {'has' if n == 1 else 'have'} "
             "a type that differs from Lean's"
             + (f"; {kinds[ORDER]} of them only in the order of their universe parameters" if n else "")
             + (f"; for {kinds[NOT_COMPARED]} the kind of difference was not compared" if kinds[NOT_COMPARED] else "")
+            + (f"; {absent} more that had one on an earlier commit {'is' if absent == 1 else 'are'} no longer produced (failed or rejected)" if absent else "")
             + (f"; {without} more files have no verdict." if without else "."))
 
 
 def render(data):
-    ranked = order({r["commit"] for r in data["runs"]})
+    ranked = order({r["commit"]: r["time"] for r in data["runs"]})
     rows, newest = data["declarations"], ranked[-1]
     runs, later = fill(data["runs"], data["kinds"]), sorted({k["commit"][:8] for k in data["kinds"]})
-    now = [r for r in rows if r["wrong_now"]]
+    ended = [(WRONG, "Still another type", ""),
+             (ABSENT, "No longer produced", "The command fails, the kernel rejects it, or it is not reached. This is not a fix."),
+             (RIGHT_TYPE, "Right type, not identical", "The type is Lean's or equal to it for Lean's kernel, but the declaration is not identical to Lean's."),
+             (UNDECIDED, "Not decided", "The type differs, and the kernel comparison gave no verdict."),
+             (NO_STATE, "Not recorded", "The run has no record by name."), (IDENTICAL, "Identical to Lean's now", "")]
+    groups = {s: [r for r in rows if r["state"].startswith(s)] for s, _, _ in ended}
     parts = ["# Declarations with a wrong type",
              "Löb accepted these declarations, but Lean's kernel does not find their type equal to the type that Lean gives "
              "the same source. Written by `wrong_types.py` from the records of the surveys.",
-             f"**{sentence(runs, newest)}** All {len(rows)} that any recorded run ever found are below; {len(now)} were "
-             "still wrong when their file was last measured.",
+             f"**{sentence(runs, newest)}** All {len(rows)} that any recorded run ever found are below. When their "
+             "file was last measured: "+", ".join(f"{len(groups[s])} {s}" for s, _, _ in ended if groups[s])+".",
              "## What was measured",
-             table([["Commit", "Sample", "Files with a verdict", "Files without", "Wrong types"],
-                    *[[f"`{r['commit'][:8]}`", r["sample"], len(r["verified"]), len(r["other"]), len(r["wrong"])]
+             table([["Commit", "Sample", "Files with a verdict", "Files without", "Wrong types", "Earlier ones no longer produced"],
+                    *[[f"`{r['commit'][:8]}`", r["sample"], len(r["verified"]), len(r["other"]), len(r["wrong"]), sum(x["state"].startswith(ABSENT) for x in r["states"])]
                       for r in sorted(data["runs"], key=lambda r: (-ranked.index(r["commit"]), r["sample"]))]])]
-    for title, some in (("## Still wrong", now), ("## Right when last measured", [r for r in rows if not r["wrong_now"]])):
-        parts += [title, table([["Module", "Declaration", "Difference", "Sample", "Owner", "Last measured"],
-                                *[[r["module"], f"`{r['name']}`", r["difference"], ", ".join(r["samples"]), r["owner"],
-                                   f"`{r['last_measured'][:8]}`"] for r in some]]) if some else "None."]
+    for key, title, text in ended:
+        if groups[key]:
+            detail = key == ABSENT
+            parts += [f"## {title}", *([text] if text else []),
+                      table([["Module", "Declaration", "Difference", "Sample", "Owner", "Last measured", *(["Now"] if detail else [])],
+                             *[[r["module"], f"`{r['name']}`", r["difference"], ", ".join(r["samples"]), r["owner"],
+                                f"`{r['last_measured'][:8]}`", *([r["state"][len(ABSENT)+2:-1]] if detail else [])] for r in groups[key]]])]
+    parts.append("## The columns")
     parts.append("- \"Order of universe parameters\": the statement is Lean's, only the list of its universe parameters is ordered "
                  "differently, so explicit universes `foo.{u, v}` mean something else.\n"
                  "- \"Another type\": the types still differ after the universe parameters are matched by position.\n"
@@ -167,8 +198,8 @@ def main():
                                             modules=sorted({r["module"] for r in data["declarations"]})), indent=1)+"\n")
         return
     if args.action == "sentence":
-        full = [x["commit"] for x in data["runs"] if not args.commit or x["commit"].startswith(args.commit)]
-        print(sentence(fill(data["runs"], data["kinds"]), order(set(full))[-1]))
+        full = {x["commit"]: x["time"] for x in data["runs"] if not args.commit or x["commit"].startswith(args.commit)}
+        print(sentence(fill(data["runs"], data["kinds"]), order(full)[-1]))
         return
     commit = subprocess.check_output(["git", "-C", HERE, "rev-parse", "--verify", args.commit+"^{commit}"], text=True).strip()
     runs, kinds = data["runs"], data["kinds"]
@@ -179,11 +210,13 @@ def main():
         names = {(k["module"], k["name"]) for k in new}
         kinds = sorted([k for k in kinds if (k["module"], k["name"]) not in names]+new, key=lambda k: (k["module"], k["name"]))
     else:
-        run = dict(commit=commit, sample=args.sample, **record(args.directories))
+        time = int(subprocess.check_output(["git", "-C", HERE, "log", "-1", "--format=%ct", commit], text=True))
+        run = dict(commit=commit, time=time, sample=args.sample,
+                   **record(args.directories, [(r["module"], r["name"]) for r in data["declarations"]]))
         if not run["verified"]:
             raise SystemExit("no file with a verdict")
         runs = [r for r in runs if (r["commit"], r["sample"]) != (commit, args.sample)]+[run]
-    ranked = order({r["commit"] for r in runs})
+    ranked = order({r["commit"]: r["time"] for r in runs})
     runs.sort(key=lambda r: (ranked.index(r["commit"]), r["sample"]))
     data = dict(declarations=summary(fill(runs, kinds), ranked), kinds=kinds, runs=runs)
     DATA.write_text(json.dumps(data, ensure_ascii=False, indent=1)+"\n")
