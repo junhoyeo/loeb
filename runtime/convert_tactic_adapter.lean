@@ -103,6 +103,8 @@ structure Answer where
   remaining : Array Residual
   aux : Array AuxTheorem
   auxIdx : Nat
+  /-- The first error that the code logged without an exception, or the empty string. -/
+  logged : String
 
 /-- The reserved name that Lean makes `n` for: `n` itself, or a prefix as in `m.splitter._sparseCasesOn_1`. -/
 def reservedOwner? (env : Environment) : Name → Option Name
@@ -326,6 +328,8 @@ where
     Lean's names for them. Other new constants, and those of an `example`, are inlined. -/
 unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Bool)
     (scope : DispatchScope) (stx : Syntax) (isTerm : Bool) (hasExpected : Bool) : IO Answer := do
+  -- Why the bridge has no answer. That is not an error of the tactic, which would reject the file.
+  let gap ← IO.mkRef (none : Option String)
   let r ← scopedMeta env scope do
     let ctx : Elab.Term.Context := {declName? := if scope.declName.isAnonymous then none else some scope.declName}
     if isTerm then
@@ -346,22 +350,37 @@ unsafe def runRegistered (env : Environment) (target : Expr) (hidden : Array Boo
         pure r
       let val ← instantiateMVars val
       let ty ← instantiateMVars (← inferType val)
-      if hasExpected && goals.isEmpty then unless ← isDefEq ty body do throwError "compiled result has wrong type"
+      if hasExpected && goals.isEmpty then unless ← isDefEq ty body do
+        gap.set (some "compiled result has wrong type")
+        return none
       let val ← mkLambdaFVars xs val (usedLetOnly := false) (generalizeNondepLet := false)
       let ty ← mkForallFVars xs ty (usedLetOnly := false) (generalizeNondepLet := false)
       if val.hasMVar || ty.hasMVar || val.hasFVar || ty.hasFVar || val.hasSorry || ty.hasSorry then
         -- Lean's tactics log an error of a nested proof and go on with `sorry`.
         for msg in (← Core.getMessageLog).toList do
           if msg.severity matches .error then throwError "incomplete compiled result: {msg.data}"
-        throwError "incomplete compiled result"
-      return some (val,ty,goals)) #[] hidden.size
-    let some (val,ty,goals) := out | return none
+        gap.set (some "incomplete compiled result")
+        return none
+      let error? := (← Core.getMessageLog).toList.find? (·.severity matches .error)
+      let logged ← match error? with
+        | some msg => do
+          let text ← msg.data.toString
+          pure (if text.isEmpty then "error without a text" else text)
+        | none => pure ""
+      return some (val,ty,goals,logged)) #[] hidden.size
+    let some (val,ty,goals,logged) := out | return none
     let auxIdx := (← getDeclNGen).idx
     if !scope.declName.isAnonymous then
       if let some aux := newTheorems (← getEnv) ext then
-        if aux.any fun d => d.type.hasSorry || d.value.hasSorry then throwError "incomplete compiled result"
-        return some ⟨val, ty, goals, aux, auxIdx⟩
-    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx⟩
+        if aux.any fun d => d.type.hasSorry || d.value.hasSorry then
+          gap.set (some "incomplete compiled result")
+          return none
+        return some ⟨val, ty, goals, aux, auxIdx, logged⟩
+    let old := (← getEnv).toKernelEnv
+    for (n, c) in ext.toKernelEnv.constants.map₂.toList do
+      if c matches .axiomInfo _ && (old.find? n).isNone then gap.set (some s!"a tactic adds the axiom {n}")
+    return some ⟨← unfoldDeclsFrom ext val, ← unfoldDeclsFrom ext ty, goals, #[], auxIdx, logged⟩
+  if let some text ← gap.get then throw <| IO.Error.unsupportedOperation 0 text
   let some answer := r | throw <| IO.Error.unsupportedOperation 0 s!"unhandled syntax or residual goals: {stx.getKind}"
   return answer
 
