@@ -1,0 +1,460 @@
+namespace loeb.elab
+
+// Native Blood implementation of Mathlib's `push_neg`, `push Not`, and `by_contra!`.
+//
+// Builds standard kernel-verified `Iff` proofs using `Classical.not_not`, `not_and`, `not_or`,
+// `Classical.not_imp`, `Classical.not_forall`, `not_exists`, `not_le`, `not_lt`, `not_ne_iff`,
+// `forall_congr'`, `exists_congr`, `and_congr`, `or_congr`, and `imp_congr`.
+// Any unsupported shape or option fails with `ElabError.Unsupported` so `native_arith_tactic`
+// rolls back cleanly and delegates to the compiled Lean runtime.
+
+priv fn pn_iff_refl(mut s: State, p: u64) -> u64 fails { ElabError } {
+    tactic_constant_app(mut s, "Iff.rfl", [], [p])?
+}
+
+priv fn pn_iff_trans(mut s: State, mut cache: Map<u64, u64>, p1: u64, p2: u64, stx: u64) -> u64 fails { ElabError } {
+    native_mk_app_cached(mut s, mut cache, "Iff.trans", [], [p1, p2], stx)?
+}
+
+priv fn pn_mk_not(mut s: State, p: u64) -> u64 fails { ElabError } {
+    tactic_constant_app(mut s, "Not", [], [p])?
+}
+
+priv fn pn_mk_iff_from_eq(mut s: State, mut cache: Map<u64, u64>, eq_pf: u64, stx: u64) -> u64 fails { ElabError } {
+    native_mk_app_cached(mut s, mut cache, "iff_of_eq", [], [eq_pf], stx)?
+}
+
+priv fn pn_beta_body(mut s: State, lam_or_body: u64, x: u64) -> u64 {
+    match s.terms.at(lam_or_body) {
+        .Lam { body, .. } => s.terms.instantiate(body, [x]),
+        _ => s.terms.apps(lam_or_body, [x]),
+    }
+}
+
+/// Push a single leading `Not` through `p`, returning `(p', pf : Not p ↔ p')` if progress was made.
+priv fn pn_push_not(mut s: State, mut cache: Map<u64, u64>, p0: u64, stx: u64) -> Option<(u64, u64)> fails { ElabError } {
+    s.tick()?
+    let p = instantiate_mvars(mut s, p0)?
+    // ¬ True ↔ False
+    if tactic_is_const(mut s, p, "True") {
+        if (try tactic_constant_app(mut s, "not_true_eq_false", [], [])) is .Ok(eq_pf) {
+            if (try pn_mk_iff_from_eq(mut s, mut cache, eq_pf, stx)) is .Ok(iff_pf) {
+                return .Some((meta_const(mut s, "False"), iff_pf))
+            }
+        }
+        return .None
+    }
+    // ¬ False ↔ True
+    if tactic_is_const(mut s, p, "False") {
+        if (try tactic_constant_app(mut s, "not_false_eq_true", [], [])) is .Ok(eq_pf) {
+            if (try pn_mk_iff_from_eq(mut s, mut cache, eq_pf, stx)) is .Ok(iff_pf) {
+                return .Some((meta_const(mut s, "True"), iff_pf))
+            }
+        }
+        return .None
+    }
+    // ¬ ¬ a ↔ a
+    if tactic_app_of(mut s, p, "Not", 1) is .Some(na) {
+        let a = na[0]
+        if (try native_mk_app_cached(mut s, mut cache, "Classical.not_not", [("a", a)], [], stx)) is .Ok(pf1) {
+            if pn_norm(mut s, mut cache, a, stx)? is .Some((a2, pf2)) {
+                return .Some((a2, pn_iff_trans(mut s, mut cache, pf1, pf2, stx)?))
+            }
+            return .Some((a, pf1))
+        }
+        return .None
+    }
+    // ¬ (a ∧ b) ↔ a → ¬ b
+    if tactic_app_of(mut s, p, "And", 2) is .Some(aa) {
+        let a = aa[0]
+        let b = aa[1]
+        if (try native_mk_app_cached(mut s, mut cache, "not_and", [("a", a), ("b", b)], [], stx)) is .Ok(pf1) {
+            let nb = pn_mk_not(mut s, b)?
+            let rhs = s.terms.mk(.Pi { name: s.name("_"), info: .Default, ty: a, body: nb })
+            if pn_norm(mut s, mut cache, rhs, stx)? is .Some((rhs2, pf2)) {
+                return .Some((rhs2, pn_iff_trans(mut s, mut cache, pf1, pf2, stx)?))
+            }
+            return .Some((rhs, pf1))
+        }
+        return .None
+    }
+    // ¬ (a ∨ b) ↔ ¬ a ∧ ¬ b
+    if tactic_app_of(mut s, p, "Or", 2) is .Some(oa) {
+        let a = oa[0]
+        let b = oa[1]
+        if (try native_mk_app_cached(mut s, mut cache, "not_or", [("p", a), ("q", b)], [], stx)) is .Ok(pf1) {
+            let na = pn_mk_not(mut s, a)?
+            let nb = pn_mk_not(mut s, b)?
+            let rhs = tactic_constant_app(mut s, "And", [], [na, nb])?
+            if pn_norm(mut s, mut cache, rhs, stx)? is .Some((rhs2, pf2)) {
+                return .Some((rhs2, pn_iff_trans(mut s, mut cache, pf1, pf2, stx)?))
+            }
+            return .Some((rhs, pf1))
+        }
+        return .None
+    }
+    // ¬ (a ≤ b) ↔ b < a
+    if tactic_app_of(mut s, p, "LE.le", 4) is .Some(la) {
+        let ty = la[0]
+        let a = la[2]
+        let b = la[3]
+        if (try native_mk_app_cached(mut s, mut cache, "not_le", [("α", ty), ("a", a), ("b", b)], [], stx)) is .Ok(pf) {
+            let iff_ty = infer_type(mut s, pf)?
+            if tactic_app_of(mut s, iff_ty, "Iff", 2) is .Some(ia) {
+                return .Some((ia[1], pf))
+            }
+        }
+        return .None
+    }
+    // ¬ (a < b) ↔ b ≤ a
+    if tactic_app_of(mut s, p, "LT.lt", 4) is .Some(la) {
+        let ty = la[0]
+        let a = la[2]
+        let b = la[3]
+        if (try native_mk_app_cached(mut s, mut cache, "not_lt", [("α", ty), ("a", a), ("b", b)], [], stx)) is .Ok(pf) {
+            let iff_ty = infer_type(mut s, pf)?
+            if tactic_app_of(mut s, iff_ty, "Iff", 2) is .Some(ia) {
+                return .Some((ia[1], pf))
+            }
+        }
+        return .None
+    }
+    // ¬ (a ≥ b) ↔ a < b (GE.ge a b is LE.le b a)
+    if tactic_app_of(mut s, p, "GE.ge", 4) is .Some(la) {
+        let ty = la[0]
+        let a = la[2]
+        let b = la[3]
+        if (try native_mk_app_cached(mut s, mut cache, "not_le", [("α", ty), ("a", b), ("b", a)], [], stx)) is .Ok(pf) {
+            let iff_ty = infer_type(mut s, pf)?
+            if tactic_app_of(mut s, iff_ty, "Iff", 2) is .Some(ia) {
+                return .Some((ia[1], pf))
+            }
+        }
+        return .None
+    }
+    // ¬ (a > b) ↔ a ≤ b (GT.gt a b is LT.lt b a)
+    if tactic_app_of(mut s, p, "GT.gt", 4) is .Some(la) {
+        let ty = la[0]
+        let a = la[2]
+        let b = la[3]
+        if (try native_mk_app_cached(mut s, mut cache, "not_lt", [("α", ty), ("a", b), ("b", a)], [], stx)) is .Ok(pf) {
+            let iff_ty = infer_type(mut s, pf)?
+            if tactic_app_of(mut s, iff_ty, "Iff", 2) is .Some(ia) {
+                return .Some((ia[1], pf))
+            }
+        }
+        return .None
+    }
+    // ¬ (a ≠ b) ↔ a = b
+    if tactic_app_of(mut s, p, "Ne", 3) is .Some(na) {
+        let ty = na[0]
+        let a = na[1]
+        let b = na[2]
+        if (try native_mk_app_cached(mut s, mut cache, "not_ne_iff", [("α", ty), ("a", a), ("b", b)], [], stx)) is .Ok(pf) {
+            let eq_ty = tactic_constant_app(mut s, "Eq", [term_type_level(mut s, ty)?], [ty, a, b])?
+            return .Some((eq_ty, pf))
+        }
+        return .None
+    }
+    // ¬ (a = b) ↔ a ≠ b (so dot-notation like `(hz i).symm` resolves `Ne.symm`)
+    if tactic_app_of(mut s, p, "Eq", 3) is .Some(ea) {
+        let ty = ea[0]
+        let a = ea[1]
+        let b = ea[2]
+        let u = term_type_level(mut s, ty)?
+        let ne_ty = tactic_constant_app(mut s, "Ne", [u], [ty, a, b])?
+        let not_eq = pn_mk_not(mut s, p)?
+        let pf = tactic_constant_app(mut s, "Iff.intro", [], [
+            not_eq, ne_ty,
+            s.terms.mk(.Lam { name: s.name("h"), info: .Default, ty: not_eq, body: s.terms.mk(.BVar(0)) }),
+            s.terms.mk(.Lam { name: s.name("h"), info: .Default, ty: ne_ty, body: s.terms.mk(.BVar(0)) }),
+        ])?
+        return .Some((ne_ty, pf))
+    }
+    // ¬ (∃ x : α, P x) ↔ ∀ x : α, ¬ P x
+    if tactic_app_of(mut s, p, "Exists", 2) is .Some(ea) {
+        let alpha = ea[0]
+        let pred = ea[1]
+        if (try native_mk_app_cached(mut s, mut cache, "not_exists", [("α", alpha), ("p", pred)], [], stx)) is .Ok(pf1) {
+            let bname = match s.terms.at(pred) { .Lam { name, .. } => name, _ => s.name("x") }
+            let old_ctx = s.ctx
+            let x = s.push_local(LocalDecl { name: bname, info: .Default, ty: alpha })
+            let body = pn_beta_body(mut s, pred, x)
+            let nb = pn_mk_not(mut s, body)?
+            let rhs = mk_pi(mut s, [x], nb)?
+            s.ctx = old_ctx
+            if pn_norm(mut s, mut cache, rhs, stx)? is .Some((rhs2, pf2)) {
+                return .Some((rhs2, pn_iff_trans(mut s, mut cache, pf1, pf2, stx)?))
+            }
+            return .Some((rhs, pf1))
+        }
+        return .None
+    }
+    // ¬ (a → b) ↔ a ∧ ¬ b  or  ¬ (∀ x : α, P x) ↔ ∃ x : α, ¬ P x
+    if s.terms.at(p) is .Pi { name, info, ty, body } {
+        let dep = s.terms.facts[body].loose > 0
+        if !dep && (try term_type_level(mut s, ty)) is .Ok(0) {
+            if (try native_mk_app_cached(mut s, mut cache, "Classical.not_imp", [("a", ty), ("b", body)], [], stx)) is .Ok(pf1) {
+                let nb = pn_mk_not(mut s, body)?
+                let rhs = tactic_constant_app(mut s, "And", [], [ty, nb])?
+                if pn_norm(mut s, mut cache, rhs, stx)? is .Some((rhs2, pf2)) {
+                    return .Some((rhs2, pn_iff_trans(mut s, mut cache, pf1, pf2, stx)?))
+                }
+                return .Some((rhs, pf1))
+            }
+            return .None
+        }
+        let u = term_type_level(mut s, ty)?
+        let pred = s.terms.mk(.Lam { name, info, ty, body })
+        if (try native_mk_app_cached(mut s, mut cache, "Classical.not_forall", [("α", ty), ("p", pred)], [], stx)) is .Ok(pf1) {
+            let old_ctx = s.ctx
+            let x = s.push_local(LocalDecl { name, info: .Default, ty })
+            let b_x = s.terms.instantiate(body, [x])
+            let nb_x = pn_mk_not(mut s, b_x)?
+            let npred = mk_lambda(mut s, [x], nb_x)?
+            s.ctx = old_ctx
+            let rhs = tactic_constant_app(mut s, "Exists", [u], [ty, npred])?
+            if pn_norm(mut s, mut cache, rhs, stx)? is .Some((rhs2, pf2)) {
+                return .Some((rhs2, pn_iff_trans(mut s, mut cache, pf1, pf2, stx)?))
+            }
+            return .Some((rhs, pf1))
+        }
+    }
+    .None
+}
+
+/// Normalize negations recursively inside `p`, returning `(p', pf : p ↔ p')` if progress was made.
+priv fn pn_norm(mut s: State, mut cache: Map<u64, u64>, p0: u64, stx: u64) -> Option<(u64, u64)> fails { ElabError } {
+    s.tick()?
+    let p = instantiate_mvars(mut s, p0)?
+    if tactic_app_of(mut s, p, "Not", 1) is .Some(na) {
+        return pn_push_not(mut s, mut cache, na[0], stx)?
+    }
+    if tactic_app_of(mut s, p, "And", 2) is .Some(aa) {
+        let r1 = pn_norm(mut s, mut cache, aa[0], stx)?
+        let r2 = pn_norm(mut s, mut cache, aa[1], stx)?
+        if r1.is_none() && r2.is_none() { return .None }
+        let (a2, p1) = r1 ?? (aa[0], pn_iff_refl(mut s, aa[0])?)
+        let (b2, p2) = r2 ?? (aa[1], pn_iff_refl(mut s, aa[1])?)
+        if (try native_mk_app_cached(mut s, mut cache, "and_congr", [], [p1, p2], stx)) is .Ok(pf) {
+            return .Some((tactic_constant_app(mut s, "And", [], [a2, b2])?, pf))
+        }
+        return .None
+    }
+    if tactic_app_of(mut s, p, "Or", 2) is .Some(oa) {
+        let r1 = pn_norm(mut s, mut cache, oa[0], stx)?
+        let r2 = pn_norm(mut s, mut cache, oa[1], stx)?
+        if r1.is_none() && r2.is_none() { return .None }
+        let (a2, p1) = r1 ?? (oa[0], pn_iff_refl(mut s, oa[0])?)
+        let (b2, p2) = r2 ?? (oa[1], pn_iff_refl(mut s, oa[1])?)
+        if (try native_mk_app_cached(mut s, mut cache, "or_congr", [], [p1, p2], stx)) is .Ok(pf) {
+            return .Some((tactic_constant_app(mut s, "Or", [], [a2, b2])?, pf))
+        }
+        return .None
+    }
+    if tactic_app_of(mut s, p, "Exists", 2) is .Some(ea) {
+        let alpha = ea[0]
+        let pred = ea[1]
+        let bname = match s.terms.at(pred) { .Lam { name, .. } => name, _ => s.name("x") }
+        let old_ctx = s.ctx
+        let x = s.push_local(LocalDecl { name: bname, info: .Default, ty: alpha })
+        let bx = pn_beta_body(mut s, pred, x)
+        let inner = pn_norm(mut s, mut cache, bx, stx)?
+        let .Some((bx2, pf_x)) = inner else { s.ctx = old_ctx; return .None }
+        let pred2 = mk_lambda(mut s, [x], bx2)?
+        let h_all = mk_lambda(mut s, [x], pf_x)?
+        s.ctx = old_ctx
+        if (try native_mk_app_cached(mut s, mut cache, "exists_congr", [("α", alpha), ("p", pred), ("q", pred2)], [h_all], stx)) is .Ok(pf) {
+            let u = term_type_level(mut s, alpha)?
+            return .Some((tactic_constant_app(mut s, "Exists", [u], [alpha, pred2])?, pf))
+        }
+        return .None
+    }
+    if s.terms.at(p) is .Pi { name, info, ty, body } {
+        let dep = s.terms.facts[body].loose > 0
+        if !dep && (try term_type_level(mut s, ty)) is .Ok(0) {
+            let r1 = pn_norm(mut s, mut cache, ty, stx)?
+            let r2 = pn_norm(mut s, mut cache, body, stx)?
+            if r1.is_none() && r2.is_none() { return .None }
+            let (a2, p1) = r1 ?? (ty, pn_iff_refl(mut s, ty)?)
+            let (b2, p2) = r2 ?? (body, pn_iff_refl(mut s, body)?)
+            if (try native_mk_app_cached(mut s, mut cache, "imp_congr", [], [p1, p2], stx)) is .Ok(pf) {
+                return .Some((s.terms.mk(.Pi { name, info, ty: a2, body: b2 }), pf))
+            }
+            return .None
+        }
+        let old_ctx = s.ctx
+        let x = s.push_local(LocalDecl { name, info: .Default, ty })
+        let bx = s.terms.instantiate(body, [x])
+        let inner = pn_norm(mut s, mut cache, bx, stx)?
+        let .Some((bx2, pf_x)) = inner else { s.ctx = old_ctx; return .None }
+        let pred1 = mk_lambda(mut s, [x], bx)?
+        let pred2 = mk_lambda(mut s, [x], bx2)?
+        let h_all = mk_lambda(mut s, [x], pf_x)?
+        let rhs = mk_pi(mut s, [x], bx2)?
+        s.ctx = old_ctx
+        if (try native_mk_app_cached(mut s, mut cache, "forall_congr'", [("α", ty), ("p", pred1), ("q", pred2)], [h_all], stx)) is .Ok(pf) {
+            return .Some((rhs, pf))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn native_push_neg_at(mut s: State, mut f: TacticFrame, goal_in: u64, loc_opt: u64, stx: u64) fails { ElabError } {
+    if !native_has_const(mut s, "Classical.not_not")? || !native_has_const(mut s, "not_le")? {
+        fail .Unsupported("native push_neg: Mathlib negation lemmas not imported")
+    }
+    let g = goal_in
+    let old_ctx = s.ctx
+    defer s.ctx = old_ctx
+    s.ctx = s.mvars[tactic_id(s, g)?].ctx
+    let (hyp_ids, do_target) = if loc_opt != 0 && tactic_arity(s, loc_opt) != 0 {
+        tactic_simp_location(mut s, g, s.stx_arg(loc_opt, 0))?
+    } else {
+        (Vec.new<u64>(), true)
+    }
+    meta_begin(mut s)
+    defer meta_end(mut s)
+    let cache: Map<u64, u64> = Map.new()
+
+    let names: Vec<u64> = []
+    let types: Vec<u64> = []
+    let values: Vec<u64> = []
+    let clear: Vec<u64> = []
+    for id in hyp_ids {
+        let hty = instantiate_mvars(mut s, s.fvars[id].ty)?
+        if (try term_type_level(mut s, hty)) is .Ok(0) {
+            if pn_norm(mut s, mut cache, hty, stx)? is .Some((hty2, iff_pf)) {
+                let x = s.terms.mk(.FVar { id })
+                let new_pr = tactic_constant_app(mut s, "Iff.mp", [], [hty, hty2, iff_pf, x])?
+                names.push(s.fvars[id].name)
+                types.push(hty2)
+                values.push(new_pr)
+                clear.push(id)
+            }
+        }
+    }
+    let progressed = false
+    if !values.is_empty() {
+        let (sub, _) = tactic_assert_all(mut s, mut f, g, names, types, values, clear, stx)?
+        g = sub
+        s.ctx = s.mvars[tactic_id(s, g)?].ctx
+        progressed = true
+    }
+    if do_target {
+        let d = s.mvars[tactic_id(s, g)?]
+        let target = instantiate_mvars(mut s, d.ty)?
+        if pn_norm(mut s, mut cache, target, stx)? is .Some((tgt2, iff_pf)) {
+            let sub = mk_mvar(mut s, tgt2, .SyntheticOpaque, d.user)?
+            let proof = tactic_constant_app(mut s, "Iff.mpr", [], [target, tgt2, iff_pf, sub])?
+            if !assign(mut s, g, proof)? { fail .Unsupported("native push_neg: assign failed") }
+            g = sub
+            progressed = true
+        }
+    }
+    if !progressed { fail .Unsupported("native push_neg: made no progress") }
+    tactic_replace(mut f, [g])
+}
+
+/// Entry point for `Mathlib.Tactic.Push.push_neg` and `Mathlib.Tactic.Push.pushStx` (`push Not`).
+priv fn native_push_neg_run(mut s: State, mut f: TacticFrame, stx: u64, kind: str) fails { ElabError } {
+    let cfg = s.stx_arg(stx, 1)
+    if cfg != 0 && tactic_arity(s, s.stx_arg(cfg, 0)) != 0 {
+        fail .Unsupported("native push_neg: custom config")
+    }
+    let g = tactic_main(s, f, stx)?
+    if kind == "Mathlib.Tactic.Push.push_neg" {
+        native_push_neg_at(mut s, mut f, g, s.stx_arg(stx, 2), stx)?
+        return
+    }
+    // `Mathlib.Tactic.Push.pushStx`: `[atom "push", optConfig, discharger?, ident, location?]`
+    let disch = s.stx_arg(stx, 2)
+    if disch != 0 && tactic_arity(s, disch) != 0 {
+        fail .Unsupported("native push: custom discharger")
+    }
+    let head = s.stx_arg(stx, 3)
+    let .Ident { name, .. } = s.stx[head].node else {
+        fail .Unsupported("native push: non-ident head")
+    }
+    if s.names.last(name) != "Not" {
+        fail .Unsupported("native push: only Not supported natively")
+    }
+    native_push_neg_at(mut s, mut f, g, s.stx_arg(stx, 4), stx)?
+}
+
+/// Entry point for `Mathlib.Tactic.ByContra.byContra!` (`by_contra!` / `by_contra! h`).
+priv fn native_by_contra_bang_run(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    if !native_has_const(mut s, "Classical.byContradiction")? {
+        fail .Unsupported("native by_contra!: Classical.byContradiction missing")
+    }
+    let cfg = s.stx_arg(stx, 1)
+    if cfg != 0 && tactic_arity(s, s.stx_arg(cfg, 0)) != 0 {
+        fail .Unsupported("native by_contra!: custom config")
+    }
+    // Type annotation (`by_contra! h : P`) falls back cleanly for now.
+    let type_opt = s.stx_arg(stx, 3)
+    if type_opt != 0 && tactic_arity(s, type_opt) != 0 {
+        fail .Unsupported("native by_contra!: explicit type annotation")
+    }
+    let binder_name = s.name("this")
+    let pat_opt = s.stx_arg(stx, 2)
+    if pat_opt != 0 && tactic_arity(s, pat_opt) != 0 {
+        let med = s.stx_arg(pat_opt, 0)
+        if s.names.show(s.stx_kind(med)) != "Lean.Parser.Tactic.rcasesPatMed" {
+            fail .Unsupported("native by_contra!: complex pattern")
+        }
+        let pats = s.stx_arg(med, 0)
+        if tactic_arity(s, pats) != 1 { fail .Unsupported("native by_contra!: multi pattern") }
+        let one = s.stx_arg(pats, 0)
+        if s.names.show(s.stx_kind(one)) != "Lean.Parser.Tactic.rcasesPat.one" {
+            fail .Unsupported("native by_contra!: non-ident pattern")
+        }
+        let id_node = s.stx_arg(one, 0)
+        let .Ident { name, .. } = s.stx[id_node].node else {
+            fail .Unsupported("native by_contra!: non-ident binder")
+        }
+        binder_name = name
+    }
+
+    let g = tactic_main(s, f, stx)?
+    let d = s.mvars[tactic_id(s, g)?]
+    let old_ctx = s.ctx
+    defer s.ctx = old_ctx
+    s.ctx = d.ctx
+
+    meta_begin(mut s)
+    defer meta_end(mut s)
+    let target = instantiate_mvars(mut s, d.ty)?
+    if !((try term_type_level(mut s, target)) is .Ok(0)) {
+        fail .Unsupported("native by_contra!: non-Prop goal")
+    }
+    let neg_ty = pn_mk_not(mut s, target)?
+    let cache: Map<u64, u64> = Map.new()
+    let pushed = pn_push_not(mut s, mut cache, target, stx)?
+    let false_ty = meta_const(mut s, "False")
+    if pushed is .Some((hyp_ty, iff_pf)) {
+        let aux_ty = s.terms.mk(.Pi { name: binder_name, info: .Default, ty: hyp_ty, body: false_ty })
+        let aux = mk_mvar(mut s, aux_ty, .SyntheticOpaque, d.user)?
+        let h0 = s.push_local(LocalDecl { name: s.name("_bc_neg"), info: .Default, ty: neg_ty })
+        let mapped = tactic_constant_app(mut s, "Iff.mp", [], [neg_ty, hyp_ty, iff_pf, h0])?
+        let lam = mk_lambda(mut s, [h0], s.terms.apps(aux, [mapped]))?
+        let proof = tactic_constant_app(mut s, "Classical.byContradiction", [], [target, lam])?
+        if !assign(mut s, g, proof)? { fail .Unsupported("native by_contra!: assign failed") }
+        s.ctx = d.ctx
+        let h = s.push_local(LocalDecl { name: binder_name, info: .Default, ty: hyp_ty })
+        let sub = mk_mvar(mut s, false_ty, .SyntheticOpaque, d.user)?
+        f.binders.push(TacticBinder { goal: aux, body: sub, locals: [h] })
+        tactic_replace(mut f, [sub])
+    } else {
+        let aux_ty = s.terms.mk(.Pi { name: binder_name, info: .Default, ty: neg_ty, body: false_ty })
+        let aux = mk_mvar(mut s, aux_ty, .SyntheticOpaque, d.user)?
+        let proof = tactic_constant_app(mut s, "Classical.byContradiction", [], [target, aux])?
+        if !assign(mut s, g, proof)? { fail .Unsupported("native by_contra!: assign failed") }
+        s.ctx = d.ctx
+        let h = s.push_local(LocalDecl { name: binder_name, info: .Default, ty: neg_ty })
+        let sub = mk_mvar(mut s, false_ty, .SyntheticOpaque, d.user)?
+        f.binders.push(TacticBinder { goal: aux, body: sub, locals: [h] })
+        tactic_replace(mut f, [sub])
+    }
+}
