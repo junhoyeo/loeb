@@ -92,6 +92,9 @@ def main():
         sys.exit(f"Accept.lean: {len(accept)} commands, {bad}")
     if broken["declarations"] or "omega could not prove the goal" not in broken["status"]:
         sys.exit(f"Reject.lean: {broken['status']}")
+    suggestions = [(c["name"], c["status"]) for c in run(sys.argv[1], "Suggestions.lean") if c["status"] != "ok"]
+    if suggestions:
+        sys.exit(f"Suggestions.lean: {suggestions}")
     simprocs = [(c["name"], c["status"]) for c in run(sys.argv[1], "Simprocs.lean") if c["status"] != "ok"]
     if simprocs:
         sys.exit(f"Simprocs.lean: {simprocs}")

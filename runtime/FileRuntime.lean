@@ -16,6 +16,7 @@ unsafe def beginFile (src path : String) (moduleName : Name)
     (files : Array (Name × Array (Array System.FilePath))) : IO Session := do
   enableInitializersExecution
   let input := Parser.mkInputContext src path
+  Loeb.Runtime.sourceMap.set input.fileMap
   let (header, _, messages) ← Parser.parseHeader input
   -- Lean's frontend elaborates asynchronously, and the names of auxiliary theorems show it.
   let opts := Elab.async.set {} true

@@ -200,11 +200,15 @@ private def optionsOf (scope : DispatchScope) : IO Options := do
     | _ => throw <| IO.Error.unsupportedOperation 0 s!"unsupported option type for {n}"
   return opts
 
+/-- The source of the running file. Lean's code looks up the positions of the syntax in it. -/
+initialize sourceMap : IO.Ref FileMap ← IO.mkRef default
+
 private def scopedMeta (env : Environment) (scope : DispatchScope) (act : MetaM α) : IO α := do
   let ctx : PPContext := {env, currNamespace := scope.currNamespace, openDecls := scope.opens, opts := ← optionsOf scope}
   -- An error here is no answer of the tactic.
   let missing ← IO.mkRef (none : Option String)
-  let run : IO α := ctx.runMetaM <| withCurrHeartbeats do
+  let fileMap ← sourceMap.get
+  let run : IO α := ctx.runMetaM <| withTheReader Core.Context ({ · with fileMap }) <| withCurrHeartbeats do
     for ns in scope.activeScopes do activateScoped ns
     if scope.classical == 1 then addInstance ``Classical.propDecidable .local 10
     for d in scope.aux do
