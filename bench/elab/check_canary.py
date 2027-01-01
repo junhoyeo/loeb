@@ -2,12 +2,13 @@
 """Exit codes of `loeb check`, in its default mode, on real library files that Lean accepts.
 
     check_canary.sh                          compare with check_canary.json
+    check_canary.sh --strict                 a loss fails too: for a candidate for main
     check_canary.py --list FILE --record     measure the files of a list and write check_canary.json
 
 Codes of `loeb check`: 0 accepted, 1 rejected, 3 cannot tell. Lean accepts every file, so 1 is a wrong verdict.
 Exit 0: no new rejection. Exit 1: a file went from 0 or 3 to 1. Exit 2: a file was not measured (killed, over the
 time limit, another exit code); this says nothing about the change, so run it again. A new rejection wins over 2.
-0 to 3 is printed as a loss, 1 or 3 to 0 and 1 to 3 as a gain; neither fails.
+0 to 3 is printed as a loss, which fails (1) only with --strict. 1 or 3 to 0 and 1 to 3 are gains.
 
 An entry is ROOT:PATH. The roots are `case` (check_canary/ beside this file), `lean` (the sources of the toolchain)
 and `mathlib` ($MATHLIB, with its packages).
@@ -105,8 +106,8 @@ def judge(old, new):
     return found
 
 
-def verdict(found):
-    return 1 if found["rejected"] else 2 if found["unmeasured"] else 0
+def verdict(found, strict=False):
+    return 1 if found["rejected"] or strict and found["lost"] else 2 if found["unmeasured"] else 0
 
 
 def main():
@@ -114,6 +115,7 @@ def main():
     ap.add_argument("--loeb", default=".build/loeb")
     ap.add_argument("--list", type=Path, help="one entry per line, in place of those of check_canary.json")
     ap.add_argument("--record", action="store_true", help="write check_canary.json; refused when a file was not measured")
+    ap.add_argument("--strict", action="store_true", help="exit 1 also when an accepted file is not supported any more")
     ap.add_argument("--base", default="", help="the revision to name in the record")
     ap.add_argument("--memory", type=float, default=13, help="GB for the checks that run at the same time")
     ap.add_argument("--limit", type=float, default=120, help="seconds for a file")
@@ -145,7 +147,7 @@ def main():
     for kind, title in (("rejected", "NEWLY REJECTED"), ("unmeasured", "NOT MEASURED"), ("lost", "LOSS"), ("gained", "GAIN, to confirm")):
         for e, a, b in found[kind]:
             print(f"{title} {a} -> {b} {e}" + (f"\n    {new[e]['text']}" if kind != "gained" else ""))
-    return verdict(found)
+    return verdict(found, args.strict)
 
 
 if __name__ == "__main__":

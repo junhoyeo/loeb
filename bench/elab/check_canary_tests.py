@@ -20,6 +20,9 @@ class Canary(unittest.TestCase):
         self.assertEqual(verdict(found([(3, 1)])), 1)
         self.assertEqual(verdict(found([(0, None)])), 2)
         self.assertEqual(verdict(found([(0, None), (3, 1)])), 1)
+        self.assertEqual(verdict(found([(0, 3), (3, 0)]), strict=True), 1)
+        self.assertEqual(verdict(found([(0, 0), (3, 0), (1, 3)]), strict=True), 0)
+        self.assertEqual(verdict(found([(0, None)]), strict=True), 2)
         f = found([(0, 3), (3, 0), (1, 0), (1, 3)])
         self.assertEqual((len(f["lost"]), len(f["gained"])), (1, 3))
 
