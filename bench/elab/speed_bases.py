@@ -13,13 +13,17 @@ The least time over all kept runs counts, because other load only adds time: `--
 `compare` flags the commands that both commits finish, that take over 100 ms and at least 1.5 times
 as long as before. It runs their files again, both commits in turns and at most three files at a
 time, and reports a command only if the least times still say so. It also lists the commands that
-only one commit finishes; a new one that takes more than twice Lean's time is marked. `blame` searches the merges between the commits for the
-one that made a command slower, or that broke it. `slower` lists the commands above twice Lean's time.
+only one commit finishes; a new one that takes more than twice Lean's time is marked. `blame` searches
+the merges between the commits for the one that made a command slower, or that broke it. `slower` lists
+the commands above twice Lean's time.
 
-A command finishes when the driver reports `ok` and no missing declaration. Whether the terms are
-Lean's is the question of compare.py. The first command of a file that needs compiled tactics pays
-their start, so it can get slower because an earlier command does not need them any more: compare
-the time of the file. Every step keeps its results, so an interrupted run continues.
+A command finishes when the driver reports `ok`. If it also reports a generated declaration that Loeb
+cannot make yet, the command is listed as a kind of its own. Whether the terms are Lean's is the question
+of compare.py. The time of a command that fails is kept too. The first command
+of a file that needs compiled tactics pays their start, also if it fails, so a command can get slower
+because an earlier one does not need them any more. `compare` therefore adds up the file to the end of
+the slower command, failures included; if that grew by less than half as much, the cost has moved.
+Every step keeps its results, so an interrupted run continues.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -51,12 +55,28 @@ def flagged(old, new):
 
 
 def least(runs):
-    """One result from several runs of a file, of which some can end early."""
-    longest = max(runs, key=lambda r: len(r["starts"]))
+    """One result from several runs of a file, of which some can end early, or be older than `failed_ms`."""
+    longest = max(runs, key=lambda r: ("failed_ms" in r, len(r["starts"])))
     ok = {k: dict(c) for k, c in longest["ok"].items()}
     for k, c in ok.items():
         c["ms"] = min(r["ok"][k]["ms"] for r in runs if k in r["ok"])
-    return {**longest, "ok": ok}
+    failed = {k: min(r["failed_ms"][k] for r in runs if k in r.get("failed_ms", {})) for k in longest.get("failed_ms", {})}
+    return {**longest, "ok": ok, **({"failed_ms": failed} if "failed_ms" in longest else {})}
+
+
+def every(run):
+    """Finished and failed commands."""
+    return {**run["ok"], **{k: {"ms": ms} for k, ms in run["failed_ms"].items()}}
+
+
+def spent(run, end):
+    """The file to the end of the command that starts at `end`."""
+    return sum(c["ms"] for k, c in every(run).items() if k <= end)
+
+
+def moved(r):
+    """The file to the end of this command did not get slower like the command itself."""
+    return r["spent_ms"][1] - r["spent_ms"][0] < (r["new_ms"] - r["old_ms"]) / 2
 
 
 def kind(source):
@@ -138,11 +158,13 @@ class Bases:
             timer.cancel()
         if p.returncode < 0 and (not rows or rows[-1]["start"] != until):
             print(f"{module}: {commit} died or needs over {LIMIT} s, the rest of the file is missing", flush=True)
-        ok = [r for r in rows if r["status"] == "ok" and not r.get("missing_generated")]
+        ok = [r for r in rows if r["status"] == "ok"]
         return {"ok": {r["start"]: {"name": r["name"], "ms": round(r["elab_ms"] + r["kernel_ms"], 2)} for r in ok},
                 "starts": [r["start"] for r in rows],
-                "failed": {r["start"]: r["status"][:200] if r["status"] != "ok" else "missing declaration"
-                           for r in rows if r not in ok}}
+                "failed_ms": {r["start"]: round(r["elab_ms"] + r["kernel_ms"], 2) for r in rows if r not in ok},
+                "failed": {r["start"]: r["status"][:200] for r in rows if r not in ok},
+                "missing": {r["start"]: [m["name"] or "?" for m in r["missing_generated"]]
+                            for r in ok if r.get("missing_generated")}}
 
     def kept(self, path, compute):
         if not path.exists():
@@ -175,9 +197,9 @@ class Bases:
         self.lean_times(module, starts)
 
     def alone(self, name, commits, module, repeats, until):
-        """The least time of each command over runs in turns, one program at a time. Every run is
-        kept, as a quiet period can end before the last one."""
-        best = {c: {} for c in commits}
+        """The least times over runs in turns, one program at a time. Every run is kept, as a quiet
+        period can end before the last one."""
+        runs = {c: [] for c in commits}
         for i in range(repeats):
             for c in commits:
                 path = self.args.work / name / c / f"{module}.{i}.json"
@@ -185,38 +207,56 @@ class Bases:
                 if until not in run["starts"]:  # kept from a shorter run
                     path.unlink()
                     run = self.kept(path, lambda: self.run(c, module, until))
-                for k, row in run["ok"].items():
-                    best[c][k] = min(row["ms"], best[c].get(k, row["ms"]))
-        return best
+                runs[c].append(run)
+        return {c: least(rs) for c, rs in runs.items()}
 
     def row(self, commit, module, start, **more):
         source = self.file(module)[0].read_bytes()
-        name = self.times(commit, module)["ok"][start]["name"].split(".0.")[-1]
+        name = self.times(commit, module)["ok"].get(start, {"name": ""})["name"].split(".0.")[-1]
         return {"module": module, "line": source[:start].count(b"\n") + 1, "start": start, "name": name,
                 "kind": kind(source[start:start + 8000].decode(errors="ignore")),
                 "lean_ms": self.lean_times(module).get(start), **more}
 
     def compare(self, old, new):
-        slower, added, lost, common = [], [], [], 0
+        name, sums = f"again-{old}-{new}", {"both": [0, 0], "fail": [0, 0], "all": [0, 0]}
+        slower, failing, added, lost, missing, common = [], [], [], [], [], 0
+        def suspects(runs):
+            a, b = runs[old], runs[new]
+            # What fails on the old commit only is in `added`.
+            return {k: v for k, v in flagged(every(a), every(b)).items() if k in a["ok"] or k not in b["ok"]}
         def again(module):
-            if first := flagged(*(self.times(c, module)["ok"] for c in (old, new))):
-                self.alone(f"again-{old}-{new}", (old, new), module, self.args.repeats, max(first))
+            if first := suspects({c: self.times(c, module) for c in (old, new)}):
+                self.alone(name, (old, new), module, self.args.repeats, max(first))
         with ThreadPoolExecutor(min(self.args.jobs, 3)) as pool:
             list(pool.map(again, self.modules))
         for module in self.modules:
-            a, b = (self.times(c, module)["ok"] for c in (old, new))
+            runs = {c: self.times(c, module) for c in (old, new)}
+            a, b = runs[old]["ok"], runs[new]["ok"]
             common += len(a.keys() & b.keys())
-            lost += [self.row(old, module, k, old_ms=a[k]["ms"]) for k in a.keys() - b.keys()]
-            added += [self.row(new, module, k, new_ms=b[k]["ms"]) for k in b.keys() - a.keys()]
-            if first := flagged(a, b):
-                best = self.alone(f"again-{old}-{new}", (old, new), module, self.args.repeats, max(first))
-                again = flagged(*({k: {"ms": ms} for k, ms in best[c].items()} for c in (old, new)))
-                total = [round(sum(best[c][k] for k in best[old].keys() & best[new].keys())) for c in (old, new)]
-                slower += [self.row(new, module, k, old_ms=again[k][0], new_ms=again[k][1], file_ms=total)
-                           for k in first.keys() & again.keys()]
-        slower.sort(key=lambda r: r["old_ms"] - r["new_ms"])
+            for i, run in enumerate(runs.values()):
+                sums["both"][i] += sum(run["ok"][k]["ms"] for k in a.keys() & b.keys())
+                sums["fail"][i] += sum(run["failed_ms"].values())
+                sums["all"][i] += sum(c["ms"] for c in every(run).values())
+            lost += [self.row(old, module, k, old_ms=a[k]["ms"], why=runs[new]["failed"].get(k, "not reached"))
+                     for k in a.keys() - b.keys()]
+            added += [self.row(new, module, k, old_ms=runs[old]["failed_ms"].get(k), new_ms=b[k]["ms"])
+                      for k in b.keys() - a.keys()]
+            missing += [self.row(new, module, k, new_ms=b[k]["ms"], why=", ".join(names))
+                        for k, names in runs[new]["missing"].items() if k not in runs[old]["missing"]]
+            if first := suspects(runs):
+                best = self.alone(name, (old, new), module, self.args.repeats, max(first))
+                for k, (x, y) in suspects(best).items():
+                    if k in first:
+                        r = self.row(new, module, k, old_ms=x, new_ms=y, spent_ms=[round(spent(best[c], k)) for c in (old, new)])
+                        if k in b:
+                            slower.append(r)
+                        else:
+                            failing.append({**r, "why": runs[new]["failed"][k]})
+        for rows in (slower, failing):
+            rows.sort(key=lambda r: r["old_ms"] - r["new_ms"])
         added.sort(key=lambda r: (r["lean_ms"] or 0) - r["new_ms"])
-        return {"old": old, "new": new, "both": common, "slower": slower, "lost": lost, "added": added}
+        return {"old": old, "new": new, "both": common, "sums": sums, "slower": slower, "failing": failing,
+                "lost": lost, "missing": missing, "added": added}
 
     def blame(self, report):
         """Every step runs the old and the new commit too, so a busy machine slows down all three."""
@@ -229,7 +269,7 @@ class Bases:
             def slow(commit):
                 commit = git("rev-parse", "--short=7", commit)
                 best = self.alone(f"blame-{old}-{new}-{commit}", (old, commit, new), r["module"], 2, until[r["module"]])
-                at = [best[c].get(r["start"]) for c in (old, commit, new)]
+                at = [best[c]["ok"].get(r["start"], {}).get("ms") for c in (old, commit, new)]
                 # A commit that does not finish the command has not made it slower yet.
                 return at[1] is not None and at[1] ** 2 > at[0] * at[2]
             r["merge"] = git("log", "-1", "--format=%h %s", search(merges, slow))
@@ -274,20 +314,24 @@ def table(rows, columns):
 
 def show(report):
     marked = [r for r in report["added"] if r["lean_ms"] is not None and r["new_ms"] > max(LEAN * r["lean_ms"], FLOOR_MS)]
-    out = f"# {report['old']} to {report['new']}, milliseconds\n\n{report['both']} commands finish on both.\n"
-    out += f"\n## Slower: {len(report['slower'])}\n\n"
-    if report["slower"]:
-        out += table(report["slower"], {
-            "Before": lambda r: ms(r["old_ms"]), "Now": lambda r: ms(r["new_ms"]), "Lean": lambda r: ms(r["lean_ms"]),
-            "File": lambda r: "{} → {}".format(*r["file_ms"]), "Merge": lambda r: r.get("merge", "")})
-    out += (f"\n## Finish only now: {len(report['added'])}, of them {len(marked)} over {FLOOR_MS} ms and over "
-            f"{LEAN} times Lean\n\n")
-    if marked:
-        out += table(marked, {"Now": lambda r: ms(r["new_ms"]), "Lean": lambda r: ms(r["lean_ms"])})
-    out += f"\n## Do not finish any more: {len(report['lost'])}\n\n"
-    if report["lost"]:
-        out += table(report["lost"], {"Before": lambda r: ms(r["old_ms"]), "Why": lambda r: r.get("why", "").replace("|", "\\|"),
-                                       "Merge": lambda r: r.get("merge", "")})
+    before, now, lean = ({name: lambda r, k=k: ms(r[k])} for name, k in
+                         (("Before", "old_ms"), ("Now", "new_ms"), ("Lean", "lean_ms")))
+    spent = {"File to its end": lambda r: "{} → {}".format(*r["spent_ms"])}
+    why = {"Why": lambda r: r.get("why", "").replace("|", "\\|")}
+    merge = {"Merge": lambda r: r.get("merge", "")}
+    total = {k: "{:.0f} → {:.0f} s".format(*(x / 1000 for x in v)) for k, v in report["sums"].items()}
+    out = (f"# {report['old']} to {report['new']}, milliseconds\n\n{report['both']} commands finish on both: {total['both']}. "
+           f"The commands that fail: {total['fail']}. All: {total['all']}.\n")
+    for title, rows, columns in [
+            ("Slower", [r for r in report["slower"] if not moved(r)], {**before, **now, **lean, **spent, **merge}),
+            ("Slower, but the cost moved here from an earlier command", [r for r in report["slower"] if moved(r)],
+             {**before, **now, **lean, **spent, **merge}),
+            ("Fail, and take longer", report["failing"], {**before, **now, **spent, **why}),
+            (f"Finish only now: {len(report['added'])}, of them over {FLOOR_MS} ms and over {LEAN} times Lean",
+             marked, {**before, **now, **lean}),
+            ("Do not finish any more", report["lost"], {**before, **why, **merge}),
+            ("Finish, but newly report a generated declaration as missing", report["missing"], {**now, **why})]:
+        out += f"\n## {title}: {len(rows)}\n\n" + (table(rows, columns) if rows else "")
     return out
 
 
