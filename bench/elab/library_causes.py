@@ -10,6 +10,10 @@ adds three kinds of links inside a file, always to an earlier failed command:
   name      an unknown identifier or field that an unmatched declaration of the file should provide;
   instance  a missing instance of a class that the header of a failed instance declares (probable).
 Names of the file are taken out of a cause, so that one cause has one row.
+
+With --now DIR, a later run of the same files, each declaration is looked up by name: it matches now,
+or something else stops it, or the same cause still does. The list is then ordered by the last number,
+and a cause without such a declaration leaves it.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -167,7 +171,7 @@ def ranking(records, source):
         lines = source(r["module"]).read_text().splitlines()
         for e, root, kinds in rerooted(r, lines):
             if e["blocked"]:
-                groups[owner(root["status"]), key(root, lines)].append((e["blocked"], r["module"], root, kinds))
+                groups[owner(root["status"]), key(root, lines)].append((e["blocked"], r["module"], root, kinds, e.get("names")))
         traced = sum(e["blocked"] for e in r["roots"]["events"])
         totals["traced"] += traced
         totals["other body, accepted by Lean's kernel"] += r["counts"]["same type and the kernel accepts the value"]
@@ -180,27 +184,64 @@ def sources(mathlib):
     return lambda m: (mathlib if m.startswith("Mathlib") else core).joinpath(*m.split(".")).with_suffix(".lean")
 
 
-def report(groups, totals, count):
+def later(groups, records, source):
+    """Per cause: [match now, stopped by something else, still this cause, not measured again]."""
+    new, causes = {r["module"]: r for r in records}, {}
+    for r in records:
+        if "roots" in r:
+            lines = source(r["module"]).read_text().splitlines()
+            for e, root, _ in rerooted(r, lines):
+                for n in e["names"]:
+                    causes[r["module"], n] = key(root, lines)
+    out = {}
+    for (who, why), rows in groups:
+        state = out[who, why] = [0, 0, 0, 0]
+        for blocked, mod, _, _, names in rows:
+            if names is None:
+                raise SystemExit(f"{mod}: the first run has no names; measure it again with this harness")
+            r = new.get(mod)
+            if r is None or "unmatched" not in r:
+                state[3] += blocked
+                continue
+            for n in names:
+                state[0 if n not in r["unmatched"] else 2 if causes.get((mod, n)) == why else 1] += 1
+    return out
+
+
+def report(groups, totals, count, now=None):
+    gone = []
+    if now:
+        gone = [g for g in groups if not now[g[0]][2] and not now[g[0]][3]]
+        groups = sorted((g for g in groups if g not in gone), key=lambda g: (-now[g[0]][2]-now[g[0]][3], g[0]))
     shown = groups[:count]
     rest = groups[count:]
     size = lambda rows: sum(x[0] for x in rows)
     out = [["Rank", "Blocked", "Of these by a link", "Cause", "Owner (first guess)", "Example", "Files (declarations)"]]
+    if now:
+        out[0][2:2] = ["Match now", "Stopped by something else now", "Still this cause", "Not measured again"]
     for i, ((who, why), rows) in enumerate(shown, 1):
         best, linked = Counter(), Counter()
-        for blocked, mod, root, kinds in rows:
+        for blocked, mod, root, kinds, _ in rows:
             best[mod, root["line"], root["name"]] += blocked
             if kinds:
                 linked["instance" if "instance" in kinds else kinds[-1]] += blocked
         (mod, line, name), _ = best.most_common(1)[0]
         files = Counter()
-        for blocked, m, _, _ in rows:
+        for blocked, m, *_ in rows:
             files[m] += blocked
         out.append([i, size(rows), ", ".join(f"{k} {n}" for k, n in linked.most_common()) or "0", why, who,
                     f"`{mod}:{line}` "+("a `variable` command" if name == "(unnamed command)" else f"`{name}`"),
                     ", ".join(f"{m} ({k})" for m, k in files.most_common())])
+        if now:
+            out[-1][2:2] = now[who, why]
     tail = [["Part", "Declarations"], [f"The {len(shown)} causes above", sum(size(r) for _, r in shown)],
             [f"{len(rest)} smaller causes", sum(size(r) for _, r in rest)],
             *[[k, v] for k, v in totals.items() if k != "traced" and v], ["All that do not match", sum(totals.values())]]
+    if now:
+        tail[3:3] = [[f"{len(gone)} causes that left the list", sum(size(r) for _, r in gone)]]
+        done = [["Cause that left the list", "Blocked before", "Match now", "Stopped by something else now"],
+                *[[g[1], size(r), *now[g][:2]] for g, r in gone]]
+        return table(out), table(tail), *([table(done)] if gone else [])
     return table(out), table(tail)
 
 
@@ -209,10 +250,14 @@ def main():
     ap.add_argument("directory", type=Path)
     ap.add_argument("--mathlib", required=True, type=Path)
     ap.add_argument("--count", type=int, default=25)
+    ap.add_argument("--now", type=Path, help="records of a later run of the same files")
     args = ap.parse_args()
-    records = [json.loads(p.read_text()) for p in args.directory.rglob("[A-Z]*.json")]
-    groups, totals = ranking(records, sources(args.mathlib))
-    print("\n\n".join(report(groups, totals, args.count)))
+    def load(directory):
+        return [json.loads(p.read_text()) for p in directory.rglob("[A-Z]*.json")]
+    source = sources(args.mathlib)
+    groups, totals = ranking(load(args.directory), source)
+    now = later(groups, load(args.now), source) if args.now else None
+    print("\n\n".join(report(groups, totals, args.count, now)))
 
 
 if __name__ == "__main__":

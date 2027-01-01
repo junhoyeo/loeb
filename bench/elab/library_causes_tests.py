@@ -1,7 +1,10 @@
 """Follow-up errors count under the command that failed first, and nothing else moves."""
 import unittest
 
-from library_causes import key, rerooted
+from library_causes import key, later, ranking, report, rerooted
+from compare import CLASSES
+from pathlib import Path
+import tempfile
 
 SOURCE = """variable {D : Type*} [Category* D]
 
@@ -58,6 +61,27 @@ class Causes(unittest.TestCase):
                          "error: unknown identifier: the recursive declaration itself")
         self.assertEqual(key(event(3, "x", "error: 0: kernel rejected Foo._proof_2: Error.TypeMismatch"), SOURCE),
                          "error: kernel rejected: Error.TypeMismatch")
+
+
+    def test_a_fixed_cause_leaves_the_list(self):
+        def run(status, unmatched):
+            names = sorted(unmatched)
+            counts = dict.fromkeys(CLASSES, 0) | {CLASSES[0]: 4-len(names), "error": len(names)}
+            return dict(module="M", status="ok", total=4, counts=counts, unmatched={n: ["error", ""] for n in names},
+                        roots=dict(events=[dict(event(19, "free", status, len(names)), names=names)] if names else []))
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp)/"M.lean"
+            file.write_text("\n".join(SOURCE))
+            old, groups = run("unsupported: one thing", "abc"), None
+            for new, state, left in ((run("unsupported: one thing", "c"), [2, 0, 1, 0], 1),
+                                     (run("unsupported: another thing", "bc"), [1, 2, 0, 0], 0),
+                                     (run("", ""), [3, 0, 0, 0], 0)):
+                groups, totals = ranking([old], lambda m: file)
+                now = later(groups, [new], lambda m: file)
+                self.assertEqual(list(now.values()), [state])
+                text = "\n".join(report(groups, totals, 5, now))
+                self.assertEqual(("| 1 | 3 |" in text, f"| {1-left} causes that left the list |" in text), (bool(left), True))
+            self.assertEqual(list(later(groups, [], lambda m: file).values()), [[0, 0, 0, 3]])
 
 
 if __name__ == "__main__":
