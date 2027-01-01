@@ -35,11 +35,11 @@ CHANGES = {
          f"    if store.t_depth == 0 {{ store.t_load += {NOW}-begun }}\n    result?\n}}\n\n"
          "priv fn rt_load_timed(mut store: loeb.rt.IrStore, mod: u64) fails { ElabError } {\n")],
     "runtime/lean_add_decl.blood": [
-        ("priv fn kernel_add(mut vm: Vm,kenv: Value,decl: Value) -> Value fails { RtError } {\n",
-         "priv fn kernel_add(mut vm: Vm,kenv: Value,decl: Value) -> Value fails { RtError } {\n"
-         f"    let begun = {NOW}\n    let result = try kernel_add_timed(mut vm,kenv,decl)\n"
+        ("priv fn kernel_add(mut vm: Vm,kenv: Value,decl: Value,check: bool) -> Value fails { RtError } {\n",
+         "priv fn kernel_add(mut vm: Vm,kenv: Value,decl: Value,check: bool) -> Value fails { RtError } {\n"
+         f"    let begun = {NOW}\n    let result = try kernel_add_timed(mut vm,kenv,decl,check)\n"
          f"    vm.t_kernel += {NOW}-begun\n    result?\n}}\n\n"
-         "priv fn kernel_add_timed(mut vm: Vm,kenv: Value,decl: Value) -> Value fails { RtError } {\n")],
+         "priv fn kernel_add_timed(mut vm: Vm,kenv: Value,decl: Value,check: bool) -> Value fails { RtError } {\n")],
     "elab/bridge.blood": [
         ("pub struct Bridge { kernel: loeb.Kernel, admitted: Map<u64, u64> }",
          "pub struct Bridge { kernel: loeb.Kernel, admitted: Map<u64, u64>, t_own: u64 = 0 }"),
@@ -54,8 +54,8 @@ CHANGES = {
     ],
 }
 REPLAY = [
-    ("    let baseline = module_snapshot(mut s)?\n    let result = try command_replay_attempts",
-     f"    let snap = {NOW}\n    let baseline = module_snapshot(mut s)?\n    rt.t_copies += {NOW}-snap\n    let result = try command_replay_attempts"),
+    ("    let baseline = module_snapshot(mut s)\n    let result = try command_replay_attempts",
+     f"    let snap = {NOW}\n    let baseline = module_snapshot(mut s)\n    rt.t_copies += {NOW}-snap\n    let result = try command_replay_attempts"),
     ("        let attempt = try elab_command(mut s,cmd)\n",
      f"        let begun = {NOW}\n        let attempt = try elab_command(mut s,cmd)\n        if proofs != 0 {{ rt.t_again += {NOW}-begun }}\n"),
     ("        file_runtime_prepare(mut rt,baseline)?\n",
