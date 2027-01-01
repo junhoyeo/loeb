@@ -113,6 +113,15 @@ def reservedOwner? (env : Environment) : Name → Option Name
   | .anonymous => none
   | n@(.str p _) | n@(.num p _) => reservedOwner? env p <|> if isReservedName env n then some n else none
 
+/-- The private matcher whose equations or splitter `n` belongs to. Lean reserves these names only
+    for a matcher that is not private. -/
+def privateMatcherOwner? (env : Environment) : Name → Option Name
+  | .str p s =>
+    if (s == "splitter" || Meta.isEqnReservedNameSuffix s) && isPrivateName p && Meta.isMatcherCore env p then some p
+    else privateMatcherOwner? env p
+  | .num p _ => privateMatcherOwner? env p
+  | .anonymous => none
+
 /-- Add a declaration that the native side made. Lean makes a reserved one, as `f.hcongr_2` or
     `f.eq_1`, on demand and registers data with it, so it has to come from Lean's own action. -/
 def addNative (d : Declaration) (add : Declaration → CoreM Unit) : CoreM Unit := do
@@ -120,6 +129,10 @@ def addNative (d : Declaration) (add : Declaration → CoreM Unit) : CoreM Unit 
     if let some owner := reservedOwner? (← getEnv) n then
       if (← getEnv).containsOnBranch n then return
       executeReservedNameAction owner
+      if (← getEnv).containsOnBranch n then return
+    else if let some matcher := privateMatcherOwner? (← getEnv) n then
+      if (← getEnv).containsOnBranch n then return
+      discard <| (Meta.Match.getEquationsFor matcher).run'
       if (← getEnv).containsOnBranch n then return
   add d
 
