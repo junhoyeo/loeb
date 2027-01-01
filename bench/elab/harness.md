@@ -112,7 +112,7 @@ repeated once and never recorded. `library_server.sh REVISION` builds the
 driver and does all of this with 16 GB.
 
 The driver loads compiled tactics from `LOEB_RUNTIME_DIR`, by default
-`runtime/compiled` of the working directory. Run the scripts from the checkout
+`runtime/compiled` beside the program or beside its folder. Run the scripts from the checkout
 that the driver was built from. The survey records the digests of these files
 and refuses to start without them.
 
@@ -131,8 +131,8 @@ interval and the causes. A drawn sample is used once.
 
 ## Canary
 
-`canary.sh BASE.json` checks twelve library files by declaration name in about
-a minute with 14 GB, once Lean's references are cached. It needs a built
+`canary.sh BASE.json` checks thirteen library files by declaration name in about
+two minutes with 14 GB, once Lean's references are cached. It needs a built
 `.build/loeb-elab`, `MATHLIB` and `LEAN_PATH`. Exit 1 means a lost declaration
 or a newly wrong type; exit 2 means that a file was not measured and says
 nothing about the change. It writes `.build/canary.json`, the next base. Make a

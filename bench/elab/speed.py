@@ -137,7 +137,7 @@ def whole_file(entry, args, env, lean):
             del programs["loeb"]
         samples, outputs = alternate(programs, env, args.repeats)
     verdicts = {k: verdict(samples[k][0]["exit"], outputs[k]) for k in programs}
-    row = {"file": entry, "load": [load, os.getloadavg()], "verdicts": verdicts,
+    row = {"file": entry, "load": [load, os.getloadavg()], "finished": time.time(), "verdicts": verdicts,
            "median": medians(samples), "samples": samples}
     # The verdict alone does not show that the terms are Lean's. Library files have a reference.
     row["same_terms"] = report(file, args.loeb_elab, args.mathlib if options else None)["all_same"] \
@@ -222,7 +222,7 @@ def per_command(entry, args, env, lean):
 
 
 def show(result):
-    for group in ("complete", "tactics"):
+    for group in ("complete", "tactics", "long", "long_tactics"):
         for r in result.get(group, []):
             m = r["median"]
             cells = [f"{k} {m[k]['wall_s']:.2f} s, cpu {m[k]['cpu_s']:.2f} s, {m[k]['instructions']/1e9:.2f} G, "
@@ -242,12 +242,12 @@ def main():
     ap.add_argument("--loeb-elab", required=True, type=absolute_or_here)
     ap.add_argument("--mathlib", required=True, type=absolute)
     ap.add_argument("--manifest", type=Path, default=HERE / "speed.json")
-    ap.add_argument("--group", choices=("complete", "tactics", "partial"), action="append")
+    ap.add_argument("--group", choices=("complete", "tactics", "long", "long_tactics", "partial"), action="append")
     ap.add_argument("--only", help="part of a file name")
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--no-check", action="store_true", help="leave out `loeb check`, for slow files")
     ap.add_argument("--verify", action="store_true", help="compare the terms of library files with Lean's")
-    ap.add_argument("--out", type=Path)
+    ap.add_argument("--out", type=Path, help="keeps the files that it has, so an interrupted run continues")
     args = ap.parse_args()
     prefix = Path(subprocess.check_output([*TOOLCHAIN, "--print-prefix"], text=True).strip())
     lean, args.lib = str(prefix / "bin/lean"), str(prefix / "lib/lean")
@@ -259,11 +259,12 @@ def main():
         root = args.mathlib if entry.startswith("Mathlib.") else prefix / "src/lean"
         return root / (entry.replace(".", "/") + ".lean")
     args.locate = locate
-    manifest, result = json.loads(args.manifest.read_text()), {}
+    manifest = json.loads(args.manifest.read_text())
+    result = json.loads(args.out.read_text()) if args.out and args.out.exists() else {}
     for group in args.group or manifest:
         run = per_command if group == "partial" else whole_file
         for entry in manifest[group]:
-            if args.only and args.only not in entry:
+            if args.only and args.only not in entry or any(r["file"] == entry for r in result.get(group, [])):
                 continue
             row = run(entry, args, env, lean)
             result.setdefault(group, []).append(row)

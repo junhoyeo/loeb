@@ -159,3 +159,14 @@ Order of work: 3 on the present loop first, because about half of all calls are 
 ### Memory
 
 `Live2.lean` needed 6.3 GB with the counters and `Relation.lean` 7.5 GB without them. The import alone makes 12.5 million allocations for `Init`. A slot holds a tag, the count and an enum with up to two vectors, and each vector has a buffer of its own. A constructor with its fields in one shared array of words would avoid both. This changes every function that reads an object, so it comes after the code format.
+
+## The replay loop of a command
+
+`command_replay_attempts` in `elab/command_compiled.blood` serves the compiled tactics of a command. There was no other plan for it than this list of what it has to keep:
+
+* An attempt elaborates the whole command until it needs an answer that the transcript does not have. The request stops the attempt; after the answer the command starts again from the baseline and reads the earlier answers in order. So a command with n calls is elaborated n+1 times. The key of a request (`dispatch_request`) makes sure that the second pass asks the same question.
+* The names of the auxiliary theorems come from one index for each declaration (`compiled_aux_index`), and Lean does not restore it when a tactic backtracks. Continuing in place has to keep this index over a rollback of the state, as `compiled_drop_aux` does.
+* `compiled_check_aux` puts the theorems of an answer into the state only for the check and forgets them; `compiled_publish_aux` adds them for good. The first needs a kernel that can drop what it admitted. That is the only reason for `trial_kernel`.
+* `file_runtime_prepare` gets the baseline, because the journal refers to the syntax and the constants of accepted commands only. The mirror never sees the state of the running command: it goes in as the `DispatchScope` of the request.
+* After the command the driver calls exactly one of `file_runtime_accept`, `file_runtime_discard` and `file_runtime_unavailable`. `undo_begin` in `file_runtime_prepare` starts the log that `discard` reads.
+* `runtime/live/Retry.lean` has commands that make constants before their first request, and `runtime/live/Failed.lean` has commands that fail after one.

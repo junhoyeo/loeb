@@ -28,14 +28,14 @@ priv fn induct_view(mut s: State, stx: u64) -> InductView fails { ElabError } {
     let vis = term_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 2), 0), 0))
     let guarded = command_present(s, s.stx_arg(mods, 3))
     if guarded && s.names.parent(public_name) == 0 { fail command_fail(s, id, "protected declaration outside a namespace") }
-    if command_lookup(mut s, public_name)?.is_some() { fail command_fail(s, id, "inductive already declared") }
-    if command_reserved(mut s, public_name)? { fail command_fail(s, id, "${s.names.show(public_name)} is a reserved name") }
+    command_check_name(mut s,short,public_name,s.stx[id].start)?
     let levels: Vec<u64> = []
     let ls = term_children(s, s.stx_arg(s.stx_arg(id, 1), 1))
     let i: u64 = 0
     while i < ls.len() { levels.push(term_id(s, ls[i])?); i += 2 }
     let private_name = vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public")
     let name = if private_name { command_private_name(mut s, public_name) } else { public_name }
+    command_check_new(mut s, name, id)?
     InductView { stx, decl, mods, structure, class, short, public_name, name, hidden: vis == "private", guarded, levels, requested }
 }
 
@@ -55,6 +55,10 @@ pub fn induct_block(mut s: State, cmds: Vec<u64>) fails { ElabError } {
     defer s.terms_elab.aux_owner = old_owner
     let proofs = (s.scope.proof_owner, s.scope.proof_index)
     defer { s.scope.proof_owner = proofs.0; s.scope.proof_index = proofs.1 }
+    let owner = s.matching.decl_name
+    let block = s.inductives.block
+    let indices = std.mem.take(mut s.matching.parent_indices)
+    defer { s.matching.decl_name = owner; s.inductives.block = block; s.matching.parent_indices = indices }
     let start = s.env.consts.len()
     let first_simp = s.modules.extensions.simp.len()
     let first_inst = s.env.instances.len()
@@ -73,8 +77,20 @@ pub fn induct_block(mut s: State, cmds: Vec<u64>) fails { ElabError } {
     let quotation = parser_enter_quot_context(mut s, parser_declaration_hint(s, views[0].short))
     defer parser_leave_quot_context(mut s, quotation)
     // Enter the synthetic command scope before allocating local declaration names.
-    s.terms_elab.next_macro_scope += 1
-    s.scope.curr_namespace = s.names.parent(term_erase_scopes(s.names, views[0].public_name))
+    // elabInductives runs the section variables for the views and again for the declarations.
+    s.terms_elab.next_macro_scope += 2 * s.scope.variable_scopes
+    // elabHeadersAux elaborates `Sort _` for a missing type.
+    for v in views { if induct_sig_type(s, s.stx_arg(v.decl, 2)) == 0 { s.terms_elab.next_macro_scope += 1 } }
+    // mkDeclName: a name with `_root_` stays in the namespace of the command, and its last part is the short name.
+    let root = s.name("_root_")
+    let absolute = false
+    for v in mut views {
+        if command_replace_prefix(mut s.names, v.short, root, 0).is_some() {
+            absolute = true
+            v.short = term_short_name(mut s.names, v.short)
+        }
+    }
+    if !absolute { s.scope.curr_namespace = s.names.parent(term_erase_scopes(s.names, views[0].public_name)) }
     s.terms_elab.aux_owner = views[0].name
     s.scope.proof_owner = if s.scope.module_mode && command_project(s.names, views[0].name) != s.name("_private") { views[0].name } else { 0 }
     s.scope.proof_index = 1
@@ -84,6 +100,9 @@ pub fn induct_block(mut s: State, cmds: Vec<u64>) fails { ElabError } {
     let scope_levels = s.terms_elab.level_names.clone()
     s.terms_elab.level_names.append_copy(views[0].levels)
     s.terms_elab.auto_bound_levels = (s.scope.options.get_cloned(s.name("autoImplicit")) ?? "true") == "true"
+    // withDeclName: the matches of all headers and constructors belong to the first type.
+    s.matching.decl_name = views[0].name
+    s.inductives.block = views[0].name
     let (headers, ps) = induct_headers(mut s, views)?
     let user_levels = s.terms_elab.level_names.clone()
     let families: Vec<u64> = []
@@ -105,7 +124,7 @@ pub fn induct_block(mut s: State, cmds: Vec<u64>) fails { ElabError } {
     }
     term_synthesize(mut s, pending)?
     for i in start..s.env.consts.len() {
-        if !s.modules.constants.contains(s.env.consts[i].name) { let _ = added.insert(s.env.consts[i].name) }
+        if !module_has(s,s.env.consts[i].name) { let _ = added.insert(s.env.consts[i].name) }
     }
     induct_settle(mut s, mut specs)?
     let promoted = induct_fixed_indices(mut s, specs, ps, families)?
@@ -123,11 +142,21 @@ pub fn induct_block(mut s: State, cmds: Vec<u64>) fails { ElabError } {
             c.ty = induct_bind_ctor(mut s, vars, s.terms.instantiate(s.terms.abstract_over(c.ty, families), applied))?
         }
     }
+    // The default values are abstracted later, and their proofs continue the index.
+    if s.matching.aux_progress.get_cloned(match_aux_key(mut s)) is .Some(p) { s.scope.proof_index = std.num.max(s.scope.proof_index, p.0) }
+    s.matching.decl_name = owner
+    s.inductives.block = block
     let out = induct_with_nested(mut s, specs, us, params.len() + promoted)?
     for c in out { induct_add(mut s, c.clone())?; let _ = added.insert(c.name) }
     let recs = [c.clone() for c in out if c.kind is .Recursor { .. }]
     let has_unit = (find_const(mut s, s.name("PUnit"))?).is_some()
-    induct_block_aux(mut s, out.slice(0, views.len()), recs, has_unit, views[0].class, mut added)?
+    // Lean makes the auxiliary constructions without exporting when a constructor is private.
+    let hidden = specs.any { v => v.ctors.any { c => command_project(s.names, c.name) == s.name("_private") } }
+    let exports = (s.scope.proof_owner, s.scope.export_unnamed)
+    induct_field_scope(mut s, exports, hidden)
+    let aux = try induct_block_aux(mut s, out.slice(0, views.len()), recs, has_unit, views[0].class, mut added)
+    induct_field_scope(mut s, exports, false)
+    aux?
     if !views[0].structure && !views[0].class && views.len() == 1 { induct_computed(mut s, out[0], views[0].decl, mut added)? }
     errdefer { for i in 0..views.len() { let _ = s.env.structures.remove(views[i].name); let _ = s.env.classes.remove(views[i].name) } }
     for i in 0..views.len() {
@@ -140,7 +169,7 @@ pub fn induct_block(mut s: State, cmds: Vec<u64>) fails { ElabError } {
             let closing = induct_closing(mut s, bodies[i], us, params, families, applied)?
             let res = try induct_structure_decls(mut s, bodies[i], closing, out[i], s.env.consts[id].clone())
             for j in first..s.env.consts.len() {
-                if !s.modules.constants.contains(s.env.consts[j].name) { let _ = added.insert(s.env.consts[j].name) }
+                if !module_has(s,s.env.consts[j].name) { let _ = added.insert(s.env.consts[j].name) }
             }
             if res is .Err(e) { fail e.clone() }
         }
@@ -171,6 +200,9 @@ priv fn induct_headers(mut s: State, views: Vec<InductView>) -> (Vec<u64>, Vec<u
     let params: Vec<u64> = []
     let inner = outer
     let names: Vec<u64> = []
+    let forbidden = s.terms_elab.auto_forbidden.clone()
+    defer s.terms_elab.auto_forbidden = forbidden
+    s.terms_elab.auto_forbidden = [v.short for v in views]
     for i in 0..views.len() {
         s.ctx = outer
         if i > 0 { names = s.terms_elab.level_names.clone() }
@@ -207,7 +239,7 @@ priv fn induct_check_header(mut s: State, header: u64, ps: Vec<u64>, first: u64,
     for p in ps {
         let .Pi { name, info, ty, body } = s.terms.at(t) else { fail command_fail(s, ref, "mutual parameter counts differ") }
         let d = induct_decl(s, p)?
-        if name != d.name || info != d.info || !is_def_eq(mut s, ty, d.ty, .SemiReducible)? { fail command_fail(s, ref, "parameters of mutually inductive types differ") }
+        if term_erase_scopes(s.names, name) != term_erase_scopes(s.names, d.name) || info != d.info || !is_def_eq(mut s, ty, d.ty, .SemiReducible)? { fail command_fail(s, ref, "parameters of mutually inductive types differ") }
         t = s.terms.instantiate(body, [p])
     }
     let xs: Vec<u64> = []
@@ -230,6 +262,8 @@ priv fn induct_structure_ctor(mut s: State, v: InductView, mut body: InductField
     }
     let node = s.stx_arg(s.stx_arg(where_, 1), 0)
     let name = induct_struct_ctor_name(mut s, v.name, node, v.hidden, s.scope.module_mode && (views.any { f => f.private_field }))?
+    command_check_new(mut s, name, if node == 0 { v.decl } else { node })?
+    for f in views { command_check_new(mut s, induct_visible(mut s, v.name, f.name, f.private_field), f.ref)? }
     if (views.any { f => s.names.append(v.name, f.name) == name }) { fail command_fail(s, v.decl, "a field has the name of the constructor") }
     induct_parents(mut s, mut body, s.stx_arg(v.decl, 3), families, index)?
     induct_new_fields(mut s, mut body, views, ps)?

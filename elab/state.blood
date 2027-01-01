@@ -92,7 +92,9 @@ pub struct RecRule { ctor: u64, nfields: u64, rhs: u64 }
 pub enum DeclSafety { Safe, Unsafe, Partial }
 
 @derive(Eq)
-pub struct ConstInfo { name: u64, params: Vec<u64>, ty: u64, kind: ConstKind, safety: DeclSafety = .Safe, opaque_hint: bool = false, num_nested: u64 = 0 }
+pub struct ConstInfo { name: u64, params: Vec<u64>, ty: u64, kind: ConstKind, safety: DeclSafety = .Safe, opaque_hint: bool = false, num_nested: u64 = 0,
+    /// The module that it was read from, or 0 for a declaration of the source.
+    home: u64 = 0 }
 
 /// `depth` is the number of open scopes at a `local instance`, which ends with the innermost one.
 @derive(Copy)
@@ -135,6 +137,8 @@ pub struct Env {
     priv undo: Vec<EnvUndo> = [],
     /// Constants of an undone attempt, which keep their index.
     priv dropped: Set<u64> = Set.new(),
+    /// Private constants that `backward.privateInPublic` exported when they were declared.
+    priv exported_private: Set<u64> = Set.new(),
 }
 
 // ------------------------------------------------------------ state
@@ -156,6 +160,12 @@ pub struct State {
     depth: u64,
     /// Steps that remain before `Timeout`.
     fuel: u64,
+    /// The arenas may grow to this many entries before `Timeout`. See `State.entries`.
+    max_entries: u64 = std.u64.MAX,
+    /// The `maxHeartbeats` of the command.
+    heartbeats: u64 = COMMAND_HEARTBEATS,
+    /// Lean's message, when a limit above ended the command. Other limits fail with `Timeout` too.
+    timeout: str = "",
     /// The private state of each module.
     parser: ParserState,
     meta: MetaState,
@@ -193,10 +203,41 @@ pub fn State.name(mut s: State, dotted: str) -> u64 { s.names.of(dotted) }
 priv fn max_term_depth() -> u64 { 1500 }
 
 /// The limits of one command.
-pub fn State.start_command(mut s: State) { s.fuel = 1000000; s.terms.highest = 0 }
+pub fn State.start_command(mut s: State) {
+    s.terms.highest = 0
+    s.tactics.inaccessible = 0
+    s.parser.registry.scope = 1
+    s.command_limit(COMMAND_HEARTBEATS)
+}
+
+/// Lean's default for `maxHeartbeats`.
+pub const COMMAND_HEARTBEATS: u64 = 200000
+
+/// Lean counts small allocations, a thousand to a heartbeat. Nothing here is the same number, so a limit
+/// is for work without end, and its size is measured: the default allows 1,000,000 steps and 20,000,000
+/// entries, and the files of Lean and Mathlib that were measured need 921,899 and 7,000,000.
+/// More heartbeats allow more steps, but never more memory.
+pub fn State.command_limit(mut s: State, heartbeats: u64) {
+    let beats = if heartbeats == 0 { 20 * COMMAND_HEARTBEATS } else { std.num.min(heartbeats, 20 * COMMAND_HEARTBEATS) }
+    s.fuel = beats * 5
+    s.max_entries = s.entries() + 20000000
+    s.heartbeats = beats
+    s.timeout = ""
+}
+
+/// Lean's `throwMaxHeartbeat`.
+pub fn lean_timeout(at: str, heartbeats: u64) -> str {
+    "(deterministic) timeout$at, maximum number of heartbeats ($heartbeats) has been reached"
+}
+
+/// The size of everything that a command only adds to. A step may add one entry or thousands, so the
+/// steps alone do not limit memory.
+pub fn State.entries(s: State) -> u64 {
+    s.terms.terms.len() + s.terms.levels.len() + s.fvars.len() + s.contexts.len() + s.mvars.len() + s.level_mvars.len()
+}
 
 pub fn State.tick(mut s: State) fails { ElabError } {
-    if s.fuel == 0 { fail .Timeout }
+    if s.fuel == 0 || s.entries() > s.max_entries { s.timeout = lean_timeout("", s.heartbeats); fail .Timeout }
     if s.terms.highest > max_term_depth() { fail .Depth }
     s.fuel -= 1
 }
@@ -224,8 +265,16 @@ pub fn State.locals(s: State, ctx: u64) -> Vec<u64> {
 
 /// Add a constant to the elaborator's environment. This does not check it: see `admit`.
 pub fn State.add_const(mut s: State, move info: ConstInfo) -> u64 {
+    // It can be made from an import.
+    info.home = 0
+    s.add_import(move info)
+}
+
+/// Add a constant that keeps its `home`.
+pub fn State.add_import(mut s: State, move info: ConstInfo) -> u64 {
     let id = s.env.consts.len()
     s.env.by_name.insert(info.name, id)
+    if scope_private_in_public(mut s) { let _ = s.env.exported_private.insert(info.name) }
     s.env.consts.push(move info)
     id
 }

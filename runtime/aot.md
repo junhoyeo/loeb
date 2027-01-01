@@ -50,16 +50,38 @@ Blood is as direct as the code from C would be.
   one first, as the interpreter does.
 * Failures: `RtError` has the same meaning in both. `maxRecDepth` is Lean's own counter.
 * `LOEB_AOT=0` turns the translation off in a binary that has it, to compare the two. Another number
-  is the limit for the depth.
+  is an additional limit for the calls inside each other.
 
 `Vm.call` has no access to the host, and translated code can need it. So it runs Lean's IR.
 * **Cycles.** Lean's functions call each other in cycles, and Blood's checker solves the borrows of
   a cycle together, which takes minutes for thousands of functions. So the generator finds the calls
   that close a cycle and sends them through the service `AotCode`, whose signatures are fixed. This
   costs nothing at run time.
-* **Depth.** Translated calls use the stack, and the interpreter keeps its frames in the heap. After 384
-  translated calls inside each other the interpreter takes over. Every cycle of calls goes through
-  `AotCode`, `aot_apply` or the interpreter, so only these three look at the limit.
+* **Depth.** Translated calls use the stack, and the interpreter keeps its frames in the heap. When the
+  stack is used up to a fixed rest, the interpreter takes over (`aot_deep`). Every cycle of calls goes
+  through `AotCode`, `aot_apply` or `run_io`, so only these three ask for the stack pointer. The main
+  thread first gets up to 64 MB (`loeb_native_stack`), and 8 MB of it stay for the kernel and the externs.
+  A number of calls is a bad limit: `grind` is in continuation style and has more than 5,000 small calls
+  inside each other. With a limit of 384 calls, `Relation.isTrans_join` ran mostly in the interpreter.
+* **Calls from Löb's own externs.** `Expr.find?` and `Expr.replace` call a function of Lean for each
+  subterm; with the host they use `aot_apply`. The constructors of `Expr` with their computed field are
+  written in Blood (`expr_smart`), in both builds.
+
+## What ends a call that is too long or too deep
+
+Lean's own limits, `maxHeartbeats` and `maxRecDepth`, are the same in both builds: allocations are
+counted in `Vm.alloc`, and the depth is a number in Lean's own objects. The VM has two more limits, for
+code that Lean's limits do not stop. Both end a call with `Timeout`, and these are not the same:
+
+| Limit | Interpreter | Translated code |
+| --- | --- | --- |
+| Fuel, 1,000,000,000 for each request | one for each IR instruction | one for each call, and for each round of a function that calls itself |
+| Depth | 65,536 frames in one evaluation | none of its own; when 56 of 64 MB of stack are used the interpreter takes over, and its 65,536 frames start at 0 |
+
+So translated code reaches both limits later, never earlier: a call can end with `Timeout` interpreted
+and succeed translated, but not the other way round. A `Timeout` is a refusal, and what succeeds is
+still checked by the kernel, so the difference cannot make Löb accept a wrong proof. It is a
+difference in what is supported. Therefore the build that is tested must be the build that is shipped.
 
 ## Build it
 
@@ -139,8 +161,5 @@ build takes 93 s.
 ## Open
 
 * The functions with a loop of their own are not split; the largest has 55 KB of text.
-* A translated call uses less fuel than an interpreted one, and the 65,536 frames of the interpreter
-  start again after the limit. So a call that is close to one of these two limits can succeed
-  translated and fail interpreted.
 * Constants, struct and union types are not translated.
 * The comparison with C is by its design and not by a prototype.

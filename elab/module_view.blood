@@ -1,0 +1,342 @@
+namespace loeb.elab
+
+// Which declaration a name inside an import means. module_view.md has the argument: every declaration
+// that it can mean is a candidate, and nothing chooses between two that are not the same theorem.
+
+/// The modules at or below each module, by any kind of import, as bits at their places.
+pub struct ModuleBelow { at: Map<u64,u64> = Map.new(), sets: Vec<Vec<u64>> = [] }
+
+/// Add a module after all of its imports.
+pub fn ModuleBelow.add(mut v: ModuleBelow,module: u64,deps: Vec<u64>) fails { ElabError } {
+    if v.at.contains(module) { return }
+    let place = v.sets.len()
+    let bits: Vec<u64> = Vec.filled(place/64+1,0u64)
+    bits[place/64] = 1 << (place%64)
+    for dep in deps {
+        let Option.Some(i) = v.at.get_cloned(dep) else { fail module_error("a module before its imports") }
+        for j in 0..v.sets[i].len() { bits[j] = bits[j] | v.sets[i][j] }
+    }
+    v.at.insert(module,place)
+    v.sets.push(move bits)
+}
+
+/// Whether `module` is `home` or below it.
+pub fn ModuleBelow.has(v: ModuleBelow,home: u64,module: u64) -> bool {
+    let Option.Some(i) = v.at.get_cloned(home) else { return false }
+    let Option.Some(j) = v.at.get_cloned(module) else { return false }
+    j/64 < v.sets[i].len() && (v.sets[i][j/64] >> (j%64)) & 1 == 1
+}
+
+/// The `ConstantInfo` of a declaration in the last part of its module that has it.
+@derive(Copy)
+priv struct ModulePlace { module: u64, name: u64, info: u64 }
+
+/// Every declaration in any part of any module below the file, by the hash that Lean saved with its
+/// name. `check_on_read` trusts these hashes like the rest of an import; without it they are checked.
+pub struct ModuleIndex {
+    /// The importer itself has read every part of every module (see `module_flat`). Then `places` and
+    /// `images` stay empty.
+    flat: bool = false,
+    /// The place of each module that the importer has loaded in `ModuleState.images`.
+    loaded: Map<u64,u64> = Map.new(),
+    images: Map<u64,ModuleImage> = Map.new(), imports: Map<u64,Vec<u64>> = Map.new(),
+    places: Map<u64,ModulePlace> = Map.new(), more: Map<u64,Vec<ModulePlace>> = Map.new(),
+    /// Modules whose parts were compared (see `module_same_parts`).
+    compared: Set<u64> = Set.new(),
+    /// Whether two modules and a name are one theorem (see `index_same`).
+    same: Map<(u64,u64,u64),bool> = Map.new(),
+}
+
+/// Whether the importer has read every part of every module below the file. This only says where the
+/// declarations are. What a name means is decided in the same way for every file.
+priv fn module_flat(s: State) -> bool { s.modules.import_mode != .Some(false) && !s.modules.private_root_only }
+
+/// List all declarations below the file, after its last import. Sets `ModuleState.shared`, without
+/// which the bridge does not resolve a name inside an import.
+pub fn index_all(mut s: State) -> ModuleIndex needs { std.sys.Fs } fails { ElabError } {
+    let x = index_flat(s)
+    x.flat = module_flat(s)
+    if !x.flat {
+        let todo = s.modules.owners.values()
+        while !todo.is_empty() {
+            let module = todo.pop() ?? break
+            if x.images.contains(module) { continue }
+            index_module(mut s,mut x,module)?
+            todo.append_move(x.imports.get_cloned(module) ?? [])
+        }
+    }
+    index_finish(mut s,mut x)?
+    x
+}
+
+/// The index of a flat import, which has every declaration in the loaded modules.
+priv fn index_flat(s: State) -> ModuleIndex {
+    let x = ModuleIndex { flat: true }
+    for (image,module) in s.modules.owners.entries() { x.loaded.insert(module,image) }
+    x
+}
+
+/// Every module below the file is listed: find the names that several of them declare.
+priv fn index_finish(mut s: State,mut x: ModuleIndex) fails { ElabError } {
+    let shared: Map<u64,Vec<u64>> = Map.new()
+    if x.flat { for n in s.modules.repeated.keys() { shared.insert(n,index_loaded(s,n)) } }
+    else {
+        s.modules.below = index_order(x)?
+        for hash in x.more.keys() {
+            for p in index_hashed(x,hash) {
+                let n = index_name(mut s,mut x,p)?
+                let all = shared.remove(n) ?? []
+                if !all.contains(p.module) { all.push(p.module) }
+                shared.insert(n,move all)
+            }
+        }
+        // Two names can have one hash.
+        shared.retain { _, all => all.len() > 1 }
+    }
+    s.modules.shared = move shared
+    s.modules.listed = true
+}
+
+/// Every module after its imports.
+priv fn index_order(x: ModuleIndex) -> ModuleBelow fails { ElabError } {
+    let out = ModuleBelow {}
+    let open: Set<u64> = Set.new()
+    for start in x.imports.keys_view() {
+        let todo: Vec<(u64,bool)> = [(start,false)]
+        while !todo.is_empty() {
+            let (module,ready) = todo.pop() ?? break
+            if out.at.contains(module) { continue }
+            let deps = x.imports.get_cloned(module) ?? []
+            if ready { out.add(module,deps)?; continue }
+            if !open.insert(module) { fail module_error("cyclic module import") }
+            todo.push((module,true))
+            for dep in deps { if !out.at.contains(dep) { todo.push((dep,false)) } }
+        }
+    }
+    out
+}
+
+/// The loaded modules that have `n` for the source. The first one is what the elaborator finds.
+priv fn index_loaded(s: State,n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if module_imported(s,n) is .Some((image,_)) && s.modules.owners.get_cloned(image) is .Some(module) { out.push(module) }
+    for (image,_) in s.modules.repeated.get_cloned(n) ?? [] {
+        if s.modules.owners.get_cloned(image) is .Some(module) && !out.contains(module) { out.push(module) }
+    }
+    out
+}
+
+priv fn index_hashed(x: ModuleIndex,hash: u64) -> Vec<ModulePlace> {
+    let Option.Some(p) = x.places.get_cloned(hash) else { return [] }
+    let out: Vec<ModulePlace> = [p]
+    out.append_move(x.more.get_cloned(hash) ?? [])
+    out
+}
+
+priv fn index_name(mut s: State,mut x: ModuleIndex,p: ModulePlace) -> u64 fails { ElabError } {
+    let img = x.images.remove(p.module) ?? (fail module_error("a module without a file"))
+    let n = try module_name(mut img,mut s.names,p.name)
+    x.images.insert(p.module,move img)
+    n?
+}
+
+/// Open all parts of a module. The image of the importer stays as it is: the elaborator reads from it
+/// what the file sees.
+priv fn index_module(mut s: State,mut x: ModuleIndex,module: u64) needs { std.sys.Fs } fails { ElabError } {
+    let file = module_file(s.names,s.modules.search,module)?
+    let img = ModuleImage { on_read: s.modules.check_on_read,file: file.clone() }
+    if x.loaded.get_cloned(module) is .Some(i) { img.parts = s.modules.images[i].parts.clone() }
+    let listed = try index_parts(mut s,mut x,mut img,module,file)
+    if listed is .Err(e) { fail module_blame(file,e) }
+    x.images.insert(module,move img)
+}
+
+priv fn index_parts(mut s: State,mut x: ModuleIndex,mut img: ModuleImage,module: u64,file: str) needs { std.sys.Fs } fails { ElabError } {
+    if img.parts.is_empty() { module_load_part(mut img,mut s.parser.runtime.files,file)? }
+    if img.parts.len() == 1 && module_byte(img,module_root(img)?,0)? == 1 && module_has_private(file)? {
+        for part in ["server","private"] { module_load_part(mut img,mut s.parser.runtime.files,"$file.$part")? }
+    }
+    let deps: Vec<u64> = []
+    // The last part has every declaration. An earlier one adds what only a damaged module has there.
+    let i = img.parts.len()
+    while i != 0 {
+        i -= 1
+        for dep in module_part_imports(mut img,mut s.names,i)? { if !deps.contains(dep) { deps.push(dep) } }
+        let (names,infos,count) = module_part_table(img,i)?
+        for j in 0..count {
+            let name = module_item(img,names,j)?
+            let hash = rt_saved_hash(img,name)?
+            if !s.modules.check_on_read && rt_name_hash(s.names,module_name(mut img,mut s.names,name)?) != hash { fail module_bad(names.at) }
+            index_add(mut x,hash,ModulePlace { module,name,info: module_item(img,infos,j)? })
+        }
+    }
+    x.imports.insert(module,move deps)
+}
+
+/// The modules that one part of a module names in its header.
+priv fn module_part_imports(mut img: ModuleImage,mut ns: Names,part: u64) -> Vec<u64> fails { ElabError } {
+    let root = module_obj(img,img.parts[part].root)?
+    let list = module_array(img,module_child(img,root,0)?)?
+    let out: Vec<u64> = []
+    for i in 0..module_count(img,list) {
+        let o = module_obj(img,module_item(img,list,i)?)?
+        module_shape(o,0,1)?
+        let p = module_child(img,o,0)?
+        out.push(module_name(mut img,mut ns,p)?)
+    }
+    out
+}
+
+priv fn index_add(mut x: ModuleIndex,hash: u64,p: ModulePlace) {
+    let Option.Some(old) = x.places.get_cloned(hash) else { x.places.insert(hash,p); return }
+    // The same name in an earlier part, which a later one has already.
+    if old.module == p.module && old.name == p.name { return }
+    let all = x.more.remove(hash) ?? []
+    if !all.any({ q => q.module == p.module && q.name == p.name }) { all.push(p) }
+    x.more.insert(hash,move all)
+}
+
+/// The modules with a declaration that `n` can mean in a declaration of `home`, or of the source for
+/// 0. Only this function decides it, for the kernel, for `--deep` and for the axiom report, in every
+/// mode. Several modules are left only when all of them prove the same theorem.
+pub fn index_find(mut s: State,mut x: ModuleIndex,home: u64,n: u64) -> Vec<u64> fails { ElabError } {
+    let out = index_candidates(mut s,mut x,home,n)?
+    for i in 1..out.len() {
+        if index_same(mut s,mut x,out[0],out[i],n)? { continue }
+        let place = if home == 0 { "the file" } else { s.names.show(home) }
+        fail .Unsupported("${s.names.show(n)} in $place, which several modules declare: ${std.text.join([s.names.show(m) for m in out],", ")}")
+    }
+    out
+}
+
+priv fn index_candidates(mut s: State,mut x: ModuleIndex,home: u64,n: u64) -> Vec<u64> fails { ElabError } {
+    // The elaborator has found the constant for the source, among the modules that it loaded.
+    if home == 0 { return index_loaded(s,n) }
+    let all = s.modules.shared.get_cloned(n) ?? []
+    if all.is_empty() {
+        if x.flat { all = index_loaded(s,n) }
+        else { for p in index_hashed(x,rt_name_hash(s.names,n)) { if index_name(mut s,mut x,p)? == n { all.push(p.module) } } }
+    }
+    // A module has one constant for each name, so its own declaration is the one that it means.
+    if all.contains(home) { return [home] }
+    all.retain { module => s.modules.below.has(home,module) }
+    all
+}
+
+/// Whether two modules prove the same theorem `n`: the same universe parameters in the same order, and
+/// the same type, in which every name has one declaration below the file. With a name that two modules
+/// declare, one text can be two propositions.
+priv fn index_same(mut s: State,mut x: ModuleIndex,a: u64,b: u64,n: u64) -> bool fails { ElabError } {
+    if x.same.get_cloned((a,b,n)) is .Some(known) { return known }
+    let .Some(c) = index_read(mut s,mut x,a,n)? else { return false }
+    let .Some(d) = index_read(mut s,mut x,b,n)? else { return false }
+    let same = c.kind is .Theorem {..} && d.kind is .Theorem {..} && c.params == d.params && module_alpha_eq(s.terms,c.ty,d.ty)
+    if same {
+        c.kind = .Axiom
+        let names = module_dependencies(s.terms,c)
+        for dep in module_literals(mut s,c)? { let _ = names.insert(dep.0) }
+        for dep in names.items_view() { if s.modules.shared.contains(dep) { same = false } }
+    }
+    x.same.insert((a,b,n),same)
+    same
+}
+
+/// `index_refs` for a replay, which goes by name: it has one constant for `n`, the visible one. That one
+/// stands for `n` in `home` when it is a candidate there, or the same theorem as one. Returns the
+/// candidate modules so the replay can combine axioms across all matching proofs.
+pub fn index_named(mut s: State,mut x: ModuleIndex,home: u64,n: u64) -> Vec<u64> fails { ElabError } {
+    let found = index_find(mut s,mut x,home,n)?
+    let .Some(id) = find_const(mut s,n)? else { fail .Unsupported("unavailable kernel dependency: ${s.names.show(n)}") }
+    let module = s.env.consts[id].home
+    if !found.contains(module) && (found.is_empty() || !index_same(mut s,mut x,found[0],module,n)?) {
+        fail .Unsupported("${s.names.show(n)} in ${s.names.show(home)}, which is not the one in ${s.names.show(module)}")
+    }
+    s.modules.kernel_private.refs.insert((home,n),id)
+    found
+}
+
+/// All axioms reachable from any candidate module in `candidates` for the declaration `n`.
+/// When `trust_import_axioms` is false (`--public`), only `sorryAx` and axioms from `root_module` count.
+pub fn index_candidate_axioms(mut s: State,mut x: ModuleIndex,candidates: Vec<u64>,n: u64,sorry: u64,root_module: u64,trust_import_axioms: bool) -> Vec<u64> fails { ElabError } {
+    let out: Set<u64> = Set.new()
+    let seen: Set<(u64,u64)> = Set.new()
+    let todo: Vec<(u64,u64)> = []
+    for m in candidates { if seen.insert((m,n)) { todo.push((m,n)) } }
+    while !todo.is_empty() {
+        let (m,name) = todo.pop() ?? break
+        let .Some(c) = index_read(mut s,mut x,m,name)? else {
+            fail .Unsupported("unavailable candidate dependency: ${s.names.show(name)} in ${s.names.show(m)}")
+        }
+        if c.kind is .Axiom {
+            if trust_import_axioms || name == sorry || m == root_module { let _ = out.insert(name) }
+            continue
+        }
+        let deps = module_dependencies(s.terms,c)
+        if c.kind is .Inductive {ctors,..} { for ctor in ctors { let _ = deps.insert(ctor) } }
+        for dep in module_literals(mut s,c)? { let _ = deps.insert(dep.0) }
+        for dep in deps.items_view() {
+            for dm in index_find(mut s,mut x,m,dep)? {
+                if seen.insert((dm,dep)) { todo.push((dm,dep)) }
+            }
+        }
+    }
+    let res = out.items_view().to_vec()
+    res.sort()
+    res
+}
+
+/// Read the declaration `n` of `module` from its last part. The parts must be of one build.
+priv fn index_read(mut s: State,mut x: ModuleIndex,module: u64,n: u64) -> Option<ConstInfo> fails { ElabError } {
+    if x.flat {
+        let Option.Some(image) = x.loaded.get_cloned(module) else { return .None }
+        let places = s.modules.repeated.get_cloned(n) ?? []
+        if module_imported(s,n) is .Some(p) { places.push(p) }
+        let Option.Some(place) = places.find({ p => p.0 == image }) else { return .None }
+        let c = module_image_constant(mut s,place,n)?
+        c.home = module
+        return .Some(c)
+    }
+    for p in index_hashed(x,rt_name_hash(s.names,n)) {
+        if p.module != module || index_name(mut s,mut x,p)? != n { continue }
+        let img = x.images.remove(module) ?? (fail module_error("a module without a file"))
+        let file = img.file.clone()
+        let read = try {
+            if !x.compared.contains(module) && img.parts.len() == 3 { module_same_parts(mut img,mut s.names,mut s.terms,file)? }
+            module_constant(mut img,mut s.names,mut s.terms,p.info,n)?
+        }
+        x.images.insert(module,move img)
+        match move read {
+            .Ok(c) => { let _ = x.compared.insert(module); c.home = module; return .Some(move c) },
+            .Err(e) => fail module_blame(file,e),
+        }
+    }
+    .None
+}
+
+/// The constant `n` of `module` in the environment, when it was read.
+priv fn index_id(s: State,module: u64,n: u64) -> Option<u64> {
+    if s.env.by_name.get_cloned(n) is .Some(id) && s.env.consts[id].home == module { return .Some(id) }
+    s.modules.kernel_private.copies.get_cloned((module,n))
+}
+
+priv fn index_const(mut s: State,mut x: ModuleIndex,module: u64,n: u64) -> u64 fails { ElabError } {
+    if index_id(s,module,n) is .Some(id) { return id }
+    if find_const(mut s,n)? is .Some(id) && s.env.consts[id].home == module { return id }
+    let c = index_read(mut s,mut x,module,n)? ?? (fail module_error("${s.names.show(n)} is not in ${s.names.show(module)}"))
+    let id = s.env.consts.len()
+    s.env.consts.push(move c)
+    s.modules.kernel_private.copies.insert((module,n),id)
+    if !s.modules.kernel_private.ids.contains(n) { s.modules.kernel_private.ids.insert(n,id) }
+    id
+}
+
+/// The constants of `index_find` in the environment. From now on `bridge_const_id` gives the first one
+/// for `home`.
+pub fn index_refs(mut s: State,mut x: ModuleIndex,home: u64,n: u64) -> Vec<u64> fails { ElabError } {
+    if home == 0 && find_const(mut s,n)? is .Some(id) && !bridge_imported(s,id) { return [id] }
+    let modules = index_find(mut s,mut x,home,n)?
+    let out: Vec<u64> = []
+    for module in modules { out.push(index_const(mut s,mut x,module,n)?) }
+    if home != 0 && !out.is_empty() { s.modules.kernel_private.refs.insert((home,n),out[0]) }
+    out
+}

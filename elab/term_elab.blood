@@ -10,11 +10,25 @@ pub struct TermElabState {
     level_names: Vec<u64> = [],
     stars: Set<u64> = Set.new(),
     no_implicit_at: Option<u64> = .None,
+    /// The hole or `by` that has the annotated expected type of `no_implicit_lambda%`.
+    lifted_at: u64 = 0,
     auto_bound_levels: bool = false,
     auto_header: bool = false,
     auto_request: u64 = 0,
+    // The short names of the declarations being defined, which are never bound automatically.
+    auto_forbidden: Vec<u64> = [],
     // The command elaborator may supply its withInitQuotContext name and next scope.
     quotation_context: u64 = 0,
+    /// Lean's `nextMacroScope` (Command.State, and Core.State while a term is elaborated). It is part
+    /// of the name of a declaration when that name is fresh. withInitQuotContext starts it at 2 for
+    /// every top-level command, inductive type and group of definitions, and restores it after them.
+    /// These calls advance it, and no rollback takes that back:
+    /// - elabTermAux, for every term, and expandMacroImpl? for every macro that it tries;
+    /// - mkFreshUserName, mkFreshBinderName and mkFreshIdent, which `term_fresh_binder_name` is;
+    /// - elabCommand and its macros: see `derive_command_scopes`;
+    /// - runTermElabM, which elaborates the binders of `variable` again: see `variable_scopes`;
+    /// - injectionIntro in the `inj` theorem of a constructor, for every field that is no proof.
+    /// A name that a quotation writes takes the scope of the running command instead (`derive_quoted`).
     next_macro_scope: u64 = 2,
     /// The context of the section variables, set before each command.
     section_ctx: u64 = 0,
@@ -78,6 +92,12 @@ priv fn term_pending(mut s: State, ty: u64, problem: TermProblem) -> u64 fails {
     goal
 }
 
+/// Keep the annotation of `no_implicit_lambda%`, which is metadata on the type in Lean.
+priv fn term_lifted(mut s: State, stx: u64, goal: u64) -> u64 {
+    if stx != 0 && s.terms_elab.lifted_at == stx && s.terms.at(goal) is .MVar { id } { let _ = s.tactics.lifted_goals.insert(id) }
+    goal
+}
+
 priv fn term_checked(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
     let t = elab_term(mut s, stx, expected)?
     if expected is .Some(ty) { ensure_has_type(mut s, ty, t, stx)? } else { t }
@@ -91,6 +111,8 @@ pub fn elab_term(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { E
 /// Lean's elabTermAux. With `catch_postpone` a postponed term becomes a pending metavariable.
 priv fn term_step(mut s: State, stx: u64, expected: Option<u64>, catch_postpone: bool) -> u64 fails { ElabError } {
     if s.terms_elab.references.get_cloned(stx) is .Some(e) { return e }
+    // withFreshMacroScope of elabTermAux
+    s.terms_elab.next_macro_scope += 1 + term_macro_scopes(s,stx)
     if !s.matching.in_pattern && s.terms_elab.no_implicit_at != .Some(stx) && expected is .Some(e) && !term_block_implicit(s,stx) {
         match term_use_implicit(mut s,stx,e)? {
             .Yes => return term_implicit_lambda(mut s,stx,e,catch_postpone)?,
@@ -104,6 +126,20 @@ priv fn term_step(mut s: State, stx: u64, expected: Option<u64>, catch_postpone:
     term_elaborate(mut s,stx,expected,catch_postpone)?
 }
 
+/// The macro scopes of the macros that Lean tries for the kinds that `term_dispatch` elaborates
+/// itself. `fun x : t => b` and `∀ x : t, b` expand to the same term with brackets, which is one more
+/// term and tries the macro again.
+priv fn term_macro_scopes(s: State, stx: u64) -> u64 {
+    let kind = term_kind(s,stx)
+    if kind == "Lean.Parser.Term.paren" || kind == "Lean.Parser.Term.typeAscription" { return 1 }
+    if kind == "Lean.Parser.Term.forall" { return if command_present(s,s.stx_arg(stx,2)) { 3 } else { 1 } }
+    if kind == "Lean.Parser.Term.fun" {
+        let body = s.stx_arg(stx,1)
+        return if term_kind(s,body) == "Lean.Parser.Term.basicFun" && command_present(s,s.stx_arg(body,1)) { 3 } else { 1 }
+    }
+    0
+}
+
 /// Lean's elabUsingElabFns.
 priv fn term_elaborate(mut s: State, stx: u64, expected: Option<u64>, catch_postpone: bool) -> u64 fails { ElabError } {
     let mark = save(mut s)?
@@ -115,7 +151,7 @@ priv fn term_elaborate(mut s: State, stx: u64, expected: Option<u64>, catch_post
         ElabError.Postpone => {
             // Lean restores the environment too; a second elaboration would number these again.
             for i in consts..s.env.consts.len() {
-                if !s.modules.constants.contains(s.env.consts[i].name) { fail .Unsupported("postponed term with auxiliary declarations") }
+                if !module_has(s,s.env.consts[i].name) { fail .Unsupported("postponed term with auxiliary declarations") }
             }
             restore(mut s,mark)?
             s.ctx = ctx
@@ -189,25 +225,37 @@ priv fn term_dispatch(mut s: State, stx: u64, expected: Option<u64>, catch_postp
     if kind == "Lean.Parser.Term.syntheticHole" {
         let id = s.stx_arg(stx, 1)
         let name = if s.stx[id].node is .Ident { name:n,.. } { n } else { 0 }
-        return term_hole(mut s, expected, true, name)?
+        return term_lifted(mut s,stx,term_hole(mut s, expected, true, name)?)
     }
     if kind == "Lean.Parser.Term.noImplicitLambda" {
         let child = s.stx_arg(stx,1)
         let old = s.terms_elab.no_implicit_at
         defer s.terms_elab.no_implicit_at = old
         s.terms_elab.no_implicit_at = .Some(child)
+        let tail = child
+        while true {
+            let at = match term_kind(s,tail) {
+                "Lean.Parser.Term.paren" => 1u64,
+                "Lean.Parser.Term.have" | "Lean.Parser.Term.let" | "Lean.Parser.Term.haveI" | "Lean.Parser.Term.letI" => 4u64,
+                _ => break,
+            }
+            tail = s.stx_arg(tail,at)
+        }
+        let outer = s.terms_elab.lifted_at
+        defer s.terms_elab.lifted_at = outer
+        s.terms_elab.lifted_at = tail
         return elab_term(mut s,child,expected)?
     }
     if kind == "Lean.Parser.Term.privateDecl" { return command_private_term(mut s,s.stx_arg(stx,1),expected)? }
     if kind == "Lean.Parser.Term.byTactic" {
         let .Some(ty) = expected else { fail .Postpone }
-        return term_pending(mut s, ty, .Tactic { stx: s.stx_arg(stx, 1), delay: term_delays_tactic(s) })?
+        return term_lifted(mut s,stx,term_pending(mut s, ty, .Tactic { stx: s.stx_arg(stx, 1), delay: term_delays_tactic(s) })?)
     }
     if kind == "Lean.Parser.Term.typeAscription" {
         let hyg = s.stx_arg(s.stx_arg(s.stx_arg(stx,0),1),0)
         let inner = parser_cdot_expand(mut s,s.stx_arg(stx,1),hyg)?
         let ann = s.stx_arg(s.stx_arg(stx, 3), 0)
-        if ann == 0 { return elab_term_and_synthesize(mut s, inner, .None)? }
+        if ann == 0 { return elab_open_term(mut s, inner, .None)? }
         let start = s.terms_elab.pending.len()
         let ty = elab_type(mut s, ann)?
         term_synth(mut s,start,.Defaults)?
@@ -224,7 +272,7 @@ priv fn term_dispatch(mut s: State, stx: u64, expected: Option<u64>, catch_postp
         defer s.scope.opens.truncate(opens)
         defer s.scope.scoped.truncate(scopes)
         command_open(mut s,stx)?
-        return elab_term_and_synthesize(mut s,s.stx_arg(stx,3),expected)?
+        return elab_open_term(mut s,s.stx_arg(stx,3),expected)?
     }
     if kind == "Lean.calc" { return term_calc(mut s,stx,expected)? }
     if kind == "Lean.modCast" { return term_mod_cast(mut s,stx,expected)? }
@@ -264,6 +312,9 @@ priv fn term_dispatch(mut s: State, stx: u64, expected: Option<u64>, catch_postp
     if kind == "Lean.Parser.Term.dbgTrace" || kind == "Lean.Parser.Term.assert" || kind == "Lean.Parser.Term.debugAssert" {
         return term_step(mut s,do_debug_term(mut s,stx)?,expected,catch_postpone)?
     }
+    if kind.starts_with("Lean.Parser.Term.") && kind.ends_with("Macro") && term_named_error(mut s,stx,kind)? is .Some(next) {
+        return term_step(mut s,next,expected,catch_postpone)?
+    }
     if kind == "Lean.Parser.Term.letrec" { return term_letrec(mut s,stx,expected)? }
     if kind == "Lean.Parser.Term.let" || kind == "Lean.Parser.Term.let_delayed" || kind == "Lean.Parser.Term.have" || kind == "Lean.Parser.Term.letI" || kind == "Lean.Parser.Term.haveI" { return term_let(mut s, stx, expected)? }
     if kind == "Lean.Parser.Term.inaccessible" { return match_inaccessible(mut s,stx,expected)? }
@@ -276,6 +327,7 @@ priv fn term_dispatch(mut s: State, stx: u64, expected: Option<u64>, catch_postp
         return term_step(mut s,quote_term(mut s,stx)?,expected,catch_postpone)?
     }
     if kind == "Lean.Parser.Term.nomatch" { return elab_match(mut s, stx, expected)? }
+    if kind == "Lean.Parser.Term.nofun" { return term_step(mut s, match_nofun(mut s, stx, expected)?, expected, catch_postpone)? }
     if kind == "Lean.Parser.Term.show" {
         let pending = s.terms_elab.pending.len()
         let ty = elab_type(mut s, s.stx_arg(stx, 1))?
@@ -291,6 +343,8 @@ priv fn term_dispatch(mut s: State, stx: u64, expected: Option<u64>, catch_postp
     }
     if expand_macro(mut s, stx)? is .Some(next) {
         s.tick()?
+        // `suffices h : t by tac; b` is `have h : t := b; by tac`.
+        if kind == "Lean.Parser.Term.suffices" && s.terms_elab.lifted_at == stx { s.terms_elab.lifted_at = s.stx_arg(next,4) }
         return term_step(mut s,next,expected,catch_postpone)?
     }
     if kind == "Lean.Parser.Term.structInst" { return elab_struct_instance(mut s, stx, expected)? }

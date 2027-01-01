@@ -39,14 +39,18 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     let partial = rec_mode == "partial"
     let nonrec = rec_mode == "nonrec"
     if is_unsafe && theorem { fail command_fail(s,d,"theorems cannot be unsafe") }
-    if partial && kind != "definition" { fail .Unsupported("partial non-definition") }
+    if theorem && command_atom(s,s.stx_arg(s.stx_arg(s.stx_arg(mods,4),0),0)) == "noncomputable" { fail command_fail(s,d,"'theorem' subsumes 'noncomputable', code is not generated for theorems") }
+    if partial && theorem { fail command_fail(s,d,"'partial' theorems are not allowed, 'partial' is a code generation directive") }
+    if partial && is_unsafe { fail command_fail(s,d,"'unsafe' subsumes 'partial'") }
     let mode = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 4), 0), 0))
     let meta = mode == "meta"
     if meta && theorem { fail command_fail(s,d,"theorems cannot be meta") }
     if meta && s.scope.strict_check { fail .Unsupported("meta declaration") }
     let vis = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 2), 0), 0))
     let protected_decl = command_present(s, s.stx_arg(mods, 3))
-    let attrs = command_attrs(mut s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 1), 0), 1))?
+    let stx_attrs = s.stx_arg(s.stx_arg(s.stx_arg(mods, 1), 0), 1)
+    let attrs = command_attrs(mut s, stx_attrs)?
+    if theorem || kind == "axiom" { command_check_expose(mut s,attrs,s.stx[stx_attrs].start)? }
     let outer = s.ctx
     let scope_count = s.scope.universes.len()
     let namespace_id = s.scope.curr_namespace
@@ -61,24 +65,38 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
         name = absolute ?? s.names.append(namespace_id,ident)
         if absolute.is_none() { s.scope.curr_namespace = s.names.parent(term_erase_scopes(s.names, name)) }
         if protected_decl && s.names.parent(name) == 0 { fail command_fail(s, d, "protected declaration outside a namespace") }
-        if command_lookup(mut s, name)?.is_some() { fail command_fail(s, decl_id, "already declared: ${s.names.show(name)}") }
-        if command_reserved(mut s, name)? { fail command_fail(s, decl_id, "${s.names.show(name)} is a reserved name") }
+        command_check_name(mut s,ident,name,s.stx[decl_id].start)?
         if vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public") {
             name = command_private_name(mut s, name)
         }
+        command_check_new(mut s, name, decl_id)?
         command_add_universes(mut s, s.stx_arg(s.stx_arg(decl_id, 1), 1))?
     }
     let root = s.name("_root_")
     let original_id = if !example && !generated { command_decl_ident(s,s.stx_arg(decl_id,0))? } else { 0u64 }
     let public_name = command_replace_prefix(mut s.names,original_id,root,0) ?? s.names.append(namespace_id,original_id)
+    let quotation = parser_quot_context(s)
+    defer parser_leave_quot_context(mut s,quotation)
+    if !generated {
+        let id = if example { s.name("_example") } else if command_project(s.names,original_id) == root { original_id } else { term_short_name(mut s.names,original_id) }
+        let _ = parser_enter_definitions(mut s,[id])
+    }
     let old_levels = s.terms_elab.level_names.clone()
     let old_auto = s.terms_elab.auto_bound_levels
     defer s.terms_elab.level_names = old_levels
     defer s.terms_elab.auto_bound_levels = old_auto
-    s.terms_elab.level_names = s.scope.universes.clone()
+    // The section variables come first, so their universes stand before those of the declaration.
+    s.terms_elab.level_names = s.scope.universes.slice(0,scope_count)
     let renamed_stars = term_section_stars(mut s)
+    for n in s.scope.universes.slice(scope_count,s.scope.universes.len()) {
+        if s.terms_elab.level_names.contains(n) { fail command_fail(s,decl_id,"a universe level named `${s.names.show(n)}` has already been declared") }
+        s.terms_elab.level_names.push(n)
+    }
     defer term_restore_stars(mut s,renamed_stars)
     s.terms_elab.auto_bound_levels = (s.scope.options.get_cloned(s.name("autoImplicit")) ?? "true") == "true"
+    let forbidden = s.terms_elab.auto_forbidden.clone()
+    defer s.terms_elab.auto_forbidden = forbidden
+    s.terms_elab.auto_forbidden = if protected_decl { [] } else { [s.names.str(0,s.names.last(original_id))] }
     let sig = s.stx_arg(d, sig_idx)
     let binders = command_args(s, s.stx_arg(sig, 0))
     let spec = s.stx_arg(sig, 1)
@@ -93,6 +111,10 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     let exporting = s.scope.module_mode && vis != "private" && (vis == "public" || s.scope.public_scope)
     s.scope.proof_index = 1
     s.scope.proof_owner = if exporting { name } else { 0u64 }
+    // The name of an instance follows from its type. An example has none, and only `public` exports it.
+    let unnamed = s.scope.export_unnamed
+    defer s.scope.export_unnamed = unnamed
+    s.scope.export_unnamed = exporting && name == 0 && (!example || vis == "public")
     let old_match_owner = s.matching.decl_name
     defer s.matching.decl_name = old_match_owner
     let old_private = s.matching.private_aux
@@ -113,6 +135,8 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     if generated {
         let .Some(t) = expected else { fail command_fail(s, sig, "instance type expected") }
         name = command_instance_name(mut s, mk_pi(mut s, xs, t)?)?
+        public_name = name
+        let _ = parser_enter_definitions(mut s,[command_replace_prefix(mut s.names,name,namespace_id,0) ?? name])
         if vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public") { name = command_private_name(mut s, name) }
     }
     if generated {
@@ -122,8 +146,10 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     s.terms_elab.auto_bound_levels = false
     let expose = attrs.contains(s.name("expose")) || kind == "abbrev" || (kind == "definition" && s.scope.expose && (!meta || s.scope.meta_scope))
     if instance && expected is .Some(t) { expose = expose || term_type_level(mut s, t)? != 0 }
-    s.matching.private_aux = s.scope.module_mode && (!expose || attrs.contains(s.name("no_expose")))
+    if attrs.contains(s.name("no_expose")) { expose = false }
+    s.matching.private_aux = s.scope.module_mode && !expose
     s.matching.header = false
+    s.scope.export_unnamed = false
     s.scope.proof_owner = if exporting && expose && !theorem { name } else { 0u64 }
     // Lean elaborates the body in a new scope for auxiliary names.
     s.scope.proof_index = 1
@@ -188,8 +214,12 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
             body = command_where(mut s,s.stx_arg(eqns,2),body)?
         } else { fail .Unsupported("declaration body syntax") }
         if !nonrec {
-            if (kind == "definition" || theorem) && expected is .Some(t) {
-                let rec_ty = mk_pi(mut s,xs,t)?
+            if !example {
+                let rec_ty = if expected is .Some(t) { mk_pi(mut s,xs,t)? } else {
+                    let u = mk_level_mvar(mut s)?
+                    let sort = s.terms.mk(.Sort { level: u })
+                    mk_pi(mut s,xs,mk_mvar(mut s,sort,.Natural,0)?)?
+                }
                 let short = term_short_name(mut s.names,name)
                 if protected_decl && s.scope.curr_namespace != 0 {
                     let prefix = s.names.str(0,s.names.last(s.scope.curr_namespace))
@@ -205,9 +235,10 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
                     s.ctx = s.contexts.len()-1
                 }
                 if rec_fun is .Some(f) { s.terms_elab.rec_name = .Some((public_name,f)) }
-            } else if termination.is_some() { fail .Unsupported("well-founded declaration without explicit definition type") }
+            }
         }
-        if expected.is_none() {
+        let untyped = expected.is_none()
+        if untyped {
             // Lean elaborates an omitted type as a hole, which the body assigns.
             let u = mk_level_mvar(mut s)?
             let sort = s.terms.mk(.Sort { level: u })
@@ -215,6 +246,7 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
         }
         let raw = elab_term_and_synthesize(mut s, body, expected)?
         value = .Some(term_letrec_finish(mut s,raw,rec_fun)?)
+        if untyped && rec_fun is .Some(f) && value is .Some(v) && s.terms.abstract_over(v,[f]) != v { fail .Unsupported("recursion without a declared type") }
     }
     let ty = if expected is .Some(t) { instantiate_mvars(mut s, t)? }
         else { fail command_fail(s, d, "missing declaration type") }
@@ -239,7 +271,12 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
         joint = .Some(move g)
     }
     if joint.is_none() && (partial || is_unsafe) && rec_fun is .Some(f) && value is .Some(v) { raw_rec = s.terms.abstract_over(v,[f]) != v }
+    if raw_rec && partial && kind == "abbrev" { fail command_fail(s,d,"failed to set reducibility status, `${s.names.show(name)}` is not a definition") }
+    if (kind == "opaque" || kind == "abbrev") && !raw_rec && joint.is_none() && rec_fun is .Some(f) && value is .Some(v) && s.terms.abstract_over(v,[f]) != v {
+        fail .Unsupported("recursive ${if kind == "opaque" { "opaque constant" } else { "abbreviation" }}")
+    }
     if raw_rec && termination.is_some() { fail command_fail(s,d,"unexpected termination hint on unsafe or partial definition") }
+    s.matching.structural = 0
     if joint.is_none() && termination is .Some(hint) && rec_fun is .Some(f) && value is .Some(v) {
         if s.terms.abstract_over(v,[f]) != v {
             s.ctx = outer
@@ -260,7 +297,15 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
         rec_var = .Some(g)
         source = .Some(closed)
     }
-    if raw_rec || joint.is_some() { value = source } else if value is .Some(v) { value = .Some(mk_lambda(mut s, selected, v)?) }
+    if raw_rec || joint.is_some() { value = source } else if value is .Some(v) {
+        // Structural recursion takes its fixed parameters without `optParam` and its relatives.
+        let kept: Vec<(u64,u64)> = []
+        if s.matching.structural == name {
+            for x in selected { if s.terms.at(x) is .FVar(id) { let old = s.fvars[id].ty; kept.push((id,old)); s.fvars[id].ty = term_arg_domain(mut s,old) } }
+        }
+        value = .Some(mk_lambda(mut s, selected, v)?)
+        term_restore_locals(mut s,kept)
+    }
     if !meta_process_postponed(mut s, true)? { fail .Unsupported("unresolved declaration constraints") }
     ty = command_generalize(mut s, ty)?
     if value is .Some(v) { value = .Some(instantiate_mvars(mut s, v)?) }
@@ -296,14 +341,14 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
     if !example && !theorem && !prop_instance && !raw_rec && !recursive && kind != "opaque" && value is .Some(v) && term_type_level(mut s,ty)? != 0 {
         value = .Some(command_cleanup_lets(mut s,v)?)
     }
-    if !example && kind != "axiom" && !raw_rec { command_reserve(mut s,name,recursive)? }
+    if !example && kind != "axiom" && !raw_rec && !recursive { command_reserve_equations(mut s,name)? }
     let info: ConstKind = if value is .Some(v) {
-        if theorem || prop_instance { .Theorem(v) } else if kind == "opaque" || (raw_rec && partial) { .Opaque(v) }
+        if theorem || prop_instance { .Theorem(v) } else if raw_rec && partial || kind == "opaque" && !(raw_rec && is_unsafe) { .Opaque(v) }
         else { .Definition { value: v, abbreviation: kind == "abbrev", height: if kind == "abbrev" || (raw_rec && is_unsafe) { 0 } else { command_height(mut s, v)? } } }
     } else { .Axiom }
     let id = s.add_const(ConstInfo { name, params: params.clone(), ty, kind: move info, safety: if is_unsafe { .Unsafe } else { .Safe }, opaque_hint: raw_rec && is_unsafe })
     // Lean compiles no default value for a constant that an initializer sets.
-    if s.scope.strict_check && !s.scope.init_opaque { command_check_computable(mut s,id,mode == "noncomputable" || s.scope.noncomputable)? }
+    if s.scope.strict_check && !s.scope.init_opaque && (!(raw_rec && partial) || s.scope.noncomputable) { command_check_computable(mut s,id,mode == "noncomputable" || s.scope.noncomputable)? }
     if ((raw_rec && partial) || recursive) && !theorem && !example && mode != "noncomputable" && source is .Some(v) && rec_var is .Some(f) {
         if joint is .Some(g) { command_add_unsafe_rec(mut s,g.names,g.funs,g.types,g.bodies,params)? }
         else { command_add_unsafe_rec(mut s,[name],[f],[code_ty],[v],params)? }
@@ -321,7 +366,7 @@ priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
         if !prop_instance { s.env.reducibility.insert(name, .Instances) }
     }
     if s.matching.private_aux && command_project(s.names,name) != s.name("_private") { let _ = s.scope.unexposed.insert(name) }
-    if value.is_some() && command_rfl_value(s,s.stx_arg(d,sig_idx+1)) { command_mark_defeq(mut s,name)? }
+    if value.is_some() && command_rfl_value(s,s.stx_arg(d,sig_idx+1)) { command_mark_defeq(mut s,name,exporting)? }
     if forked_proof { command_end_aux_lemmas(mut s,proof_count) }
     if command_by_rfl(s,s.stx_arg(d,sig_idx+1)) && !tactic_is_defeq(mut s,name) { tactic_tag(mut s,"defeq",name) }
     command_apply_attrs(mut s, name, attrs)?
