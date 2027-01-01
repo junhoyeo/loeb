@@ -4,7 +4,7 @@
 usage: python3 runtime/live/check.py LOEB_ELAB [failed | effects], from the root of the repository, with Lean's
 library in LEAN_PATH. Accept.lean, Module.lean and Clash.lean must pass as a whole; the false goal
 must stay unproved.
-SetTerms.lean needs Mathlib: compare it with bench/elab/compare.py --strict.
+SetTerms.lean, TermElabs.lean and Irreducible.lean need Mathlib: compare them with bench/elab/compare.py --strict.
 """
 import json
 import os
@@ -99,10 +99,20 @@ def main():
     clash = [(c["name"], c["status"]) for c in run(sys.argv[1], "Clash.lean")]
     if len(clash) != 7 or any(status != "ok" for _, status in clash):
         sys.exit(f"Clash.lean: {clash}")
-    simprocs = [(c["name"], c["status"]) for c in run(sys.argv[1], "Simprocs.lean") if c["status"] != "ok"]
-    if simprocs:
-        sys.exit(f"Simprocs.lean: {simprocs}")
-    print("ok: five declarations accepted, the false goal refused, modules and simprocs accepted")
+    suggestions = [(c["name"], c["status"]) for c in run(sys.argv[1], "Suggestions.lean") if c["status"] != "ok"]
+    if suggestions:
+        sys.exit(f"Suggestions.lean: {suggestions}")
+    for name, count in (("Simprocs.lean", None), ("Auxiliaries.lean", 13)):
+        rows = run(sys.argv[1], name)
+        failed = [(c["name"], c["status"]) for c in rows if c["status"] != "ok"]
+        if failed or not rows or (count and len(rows) != count):
+            sys.exit(f"{name}: {len(rows)} commands, {failed}")
+    for name in ["Options.lean", "Namespaces.lean", "CongrNames.lean", "Definitions.lean", "Instances.lean", "Statement.lean",
+                 "Variables.lean", "Retry.lean"]:
+        odd = [(c["name"], c["status"]) for c in run(sys.argv[1], name) if c["status"] != "ok"]
+        if odd:
+            sys.exit(f"{name}: {odd}")
+    print("ok: five declarations accepted, the false goal refused, modules, simprocs and auxiliaries accepted")
     check_logged(sys.argv[1])
     check_effects(sys.argv[1])
 

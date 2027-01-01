@@ -1,0 +1,376 @@
+namespace loeb.elab
+
+// Native Blood implementation of Mathlib's `positivity` tactic.
+//
+// Infers strictness (`0 < e`, `0 ≤ e`, `e ≠ 0`) bottom-up across numeric constants (via native
+// `norm_num`), local hypotheses, arithmetic (`+`, `*`, `/`, `⁻¹`, `^`, `abs`, `min`, `max`),
+// `Nat.cast`, `Real.exp`, `Real.sqrt`, and `NNReal.toReal`, emitting standard Mathlib kernel
+// proofs with zero Lean VM startup.
+
+@derive(Copy)
+priv enum PosStrictness {
+    Pos { pf: u64 },
+    NonNeg { pf: u64 },
+    NonZero { pf: u64 },
+    None,
+}
+
+priv fn pos_to_nonneg(mut s: State, mut cache: Map<u64, u64>, st: PosStrictness, stx: u64) -> Option<u64> {
+    match st {
+        .Pos { pf } => {
+            if (try native_mk_app_cached(mut s, mut cache, "le_of_lt", [], [pf], stx)) is .Ok(p) { .Some(p) }
+            else { .None }
+        },
+        .NonNeg { pf } => .Some(pf),
+        _ => .None,
+    }
+}
+
+priv fn pos_to_nonzero(mut s: State, mut cache: Map<u64, u64>, st: PosStrictness, stx: u64) -> Option<u64> {
+    match st {
+        .Pos { pf } => {
+            if (try native_mk_app_cached(mut s, mut cache, "ne_of_gt", [], [pf], stx)) is .Ok(p) { .Some(p) }
+            else { .None }
+        },
+        .NonZero { pf } => .Some(pf),
+        _ => .None,
+    }
+}
+
+priv fn pos_is_zero_term(mut s: State, e: u64) -> bool {
+    if s.terms.at(e) is .NatLit { id } { return s.terms.nats.keys_view()[id] == "0" }
+    let head0 = s.terms.head(e)
+    if s.terms.at(head0) is .Const { name, .. } {
+        let fname = s.names.show(name)
+        let a = s.terms.args(e)
+        if fname == "Nat.zero" || fname == "Zero.zero" { return true }
+        if fname == "OfNat.ofNat" && a.len() == 3 {
+            if s.terms.at(a[1]) is .NatLit { id } { return s.terms.nats.keys_view()[id] == "0" }
+        }
+        // Fast reject: standard non-zero arithmetic/function heads cannot reduce to 0 via `.Reducible`.
+        match fname {
+            "HAdd.hAdd" | "HMul.hMul" | "HDiv.hDiv" | "HSub.hSub" | "HPow.hPow" | "Inv.inv"
+            | "Neg.neg" | "Real.exp" | "Real.sqrt" | "abs" | "Nat.cast" => return false,
+            _ => {},
+        }
+    }
+    if s.terms.at(e) is .FVar { id } && s.fvars[id].value.is_none() { return false }
+    let w = match (try whnf(mut s, e, .Reducible)) { .Ok(v) => v, .Err(_) => e }
+    if w == e { return false }
+    if s.terms.at(w) is .NatLit { id } { return s.terms.nats.keys_view()[id] == "0" }
+    let head = s.terms.head(w)
+    let .Const { name, .. } = s.terms.at(head) else { return false }
+    let fname = s.names.show(name)
+    let a = s.terms.args(w)
+    if fname == "Nat.zero" || fname == "Zero.zero" { return true }
+    if fname == "OfNat.ofNat" && a.len() == 3 {
+        if s.terms.at(a[1]) is .NatLit { id } { return s.terms.nats.keys_view()[id] == "0" }
+    }
+    false
+}
+
+/// Check local hypotheses in `hyps` for a direct fact about `e` (`0 < e`, `0 ≤ e`, `e ≠ 0`).
+priv fn pos_from_hyps(mut s: State, mut cache: Map<u64, u64>, ty: u64, e: u64, hyps: Vec<(u64, u64)>, stx: u64) -> PosStrictness fails { ElabError } {
+    let best = PosStrictness.None
+    for h in hyps {
+        let p = instantiate_mvars(mut s, h.0)?
+        let pr = h.1
+        if tactic_app_of(mut s, p, "LT.lt", 4) is .Some(a) && is_def_eq(mut s, a[0], ty, .SemiReducible)? {
+            if pos_is_zero_term(mut s, a[2]) && is_def_eq(mut s, a[3], e, .Reducible)? {
+                return .Pos { pf: pr }
+            }
+        }
+        if tactic_app_of(mut s, p, "GT.gt", 4) is .Some(a) && is_def_eq(mut s, a[0], ty, .SemiReducible)? {
+            if pos_is_zero_term(mut s, a[3]) && is_def_eq(mut s, a[2], e, .Reducible)? {
+                return .Pos { pf: pr }
+            }
+        }
+        if tactic_app_of(mut s, p, "LE.le", 4) is .Some(a) && is_def_eq(mut s, a[0], ty, .SemiReducible)? {
+            if pos_is_zero_term(mut s, a[2]) && is_def_eq(mut s, a[3], e, .Reducible)? {
+                if best is .None { best = .NonNeg { pf: pr } }
+            }
+        }
+        if tactic_app_of(mut s, p, "GE.ge", 4) is .Some(a) && is_def_eq(mut s, a[0], ty, .SemiReducible)? {
+            if pos_is_zero_term(mut s, a[3]) && is_def_eq(mut s, a[2], e, .Reducible)? {
+                if best is .None { best = .NonNeg { pf: pr } }
+            }
+        }
+        if tactic_app_of(mut s, p, "Ne", 3) is .Some(a) && is_def_eq(mut s, a[0], ty, .SemiReducible)? {
+            if pos_is_zero_term(mut s, a[2]) && is_def_eq(mut s, a[1], e, .Reducible)? {
+                if best is .None { best = .NonZero { pf: pr } }
+            } else if pos_is_zero_term(mut s, a[1]) && is_def_eq(mut s, a[2], e, .Reducible)? {
+                if best is .None {
+                    if (try native_mk_app_cached(mut s, mut cache, "Ne.symm", [], [pr], stx)) is .Ok(sym) {
+                        best = .NonZero { pf: sym }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Try proving strictness of a numeric constant using native `norm_num`.
+priv fn pos_from_norm_num(mut s: State, mut cache: Map<u64, u64>, ty: u64, e: u64, stx: u64) -> PosStrictness {
+    if !nn_looks_numeric(s, e) { return .None }
+    let res = try nn_eval(mut s, mut cache, e, stx)
+    let .Ok(v) = res else { return .None }
+    let tr = match (try native_bool_refl(mut s, true)) { .Ok(v) => v, .Err(_) => 0u64 }
+    if tr == 0 { return .None }
+    match v {
+        .Nat { n, proof, .. } => {
+            if nbi_is_pos(n) {
+                if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.Positivity.pos_of_isNat", [("A", ty)], [proof, tr], stx)) is .Ok(p) {
+                    return .Pos { pf: p }
+                }
+                if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.Positivity.pos_of_isNat'", [("A", ty)], [proof, tr], stx)) is .Ok(p) {
+                    return .Pos { pf: p }
+                }
+            }
+            if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.Positivity.nonneg_of_isNat", [("A", ty)], [proof], stx)) is .Ok(p) {
+                return .NonNeg { pf: p }
+            }
+            if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.Positivity.nonneg_of_isNat'", [("A", ty)], [proof], stx)) is .Ok(p) {
+                return .NonNeg { pf: p }
+            }
+            .None
+        },
+        .Int { z, proof, .. } => {
+            if nbi_is_neg(z) {
+                if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.Positivity.nz_of_isNegNat", [("A", ty)], [proof, tr], stx)) is .Ok(p) {
+                    return .NonZero { pf: p }
+                }
+            }
+            .None
+        },
+        .Rat { q, proof, .. } => {
+            if nbi_is_pos(q.num) {
+                if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.Positivity.pos_of_isRat", [("A", ty)], [proof, tr], stx)) is .Ok(p) {
+                    return .Pos { pf: p }
+                }
+            } else if nbi_is_neg(q.num) {
+                if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.Positivity.nz_of_isRat", [("A", ty)], [proof, tr], stx)) is .Ok(p) {
+                    return .NonZero { pf: p }
+                }
+            }
+            .None
+        },
+    }
+}
+
+/// Infer the strongest provable positivity fact (`0 < e`, `0 ≤ e`, `e ≠ 0`) for `e : ty`.
+priv fn pos_infer(mut s: State, mut cache: Map<u64, u64>, ty: u64, e0: u64, hyps: Vec<(u64, u64)>, stx: u64) -> PosStrictness fails { ElabError } {
+    s.tick()?
+    let e = instantiate_mvars(mut s, e0)?
+    // 1. Direct local hypothesis match.
+    let hyp_st = pos_from_hyps(mut s, mut cache, ty, e, hyps, stx)?
+    if hyp_st is .Pos { .. } { return hyp_st }
+
+    // 2. Numeric constant via native `norm_num`.
+    let nn_st = pos_from_norm_num(mut s, mut cache, ty, e, stx)
+    if nn_st is .Pos { .. } { return nn_st }
+
+    // 3. Structural rules on head constant.
+    let head = s.terms.head(e)
+    let args = s.terms.args(e)
+    let k = args.len()
+    let struct_st = if s.terms.at(head) is .Const { name, .. } {
+        let fname = s.names.show(name)
+        if ((fname == "HAdd.hAdd" && k == 6) || (fname == "Add.add" && k == 4) || (fname == "Nat.add" && k == 2) || (fname == "Int.add" && k == 2))
+            && (if k == 6 { args[0] == ty || is_def_eq(mut s, args[0], ty, .SemiReducible)? } else { is_def_eq(mut s, infer_type(mut s, args[k - 2])?, ty, .SemiReducible)? }) {
+            let sa = pos_infer(mut s, mut cache, ty, args[k - 2], hyps, stx)?
+            let sb = pos_infer(mut s, mut cache, ty, args[k - 1], hyps, stx)?
+            match (sa, sb) {
+                (.Pos { pf: pa }, .Pos { pf: pb }) =>
+                    if (try native_mk_app_cached(mut s, mut cache, "add_pos", [("α", ty)], [pa, pb], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } } else { PosStrictness.None },
+                (.Pos { pf: pa }, .NonNeg { pf: pb }) =>
+                    if (try native_mk_app_cached(mut s, mut cache, "add_pos_of_pos_of_nonneg", [("α", ty)], [pa, pb], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } } else { PosStrictness.None },
+                (.NonNeg { pf: pa }, .Pos { pf: pb }) =>
+                    if (try native_mk_app_cached(mut s, mut cache, "add_pos_of_nonneg_of_pos", [("α", ty)], [pa, pb], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } } else { PosStrictness.None },
+                (.NonNeg { pf: pa }, .NonNeg { pf: pb }) =>
+                    if (try native_mk_app_cached(mut s, mut cache, "add_nonneg", [("α", ty)], [pa, pb], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } } else { PosStrictness.None },
+                _ => PosStrictness.None,
+            }
+        } else if ((fname == "HMul.hMul" && k == 6) || (fname == "Mul.mul" && k == 4) || (fname == "Nat.mul" && k == 2) || (fname == "Int.mul" && k == 2))
+            && (if k == 6 { args[0] == ty || is_def_eq(mut s, args[0], ty, .SemiReducible)? } else { is_def_eq(mut s, infer_type(mut s, args[k - 2])?, ty, .SemiReducible)? }) {
+            let sa = pos_infer(mut s, mut cache, ty, args[k - 2], hyps, stx)?
+            let sb = pos_infer(mut s, mut cache, ty, args[k - 1], hyps, stx)?
+            if sa is .Pos { pf: pa } && sb is .Pos { pf: pb } {
+                if (try native_mk_app_cached(mut s, mut cache, "mul_pos", [("α", ty)], [pa, pb], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } } else { PosStrictness.None }
+            } else if pos_to_nonneg(mut s, mut cache, sa, stx) is .Some(pa) && pos_to_nonneg(mut s, mut cache, sb, stx) is .Some(pb) {
+                if (try native_mk_app_cached(mut s, mut cache, "mul_nonneg", [("α", ty)], [pa, pb], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } } else { PosStrictness.None }
+            } else if pos_to_nonzero(mut s, mut cache, sa, stx) is .Some(pa) && pos_to_nonzero(mut s, mut cache, sb, stx) is .Some(pb) {
+                if (try native_mk_app_cached(mut s, mut cache, "mul_ne_zero", [("M₀", ty)], [pa, pb], stx)) is .Ok(p) { PosStrictness.NonZero { pf: p } } else { PosStrictness.None }
+            } else { PosStrictness.None }
+        } else if ((fname == "HDiv.hDiv" && k == 6) || (fname == "Div.div" && k == 4))
+            && (if k == 6 { args[0] == ty || is_def_eq(mut s, args[0], ty, .SemiReducible)? } else { is_def_eq(mut s, infer_type(mut s, args[k - 2])?, ty, .SemiReducible)? }) {
+            let sa = pos_infer(mut s, mut cache, ty, args[k - 2], hyps, stx)?
+            let sb = pos_infer(mut s, mut cache, ty, args[k - 1], hyps, stx)?
+            if sa is .Pos { pf: pa } && sb is .Pos { pf: pb } {
+                if (try native_mk_app_cached(mut s, mut cache, "div_pos", [("G₀", ty)], [pa, pb], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } } else { PosStrictness.None }
+            } else if pos_to_nonneg(mut s, mut cache, sa, stx) is .Some(pa) && pos_to_nonneg(mut s, mut cache, sb, stx) is .Some(pb) {
+                if (try native_mk_app_cached(mut s, mut cache, "div_nonneg", [("α", ty)], [pa, pb], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } } else { PosStrictness.None }
+            } else if pos_to_nonzero(mut s, mut cache, sa, stx) is .Some(pa) && pos_to_nonzero(mut s, mut cache, sb, stx) is .Some(pb) {
+                if (try native_mk_app_cached(mut s, mut cache, "div_ne_zero", [("G₀", ty)], [pa, pb], stx)) is .Ok(p) { PosStrictness.NonZero { pf: p } } else { PosStrictness.None }
+            } else { PosStrictness.None }
+        } else if fname == "Inv.inv" && k == 3 {
+            let sa = pos_infer(mut s, mut cache, ty, args[2], hyps, stx)?
+            match sa {
+                .Pos { pf } => if (try native_mk_app_cached(mut s, mut cache, "inv_pos_of_pos", [("G₀", ty)], [pf], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } } else { PosStrictness.None },
+                .NonNeg { pf } => if (try native_mk_app_cached(mut s, mut cache, "inv_nonneg_of_nonneg", [("α", ty)], [pf], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } } else { PosStrictness.None },
+                .NonZero { pf } => if (try native_mk_app_cached(mut s, mut cache, "inv_ne_zero", [("G₀", ty)], [pf], stx)) is .Ok(p) { PosStrictness.NonZero { pf: p } } else { PosStrictness.None },
+                .None => PosStrictness.None,
+            }
+        } else if ((fname == "HPow.hPow" && k == 6) || (fname == "Pow.pow" && k == 5) || (fname == "Nat.pow" && k == 2))
+            && (if k == 6 { (args[0] == ty || is_def_eq(mut s, args[0], ty, .SemiReducible)?) && tactic_is_const(mut s, args[1], "Nat") }
+                else { is_def_eq(mut s, infer_type(mut s, args[k - 2])?, ty, .SemiReducible)? && tactic_is_const(mut s, infer_type(mut s, args[k - 1])?, "Nat") }) {
+            let base = args[k - 2]
+            let exp = args[k - 1]
+            let sa = pos_infer(mut s, mut cache, ty, base, hyps, stx)?
+            let is_two = if (try om_eval_nat_const(mut s, exp)) is .Ok(.Some(n)) { n == nbi_u64(2) } else { false }
+            if sa is .Pos { pf } {
+                if (try native_mk_app_cached(mut s, mut cache, "pow_pos", [("M₀", ty)], [pf, exp], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } } else { PosStrictness.None }
+            } else if is_two && pos_to_nonzero(mut s, mut cache, sa, stx) is .Some(nz) {
+                if (try native_mk_app_cached(mut s, mut cache, "sq_pos_of_ne_zero", [("R", ty)], [nz], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } } else { PosStrictness.None }
+            } else if is_two {
+                if (try native_mk_app_cached(mut s, mut cache, "sq_nonneg", [("R", ty)], [base], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } } else { PosStrictness.None }
+            } else if sa is .NonNeg { pf } {
+                if (try native_mk_app_cached(mut s, mut cache, "pow_nonneg", [("M₀", ty)], [pf, exp], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } } else { PosStrictness.None }
+            } else if sa is .NonZero { pf } {
+                if (try native_mk_app_cached(mut s, mut cache, "pow_ne_zero", [("M₀", ty)], [exp, pf], stx)) is .Ok(p) { PosStrictness.NonZero { pf: p } } else { PosStrictness.None }
+            } else { PosStrictness.None }
+        } else if fname == "abs" && k >= 1 {
+            let arg = args[k - 1]
+            let sa = pos_infer(mut s, mut cache, ty, arg, hyps, stx)?
+            if pos_to_nonzero(mut s, mut cache, sa, stx) is .Some(nz) {
+                if (try native_mk_app_cached(mut s, mut cache, "abs_pos_of_ne_zero", [], [nz], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } }
+                else if (try native_mk_app_cached(mut s, mut cache, "abs_nonneg", [], [arg], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } }
+                else { PosStrictness.None }
+            } else if (try native_mk_app_cached(mut s, mut cache, "abs_nonneg", [], [arg], stx)) is .Ok(p) {
+                PosStrictness.NonNeg { pf: p }
+            } else { PosStrictness.None }
+        } else if fname == "Real.exp" && k == 1 {
+            if (try native_mk_app_cached(mut s, mut cache, "Real.exp_pos", [], [args[0]], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } } else { PosStrictness.None }
+        } else if fname == "Real.sqrt" && k == 1 {
+            let sa = pos_infer(mut s, mut cache, ty, args[0], hyps, stx)?
+            if sa is .Pos { pf } {
+                if (try native_mk_app_cached(mut s, mut cache, "Real.sqrt_pos_of_pos", [], [pf], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } }
+                else if (try native_mk_app_cached(mut s, mut cache, "Real.sqrt_nonneg", [], [args[0]], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } }
+                else { PosStrictness.None }
+            } else if (try native_mk_app_cached(mut s, mut cache, "Real.sqrt_nonneg", [], [args[0]], stx)) is .Ok(p) {
+                PosStrictness.NonNeg { pf: p }
+            } else { PosStrictness.None }
+        } else if fname == "Nat.cast" && k == 3 {
+            let sn = pos_infer(mut s, mut cache, meta_const(mut s, "Nat"), args[2], hyps, stx)?
+            if sn is .Pos { pf } {
+                if (try native_mk_app_cached(mut s, mut cache, "Nat.cast_pos", [("α", ty)], [], stx)) is .Ok(iff_pr) {
+                    if (try native_mk_app_cached(mut s, mut cache, "Iff.mpr", [], [iff_pr, pf], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } }
+                    else if (try native_mk_app_cached(mut s, mut cache, "Nat.cast_nonneg", [("α", ty)], [args[2]], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } }
+                    else { PosStrictness.None }
+                } else if (try native_mk_app_cached(mut s, mut cache, "Nat.cast_nonneg", [("α", ty)], [args[2]], stx)) is .Ok(p) {
+                    PosStrictness.NonNeg { pf: p }
+                } else { PosStrictness.None }
+            } else if (try native_mk_app_cached(mut s, mut cache, "Nat.cast_nonneg", [("α", ty)], [args[2]], stx)) is .Ok(p) {
+                PosStrictness.NonNeg { pf: p }
+            } else { PosStrictness.None }
+        } else if fname == "NNReal.toReal" && k == 1 {
+            if (try native_mk_app_cached(mut s, mut cache, "NNReal.coe_nonneg", [], [args[0]], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } } else { PosStrictness.None }
+        } else if (fname == "Max.max" || fname == "max") && k >= 2 {
+            let sa = pos_infer(mut s, mut cache, ty, args[k - 2], hyps, stx)?
+            let sb = pos_infer(mut s, mut cache, ty, args[k - 1], hyps, stx)?
+            if sa is .Pos { pf } {
+                if (try native_mk_app_cached(mut s, mut cache, "lt_max_of_lt_left", [], [pf], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } } else { PosStrictness.None }
+            } else if sb is .Pos { pf } {
+                if (try native_mk_app_cached(mut s, mut cache, "lt_max_of_lt_right", [], [pf], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } } else { PosStrictness.None }
+            } else if pos_to_nonneg(mut s, mut cache, sa, stx) is .Some(pa) {
+                if (try native_mk_app_cached(mut s, mut cache, "le_max_of_le_left", [], [pa], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } } else { PosStrictness.None }
+            } else if pos_to_nonneg(mut s, mut cache, sb, stx) is .Some(pb) {
+                if (try native_mk_app_cached(mut s, mut cache, "le_max_of_le_right", [], [pb], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } } else { PosStrictness.None }
+            } else { PosStrictness.None }
+        } else if (fname == "Min.min" || fname == "min") && k >= 2 {
+            let sa = pos_infer(mut s, mut cache, ty, args[k - 2], hyps, stx)?
+            let sb = pos_infer(mut s, mut cache, ty, args[k - 1], hyps, stx)?
+            if sa is .Pos { pf: pa } && sb is .Pos { pf: pb } {
+                if (try native_mk_app_cached(mut s, mut cache, "lt_min", [], [pa, pb], stx)) is .Ok(p) { PosStrictness.Pos { pf: p } } else { PosStrictness.None }
+            } else if pos_to_nonneg(mut s, mut cache, sa, stx) is .Some(pa) && pos_to_nonneg(mut s, mut cache, sb, stx) is .Some(pb) {
+                if (try native_mk_app_cached(mut s, mut cache, "le_min", [], [pa, pb], stx)) is .Ok(p) { PosStrictness.NonNeg { pf: p } } else { PosStrictness.None }
+            } else { PosStrictness.None }
+        } else { PosStrictness.None }
+    } else { PosStrictness.None }
+
+    if struct_st is .Pos { .. } { return struct_st }
+    if !(hyp_st is .None) { return hyp_st }
+    if !(nn_st is .None) { return nn_st }
+    if !(struct_st is .None) { return struct_st }
+    if tactic_is_const(mut s, ty, "Nat") {
+        if (try tactic_constant_app(mut s, "Nat.zero_le", [], [e])) is .Ok(p) { return .NonNeg { pf: p } }
+    }
+    .None
+}
+
+/// Entry point for `positivity`.
+priv fn native_positivity_run(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    if !native_has_const(mut s, "Mathlib.Meta.Positivity.pos_of_isNat")? {
+        fail .Unsupported("native positivity: Mathlib.Meta.Positivity not imported")
+    }
+    let g = tactic_main(s, f, stx)?
+    let d = s.mvars[tactic_id(s, g)?]
+    let old_ctx = s.ctx
+    defer s.ctx = old_ctx
+    s.ctx = d.ctx
+
+    let hyps: Vec<(u64, u64)> = []
+    for id in s.locals(d.ctx) {
+        if s.fvars[id].hidden || tactic_is_aux(s, id) { continue }
+        let hty = instantiate_mvars(mut s, s.fvars[id].ty)?
+        if (try term_type_level(mut s, hty)) is .Ok(0) {
+            hyps.push((hty, s.terms.mk(.FVar { id })))
+        }
+    }
+    // Optional extra `[t1, t2]` arguments.
+    if tactic_arity(s, stx) > 1 {
+        let extra = s.stx_arg(stx, 1)
+        if extra != 0 && tactic_arity(s, extra) != 0 {
+            let list_node = s.stx_arg(extra, 1)
+            let n = tactic_arity(s, list_node)
+            let i = 0u64
+            while i < n {
+                let pr = elab_term(mut s, s.stx_arg(list_node, i), .None)?
+                let pty = instantiate_mvars(mut s, infer_type(mut s, pr)?)?
+                hyps.push((pty, pr))
+                i += 2
+            }
+        }
+    }
+
+    meta_begin(mut s)
+    defer meta_end(mut s)
+    let cache: Map<u64, u64> = Map.new()
+    let target = instantiate_mvars(mut s, d.ty)?
+    let proof = if tactic_app_of(mut s, target, "LT.lt", 4) is .Some(a) && pos_is_zero_term(mut s, a[2]) {
+        let .Pos { pf } = pos_infer(mut s, mut cache, a[0], a[3], hyps, stx)? else { fail .Unsupported("native positivity: not pos") }
+        pf
+    } else if tactic_app_of(mut s, target, "GT.gt", 4) is .Some(a) && pos_is_zero_term(mut s, a[3]) {
+        let .Pos { pf } = pos_infer(mut s, mut cache, a[0], a[2], hyps, stx)? else { fail .Unsupported("native positivity: not pos") }
+        pf
+    } else if tactic_app_of(mut s, target, "LE.le", 4) is .Some(a) && pos_is_zero_term(mut s, a[2]) {
+        let st = pos_infer(mut s, mut cache, a[0], a[3], hyps, stx)?
+        let .Some(pf) = pos_to_nonneg(mut s, mut cache, st, stx) else { fail .Unsupported("native positivity: not nonneg") }
+        pf
+    } else if tactic_app_of(mut s, target, "GE.ge", 4) is .Some(a) && pos_is_zero_term(mut s, a[3]) {
+        let st = pos_infer(mut s, mut cache, a[0], a[2], hyps, stx)?
+        let .Some(pf) = pos_to_nonneg(mut s, mut cache, st, stx) else { fail .Unsupported("native positivity: not nonneg") }
+        pf
+    } else if tactic_app_of(mut s, target, "Ne", 3) is .Some(a) && pos_is_zero_term(mut s, a[2]) {
+        let st = pos_infer(mut s, mut cache, a[0], a[1], hyps, stx)?
+        let .Some(pf) = pos_to_nonzero(mut s, mut cache, st, stx) else { fail .Unsupported("native positivity: not nonzero") }
+        pf
+    } else if tactic_app_of(mut s, target, "Ne", 3) is .Some(a) && pos_is_zero_term(mut s, a[1]) {
+        let st = pos_infer(mut s, mut cache, a[0], a[2], hyps, stx)?
+        let .Some(nz) = pos_to_nonzero(mut s, mut cache, st, stx) else { fail .Unsupported("native positivity: not nonzero") }
+        native_mk_app_cached(mut s, mut cache, "Ne.symm", [], [nz], stx)?
+    } else {
+        fail .Unsupported("native positivity: unsupported target shape")
+    }
+    native_close_goal(mut s, mut f, g, proof, stx)?
+}

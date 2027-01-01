@@ -2,8 +2,12 @@ namespace loeb.elab
 
 /// Lean's global simp tree uses the same DiscrTree keys as instance search.
 priv fn command_simp_keys(mut s: State, lhs: u64, first: u64) -> Vec<ModuleKey> fails { ElabError } {
+    command_path_keys(s,instance_path(mut s, lhs, first, true, true)?)?
+}
+
+priv fn command_path_keys(s: State, path: Vec<InstanceKey>) -> Vec<ModuleKey> fails { ElabError } {
     let keys: Vec<ModuleKey> = []
-    for key in instance_path(mut s, lhs, first, true, true)? {
+    for key in path {
         keys.push(match key {
             .Star => .Star, .Other => .Other, .Arrow => .Arrow,
             .Nat(id) => .Nat(s.terms.nats.keys_view()[id].clone()),
@@ -42,7 +46,12 @@ priv fn command_simp_prio(mut s: State, name: u64, priority: u64) fails { ElabEr
         s.modules.extensions.simp.push((0,ModuleSimp.Unfold(name)))
         return
     }
-    for lemma in command_simp_lemmas(mut s,name,false)? { command_simp_entry(mut s,name,lemma,priority)? }
+    let lemmas = command_simp_lemmas(mut s,name,false)?
+    let paths = tactic_noindex_paths(mut s,name,false)?
+    for i in 0..lemmas.len() {
+        let entry = command_simp_theorem(mut s,name,lemmas[i],priority,paths.get_cloned(i) ?? [])?
+        s.modules.extensions.simp.push((0,move entry))
+    }
 }
 
 /// mkSimpTheoremFromConst: the theorem itself when it is an equation, and otherwise one auxiliary
@@ -69,10 +78,8 @@ priv fn command_simp_lemmas(mut s: State, name: u64, inv: bool) -> Vec<u64> fail
     let out: Vec<u64> = []
     for rule in command_simp_split(mut s,s.terms.mk(.Const { name, levels }),ty,inv)? {
         let (value,statement) = rule
-        let key = command_proof_key(mut s,statement)
+        let key = attr_rule_key(mut s,statement,defeq)
         let known = command_aux_known(s,key,private_key,params)
-        // The reversed lemma of a `defeq` theorem is one too.
-        if defeq && known != 0 && !tactic_is_defeq(mut s,known) { known = 0 }
         if known == 0 {
             let (n,i) = command_aux_name(mut s,name,"_simp")?
             induct_add(mut s,ConstInfo { name: n, params: params.clone(), ty: statement, kind: .Theorem(value) })?
@@ -80,6 +87,7 @@ priv fn command_simp_lemmas(mut s: State, name: u64, inv: bool) -> Vec<u64> fail
             if defeq { tactic_tag(mut s,"defeq",n) }
             command_infer_defeq(mut s,n)?
             s.scope.proof_cache.insert((key,private_key),n)
+            attr_rule_made(mut s,n,defeq)
             known = n
         }
         out.push(known)
@@ -124,14 +132,13 @@ priv fn command_simp_split(mut s: State, proof: u64, ty: u64, inv: bool) -> Vec<
     let one = s.terms.level(.Succ(0))
     if tactic_app_of(mut s,body,"Eq",3) is .Some(a) {
         if !inv { rules.push((e,body)) } else {
-            let .Const { levels, .. } = s.terms.at(s.terms.head(body)) else { fail .Unsupported("Eq without levels") }
-            rules.push(command_simp_turn(mut s,e,s.terms.list_at(levels)[0],a))
+            rules.push(command_simp_turn(mut s,e,a)?)
         }
     }
     else if tactic_app_of(mut s,body,"Iff",2) is .Some(a) {
         if a[0] == a[1] && s.terms.at(a[0]) is .FVar(_) { fail .Message { text: "invalid reflexive variable simp theorem", pos: 0 } }
         let h = tactic_constant_app(mut s,"propext",[],[a[0],a[1],e])?
-        rules.push(if inv { command_simp_turn(mut s,h,one,[prop,a[0],a[1]]) } else { (h,tactic_constant_app(mut s,"Eq",[one],[prop,a[0],a[1]])?) })
+        rules.push(if inv { command_simp_turn(mut s,h,[prop,a[0],a[1]])? } else { (h,tactic_constant_app(mut s,"Eq",[one],[prop,a[0],a[1]])?) })
     } else if tactic_app_of(mut s,body,"And",2) is .Some(a) {
         for i in 0..2u64 {
             let part = s.terms.mk(.Proj { strukt: s.name("And"), index: i, value: e })
@@ -146,10 +153,9 @@ priv fn command_simp_split(mut s: State, proof: u64, ty: u64, inv: bool) -> Vec<
             let yes = tactic_is_const(mut s,sides[2],"Bool.true")
             let h = tactic_app_m(mut s,if yes { "Bool.of_not_eq_true" } else { "Bool.of_not_eq_false" },[e],.Reducible)?
             let value = term_builtin(mut s,if yes { "Bool.false" } else { "Bool.true" },[])?
-            rules.push((h,tactic_constant_app(mut s,"Eq",[one],[sides[0],sides[1],value])?))
+            rules.push((h,command_simp_eq(mut s,sides[1],value)?))
         } else if ne is .Some(a) {
-            let .Const { levels, .. } = s.terms.at(s.terms.head(body)) else { fail .Unsupported("Ne without levels") }
-            let eq = s.terms.apps(s.terms.mk(.Const { name: s.name("Eq"), levels }),a)
+            let eq = command_simp_eq(mut s,a[1],a[2])?
             let no = term_builtin(mut s,"False",[])?
             rules.push((tactic_app_m(mut s,"eq_false",[e],.Reducible)?,tactic_constant_app(mut s,"Eq",[one],[prop,eq,no])?))
         } else if neg is .Some(a) {
@@ -166,21 +172,22 @@ priv fn command_simp_split(mut s: State, proof: u64, ty: u64, inv: bool) -> Vec<
     out
 }
 
-/// The equation in the other direction, with its proof (mkEqSymm).
-priv fn command_simp_turn(mut s: State, proof: u64, level: u64, sides: Vec<u64>) -> (u64,u64) {
-    let us = s.terms.list([level])
-    let ty = s.terms.apps(s.terms.mk(.Const { name: s.name("Eq"), levels: us }),[sides[0],sides[2],sides[1]])
+/// The equation in the other direction, with its proof (mkEqSymm). mkEq takes the type of its left side.
+priv fn command_simp_turn(mut s: State, proof: u64, sides: Vec<u64>) -> (u64,u64) fails { ElabError } {
+    let ty = command_simp_eq(mut s,sides[2],sides[1])?
     if tactic_app_of(mut s,proof,"Eq.refl",2).is_some() { return (proof,ty) }
-    (s.terms.apps(s.terms.mk(.Const { name: s.name("Eq.symm"), levels: us }),[sides[0],sides[1],sides[2],proof]),ty)
+    (tactic_constant_app(mut s,"Eq.symm",[term_type_level(mut s,sides[0])?],[sides[0],sides[1],sides[2],proof])?,ty)
 }
 
-/// The entry of `lemma` in the global simp set. `origin` is the theorem that has the attribute.
-priv fn command_simp_entry(mut s: State, origin: u64, name: u64, priority: u64) fails { ElabError } {
-    let entry = command_simp_theorem(mut s,origin,name,priority)?
-    s.modules.extensions.simp.push((0,move entry))
+/// Lean.Meta.mkEq
+priv fn command_simp_eq(mut s: State, a: u64, b: u64) -> u64 fails { ElabError } {
+    let ty = infer_type(mut s,a)?
+    tactic_constant_app(mut s,"Eq",[term_type_level(mut s,ty)?],[ty,a,b])?
 }
 
-priv fn command_simp_theorem(mut s: State, origin: u64, name: u64, priority: u64) -> ModuleSimp fails { ElabError } {
+/// The entry of `name` in the global simp set. `origin` is the theorem that has the attribute, and
+/// `path` its index path if the statement has `no_index` parts.
+priv fn command_simp_theorem(mut s: State, origin: u64, name: u64, priority: u64, path: Vec<InstanceKey>) -> ModuleSimp fails { ElabError } {
     let .Some(id) = find_const(mut s,name)? else { fail .Unsupported("missing simp lemma") }
     let ctx = s.ctx
     defer s.ctx = ctx
@@ -199,7 +206,7 @@ priv fn command_simp_theorem(mut s: State, origin: u64, name: u64, priority: u64
     let lhs = args[1]
     let rhs = args[2]
     if lhs == rhs && s.terms.at(lhs) is .FVar(_) { fail .Message { text: "invalid reflexive variable simp theorem", pos: 0 } }
-    let keys = command_simp_keys(mut s,lhs,first)?
+    let keys = if path.is_empty() { command_simp_keys(mut s,lhs,first)? } else { command_path_keys(s,path)? }
     let subst: Map<u64,u64> = Map.new()
     let rev: Map<u64,u64> = Map.new()
     let perm = command_simp_perm(s,lhs,rhs,first,mut subst,mut rev)

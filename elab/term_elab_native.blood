@@ -24,6 +24,9 @@ priv fn term_registered(mut s: State, stx: u64, expected: Option<u64>) -> Option
             "Lean.Elab.Term._aux_Mathlib_Tactic_TypeStar___elabRules_Lean_Elab_Term_termSort*_1" => term_star_sort(mut s,false),
             "Lean.Elab.Term._aux_Mathlib_Tactic_TypeStar___elabRules_Lean_Elab_Term_termType*_1" => term_star_sort(mut s,true),
             "elabLetImplDetail" => term_let_impl(mut s,stx,expected)?,
+            "Lean.Elab.Command._aux_Mathlib_Tactic_IrreducibleDef___elabRules__private_Mathlib_Tactic_IrreducibleDef_0_Lean_Elab_Command_termEta_helper__1" => irreducible_eta(mut s,stx)?,
+            "Lean.Elab.Command._aux_Mathlib_Tactic_IrreducibleDef___elabRules__private_Mathlib_Tactic_IrreducibleDef_0_Lean_Elab_Command_termVal_proj__1" => irreducible_val_proj(mut s,stx)?,
+            "Mathlib.Util.TermReduce.elabDelta" => term_delta(mut s,stx,expected)?,
             "Mathlib.Elab.FastInstance.elabFastInstance" => term_fast_instance(mut s,stx,expected)?,
             "FBinopElab.elabBinOp" => term_fbinop(mut s,stx,expected)?,
             "Mathlib.Tactic.CategoryTheory.Map._aux_Mathlib_Tactic_CategoryTheory_Map___elabRules_Mathlib_Tactic_CategoryTheory_Map_termMap_of%__1" => map_term(mut s,stx)?,
@@ -50,13 +53,12 @@ priv fn term_next_star(mut s: State, prefix: str, used: Vec<u64>) -> u64 {
     name
 }
 
-/// The prefix and the number of the name of a generated universe.
-priv fn term_star_parts(s: State, name: u64) -> (str, u64) {
+/// `u` for the generated name `u_2`.
+priv fn term_star_prefix(s: State, name: u64) -> str {
     let text = s.names.show(name)
     let i = text.len()
     while i > 0 && text.byte(i-1) != 95 { i -= 1 }
-    if i == 0 { return (text,0) }
-    (text[0..i-1].clone(),std.num.parse_u64(text[i..text.len()]) ?? 0)
+    if i == 0 { text } else { text[0..i-1].clone() }
 }
 
 priv fn term_star_sort(mut s: State, succ: bool) -> u64 {
@@ -66,43 +68,76 @@ priv fn term_star_sort(mut s: State, succ: bool) -> u64 {
         i += 1
         name = s.name("u_$i")
     }
-    let _ = s.terms_elab.stars.insert(name)
-    s.terms_elab.level_names.push(name)
+    term_add_star(mut s,name,[])
     let u = s.terms.level(.Param { name })
     if succ { u = s.terms.level(.Succ { of:u }) }
     s.terms.mk(.Sort { level:u })
 }
 
+/// Add a generated universe: at the end, or directly before the first of the names `before`.
+priv fn term_add_star(mut s: State, name: u64, before: Vec<u64>) {
+    let _ = s.terms_elab.stars.insert(name)
+    s.terms_elab.star_places.retain { p => p.0 != name }
+    if !before.is_empty() { s.terms_elab.star_places.push((name,before.clone())) }
+    term_insert_level(mut s.terms_elab.level_names,name,before)
+}
+
+priv fn term_insert_level(mut names: Vec<u64>, name: u64, before: Vec<u64>) {
+    let i = names.find_index({ n => before.contains(n) }) ?? names.len()
+    let rest = names.slice(i,names.len())
+    names.truncate(i)
+    names.push(name)
+    names.append_move(move rest)
+}
+
+/// What the binders of `variable` make of the `universe` names when they run again. The names that
+/// go to the end do not depend on the others, so they come first.
+priv fn term_place_stars(universes: Vec<u64>, stars: Vec<ScopeLevel>) -> Vec<u64> {
+    let out = universes.clone()
+    for last in [true,false] {
+        for x in stars { if x.before.is_empty() == last && !out.contains(x.name) { term_insert_level(mut out,x.name,x.before) } }
+    }
+    out
+}
+
+/// expandDeclId: the names in `.{u, v}` come after those of the section variables.
+priv fn term_explicit_levels(mut s: State, names: Vec<u64>, pos: u64) fails { ElabError } {
+    for n in names {
+        if s.terms_elab.level_names.contains(n) { fail .Message { text:"a universe level named `${s.names.show(n)}` has already been declared",pos } }
+        s.terms_elab.level_names.push(n)
+    }
+}
+
 /// Lean re-elaborates section variable binders with the universes in scope at
 /// each declaration. Rename previously elaborated stars simultaneously if a later
-/// universe command (or the declaration's explicit parameters) occupies their names.
-priv fn term_section_stars(mut s: State) -> Vec<(u64,u64,Option<u64>)> {
+/// universe command occupies their names. This starts `level_names` with the first `scope_count` of them.
+priv fn term_section_stars(mut s: State, scope_count: u64) -> Vec<(u64,u64,Option<u64>)> {
     let changed: Vec<(u64,u64,Option<u64>)> = []
-    let stars = s.scope.star_levels.clone()
-    let parts = [term_star_parts(s,n) for n in stars]
-    let renamed: Map<u64,u64> = Map.new()
+    let stars = [x.name for x in s.scope.star_levels if x.generated]
+    s.terms_elab.level_names = s.scope.universes.slice(0,scope_count)
     let used = s.terms_elab.level_names.clone()
-    let differs = false
-    // Lean chose the names in the order of their numbers, which `Category*` does not keep in the list.
-    let order: Vec<u64> = [i for i in 0..stars.len()]
-    order.sort_by_key { i => parts[i].1 }
-    for i in order {
-        let name = term_next_star(mut s,parts[i].0,used)
-        used.push(name)
-        renamed.insert(stars[i],name)
-        if name != stars[i] { differs = true }
-    }
+    for x in s.scope.star_levels { if !x.generated { used.push(x.name) } }
+    let renamed: Map<u64,u64> = Map.new()
     let us: Vec<u64> = []
+    let differs = false
     for old in stars {
-        let name = renamed.get_cloned(old) ?? old
-        s.terms_elab.level_names.push(name)
+        let name = term_next_star(mut s,term_star_prefix(s,old),used)
+        used.push(name)
+        renamed.insert(old,name)
         us.push(s.terms.level(.Param { name }))
+        if name != old { differs = true }
     }
+    let placed: Vec<ScopeLevel> = []
+    for x in s.scope.star_levels {
+        let name = if x.generated { renamed.get_cloned(x.name) ?? x.name } else { x.name }
+        placed.push(ScopeLevel { name,before:[renamed.get_cloned(n) ?? n for n in x.before],generated:x.generated })
+    }
+    s.terms_elab.level_names = term_place_stars(s.terms_elab.level_names,placed)
     if !differs { return changed }
     for id in s.locals(s.ctx) {
         let decl = s.fvars[id]
-        let ty = s.terms.instantiate_params(decl.ty,s.scope.star_levels,us)
-        let val: Option<u64> = if decl.value is .Some(v) { .Some(s.terms.instantiate_params(v,s.scope.star_levels,us)) } else { .None }
+        let ty = s.terms.instantiate_params(decl.ty,stars,us)
+        let val: Option<u64> = if decl.value is .Some(v) { .Some(s.terms.instantiate_params(v,stars,us)) } else { .None }
         if ty != decl.ty || val != decl.value {
             changed.push((id,decl.ty,decl.value))
             s.fvars[id].ty = ty

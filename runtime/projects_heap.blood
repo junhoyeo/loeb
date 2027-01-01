@@ -1,15 +1,16 @@
 namespace loeb.rt
 
-// The state of a VM after Lean's own initializers, as bytes: its objects, the list of its modules and
-// the index of their functions. The same files give the same state, so a later run can read it. Code
-// is not in it: a function is saved by its name and is decoded from its file when it first runs.
+// The state of a VM after Lean's own initializers, as bytes: its flat constructor pool, packed
+// arrays, heap slots, the list of its modules and the index of their functions. The same files
+// give the same state, so a later run can read it. Code is not in it: a function is saved by its
+// name and is decoded from its file when it first runs.
 //
-// The slots keep their numbers and their reference counts, so the VM goes on as if it had run the
-// initializers itself. A reader checks every number before it uses it, and changes the VM only at the
-// end: a damaged file is an error and leaves the VM as it was.
+// Format 3 stores `vm.pool` (with free blocks preserving their class in bits 40..47) and
+// `vm.arrays` alongside `vm.heap`. A reader validates every block, every free list and every
+// reference before mutating the VM: a damaged file is an error and leaves the VM untouched.
 
 priv const HEAP_MAGIC: u64 = 0x5041454842454f4c
-priv const HEAP_FORMAT: u64 = 2
+priv const HEAP_FORMAT: u64 = 3
 
 /// The names that a heap mentions, each after its parent. 0 is the anonymous name.
 priv struct HeapNames { ids: Map<u64,u64> = Map.new(), order: Vec<u64> = [] }
@@ -24,6 +25,11 @@ priv fn heap_name(mut t: HeapNames, ns: loeb.elab.Names, name: u64) -> u64 {
 }
 
 priv fn heap_unsaved(what: str) -> RtError { .Missing { name:"$what in a saved heap" } }
+
+priv fn heap_put_word(mut out: std.bytes.Bytes, w: u64) fails { RtError } {
+    if (w & 1) == 0 && (w >> 1) >= MAPPED { fail heap_unsaved("object of a module file") }
+    out.push_u64_le(w)
+}
 
 priv fn heap_put(mut out: std.bytes.Bytes, v: Value) fails { RtError } {
     match v {
@@ -80,6 +86,42 @@ priv fn heap_put_slot(vm: Vm, mut names: HeapNames, mut out: std.bytes.Bytes, i:
     }
 }
 
+priv fn heap_put_pool(vm: Vm, mut out: std.bytes.Bytes) fails { RtError } {
+    let n = vm.pool.len()
+    out.push_u32_le(n.to_u32())
+    let off = 0u64
+    while off < n {
+        let h = vm.pool[off]
+        let cls = (h >> 40) & 0xff
+        let words = pool_class_words(cls)
+        if cls > 7 || off + words > n { fail .Panic }
+        out.push_u64_le(h)
+        if (h & 0xffff_ffff) != 0 {
+            let nf = (h >> 48) & 0xff
+            for j in 0..nf { heap_put_word(mut out, vm.pool[off + 1 + j])? }
+            for j in (1 + nf)..words { out.push_u64_le(vm.pool[off + j]) }
+        } else {
+            for j in 1..words { out.push_u64_le(vm.pool[off + j]) }
+        }
+        off += words
+    }
+    for head in [vm.pool_h0, vm.pool_h1, vm.pool_h2, vm.pool_h3, vm.pool_h4, vm.pool_h5, vm.pool_h6, vm.pool_h7] {
+        out.push_u64_le(head)
+    }
+}
+
+priv fn heap_put_arrays(vm: Vm, mut out: std.bytes.Bytes) fails { RtError } {
+    out.push_u32_le(vm.arrays.len().to_u32())
+    for a in vm.arrays {
+        out.push_u64_le(a.rc)
+        out.push_byte(if a.linear { 1u8 } else { 0u8 })
+        out.push_u32_le(a.items.len().to_u32())
+        for w in a.items { heap_put_word(mut out, w)? }
+    }
+    out.push_u32_le(vm.arr_free.len().to_u32())
+    for id in vm.arr_free { out.push_u32_le(id.to_u32()) }
+}
+
 /// The state of `vm` as bytes, under `key`.
 pub fn heap_encode(vm: Vm, key: [u8]) -> Vec<u8> fails { RtError } {
     if !vm.read_regions.is_empty() || !vm.opened.is_empty() || !vm.waiting.is_empty() || vm.delayed != 0 || vm.streams.any({ x => x.is_some() }) {
@@ -88,6 +130,8 @@ pub fn heap_encode(vm: Vm, key: [u8]) -> Vec<u8> fails { RtError } {
     let names = HeapNames {}
     let body = std.bytes.Bytes.new()
     for n in [vm.initialized_modules,vm.heartbeats,vm.steps] { body.push_u64_le(n) }
+    heap_put_pool(vm, mut body)?
+    heap_put_arrays(vm, mut body)?
     body.push_u32_le(vm.heap.len().to_u32())
     for i in 0..vm.heap.len() { heap_put_slot(vm,mut names,mut body,i)? }
     body.push_u32_le(vm.free.len().to_u32())
@@ -159,39 +203,89 @@ priv fn heap_text(mut r: std.bytes.Reader) -> str fails { RtError } {
     std.text.from_utf8(heap_bytes_of(mut r)?) catch { std.Malformed { .. } => fail heap_bad(), _ => ? }
 }
 
-priv fn heap_value(mut r: std.bytes.Reader, slots: u64) -> Value fails { RtError } {
+/// Raw value parsed before reference targets are validated (the full validation runs once `pool`,
+/// `arrays` and `heap` have all been read and block-validated).
+priv fn heap_raw_value(mut r: std.bytes.Reader) -> Value fails { RtError } {
     let w = heap_u64(mut r)?
-    if w%2 == 1 { return .Tagged(w/2) }
-    if w/2 >= slots { fail heap_bad() }
-    .Ref { id:w/2 }
+    if (w & 1) == 1 { return .Tagged(w >> 1) }
+    let id = w >> 1
+    if id >= MAPPED { fail heap_bad() }
+    .Ref { id }
 }
 
-priv fn heap_values(mut r: std.bytes.Reader, slots: u64) -> Vec<Value> fails { RtError } {
+priv fn heap_raw_values(mut r: std.bytes.Reader) -> Vec<Value> fails { RtError } {
     let n = heap_count(mut r,8)?
     let out: Vec<Value> = Vec.with_capacity(n)
-    for _ in 0..n { out.push(heap_value(mut r,slots)?) }
+    for _ in 0..n { out.push(heap_raw_value(mut r)?) }
     out
 }
 
-/// One of the names of the file; 0 is not a function.
-priv fn heap_known(mut r: std.bytes.Reader, names: Vec<u64>) -> u64 fails { RtError } {
-    let n = heap_u32(mut r)?
-    if n == 0 || n >= names.len() { fail heap_bad() }
-    names[n]
+/// Whether packed object word `w` is either a Tagged immediate or points to the exact start of a
+/// live heap slot, live array, or live pool block (`pool_kind[off] == 2`), tallying incoming refs.
+priv fn heap_count_word(w: u64, heap: Vec<Slot>, arrays: Vec<ArrSlot>, pool_kind: Vec<u8>,
+                        mut in_heap: Vec<u64>, mut in_arr: Vec<u64>, mut in_pool: Vec<u64>) -> bool {
+    if (w & 1) != 0 { return true }
+    let id = w >> 1
+    if id < heap.len() {
+        if heap[id].rc == 0 { return false }
+        in_heap[id] += 1
+        return true
+    }
+    let aidx = arr_idx(id)
+    if aidx < arrays.len() {
+        if arrays[aidx].rc == 0 { return false }
+        in_arr[aidx] += 1
+        return true
+    }
+    let off = pool_off(id)
+    if off < pool_kind.len() {
+        if pool_kind[off] != 2 { return false }
+        in_pool[off] += 1
+        return true
+    }
+    false
 }
 
-priv fn heap_object(mut r: std.bytes.Reader, slots: u64, names: Vec<u64>) -> Object fails { RtError } {
+priv fn heap_count_value(v: Value, heap: Vec<Slot>, arrays: Vec<ArrSlot>, pool_kind: Vec<u8>,
+                         mut in_heap: Vec<u64>, mut in_arr: Vec<u64>, mut in_pool: Vec<u64>) -> bool {
+    match v {
+        .Tagged { .. } => true,
+        .Ref { id } => heap_count_word(id << 1, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool),
+        .Bits { .. } => false,
+    }
+}
+
+/// Find the 1-based index of two-component string name `a.b` in `name_specs` without mutating `vm`.
+priv fn heap_find_name2(name_specs: Vec<HeapNameSpec>, a: str, b: str) -> Option<u64> {
+    let parent = for i in 0..name_specs.len() {
+        if name_specs[i] is .Str { parent: p, text } && p == 0 && text == a { break i + 1 }
+    } else { return .None }
+    for j in 0..name_specs.len() {
+        if name_specs[j] is .Str { parent: p, text } && p == parent && text == b { return .Some(j + 1) }
+    }
+    .None
+}
+
+priv enum HeapNameSpec { Str { parent: u64, text: str }, Num { parent: u64, value: u64 } }
+
+priv fn heap_name_idx(mut r: std.bytes.Reader, name_count: u64) -> u64 fails { RtError } {
+    let n = heap_u32(mut r)?
+    if n == 0 || n > name_count { fail heap_bad() }
+    n
+}
+
+priv fn heap_object(mut r: std.bytes.Reader, name_count: u64) -> Object fails { RtError } {
     match heap_u8(mut r)? {
         0 => .Dead,
         1 => {
             let tag = heap_u8(mut r)?.to_u64()
-            let fields = heap_values(mut r,slots)?
+            let fields = heap_raw_values(mut r)?
             let scalars = heap_bytes_of(mut r)?
             if tag > 243 || fields.len() > 255 || scalars.len() > 1024 { fail heap_bad() }
             .Ctor { tag,fields:move fields,scalars:move scalars }
         },
-        2 => { let fun = heap_known(mut r,names)?; .Closure { fun,captures:heap_values(mut r,slots)? } },
-        3 => .Array { items:heap_values(mut r,slots)? },
+        2 => { let fun = heap_name_idx(mut r,name_count)?; .Closure { fun,captures:heap_raw_values(mut r)? } },
+        3 => .Array { items:heap_raw_values(mut r)? },
         4 => {
             let width = heap_u8(mut r)?.to_u64()
             let bytes = heap_bytes_of(mut r)?
@@ -199,10 +293,10 @@ priv fn heap_object(mut r: std.bytes.Reader, slots: u64, names: Vec<u64>) -> Obj
             .ScalarArray { width,bytes:move bytes }
         },
         5 => .String { text:heap_text(mut r)? },
-        6 => .Thunk { value:heap_value(mut r,slots)?,forced:false },
-        7 => .Thunk { value:heap_value(mut r,slots)?,forced:true },
-        8 => .Task { result:heap_value(mut r,slots)? },
-        9 => .Reference { value:heap_value(mut r,slots)? },
+        6 => .Thunk { value:heap_raw_value(mut r)?,forced:false },
+        7 => .Thunk { value:heap_raw_value(mut r)?,forced:true },
+        8 => .Task { result:heap_raw_value(mut r)? },
+        9 => .Reference { value:heap_raw_value(mut r)? },
         10 => .External { class:LEAN_OP+4,handle:0 },
         kind => {
             if kind > 12 { fail heap_bad() }
@@ -212,6 +306,109 @@ priv fn heap_object(mut r: std.bytes.Reader, slots: u64, names: Vec<u64>) -> Obj
             while !limbs.is_empty() { magnitude = magnitude.shift_left(64).add(loeb.BigNat.from_u64(limbs.pop() ?? 0)) }
             .Big { negative:kind == 12,magnitude:move magnitude }
         },
+    }
+}
+
+/// Walk `pool` block-by-block from start to end and validate all 8 free lists.
+/// Returns `pool_kind` where 0 = interior, 2 = live block start, 3 = free block start in its list.
+priv fn heap_validate_pool(pool: Vec<u64>, heads: Vec<u64>) -> Vec<u8> fails { RtError } {
+    let n = pool.len()
+    let kind: Vec<u8> = Vec.filled(n, 0u8)
+    let free_blocks = 0u64
+    let off = 0u64
+    while off < n {
+        let h = pool[off]
+        let rc = h & 0xffff_ffff
+        let cls = (h >> 40) & 0xff
+        if cls > 7 { fail heap_bad() }
+        let words = pool_class_words(cls)
+        if off + words > n { fail heap_bad() }
+        if rc == 0 {
+            // Free block must carry only its class in bits 40..47.
+            if (h & 0xffff_00ff_ffff_ffff) != 0 { fail heap_bad() }
+            kind[off] = 1
+            free_blocks += 1
+        } else {
+            let tag = h >> 56
+            let nf = (h >> 48) & 0xff
+            let sbytes = (h >> 32) & 0xff
+            if tag > 243 || nf > POOL_MAX_FIELDS || sbytes > POOL_MAX_SCALARS { fail heap_bad() }
+            let need = 1 + nf + (sbytes + 7) / 8
+            if need < 2 || need > words || pool_class_for(need) != cls { fail heap_bad() }
+            kind[off] = 2
+        }
+        off += words
+    }
+    let listed = 0u64
+    for c in 0u64..8 {
+        let cur = heads[c]
+        while cur != POOL_NONE {
+            if cur >= n || kind[cur] != 1 { fail heap_bad() }
+            if ((pool[cur] >> 40) & 0xff) != c { fail heap_bad() }
+            kind[cur] = 3
+            listed += 1
+            cur = pool[cur + 1]
+        }
+    }
+    if listed != free_blocks { fail heap_bad() }
+    kind
+}
+
+/// Validate every reference word in live pool blocks, live arrays, live heap slots, and constants,
+/// and enforce `incoming_refs <= rc` on every non-immortal live object.
+priv fn heap_validate_refs(pool: Vec<u64>, pool_kind: Vec<u8>, arrays: Vec<ArrSlot>, heap: Vec<Slot>, raw_consts: Vec<(u64,bool,Value)>) fails { RtError } {
+    let in_pool = Vec.filled(pool.len(), 0u64)
+    let in_arr = Vec.filled(arrays.len(), 0u64)
+    let in_heap = Vec.filled(heap.len(), 0u64)
+    let off = 0u64
+    while off < pool.len() {
+        let h = pool[off]
+        let words = pool_class_words((h >> 40) & 0xff)
+        if pool_kind[off] == 2 {
+            let nf = (h >> 48) & 0xff
+            for j in 0..nf {
+                if !heap_count_word(pool[off + 1 + j], heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() }
+            }
+        }
+        off += words
+    }
+    for a in arrays {
+        if a.rc == 0 { continue }
+        for w in a.items {
+            if !heap_count_word(w, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() }
+        }
+    }
+    for s in heap {
+        if s.rc == 0 { continue }
+        match s.obj {
+            .Ctor { fields, .. } => { for v in fields { if !heap_count_value(v, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() } } },
+            .Closure { captures, .. } => { for v in captures { if !heap_count_value(v, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() } } },
+            .Array { items } => { for v in items { if !heap_count_value(v, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() } } },
+            .Thunk { value, .. } | .Reference { value } => { if !heap_count_value(value, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() } },
+            .Task { result } => { if !heap_count_value(result, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() } },
+            _ => {},
+        }
+    }
+    for c in raw_consts {
+        if !c.1 && !heap_count_value(c.2, heap, arrays, pool_kind, mut in_heap, mut in_arr, mut in_pool) { fail heap_bad() }
+    }
+    let check_off = 0u64
+    while check_off < pool.len() {
+        let h = pool[check_off]
+        let words = pool_class_words((h >> 40) & 0xff)
+        if pool_kind[check_off] == 2 {
+            let rc = h & 0xffff_ffff
+            if rc != POOL_IMMORTAL && in_pool[check_off] > rc { fail heap_bad() }
+        }
+        check_off += words
+    }
+    for i in 0..arrays.len() {
+        let rc = arrays[i].rc
+        if rc != 0 && rc != std.u64.MAX && in_arr[i] > rc { fail heap_bad() }
+    }
+    for i in 0..heap.len() {
+        let rc = heap[i].rc
+        if rc != 0 && rc != std.u64.MAX && in_heap[i] > rc { fail heap_bad() }
     }
 }
 
@@ -232,19 +429,17 @@ priv fn heap_open(bytes: [u8]) -> std.bytes.Reader fails { RtError } {
 /// Give `vm`, which has no module and has run nothing, the state in `bytes`. The names can have other
 /// numbers there. `files` has the path and the code of each module.
 pub fn heap_decode(mut vm: Vm, bytes: [u8], move files: Vec<(str,loeb.elab.ModuleImage)>) fails { RtError } {
-    if !vm.heap.is_empty() || !vm.constants.is_empty() || !vm.ir.images.is_empty() { fail .Panic }
+    if !vm.heap.is_empty() || !vm.pool.is_empty() || !vm.arrays.is_empty() || !vm.constants.is_empty() || !vm.ir.images.is_empty() { fail .Panic }
     let r = heap_open(bytes)?
     let _ = heap_bytes_of(mut r)?
     let count = heap_count(mut r,9)?
-    let names: Vec<u64> = Vec.with_capacity(count+1)
-    names.push(0)
+    let name_specs: Vec<HeapNameSpec> = Vec.with_capacity(count)
     for i in 0..count {
         let up = heap_u32(mut r)?
         if up > i { fail heap_bad() }
-        let parent = names[up]
-        names.push(match heap_u8(mut r)? {
-            0 => vm.ir.names.str(parent,heap_text(mut r)?),
-            1 => vm.ir.names.num(parent,heap_u64(mut r)?),
+        name_specs.push(match heap_u8(mut r)? {
+            0 => .Str { parent: up, text: heap_text(mut r)? },
+            1 => .Num { parent: up, value: heap_u64(mut r)? },
             _ => fail heap_bad(),
         })
     }
@@ -252,13 +447,51 @@ pub fn heap_decode(mut vm: Vm, bytes: [u8], move files: Vec<(str,loeb.elab.Modul
     let heartbeats = heap_u64(mut r)?
     let steps = heap_u64(mut r)?
     if modules != files.len() || steps > vm.fuel { fail heap_bad() }
+    // Pool blocks and free lists.
+    let pool_len = heap_count(mut r,8)?
+    let pool: Vec<u64> = Vec.with_capacity(pool_len)
+    for _ in 0..pool_len { pool.push(heap_u64(mut r)?) }
+    let heads: Vec<u64> = Vec.with_capacity(8)
+    for _ in 0..8 { heads.push(heap_u64(mut r)?) }
+    let pool_kind = heap_validate_pool(pool, heads)?
+    // Packed array table and free list.
+    let arr_len = heap_count(mut r,13)?
+    let arrays: Vec<ArrSlot> = Vec.with_capacity(arr_len)
+    let dead_arrs = 0u64
+    for _ in 0..arr_len {
+        let rc = heap_u64(mut r)?
+        let linear = heap_u8(mut r)?
+        if linear > 1 { fail heap_bad() }
+        let icount = heap_count(mut r,8)?
+        let items: Vec<u64> = Vec.with_capacity(icount)
+        for _ in 0..icount { items.push(heap_u64(mut r)?) }
+        if rc == 0 {
+            if linear != 0 || !items.is_empty() { fail heap_bad() }
+            dead_arrs += 1
+        }
+        arrays.push(ArrSlot { rc, linear: linear == 1, items: move items })
+    }
+    let arr_free: Vec<u64> = []
+    let seen_afree: Set<u64> = Set.new()
+    for _ in 0..heap_count(mut r,4)? {
+        let id = heap_u32(mut r)?
+        if id >= arr_len || arrays[id].rc != 0 || !seen_afree.insert(id) { fail heap_bad() }
+        arr_free.push(id)
+    }
+    if arr_free.len() != dead_arrs { fail heap_bad() }
+    // Heap slots and free list.
     let slots = heap_count(mut r,10)?
     let heap: Vec<Slot> = Vec.with_capacity(slots)
+    let dead_slots = 0u64
     for _ in 0..slots {
         let rc = heap_u64(mut r)?
         let linear = heap_u8(mut r)?
         if linear > 1 { fail heap_bad() }
-        heap.push(Slot { rc,obj:heap_object(mut r,slots,names)?,marked_linear:linear == 1 })
+        let obj = heap_object(mut r,count)?
+        let is_dead = obj is .Dead
+        if is_dead != (rc == 0) || (is_dead && linear != 0) { fail heap_bad() }
+        if is_dead { dead_slots += 1 }
+        heap.push(Slot { rc, obj: move obj, marked_linear: linear == 1 })
     }
     let free: Vec<u64> = []
     let seen: Set<u64> = Set.new()
@@ -267,36 +500,95 @@ pub fn heap_decode(mut vm: Vm, bytes: [u8], move files: Vec<(str,loeb.elab.Modul
         if id >= slots || !(heap[id].obj is .Dead) || !seen.insert(id) { fail heap_bad() }
         free.push(id)
     }
-    let constants: Map<u64,Value> = Map.new()
+    if free.len() != dead_slots { fail heap_bad() }
+    let raw_consts: Vec<(u64,bool,Value)> = []
+    let seen_consts: Set<u64> = Set.new()
     for _ in 0..heap_count(mut r,13)? {
-        let name = heap_known(mut r,names)?
-        let value = match heap_u8(mut r)? { 0 => heap_value(mut r,slots)?, 1 => Value.Bits(heap_u64(mut r)?), _ => fail heap_bad() }
-        constants.insert(name,value)
+        let name = heap_name_idx(mut r,count)?
+        if !seen_consts.insert(name) { fail heap_bad() }
+        let kind = heap_u8(mut r)?
+        if kind == 0 { raw_consts.push((name,false,heap_raw_value(mut r)?)) }
+        else if kind == 1 { raw_consts.push((name,true,Value.Bits(heap_u64(mut r)?))) }
+        else { fail heap_bad() }
     }
-    let initialized: Set<u64> = Set.new()
-    for _ in 0..heap_count(mut r,4)? { let _ = initialized.insert(heap_known(mut r,names)?) }
-    let exports: Map<str,u64> = Map.new()
-    for _ in 0..heap_count(mut r,8)? { let symbol = heap_text(mut r)?; exports.insert(move symbol,heap_known(mut r,names)?) }
-    let parts: Vec<IrInitPart> = []
-    let loaded: Set<u64> = Set.new()
-    for i in 0..modules {
-        let module = heap_known(mut r,names)?
-        if !loaded.insert(module) { fail heap_bad() }
+    let raw_init: Vec<u64> = []
+    let seen_init: Set<u64> = Set.new()
+    for _ in 0..heap_count(mut r,4)? {
+        let idx = heap_name_idx(mut r,count)?
+        if !seen_init.insert(idx) { fail heap_bad() }
+        raw_init.push(idx)
+    }
+    let raw_exports: Vec<(str,u64)> = []
+    let seen_exports: Set<str> = Set.new()
+    for _ in 0..heap_count(mut r,8)? {
+        let symbol = heap_text(mut r)?
+        if !seen_exports.insert(symbol.clone()) { fail heap_bad() }
+        raw_exports.push((move symbol,heap_name_idx(mut r,count)?))
+    }
+    let raw_parts: Vec<(u64,Vec<(u64,u64)>)> = []
+    let seen_mods: Set<u64> = Set.new()
+    for _ in 0..modules {
+        let module = heap_name_idx(mut r,count)?
+        if !seen_mods.insert(module) { fail heap_bad() }
         let regular: Vec<(u64,u64)> = []
         for _ in 0..heap_count(mut r,8)? {
-            let decl = heap_known(mut r,names)?
+            let decl = heap_name_idx(mut r,count)?
             let init = heap_u32(mut r)?
-            if init >= names.len() { fail heap_bad() }
-            regular.push((decl,names[init]))
+            if init > count { fail heap_bad() }
+            regular.push((decl,init))
         }
-        parts.push(IrInitPart { module,file:files[i].0.clone(),regular:move regular })
+        raw_parts.push((module,move regular))
     }
     let index = heap_bytes_of(mut r)?
     if r.remaining() != 0 || !index_valid(index,modules) { fail heap_bad() }
+    heap_validate_refs(pool, pool_kind, arrays, heap, raw_consts)?
+    // Known global reference cells must still point to live `Object.Reference` slots.
+    let stdgen_idx = heap_find_name2(name_specs, "IO", "stdGenRef")
+    let modinits_idx = heap_find_name2(name_specs, "Lean", "interpretedModInits")
+    for c in raw_consts {
+        if stdgen_idx == .Some(c.0) || modinits_idx == .Some(c.0) {
+            let ok = !c.1 && c.2 is .Ref { id } && id < heap.len() && heap[id].obj is .Reference { .. }
+            if !ok { fail heap_bad() }
+        }
+    }
+    // All checks succeeded: commit to `vm` atomically.
+    let names: Vec<u64> = Vec.with_capacity(count+1)
+    names.push(0)
+    for spec in name_specs {
+        names.push(match spec {
+            .Str { parent, text } => vm.ir.names.str(names[parent], text.clone()),
+            .Num { parent, value } => vm.ir.names.num(names[parent], value),
+        })
+    }
+    for i in 0..heap.len() {
+        if heap[i].obj is .Closure { .. } {
+            let .Closure { fun, captures } = std.mem.replace(mut heap[i].obj, Object.Dead) else { fail .Panic }
+            heap[i].obj = .Closure { fun: names[fun], captures: move captures }
+        }
+    }
+    let constants: Map<u64,Value> = Map.new()
+    for c in raw_consts { constants.insert(names[c.0], c.2) }
+    let initialized: Set<u64> = Set.new()
+    for idx in raw_init { let _ = initialized.insert(names[idx]) }
+    let exports: Map<str,u64> = Map.new()
+    for e in raw_exports { exports.insert(e.0.clone(), names[e.1]) }
+    let parts: Vec<IrInitPart> = []
+    let loaded: Set<u64> = Set.new()
+    for i in 0..modules {
+        let mod_name = names[raw_parts[i].0]
+        let _ = loaded.insert(mod_name)
+        let regular: Vec<(u64,u64)> = [(names[e.0], names[e.1]) for e in raw_parts[i].1]
+        parts.push(IrInitPart { module: mod_name, file: files[i].0.clone(), regular: move regular })
+    }
     for f in move files { vm.ir.images.push(f.1) }
     vm.ir.init_parts = move parts
     vm.ir.loaded = move loaded
     vm.ir.index = move index
+    vm.pool = move pool
+    vm.pool_h0 = heads[0]; vm.pool_h1 = heads[1]; vm.pool_h2 = heads[2]; vm.pool_h3 = heads[3]
+    vm.pool_h4 = heads[4]; vm.pool_h5 = heads[5]; vm.pool_h6 = heads[6]; vm.pool_h7 = heads[7]
+    vm.arrays = move arrays
+    vm.arr_free = move arr_free
     vm.heap = move heap
     vm.free = move free
     vm.constants = move constants

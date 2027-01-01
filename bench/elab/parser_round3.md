@@ -28,19 +28,23 @@ table keeps the measured result. Rows: [third](parser_holdout_data/round3_sample
 
 ## The whole library
 
-All 9,772 modules of Init, Std and Mathlib v4.35.0 with the frozen parser `41d64fb`: **9,733 modules
-(99.60%) and 488,022 of 488,207 commands (99.96%) are exact.** Lean gives a reference for every
-module and none is left out. Every row comes from the same parser binary.
+All 9,772 modules of Init, Std and Mathlib v4.35.0 with the frozen parser `fa26415`: **9,770 modules
+(99.98%) and 488,205 of 488,207 commands are exact.** Lean gives a reference for every module and
+none is left out. Every row comes from the same parser binary. The run before it, with `41d64fb`, had
+9,733 exact modules and 488,022 exact commands.
 
 | Library | Exact modules | Exact commands |
 | --- | ---: | ---: |
 | Init | 653 / 653 | 38,496 / 38,496 |
 | Std | 494 / 494 | 33,592 / 33,592 |
-| Mathlib | 8,586 / 8,625 | 415,934 / 416,119 |
+| Mathlib | 8,623 / 8,625 | 416,117 / 416,119 |
 
-[parser_full_run.json](parser_full_run.json) names the 39 modules that are not exact, with the first
-cause of each. Files of this library were used to develop the parser, so this is a coverage number
-and not an unbiased sample.
+[parser_full_run.json](parser_full_run.json) names the two modules that are not exact,
+`Mathlib.Tactic.Simps.Basic` and `Mathlib.Util.Notation3`. One command in each was exact with `41d64fb`
+and was lost since: `ppSpace` counted as a node in syntax that the file itself declares. That is fixed
+after the run and both files are exact again, but the whole library was not measured again, so the
+table keeps the measured result. Files of this library were used to develop the parser, so this is a
+coverage number and not an unbiased sample.
 
 ## 300 modules of the whole library
 

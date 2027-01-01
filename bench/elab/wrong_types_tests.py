@@ -5,10 +5,11 @@ from type_audit import ALARM, EQUAL
 from wrong_types import count, fill, owner, read_kinds, sentence, state, summary
 
 
-def run(commit, sample, verified, wrong=(), other=(), states=()):
+def run(commit, sample, verified, wrong=(), other=(), states=(), undecided=()):
     return dict(commit=commit, sample=sample, verified=list(verified), other={m: "crash" for m in other},
                 wrong=[dict(module=m, name=n, kernel="unequal", difference="another type") for m, n in wrong],
-                states=[dict(module=m, name=n, state=s) for m, n, s in [(*w, "still another type") for w in wrong]+list(states)])
+                states=[dict(module=m, name=n, state=s) for m, n, s in [(*w, "still another type") for w in wrong]+list(states)],
+                undecided=[dict(module=m, name=n) for m, n in undecided])
 
 
 class WrongTypes(unittest.TestCase):
@@ -17,8 +18,8 @@ class WrongTypes(unittest.TestCase):
                 run("new", "t", ["A", "D"], [("D", "d")])]
         now = {r["name"]: (r["state"], r["last_measured"]) for r in summary(runs, ["old", "new"])}
         self.assertEqual(now, {"a": ("no longer produced (rejected)", "new"), "b": ("still another type", "old"), "d": ("still another type", "new")})
-        self.assertEqual(count(runs, "new"), (1, 1, 2, 2, {"another type": 1}, 1))
-        self.assertEqual(count(runs, "old"), (2, 2, 2, 0, {"another type": 2}, 0))
+        self.assertEqual(count(runs, "new"), (1, 1, 2, 2, {"another type": 1}, 1, 0))
+        self.assertEqual(count(runs, "old"), (2, 2, 2, 0, {"another type": 2}, 0, 0))
 
     def test_state(self):
         """A rejected declaration is not fixed, and neither is one with the right type and another body."""
@@ -28,9 +29,10 @@ class WrongTypes(unittest.TestCase):
         self.assertEqual([state(n, unmatched, types) for n in "abcdefg"],
                          ["no longer produced (kernel rejected)", "no longer produced (not reached)", "still another type",
                           "right type, not identical", "right type, not identical", "not decided", "identical"])
-        runs = [run("c", "s", ["A"], states=[("A", "a", "no longer produced (not reached)")])]
+        runs = [run("c", "s", ["A"], states=[("A", "a", "no longer produced (not reached)")], undecided=[("A", "z")])]
         self.assertEqual(sentence(runs, "c"), "0 declarations in 0 of 1 sampled files on commit c have a type that differs from Lean's; "
-                         "1 more that had one on an earlier commit is no longer produced (failed or rejected).")
+                         "1 more that had one on an earlier commit is no longer produced (failed or rejected); "
+                         "for 1 more Lean's kernel gave no verdict on the type.")
 
     def test_owner(self):
         self.assertEqual([owner("A", "x.match_3", "another type"), owner("A", "x._proof_1", "another type"),

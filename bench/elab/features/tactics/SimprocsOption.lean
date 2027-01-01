@@ -1,3 +1,4 @@
+-- lean: accept
 set_option simprocs false in
 theorem p1 (f : Nat → Nat) (h : f 5 = 1) : f 5 = 1 := by simp [h]
 set_option simprocs false in
