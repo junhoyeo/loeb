@@ -1,0 +1,156 @@
+namespace loeb.elab
+
+// OS-sandboxed native Lean tactic worker client (zero C code, zero new FFI).
+// Communicates with `runtime/compiled/loeb-worker` over framed binary stdin/stdout pipes.
+// On macOS, the worker runs inside `/usr/bin/sandbox-exec` (write-denied, network-denied).
+// On Linux, it runs inside `bwrap` when present on PATH.
+// Every proof term returned by the worker is still independently verified by Löb's Blood kernel.
+
+priv const WORKER_RPC_TIMEOUT_NS: u64 = 120_000_000_000
+
+pub struct NativeWorker {
+    child: std.sys.IoChild,
+    active: bool = true,
+}
+
+priv fn worker_find_binary(bundle: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    if std.sys.Env.var("LOEB_WORKER") == .Some("0") { return .None }
+    if std.sys.Env.var("LOEB_WORKER_BIN") is .Some(p) && !p.is_empty() {
+        return if (try std.sys.Fs.exists(p)) is .Ok(true) { .Some(p) } else { .None }
+    }
+    if !bundle.is_empty() {
+        let p = "$bundle/loeb-worker"
+        if (try std.sys.Fs.exists(p)) is .Ok(true) { return .Some(p) }
+    }
+    if (try std.os.self_path()) is .Ok(exe) {
+        if (try std.sys.Fs.resolve(exe)) is .Ok(resolved) {
+            let dir = std.path.parent(resolved) ?? "."
+            for cand in [
+                "$dir/loeb-worker",
+                "$dir/runtime/compiled/loeb-worker",
+                "${std.path.parent(dir) ?? "."}/runtime/compiled/loeb-worker",
+            ] {
+                if (try std.sys.Fs.exists(cand)) is .Ok(true) { return .Some(cand.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn worker_spawn(bin: str) -> NativeWorker needs { std.sys.Process, std.sys.Fs } fails { ElabError } {
+    let cmd = if std.os.target() == .MacOs && ((try std.sys.Fs.exists("/usr/bin/sandbox-exec")) is .Ok(true)) {
+        let resolved = match try std.sys.Fs.resolve(bin) {
+            .Ok(p) => p,
+            .Err(_) => bin.clone(),
+        }
+        if resolved.contains("\"") || resolved.contains("\\") || resolved.contains("\n") {
+            fail .Unsupported("invalid native worker path")
+        }
+        let profile = "(version 1)(deny default)(allow process-exec (literal \"$resolved\"))(allow file-read*)(allow mach-lookup)(allow sysctl-read)"
+        let c = std.sys.command("/usr/bin/sandbox-exec")
+        std.sys.arg(mut c, "-p")
+        std.sys.arg(mut c, profile)
+        std.sys.arg(mut c, resolved)
+        move c
+    } else if std.os.target() == .Linux && ((try std.sys.Fs.exists("/usr/bin/bwrap")) is .Ok(true)) {
+        let c = std.sys.command("/usr/bin/bwrap")
+        std.sys.arg(mut c, "--ro-bind"); std.sys.arg(mut c, "/"); std.sys.arg(mut c, "/")
+        std.sys.arg(mut c, "--dev"); std.sys.arg(mut c, "/dev")
+        std.sys.arg(mut c, "--proc"); std.sys.arg(mut c, "/proc")
+        std.sys.arg(mut c, "--unshare-net")
+        std.sys.arg(mut c, "--")
+        std.sys.arg(mut c, bin)
+        move c
+    } else {
+        std.sys.command(bin)
+    }
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    match move started {
+        .Ok(child) => NativeWorker { child: move child, active: true },
+        .Err(_) => fail .Unsupported("native worker spawn failed: $bin"),
+    }
+}
+
+/// Send one length-prefixed request frame and return the raw reply payload (after the 4-byte length).
+/// On protocol/IO failure marks the worker inactive so the caller cleans it up safely.
+priv fn worker_rpc(mut w: NativeWorker, payload: Vec<u8>) -> Vec<u8> needs { std.sys.Process } fails { ElabError } {
+    if !w.active { fail .Unsupported("native worker is inactive") }
+    if payload.len() > WORKER_MAX_FRAME { fail .Unsupported("native worker request too large") }
+    let hdr = WireWrite {}
+    ww_u32(mut hdr, payload.len().to_u32())
+    if (try w.child.write_all(hdr.buf.view_of())).is_err() {
+        w.active = false
+        fail .Unsupported("native worker write header failed")
+    }
+    if !payload.is_empty() && (try w.child.write_all(payload.view_of())).is_err() {
+        w.active = false
+        fail .Unsupported("native worker write body failed")
+    }
+    // Read header + possibly coalesced bytes in a single loop.
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 4 {
+        let got = try w.child.read_stdout_within(mut buf, WORKER_RPC_TIMEOUT_NS)
+        match got {
+            .Ok(0) => { w.active = false; fail .Unsupported("native worker EOF reading reply header") },
+            .Ok(_) => {},
+            .Err(_) => { w.active = false; fail .Unsupported("native worker timeout reading reply header") },
+        }
+    }
+    let head = buf.into_vec()
+    let len = head[0].to_u64() | (head[1].to_u64() << 8) | (head[2].to_u64() << 16) | (head[3].to_u64() << 24)
+    if len == 0 || len > WORKER_MAX_FRAME {
+        w.active = false
+        fail .Unsupported("native worker invalid reply frame size")
+    }
+    let already = head.len() - 4
+    let out = if already >= len { head.slice(4, 4 + len) } else {
+        let rest = std.bytes.Bytes.new()
+        let remain = len - already
+        while rest.len() < remain {
+            let got = try w.child.read_stdout_within(mut rest, WORKER_RPC_TIMEOUT_NS)
+            match got {
+                .Ok(0) => { w.active = false; fail .Unsupported("native worker truncated reply") },
+                .Ok(_) => {},
+                .Err(_) => { w.active = false; fail .Unsupported("native worker timeout reading reply body") },
+            }
+        }
+        let body = head.slice(4, head.len())
+        let tail = rest.into_vec()
+        body.append_move(tail.slice(0, remain))
+        move body
+    }
+    out
+}
+
+/// Send a simple 1-byte opcode expecting an OK reply (`[0]`).
+priv fn worker_rpc_ok(mut w: NativeWorker, op: u8) needs { std.sys.Process } fails { ElabError } {
+    let reply = worker_rpc(mut w, [op])?
+    let r = WireRead { data: move reply }
+    let tag = wr_u8(mut r)?
+    if tag == 0 { return }
+    if tag == 1 {
+        let _ = wr_u8(mut r)?
+        let msg = wr_str(mut r)?
+        fail .Unsupported("native worker: $msg")
+    }
+    fail .Unsupported("native worker: invalid reply status")
+}
+
+priv fn worker_close(move w: NativeWorker) needs { std.sys.Process } {
+    let active = w.active
+    let child = move w.child
+    if active {
+        let hdr: [u8; 5] = [1, 0, 0, 0, WORKER_OP_SHUTDOWN]
+        let _ = try child.write_all(hdr)
+    }
+    child.close_stdin()
+    if (try child.wait_within(2_000_000_000)) is .Ok(.Some(_)) {
+        let _ = try child.close_exit()
+    } else {
+        child.abort()
+    }
+}
+
+pub fn worker_slot_close(move slot: Option<NativeWorker>) needs { std.sys.Process } {
+    if move slot is .Some(w) { worker_close(move w) }
+}

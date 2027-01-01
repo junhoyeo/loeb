@@ -23,6 +23,12 @@ pub struct FileRuntime {
     /// The time before the first module file was opened, and whether the VM started from a saved heap.
     started:std.time.Timestamp = std.time.Timestamp {ns:0}, restored:bool = false,
     initialized_ns:u64 = 0, synchronized_ns:u64 = 0, ir_ns:u64 = 0, init_ns:u64 = 0, header_ns:u64 = 0,
+    /// When true, force the pure-Blood VM instead of the OS-sandboxed native Lean worker.
+    pure_vm:bool = false,
+    worker_active:bool = false,
+    /// Pending undo decisions (`true` = keep, `false` = restore) flushed lazily before next worker RPC.
+    worker_undo_ops:Vec<bool> = [],
+    worker_in_undo:bool = false,
 }
 
 pub fn file_runtime_new(s:State,source:str,file:str,search:Vec<str>,imports:Vec<u64>) -> FileRuntime {
@@ -47,7 +53,9 @@ pub fn file_runtime_accept_parts(mut rt:FileRuntime,s:State,b:Bridge,whole:u64,p
             }
         }
     }
-    if (try rt.vm.undo_keep()).is_err() { file_runtime_unavailable(mut rt,"invalid undo log"); return }
+    if rt.worker_active {
+        if rt.worker_in_undo { rt.worker_undo_ops.push(true); rt.worker_in_undo = false }
+    } else if (try rt.vm.undo_keep()).is_err() { file_runtime_unavailable(mut rt,"invalid undo log"); return }
     for part in parts {
         let first = rt.ids.len()
         rt.ids.append_copy(part.1)
@@ -66,10 +74,21 @@ pub fn file_runtime_accept_partial(mut rt:FileRuntime,s:State,b:Bridge,cmd:u64,i
 /// that the two states agree and the next command can use them.
 pub fn file_runtime_discard(mut rt:FileRuntime) {
     if rt.blocked.is_some() { return }
+    if rt.worker_active {
+        if rt.worker_in_undo { rt.worker_undo_ops.push(false); rt.worker_in_undo = false }
+        return
+    }
     if (try rt.vm.undo_restore()) is .Err(e) {
         let why = match e { .Missing {name} => name.clone(), _ => "invalid undo log" }
         file_runtime_unavailable(mut rt,"cannot undo a failed command: $why")
     }
+}
+
+pub fn file_runtime_shutdown(mut rt:FileRuntime, move worker:Option<NativeWorker>) needs { std.sys.Process } {
+    worker_slot_close(move worker)
+    rt.worker_active = false
+    rt.worker_undo_ops.clear()
+    rt.worker_in_undo = false
 }
 
 pub fn file_runtime_unavailable(mut rt:FileRuntime,reason:str) {
@@ -519,9 +538,198 @@ pub fn file_runtime_recover_heap(mut rt:FileRuntime,s:State) -> bool
     true
 }
 
-pub fn file_runtime_prepare(mut rt:FileRuntime,s:State)
-    needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {ElabError} {
+priv fn fr_worker_flush_undo(mut w:NativeWorker,mut rt:FileRuntime) needs { std.sys.Process } fails { ElabError } {
+    let ops = std.mem.replace(mut rt.worker_undo_ops, [])
+    for keep in ops {
+        worker_rpc_ok(mut w, if keep { WORKER_OP_UNDO_KEEP } else { WORKER_OP_UNDO_RESTORE })?
+    }
+}
+
+priv fn fr_worker_start(mut rt:FileRuntime, mut worker:Option<NativeWorker>, s:State, bin:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.os.Libc } fails { ElabError } {
+    let bundle = if rt.bundle == "" {
+        fr_bundle() catch { _ => fail .Unsupported("missing runtime/compiled bundle") }
+    } else { rt.bundle.clone() }
+    let w = worker_spawn(bin)?
+    let req = WireWrite {}
+    ww_u8(mut req, WORKER_OP_BEGIN_FILE)
+    ww_str(mut req, rt.source)
+    ww_str(mut req, rt.file)
+    ww_name(mut req, s.names, rt.main_module)
+    let roots: Vec<str> = [bundle]
+    roots.append_cloned(rt.search)
+    ww_u32(mut req, roots.len().to_u32())
+    for root in roots { ww_str(mut req, root) }
+    let reply = try worker_rpc(mut w, req.buf)
+    let .Ok(bytes) = reply else {
+        worker_close(move w)
+        if reply is .Err(e) { fail e.clone() }
+        fail .Unsupported("native worker beginFile failed")
+    }
+    let r = WireRead { data: bytes.clone() }
+    let tag = try wr_u8(mut r)
+    match tag {
+        .Ok(0) => {
+            match std.mem.replace(mut worker, .Some(move w)) {
+                .Some(old) => worker_close(move old),
+                .None => {},
+            }
+            rt.worker_active = true
+        },
+        .Ok(1) => {
+            let _ = try wr_u8(mut r)
+            let msg = match try wr_str(mut r) { .Ok(text) => text, .Err(_) => "worker beginFile error" }
+            worker_close(move w)
+            fail .Unsupported("file runtime: $msg")
+        },
+        _ => {
+            worker_close(move w)
+            fail .Unsupported("file runtime: invalid worker beginFile reply")
+        },
+    }
+}
+
+priv fn fr_worker_commit(mut w:NativeWorker,s:State,row:FileCommand,direct:u64,ids:Vec<u64>) needs { std.sys.Process } fails { ElabError } {
+    let pos = s.stx[row.whole].start
+    let diff_kind: u8 = if row.partial { 2 } else if fr_is_syntax(s, row.cmd) { 1 } else { 0 }
+    let req = WireWrite {}
+    if direct != 0 {
+        let sets: Vec<u64> = []
+        let cmd = fr_command(s, row.cmd, mut sets)
+        let mods = s.stx_arg(cmd, 0)
+        let d = s.stx_arg(cmd, 1)
+        let instance = s.names.show(s.stx_kind(d)) == "Lean.Parser.Command.instance"
+        ww_u8(mut req, WORKER_OP_COMMIT_DIRECT)
+        ww_u64(mut req, pos)
+        ww_u32(mut req, direct.to_u32())
+        for i in 0..direct { ww_decl(mut req, s, ids[i])? }
+        ww_name(mut req, s.names, s.env.consts[ids[direct - 1]].name)
+        let cached: Vec<u64> = []
+        let rules: Vec<u64> = []
+        for i in 0..direct {
+            let n = s.env.consts[ids[i]].name
+            if (s.scope.proof_cache.values_view().any { v => v == n }) { cached.push(n) }
+            if s.tactics.rule_lemmas.contains(n) { rules.push(n) }
+        }
+        ww_u32(mut req, cached.len().to_u32())
+        for n in cached { ww_name(mut req, s.names, n) }
+        ww_u32(mut req, rules.len().to_u32())
+        for n in rules { ww_name(mut req, s.names, n) }
+        ww_u8(mut req, if command_present(s, s.stx_arg(mods, 3)) { 1 } else { 0 })
+        ww_syntax(mut req, s, s.stx_arg(s.stx_arg(mods, 1), 0), 0)?
+        if instance {
+            // Raw `Syntax.node .none `null #[d[0], d[2]]` without cloning `s`.
+            ww_u8(mut req, 3)
+            ww_u64(mut req, 0)
+            ww_u64(mut req, 0)
+            ww_u32(mut req, 1)
+            ww_u8(mut req, 0)
+            ww_str(mut req, "null")
+            ww_u32(mut req, 2)
+            ww_syntax(mut req, s, s.stx_arg(d, 0), 0)?
+            ww_syntax(mut req, s, s.stx_arg(d, 2), 0)?
+        } else {
+            ww_u8(mut req, 0) // missing inst
+        }
+        ww_u8(mut req, if fr_is_rfl(s, s.stx_arg(d, if instance { 5 } else { 3 })) { 1 } else { 0 })
+        if fr_is_definition(s, d) {
+            ww_u8(mut req, 1)
+            let abbreviation = s.names.show(s.stx_kind(d)) == "Lean.Parser.Command.abbrev"
+            let hidden = s.scope.unexposed.contains(s.env.consts[ids[direct - 1]].name)
+            ww_u64(mut req, if abbreviation { 1 } else { 0 })
+            ww_u64(mut req, if command_present(s, s.stx_arg(mods, 4)) { 1 } else { 0 })
+            ww_u64(mut req, if hidden { 1 } else { 0 })
+        } else {
+            ww_u8(mut req, 0)
+        }
+        ww_u32(mut req, sets.len().to_u32())
+        for x in sets { ww_syntax(mut req, s, x, 0)? }
+        ww_u32(mut req, ids.len().to_u32())
+        for id in ids { ww_name(mut req, s.names, s.env.consts[id].name) }
+        ww_u8(mut req, diff_kind)
+    } else if fr_direct_variables(s, row.cmd) {
+        ww_u8(mut req, WORKER_OP_COMMIT_VARS)
+        ww_u64(mut req, pos)
+        ww_syntax(mut req, s, row.cmd, 0)?
+        ww_u64(mut req, row.scope)
+        ww_u32(mut req, ids.len().to_u32())
+        for id in ids { ww_name(mut req, s.names, s.env.consts[id].name) }
+        ww_u8(mut req, diff_kind)
+    } else {
+        ww_u8(mut req, WORKER_OP_COMMIT_REPLAY)
+        ww_u64(mut req, pos)
+        ww_syntax(mut req, s, row.cmd, 0)?
+        ww_u32(mut req, ids.len().to_u32())
+        for id in ids { ww_name(mut req, s.names, s.env.consts[id].name) }
+        ww_u8(mut req, diff_kind)
+    }
+    let reply = worker_rpc(mut w, req.buf)?
+    let r = WireRead { data: move reply }
+    let tag = wr_u8(mut r)?
+    if tag == 1 {
+        let _ = wr_u8(mut r)?
+        let msg = wr_str(mut r)?
+        fail .Unsupported("file runtime: $msg")
+    }
+    if tag != 0 { fail .Unsupported("file runtime: invalid worker commit reply") }
+    if direct == 0 && !fr_direct_variables(s, row.cmd) {
+        let nf = wr_u32(mut r)?.to_u64()
+        if nf != ids.len() { fail .Unsupported("file runtime: found count mismatch") }
+        if !ids.is_empty() {
+            let chk_names = s.names.clone()
+            let chk_terms = s.terms.clone()
+            for id in ids {
+                if !wr_check_found(mut r, mut chk_names, mut chk_terms, s.env.consts[id])? {
+                    fail .Unsupported("file runtime: declaration mismatch: ${s.names.show(s.env.consts[id].name)}")
+                }
+            }
+        }
+    }
+}
+
+pub fn file_runtime_prepare(mut rt:FileRuntime, mut worker:Option<NativeWorker>, s:State)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {ElabError} {
     if rt.blocked is .Some(reason) {fail .Unsupported(reason.clone())}
+    if worker.is_none() && rt.session.is_none() && !rt.pure_vm {
+        if worker_find_binary(rt.bundle) is .Some(bin) {
+            let start = std.time.Timer.start()
+            let started = try fr_worker_start(mut rt, mut worker, s, bin)
+            if started is .Err(e) {
+                file_runtime_unavailable(mut rt, command_status(e))
+                fail e.clone()
+            }
+            rt.initialized_ns = start.elapsed_ns()
+        }
+    }
+    if std.mem.replace(mut worker, .None) is .Some(w) {
+        let res = try {
+            fr_worker_flush_undo(mut w, mut rt)?
+            while rt.applied < rt.journal.len() {
+                let row = rt.journal[rt.applied]
+                let start = std.time.Timer.start()
+                let ids = rt.ids.slice(row.first, row.last)
+                let count = fr_direct(s, row, ids)
+                fr_worker_commit(mut w, s, row, count, ids)?
+                rt.synchronized_ns += start.elapsed_ns()
+                rt.applied += 1
+            }
+            if !rt.worker_in_undo {
+                worker_rpc_ok(mut w, WORKER_OP_UNDO_BEGIN)?
+                rt.worker_in_undo = true
+            }
+        }
+        if res is .Err(e) {
+            worker_close(move w)
+            rt.worker_active = false
+            file_runtime_unavailable(mut rt, command_status(e))
+            fail e.clone()
+        }
+        match std.mem.replace(mut worker, .Some(move w)) {
+            .Some(old) => worker_close(move old),
+            .None => {},
+        }
+        rt.worker_active = true
+        return
+    }
     let result = try { fr_update(mut rt,s,true)?; rt.vm.undo_begin()? }
     if result is .Err(_) && rt.restored {
         if (try fr_roots(rt)) is .Ok(roots) { loeb.rt.heap_remove(roots) }

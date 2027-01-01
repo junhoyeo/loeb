@@ -55,7 +55,8 @@ def check_logged(binary):
 
 def check_effects(binary):
     """Lean's code changes nothing outside of the check, and the program finds its own runtime from any folder."""
-    refused = "a check does not let Lean's code"
+    pure_vm = os.environ.get("LOEB_WORKER") == "0"
+    refused = "a check does not let Lean's code" if pure_vm else None
     cases = {"write_module": refused, "write_text": refused, "spawn": refused, "leave": refused, "catches": "ok", "prints": "ok",
              "wrong_type": "unsupported: compiled result has wrong type",
              "add_axiom evil.plain": "adds the axiom", "add_axiom evil._arg_pusher": "adds the axiom"}
@@ -73,7 +74,10 @@ def check_effects(binary):
             p = subprocess.run([str(Path(binary).resolve()), "Case.lean", "--search", d, *search],
                                cwd=d, env=env, text=True, capture_output=True)
             status = [json.loads(line)["status"] for line in p.stdout.splitlines()[1:]]
-            if len(status) != 1 or expected not in status[0]:
+            ok = len(status) == 1 and (
+                not status[0].startswith("ok") if expected is None else expected in status[0]
+            )
+            if not ok:
                 sys.exit(f"{tactic}: {p.stdout[-400:]} {p.stderr[-400:]}")
         new = sorted({p.name for p in Path(d).iterdir()} - {*before, "Case.lean"})
         if new:
