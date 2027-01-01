@@ -83,8 +83,15 @@ def judge(row, commands, results):
 
 
 def run_file(exe, mathlib, file, rows, out):
-    source = mathlib / file
     log = out / (file.replace("/", ".") + ".jsonl")
+    try:
+        return judge_file(exe, mathlib, file, rows, log)
+    finally:
+        log.unlink(missing_ok=True)
+
+
+def judge_file(exe, mathlib, file, rows, log):
+    source = mathlib / file
     with open(log, "w") as f:
         try:
             code = subprocess.run([exe, source, "--mathlib", mathlib], stdout=f, stderr=subprocess.DEVNULL, timeout=900).returncode
