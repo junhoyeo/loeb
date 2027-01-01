@@ -166,7 +166,55 @@ priv fn match_elab_patterns(mut s: State, stxs: Vec<u64>, match_ty: u64) -> Matc
 }
 
 /// ToDepElimPattern.normalize: decide which terms are inaccessible and collect the variables.
-priv struct MatchNormal { locals: Vec<u64>, vars: Vec<u64> = [] }
+priv struct MatchNormal { locals: Vec<u64>, vars: Vec<u64> = [], hidden: Vec<u64> = [],
+    /// What the holes of the patterns became, when that is a metavariable.
+    moved: Set<u64> = Set.new(),
+}
+
+/// Where Lean leaves annotations in the value of a matcher. It shares no matcher with others than these.
+priv struct MatchNotes {
+    /// See `match_open_types`.
+    open: u64 = 0,
+    /// For each constructor parameter in the patterns, where it has the annotation of a `_`, or 0.
+    hidden: Vec<u64> = [],
+}
+
+priv fn match_notes_key(mut s: State, n: MatchNotes) -> u64 {
+    if !n.hidden.any({ h => h != 0 }) { return n.open }
+    let none = match_const(mut s, 0, 0)
+    let parts = [if h == 0 { none } else { h } for h in n.hidden]
+    parts.push(if n.open == 0 { none } else { n.open })
+    s.terms.apps(match_const(mut s, s.name("_inaccessible"), 0), parts)
+}
+
+/// The places in a constructor parameter that come from a `_`, as in `And.intro` of `⟨_, x, y⟩`. Lean
+/// assigns a metavariable without the annotation around the whole value, so `bare` ignores it there.
+priv fn match_hidden_shape(mut s: State, t: u64, moved: Set<u64>, bare: bool, mut found: bool, mut seen: Map<u64, u64>) -> u64 fails { ElabError } {
+    let none = match_const(mut s, 0, 0)
+    if !s.terms.facts[t].mvar { return none }
+    if !bare && seen.get_cloned(t) is .Some(v) { return v }
+    s.tick()?
+    let h = s.terms.head(t)
+    let v = if s.terms.at(h) is .MVar { id } {
+        let inner = if s.mvars[id].value is .Some(w) { match_hidden_shape(mut s, meta_beta_apps(mut s.terms, w, s.terms.args(t)), moved, h == t, mut found, mut seen)? } else { none }
+        if s.matching.inaccessible.contains(id) || (!bare && moved.contains(id)) {
+            found = true
+            s.terms.apps(match_const(mut s, s.name("_"), 0), [inner])
+        } else { inner }
+    } else { match s.terms.at(t) {
+        .App { fun, arg } => { let f = match_hidden_shape(mut s, fun, moved, false, mut found, mut seen)?; s.terms.apps(f, [match_hidden_shape(mut s, arg, moved, false, mut found, mut seen)?]) },
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } => { let d = match_hidden_shape(mut s, ty, moved, false, mut found, mut seen)?; s.terms.apps(d, [match_hidden_shape(mut s, body, moved, false, mut found, mut seen)?]) },
+        .Let { ty, value, body, .. } => {
+            let d = match_hidden_shape(mut s, ty, moved, false, mut found, mut seen)?
+            let w = match_hidden_shape(mut s, value, moved, false, mut found, mut seen)?
+            s.terms.apps(d, [w, match_hidden_shape(mut s, body, moved, false, mut found, mut seen)?])
+        },
+        .Proj { value, .. } => match_hidden_shape(mut s, value, moved, false, mut found, mut seen)?,
+        _ => none,
+    } }
+    if !bare { seen.insert(t, v) }
+    v
+}
 
 priv fn match_normal_var(mut n: MatchNormal, e: u64) -> MatchPat {
     if n.vars.contains(e) { return .Inaccessible { e } }
@@ -204,6 +252,12 @@ priv fn match_normal(mut s: State, e: u64, mut n: MatchNormal) -> MatchPat fails
     if match_ctor_spine(mut s, e)? is .Some((name, args)) {
         let .Const { levels, .. } = s.terms.at(s.terms.head(e)) else { fail .Unsupported("pattern constructor head") }
         let np = match_ctor_params(mut s, name)?
+        for a in args.slice(0, np) {
+            let found = false
+            let seen: Map<u64, u64> = Map.new()
+            let shape = match_hidden_shape(mut s, a, n.moved, true, mut found, mut seen)?
+            n.hidden.push(if found { shape } else { 0 })
+        }
         let params = [instantiate_mvars(mut s, a)? for a in args.slice(0, np)]
         let fields: Vec<MatchPat> = []
         for a in args.slice(np, args.len()) { fields.push(match_normal(mut s, a, mut n)?) }
@@ -300,7 +354,7 @@ priv fn match_clear_ctx(mut s: State, clear: Vec<u64>, ty: u64) -> u64 fails { E
 }
 
 /// elabMatchAltView. The right-hand side is abstracted over the variables and equations.
-priv fn match_elab_alt(mut s: State, discrs: Vec<MatchDiscr>, row: MatchAltSyntax, match_ty: u64, clear: Vec<u64>, mut alts: Vec<MatchAlt>, mut rhss: Vec<u64>)
+priv fn match_elab_alt(mut s: State, discrs: Vec<MatchDiscr>, row: MatchAltSyntax, match_ty: u64, clear: Vec<u64>, mut alts: Vec<MatchAlt>, mut rhss: Vec<u64>, mut notes: MatchNotes)
     -> Option<MatchTry> fails { ElabError } {
     let ctx = s.ctx
     defer s.ctx = ctx
@@ -316,29 +370,37 @@ priv fn match_elab_alt(mut s: State, discrs: Vec<MatchDiscr>, row: MatchAltSynta
     let start = s.terms_elab.pending.len()
     let pats: Vec<u64> = []
     let ty = match_ty
+    let holes = s.matching.inaccessible.len()
+    let types = [instantiate_mvars(mut s, infer_type(mut s, d.e)?)? for d in discrs]
     match match_elab_patterns(mut s, stxs, match_ty)? {
         .Done { pats: ps, ty: t } => { pats = ps.clone(); ty = t },
         .Refine { column, path, text, at } => return .Some(.Refine { column, path: path.clone(), text: text.clone(), at }),
     }
     term_synthesize(mut s, start)?
+    if notes.open == 0 && types.any({ t => s.terms.facts[t].mvar }) { notes.open = match_open_types(mut s, types)? }
     let n = MatchNormal { locals: locals.clone() }
+    for id in s.matching.inaccessible.items_view().to_vec().slice(holes, s.matching.inaccessible.len()) {
+        let next = id
+        while s.mvars[next].value is .Some(v) && s.terms.at(v) is .MVar { id: to } { let _ = n.moved.insert(to); next = to }
+    }
     let normal: Vec<MatchPat> = []
     for p in pats { normal.push(match_normal(mut s, p, mut n)?) }
+    notes.hidden.append_copy(n.hidden)
     for x in locals {
         if !n.vars.contains(x) { fail .Message { text: "Invalid pattern: a variable only occurs in inaccessible positions", pos: row.pos } }
     }
     let seen: Set<u64> = Set.new()
     let sorted: Vec<u64> = []
     for v in n.vars { match_sort_vars(mut s, v, n.vars, mut seen, mut sorted)? }
-    let types: Vec<u64> = []
-    for v in sorted { types.push(instantiate_mvars(mut s, infer_type(mut s, v)?)?) }
+    let doms: Vec<u64> = []
+    for v in sorted { doms.push(instantiate_mvars(mut s, infer_type(mut s, v)?)?) }
     ty = instantiate_mvars(mut s, ty)?
     s.ctx = ctx
     let vars: Vec<u64> = []
     let renamed: Map<u64, u64> = Map.new()
     for i in 0..sorted.len() {
         let name = if s.terms.at(sorted[i]) is .FVar { id } { s.fvars[id].name } else { term_fresh_binder_name(mut s, "x") }
-        let dom = match_head_beta(mut s.terms, match_replace_vars(mut s, types[i], sorted.slice(0, i), vars))
+        let dom = match_head_beta(mut s.terms, match_replace_vars(mut s, doms[i], sorted.slice(0, i), vars))
         let x = s.push_local(LocalDecl { name, info: .Default, ty: dom })
         renamed.insert(sorted[i], x)
         vars.push(x)
@@ -368,6 +430,29 @@ priv fn match_elab_alt(mut s: State, discrs: Vec<MatchDiscr>, row: MatchAltSynta
     .None
 }
 
+/// Where the patterns gave an unknown part of the discriminant types `types` parameters of its own, as
+/// `(a, b)` gives `?α × ?β`. Lean's annotation stays on them. 0 if nothing of the kind happened.
+priv fn match_open_types(mut s: State, types: Vec<u64>) -> u64 fails { ElabError } {
+    let found = false
+    let shapes: Vec<u64> = []
+    for t in types { shapes.push(match_open_shape(mut s, t, mut found)?) }
+    if found { s.terms.apps(match_const(mut s, s.name("_"), 0), shapes) } else { 0 }
+}
+
+priv fn match_open_shape(mut s: State, t: u64, mut found: bool) -> u64 fails { ElabError } {
+    // Below other binders the unknown part is a metavariable applied to them.
+    if s.terms.at(s.terms.head(t)) is .MVar { .. } {
+        let v = match_head_beta(mut s.terms, instantiate_mvars(mut s, t)?)
+        if !(s.terms.at(v) is .App { .. }) || s.terms.at(s.terms.head(v)) is .MVar { .. } { return match_const(mut s, 0, 0) }
+        found = true
+        return s.terms.apps(match_const(mut s, s.name("_"), 0), [match_open_shape(mut s, v, mut found)?])
+    }
+    match s.terms.at(t) {
+        .App { fun, arg } => s.terms.mk(.App { fun: match_open_shape(mut s, fun, mut found)?, arg: match_open_shape(mut s, arg, mut found)? }),
+        _ => match_const(mut s, 0, 0),
+    }
+}
+
 priv fn match_pat_beta_all(mut s: State, p: MatchPat) -> MatchPat {
     match p {
         .Inaccessible { e } => .Inaccessible { e: match_pat_beta(mut s, e) },
@@ -387,11 +472,11 @@ priv fn match_pat_beta_all(mut s: State, p: MatchPat) -> MatchPat {
     }
 }
 
-priv fn match_elab_alts(mut s: State, discrs: Vec<MatchDiscr>, rows: Vec<MatchAltSyntax>, match_ty: u64, clear: Vec<u64>) -> MatchTry fails { ElabError } {
+priv fn match_elab_alts(mut s: State, discrs: Vec<MatchDiscr>, rows: Vec<MatchAltSyntax>, match_ty: u64, clear: Vec<u64>, mut notes: MatchNotes) -> MatchTry fails { ElabError } {
     let alts: Vec<MatchAlt> = []
     let rhss: Vec<u64> = []
     for row in rows {
-        if match_elab_alt(mut s, discrs, row, match_ty, clear, mut alts, mut rhss)? is .Some(.Refine { column, path, text, at }) {
+        if match_elab_alt(mut s, discrs, row, match_ty, clear, mut alts, mut rhss, mut notes)? is .Some(.Refine { column, path, text, at }) {
             return .Refine { column, path: path.clone(), text: text.clone(), at }
         }
     }
@@ -513,8 +598,9 @@ priv fn match_elab(mut s: State, move discrs: Vec<MatchDiscr>, telescope: u64, m
                 }
             }
         }
-        match match_elab_alts(mut s, ds, rs, ty, gone)? {
-            .Done { alts, rhss } => return match_finish(mut s, ds, ty, alts.clone(), rhss.clone(), dep, pos, true)?,
+        let notes = MatchNotes {}
+        match match_elab_alts(mut s, ds, rs, ty, gone, mut notes)? {
+            .Done { alts, rhss } => return match_finish(mut s, ds, ty, alts.clone(), rhss.clone(), dep, pos, true, match_notes_key(mut s, notes))?,
             .Refine { column, path, text, at } => {
                 if first.is_none() { first = .Some((text.clone(), at)) }
                 let .Some((why, where_at)) = first.clone() else { fail .Unsupported("match refinement") }
@@ -587,7 +673,7 @@ priv fn match_generalized_names(mut s: State, ys: Vec<u64>, row: MatchAltSyntax,
 }
 
 /// The matcher and its application, after the alternatives are elaborated.
-priv fn match_finish(mut s: State, discrs: Vec<MatchDiscr>, match_ty: u64, move alts: Vec<MatchAlt>, move rhss: Vec<u64>, dependent: bool, pos: u64, defaults: bool)
+priv fn match_finish(mut s: State, discrs: Vec<MatchDiscr>, match_ty: u64, move alts: Vec<MatchAlt>, move rhss: Vec<u64>, dependent: bool, pos: u64, defaults: bool, annotated: u64)
     -> u64 fails { ElabError } {
     let ctx = s.ctx
     defer s.ctx = ctx
@@ -623,8 +709,10 @@ priv fn match_finish(mut s: State, discrs: Vec<MatchDiscr>, match_ty: u64, move 
     }
     let level = match_sort_level(mut s, t)?
     let motive = mk_lambda(mut s, xs, t)?
-    let matcher = match_build(mut s, ctx, xs, [d.h for d in discrs], alts, level, pos)?
-    let e = s.terms.apps(matcher, [motive])
+    s.matching.annotated = annotated
+    let built = try match_build(mut s, ctx, xs, [d.h for d in discrs], alts, level, pos)
+    s.matching.annotated = 0
+    let e = s.terms.apps(built?, [motive])
     e = s.terms.apps(e, [d.e for d in discrs])
     s.terms.apps(e, rhss)
 }
@@ -736,7 +824,7 @@ priv fn match_fun(mut s: State, move rows: Vec<MatchAltSyntax>, expected: Option
         if !explicit && i > 0 { result = match_implicit(mut s, result, mut binders)? }
         let tel = whnf(mut s, result, .SemiReducible)?
         let .Pi { ty, body, .. } = s.terms.at(tel) else { fail .Message { text: "expected function type for alternatives", pos } }
-        let x = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s, "x"), info: .Default, ty: term_arg_domain(mut s, ty) })
+        let x = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s, "x"), info: .Default, ty: term_expected_domain(mut s, ty)? })
         xs.push(x)
         binders.push(x)
         result = s.terms.instantiate(body, [x])
