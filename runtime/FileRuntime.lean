@@ -113,6 +113,12 @@ private def addAll (ds : Array Declaration) (main : Name) (cached rules : Array 
   async.commitConst (← getEnv)
   async.commitCheckEnv (← getEnv)
   setEnv async.mainEnv
+  -- `theorem a.b` is `namespace a theorem b`, so the main branch knows `a` too.
+  modifyEnv (registerPrefixes · (privateToUserName main))
+where
+  registerPrefixes (env : Environment) : Name → Environment
+    | .str p _ => if p.isAnonymous then env else registerPrefixes (env.registerNamespace p) p
+    | _ => env
 
 /-- How a definition goes in. -/
 structure DefMode where
