@@ -27,12 +27,17 @@ A module is complete when the kernel accepted all its declarations and their num
 one in the header of the `.olean` file, which another program reads. The theorems and opaque
 declarations of an import are trusted there, because the run of their own module checks them.
 Lean has 2,546 modules here with `LeanExport` and its three parts, which are in the toolchain too.
+Without these four it is 2,542 modules with 3,694 unsafe and partial declarations.
 
 ## Not complete
 
 All five stop at the same limit: `module_expr` in `elab/module_expr.blood` refuses an expression
 that is nested deeper than 512 ("deep compacted expression"). With this limit lifted, for a
 measurement only, the kernel accepts all declarations of the five.
+
+`4b45528` reads such expressions without recursion. With a normal build of `731088c`, which has it, all
+five modules are complete. That build leaves out unsafe and partial declarations, here two partial
+ones in ChevalleyComplexity, which the runs above accepted.
 
 | Module | Declarations not checked |
 | --- | ---: |
