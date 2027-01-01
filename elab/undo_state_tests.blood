@@ -1,0 +1,597 @@
+namespace loeb.elab
+
+// After an undo the state equals its snapshot, except for the fields that say here why not. There are
+// three ways back: `command_undo`, `module_continue`, and the replay of a command with compiled tactics.
+//
+// A new field of `State` or of one of its parts fails the first test. Add its row to `undo_rows`:
+//   same    the undo puts it back
+//   start   a number or limit that every attempt at a command starts with
+//   grows   it keeps new entries, and no older entry changes. A snapshot drops the new ones too
+//   free    it may differ, for the reason in the row
+
+priv struct UndoRow { field: str, kind: str, ok: bool, size: bool = true, why: str = "" }
+priv struct UndoRows { rows: Vec<UndoRow> = [] }
+priv fn UndoRows.same(mut r: UndoRows, field: str, ok: bool) { r.rows.push(UndoRow { field: field.clone(),kind: "same",ok }) }
+priv fn UndoRows.start(mut r: UndoRows, field: str, ok: bool) { r.rows.push(UndoRow { field: field.clone(),kind: "start",ok }) }
+priv fn UndoRows.grows(mut r: UndoRows, field: str, ok: bool, size: bool) { r.rows.push(UndoRow { field: field.clone(),kind: "grows",ok,size }) }
+priv fn UndoRows.free(mut r: UndoRows, field: str, why: str) { r.rows.push(UndoRow { field: field.clone(),kind: "free",ok: true,why: why.clone() }) }
+
+priv trait UndoSame { fn undo_same(a: Self, b: Self) -> bool }
+impl UndoSame for u8 { fn undo_same(a: u8, b: u8) -> bool { a == b } }
+impl UndoSame for u64 { fn undo_same(a: u64, b: u64) -> bool { a == b } }
+impl UndoSame for bool { fn undo_same(a: bool, b: bool) -> bool { a == b } }
+impl UndoSame for str { fn undo_same(a: str, b: str) -> bool { a == b } }
+impl<A: UndoSame,B: UndoSame> UndoSame for (A,B) { fn undo_same(a: (A,B), b: (A,B)) -> bool { a.0.undo_same(b.0) && a.1.undo_same(b.1) } }
+impl<A: UndoSame,B: UndoSame,C: UndoSame> UndoSame for (A,B,C) { fn undo_same(a: (A,B,C), b: (A,B,C)) -> bool { a.0.undo_same(b.0) && a.1.undo_same(b.1) && a.2.undo_same(b.2) } }
+impl<T: UndoSame> UndoSame for Option<T> { fn undo_same(a: Option<T>, b: Option<T>) -> bool { match (a,b) { (.Some(x),.Some(y)) => x.undo_same(y), (.None,.None) => true, _ => false } } }
+impl<T: UndoSame> UndoSame for Vec<T> { fn undo_same(a: Vec<T>, b: Vec<T>) -> bool { a.len() == b.len() && a.undo_older(b) } }
+/// The order of a map or set can differ after an undo.
+impl<K: Eq + Hash,V: UndoSame> UndoSame for Map<K,V> { fn undo_same(a: Map<K,V>, b: Map<K,V>) -> bool { a.len() == b.len() && a.undo_older(b) } }
+impl<K: Eq + Hash> UndoSame for Set<K> { fn undo_same(a: Set<K>, b: Set<K>) -> bool { a.len() == b.len() && a.undo_older(b) } }
+
+/// Whether everything of `a` is in `b`, unchanged.
+priv trait UndoOlder { fn undo_older(a: Self, b: Self) -> bool }
+impl<T: UndoSame> UndoOlder for Vec<T> { fn undo_older(a: Vec<T>, b: Vec<T>) -> bool {
+    if a.len() > b.len() { return false }
+    for i in 0..a.len() { if !a[i].undo_same(b[i]) { return false } }
+    true
+} }
+impl<K: Eq + Hash,V: UndoSame> UndoOlder for Map<K,V> { fn undo_older(a: Map<K,V>, b: Map<K,V>) -> bool {
+    for k in a.keys_view() {
+        let .Some(x) = a.get_view(k) else { return false }
+        let .Some(y) = b.get_view(k) else { return false }
+        if !x.undo_same(y) { return false }
+    }
+    true
+} }
+impl<K: Eq + Hash> UndoOlder for Set<K> { fn undo_older(a: Set<K>, b: Set<K>) -> bool {
+    for k in a.items_view() { if !b.contains(k) { return false } }
+    true
+} }
+
+impl UndoSame for InstanceEntry { fn undo_same(a: InstanceEntry, b: InstanceEntry) -> bool { a.name.undo_same(b.name) && a.class.undo_same(b.class) && a.priority.undo_same(b.priority) && a.depth.undo_same(b.depth) } }
+impl UndoSame for StructInfo { fn undo_same(a: StructInfo, b: StructInfo) -> bool { a.fields.undo_same(b.fields) && a.parents.undo_same(b.parents) && a.class.undo_same(b.class) && a.field_projections.undo_same(b.field_projections) && a.subobjects.undo_same(b.subobjects) && a.parent_projections.undo_same(b.parent_projections) && a.subobject_order.undo_same(b.subobject_order) } }
+impl UndoSame for ProjInfo { fn undo_same(a: ProjInfo, b: ProjInfo) -> bool { a.strukt.undo_same(b.strukt) && a.index.undo_same(b.index) && a.nparams.undo_same(b.nparams) && a.from_class.undo_same(b.from_class) } }
+impl UndoSame for MetaDelay { fn undo_same(a: MetaDelay, b: MetaDelay) -> bool { a.fvars.undo_same(b.fvars) && a.pending.undo_same(b.pending) } }
+impl UndoSame for ParserTrie { fn undo_same(a: ParserTrie, b: ParserTrie) -> bool { a.edges.undo_same(b.edges) && a.ends.undo_same(b.ends) } }
+impl UndoSame for ParserMacroClause { fn undo_same(a: ParserMacroClause, b: ParserMacroClause) -> bool { a.pattern.undo_same(b.pattern) && a.rhs.undo_same(b.rhs) && a.rule.undo_same(b.rule) } }
+impl UndoSame for ParserSyntaxRule { fn undo_same(a: ParserSyntaxRule, b: ParserSyntaxRule) -> bool { a.cat.undo_same(b.cat) && a.kind.undo_same(b.kind) && a.prec.undo_same(b.prec) && a.trailing.undo_same(b.trailing) && a.pc.undo_same(b.pc) && a.lhs.undo_same(b.lhs) && a.priority.undo_same(b.priority) && a.declared.undo_same(b.declared) && a.binders.undo_same(b.binders) && a.items.undo_same(b.items) && a.rhs.undo_same(b.rhs) && a.mixfix.undo_same(b.mixfix) && a.quotation.undo_same(b.quotation) } }
+impl UndoSame for ScopeLevel { fn undo_same(a: ScopeLevel, b: ScopeLevel) -> bool { a.name.undo_same(b.name) && a.before.undo_same(b.before) && a.generated.undo_same(b.generated) } }
+impl UndoSame for CommandGeneratorCall { fn undo_same(a: CommandGeneratorCall, b: CommandGeneratorCall) -> bool { a.parent.undo_same(b.parent) && a.attribute.undo_same(b.attribute) && a.raw.undo_same(b.raw) && a.standalone.undo_same(b.standalone) && a.plain.undo_same(b.plain) && a.scope.undo_same(b.scope) } }
+impl UndoSame for LetRecView { fn undo_same(a: LetRecView, b: LetRecView) -> bool { a.name.undo_same(b.name) && a.short.undo_same(b.short) && a.ty.undo_same(b.ty) && a.body.undo_same(b.body) && a.attrs.undo_same(b.attrs) && a.raw_attrs.undo_same(b.raw_attrs) && a.typed.undo_same(b.typed) && a.outer.undo_same(b.outer) && a.fun.undo_same(b.fun) && a.handle.undo_same(b.handle) && a.value.undo_same(b.value) && a.uses.undo_same(b.uses) && a.hint.undo_same(b.hint) && a.params.undo_same(b.params) } }
+impl UndoSame for CommandMissing { fn undo_same(a: CommandMissing, b: CommandMissing) -> bool { a.declaration.undo_same(b.declaration) && a.attribute.undo_same(b.attribute) && a.name.undo_same(b.name) && a.status.undo_same(b.status) } }
+impl UndoSame for CommandFrame { fn undo_same(a: CommandFrame, b: CommandFrame) -> bool { a.annotations.undo_same(b.annotations) && a.header.undo_same(b.header) && a.ns.undo_same(b.ns) && a.ctx.undo_same(b.ctx) && a.universes.undo_same(b.universes) && a.stars.undo_same(b.stars) && a.opens.undo_same(b.opens) && a.scoped.undo_same(b.scoped) && a.simp_erased.undo_same(b.simp_erased) && a.variable_scopes.undo_same(b.variable_scopes) && a.included.undo_same(b.included) && a.omitted.undo_same(b.omitted) && a.options.undo_same(b.options) && a.noncomputable.undo_same(b.noncomputable) && a.public_scope.undo_same(b.public_scope) && a.expose.undo_same(b.expose) && a.meta_scope.undo_same(b.meta_scope) && a.var_uids.undo_same(b.var_uids) && a.var_steps.undo_same(b.var_steps) } }
+impl UndoSame for PendingTerm { fn undo_same(a: PendingTerm, b: PendingTerm) -> bool { a.goal.undo_same(b.goal) && a.ctx.undo_same(b.ctx) && a.ty.undo_same(b.ty) && a.problem.undo_same(b.problem) } }
+impl UndoSame for MatchRecInfo { fn undo_same(a: MatchRecInfo, b: MatchRecInfo) -> bool { a.captures.undo_same(b.captures) && a.forced.undo_same(b.forced) && a.discrs.undo_same(b.discrs) && a.split.undo_same(b.split) && a.alt_arity.undo_same(b.alt_arity) && a.uelim.undo_same(b.uelim) && a.overlaps.undo_same(b.overlaps) } }
+impl UndoSame for TranslateTable { fn undo_same(a: TranslateTable, b: TranslateTable) -> bool { a.dual.undo_same(b.dual) && a.rules.undo_same(b.rules) && a.fixed.undo_same(b.fixed) && a.words.undo_same(b.words) && a.abbreviations.undo_same(b.abbreviations) && a.boundaries.undo_same(b.boundaries) } }
+impl UndoSame for ModuleMatcher { fn undo_same(a: ModuleMatcher, b: ModuleMatcher) -> bool { a.overlaps.undo_same(b.overlaps) && a.params.undo_same(b.params) && a.discrs.undo_same(b.discrs) && a.elim_pos.undo_same(b.elim_pos) && a.alternatives.undo_same(b.alternatives) && a.discr_names.undo_same(b.discr_names) } }
+impl UndoSame for MatchHint { fn undo_same(a: MatchHint, b: MatchHint) -> bool { a.term.undo_same(b.term) && a.decreasing.undo_same(b.decreasing) && a.extra.undo_same(b.extra) } }
+impl UndoSame for TranslateBoundary { fn undo_same(a: TranslateBoundary, b: TranslateBoundary) -> bool { a.decl.undo_same(b.decl) && a.unfold.undo_same(b.unfold) && a.refold.undo_same(b.refold) && a.dual_unfold.undo_same(b.dual_unfold) && a.dual_refold.undo_same(b.dual_refold) } }
+impl UndoSame for TranslateRule { fn undo_same(a: TranslateRule, b: TranslateRule) -> bool { a.target.undo_same(b.target) && a.relevant.undo_same(b.relevant) && a.universes.undo_same(b.universes) && a.order.undo_same(b.order) && a.unfold.undo_same(b.unfold) } }
+impl UndoSame for TranslateOrder { fn undo_same(a: TranslateOrder, b: TranslateOrder) -> bool { a.cycles.undo_same(b.cycles) && a.inner.undo_same(b.inner) } }
+impl UndoSame for SyntaxNode { fn undo_same(a: SyntaxNode, b: SyntaxNode) -> bool { a.node.undo_same(b.node) && a.start.undo_same(b.start) && a.end.undo_same(b.end) } }
+impl UndoSame for LocalDecl { fn undo_same(a: LocalDecl, b: LocalDecl) -> bool { a.name.undo_same(b.name) && a.info.undo_same(b.info) && a.ty.undo_same(b.ty) && a.value.undo_same(b.value) && a.hidden.undo_same(b.hidden) && a.nondep.undo_same(b.nondep) && a.unnamed.undo_same(b.unnamed) && a.visible.undo_same(b.visible) && a.lifted.undo_same(b.lifted) } }
+impl UndoSame for Context { fn undo_same(a: Context, b: Context) -> bool { a.parent.undo_same(b.parent) && a.fvar.undo_same(b.fvar) } }
+impl UndoSame for MVarDecl { fn undo_same(a: MVarDecl, b: MVarDecl) -> bool { a.user.undo_same(b.user) && a.ctx.undo_same(b.ctx) && a.ty.undo_same(b.ty) && a.kind.undo_same(b.kind) && a.depth.undo_same(b.depth) && a.value.undo_same(b.value) && a.scope_args.undo_same(b.scope_args) } }
+impl UndoSame for RecRule { fn undo_same(a: RecRule, b: RecRule) -> bool { a.ctor.undo_same(b.ctor) && a.nfields.undo_same(b.nfields) && a.rhs.undo_same(b.rhs) } }
+impl UndoSame for ConstInfo { fn undo_same(a: ConstInfo, b: ConstInfo) -> bool { a.name.undo_same(b.name) && a.params.undo_same(b.params) && a.ty.undo_same(b.ty) && a.kind.undo_same(b.kind) && a.safety.undo_same(b.safety) && a.opaque_hint.undo_same(b.opaque_hint) && a.num_nested.undo_same(b.num_nested) } }
+impl UndoSame for Reducibility { fn undo_same(a: Reducibility, b: Reducibility) -> bool { match (a,b) { (.Reducible,.Reducible) => true, (.Instances,.Instances) => true, (.SemiReducible,.SemiReducible) => true, (.Irreducible,.Irreducible) => true, (.Implicit,.Implicit) => true, _ => false } } }
+impl UndoSame for MetaKey { fn undo_same(a: MetaKey, b: MetaKey) -> bool { match (a,b) { (.FVar(x),.FVar(y)) => x.undo_same(y), (.MVar(x),.MVar(y)) => x.undo_same(y), (.Const(x),.Const(y)) => x.undo_same(y), (.Proj { name: x0,index: x1 },.Proj { name: y0,index: y1 }) => x0.undo_same(y0) && x1.undo_same(y1), (.Nat(x),.Nat(y)) => x.undo_same(y), (.Str(x),.Str(y)) => x.undo_same(y), (.Sort,.Sort) => true, (.Lam,.Lam) => true, (.Pi,.Pi) => true, (.Bound(x),.Bound(y)) => x.undo_same(y), _ => false } } }
+impl UndoSame for ParserNativeMacro { fn undo_same(a: ParserNativeMacro, b: ParserNativeMacro) -> bool { a == b } }
+impl UndoSame for BinderInfo { fn undo_same(a: BinderInfo, b: BinderInfo) -> bool { match (a,b) { (.Default,.Default) => true, (.Implicit,.Implicit) => true, (.StrictImplicit,.StrictImplicit) => true, (.InstImplicit,.InstImplicit) => true, _ => false } } }
+impl UndoSame for CommandOpen { fn undo_same(a: CommandOpen, b: CommandOpen) -> bool { match (a,b) { (.Simple { ns: x0,hiding: x1 },.Simple { ns: y0,hiding: y1 }) => x0.undo_same(y0) && x1.undo_same(y1), (.Explicit { alias: x0,target: x1 },.Explicit { alias: y0,target: y1 }) => x0.undo_same(y0) && x1.undo_same(y1), _ => false } } }
+impl UndoSame for ModuleSimp { fn undo_same(a: ModuleSimp, b: ModuleSimp) -> bool { match (a,b) { (.Theorem { origin: x0,levels: x1,proof: x2,priority: x3,keys: x4,post: x5,perm: x6,inv: x7,rfl: x8,backward_rfl: x9 },.Theorem { origin: y0,levels: y1,proof: y2,priority: y3,keys: y4,post: y5,perm: y6,inv: y7,rfl: y8,backward_rfl: y9 }) => x0.undo_same(y0) && x1.undo_same(y1) && x2.undo_same(y2) && x3.undo_same(y3) && x4.undo_same(y4) && x5.undo_same(y5) && x6.undo_same(y6) && x7.undo_same(y7) && x8.undo_same(y8) && x9.undo_same(y9), (.Unfold { name: x0 },.Unfold { name: y0 }) => x0.undo_same(y0), (.UnfoldThms { name: x0,equations: x1 },.UnfoldThms { name: y0,equations: y1 }) => x0.undo_same(y0) && x1.undo_same(y1), _ => false } } }
+impl UndoSame for TermProblem { fn undo_same(a: TermProblem, b: TermProblem) -> bool { match (a,b) { (.Instance,.Instance) => true, (.Coercion { value: x0,stx: x1 },.Coercion { value: y0,stx: y1 }) => x0.undo_same(y0) && x1.undo_same(y1), (.Tactic { stx: x0,delay: x1 },.Tactic { stx: y0,delay: y1 }) => x0.undo_same(y0) && x1.undo_same(y1), (.Postponed { stx: x0 },.Postponed { stx: y0 }) => x0.undo_same(y0), _ => false } } }
+impl UndoSame for ModuleKey { fn undo_same(a: ModuleKey, b: ModuleKey) -> bool { match (a,b) { (.Star,.Star) => true, (.Other,.Other) => true, (.Arrow,.Arrow) => true, (.Nat { digits: x0 },.Nat { digits: y0 }) => x0.undo_same(y0), (.String { text: x0 },.String { text: y0 }) => x0.undo_same(y0), (.Const { name: x0,arity: x1 },.Const { name: y0,arity: y1 }) => x0.undo_same(y0) && x1.undo_same(y1), (.FVar { name: x0,arity: x1 },.FVar { name: y0,arity: y1 }) => x0.undo_same(y0) && x1.undo_same(y1), (.Proj { strukt: x0,index: x1,arity: x2 },.Proj { strukt: y0,index: y1,arity: y2 }) => x0.undo_same(y0) && x1.undo_same(y1) && x2.undo_same(y2), _ => false } } }
+impl UndoSame for Syntax { fn undo_same(a: Syntax, b: Syntax) -> bool { match (a,b) { (.Missing,.Missing) => true, (.Node { kind: x0,args: x1 },.Node { kind: y0,args: y1 }) => x0.undo_same(y0) && x1.undo_same(y1), (.Atom { text: x0 },.Atom { text: y0 }) => x0.undo_same(y0), (.Ident { name: x0,raw: x1,scopes: x2 },.Ident { name: y0,raw: y1,scopes: y2 }) => x0.undo_same(y0) && x1.undo_same(y1) && x2.undo_same(y2), _ => false } } }
+impl UndoSame for MVarKind { fn undo_same(a: MVarKind, b: MVarKind) -> bool { match (a,b) { (.Natural,.Natural) => true, (.Synthetic,.Synthetic) => true, (.SyntheticOpaque,.SyntheticOpaque) => true, _ => false } } }
+impl UndoSame for ConstKind { fn undo_same(a: ConstKind, b: ConstKind) -> bool { match (a,b) { (.Axiom,.Axiom) => true, (.Definition { value: x0,height: x1,abbreviation: x2 },.Definition { value: y0,height: y1,abbreviation: y2 }) => x0.undo_same(y0) && x1.undo_same(y1) && x2.undo_same(y2), (.Theorem { value: x0 },.Theorem { value: y0 }) => x0.undo_same(y0), (.Opaque { value: x0 },.Opaque { value: y0 }) => x0.undo_same(y0), (.Quot,.Quot) => true, (.Inductive { nparams: x0,nindices: x1,all: x2,ctors: x3,nested: x4,recursive: x5 },.Inductive { nparams: y0,nindices: y1,all: y2,ctors: y3,nested: y4,recursive: y5 }) => x0.undo_same(y0) && x1.undo_same(y1) && x2.undo_same(y2) && x3.undo_same(y3) && x4.undo_same(y4) && x5.undo_same(y5), (.Constructor { induct: x0,index: x1,nparams: x2,nfields: x3 },.Constructor { induct: y0,index: y1,nparams: y2,nfields: y3 }) => x0.undo_same(y0) && x1.undo_same(y1) && x2.undo_same(y2) && x3.undo_same(y3), (.Recursor { all: x0,nparams: x1,nindices: x2,nmotives: x3,nminors: x4,rules: x5,k: x6 },.Recursor { all: y0,nparams: y1,nindices: y2,nmotives: y3,nminors: y4,rules: y5,k: y6 }) => x0.undo_same(y0) && x1.undo_same(y1) && x2.undo_same(y2) && x3.undo_same(y3) && x4.undo_same(y4) && x5.undo_same(y5) && x6.undo_same(y6), _ => false } } }
+impl UndoSame for DeclSafety { fn undo_same(a: DeclSafety, b: DeclSafety) -> bool { match (a,b) { (.Safe,.Safe) => true, (.Unsafe,.Unsafe) => true, (.Partial,.Partial) => true, _ => false } } }
+impl UndoSame for ParserResolution { fn undo_same(a: ParserResolution, b: ParserResolution) -> bool { match (a,b) { (.Namespace { name: x0 },.Namespace { name: y0 }) => x0.undo_same(y0), (.Decl { name: x0,fields: x1 },.Decl { name: y0,fields: y1 }) => x0.undo_same(y0) && x1.undo_same(y1), _ => false } } }
+
+/// The fields that the lines above compare. A type with a new field fails the first test too.
+priv fn undo_known() -> Vec<str> { [
+    "InstanceEntry: name class priority depth",
+    "StructInfo: fields parents class field_projections subobjects parent_projections subobject_order",
+    "ProjInfo: strukt index nparams from_class",
+    "MetaDelay: fvars pending",
+    "ParserTrie: edges ends",
+    "ParserMacroClause: pattern rhs rule",
+    "ParserSyntaxRule: cat kind prec trailing pc lhs priority declared binders items rhs mixfix quotation",
+    "ScopeLevel: name before generated",
+    "CommandGeneratorCall: parent attribute raw standalone plain scope",
+    "LetRecView: name short ty body attrs raw_attrs typed outer fun handle value uses hint params",
+    "CommandMissing: declaration attribute name status",
+    "CommandFrame: annotations header ns ctx universes stars opens scoped simp_erased variable_scopes included omitted options noncomputable public_scope expose meta_scope var_uids var_steps",
+    "PendingTerm: goal ctx ty problem",
+    "MatchRecInfo: captures forced discrs split alt_arity uelim overlaps",
+    "TranslateTable: dual rules fixed words abbreviations boundaries",
+    "ModuleMatcher: overlaps params discrs elim_pos alternatives discr_names",
+    "MatchHint: term decreasing extra",
+    "TranslateBoundary: decl unfold refold dual_unfold dual_refold",
+    "TranslateRule: target relevant universes order unfold",
+    "TranslateOrder: cycles inner",
+    "SyntaxNode: node start end",
+    "LocalDecl: name info ty value hidden nondep unnamed visible lifted",
+    "Context: parent fvar",
+    "MVarDecl: user ctx ty kind depth value scope_args",
+    "RecRule: ctor nfields rhs",
+    "ConstInfo: name params ty kind safety opaque_hint num_nested",
+] }
+
+/// Names of imported constants can come in, because reading them is no change.
+priv fn undo_names(a: State, b: State) -> bool {
+    for n in b.env.by_name.keys_view() { if !a.env.by_name.contains(n) && !module_has(b,n) && !b.modules.kernel_private.ids.contains(n) { return false } }
+    a.env.by_name.undo_older(b.env.by_name)
+}
+
+priv fn undo_rows(a: State, b: State) -> Vec<UndoRow> {
+    let r = UndoRows {}
+    r.grows("State.names",a.names.nodes.len() <= b.names.nodes.len(),a.names.nodes.len() == b.names.nodes.len())
+    r.grows("State.terms",a.terms.terms.len() <= b.terms.terms.len(),a.terms.terms.len() == b.terms.terms.len())
+    r.start("Terms.highest",a.terms.highest == b.terms.highest)
+    r.grows("State.stx",a.stx.undo_older(b.stx),a.stx.len() == b.stx.len())
+    r.grows("State.fvars",a.fvars.undo_older(b.fvars),a.fvars.len() == b.fvars.len())
+    r.grows("State.contexts",a.contexts.undo_older(b.contexts),a.contexts.len() == b.contexts.len())
+    r.same("State.ctx",a.ctx.undo_same(b.ctx))
+    r.grows("State.mvars",a.mvars.undo_older(b.mvars),a.mvars.len() == b.mvars.len())
+    r.grows("State.level_mvars",a.level_mvars.undo_older(b.level_mvars),a.level_mvars.len() == b.level_mvars.len())
+    r.same("State.depth",a.depth.undo_same(b.depth))
+    r.start("State.fuel",a.fuel.undo_same(b.fuel))
+    r.free("State.max_entries","State.command_limit sets it")
+    r.start("State.heartbeats",a.heartbeats.undo_same(b.heartbeats))
+    r.start("State.timeout",a.timeout.undo_same(b.timeout))
+    r.grows("Env.consts",a.env.consts.undo_older(b.env.consts),a.env.consts.len() == b.env.consts.len())
+    r.grows("Env.by_name",undo_names(a,b),a.env.by_name.len() == b.env.by_name.len())
+    r.same("Env.reducibility",a.env.reducibility.undo_same(b.env.reducibility))
+    r.same("Env.classes",a.env.classes.undo_same(b.env.classes))
+    r.same("Env.instances",a.env.instances.undo_same(b.env.instances))
+    r.same("Env.default_instances",a.env.default_instances.undo_same(b.env.default_instances))
+    r.same("Env.structures",a.env.structures.undo_same(b.env.structures))
+    r.same("Env.projections",a.env.projections.undo_same(b.env.projections))
+    r.same("Env.copied_parents",a.env.copied_parents.undo_same(b.env.copied_parents))
+    r.same("Env.namespaces",a.env.namespaces.undo_same(b.env.namespaces))
+    r.same("Env.aliases",a.env.aliases.undo_same(b.env.aliases))
+    r.same("Env.protected",a.env.protected.undo_same(b.env.protected))
+    r.same("Env.attributes",a.env.attributes.undo_same(b.env.attributes))
+    r.same("Env.attribute_syntax",a.env.attribute_syntax.undo_same(b.env.attribute_syntax))
+    r.free("Env.undo","the log of the undo")
+    r.free("Env.dropped","the undone constants themselves")
+    r.same("Env.exported_private",a.env.exported_private.undo_same(b.env.exported_private))
+    r.start("TacticState.inaccessible",a.tactics.inaccessible.undo_same(b.tactics.inaccessible))
+    r.grows("TacticState.conv_goals",a.tactics.conv_goals.undo_older(b.tactics.conv_goals),a.tactics.conv_goals.len() == b.tactics.conv_goals.len())
+    r.grows("TacticState.lifted_goals",a.tactics.lifted_goals.undo_older(b.tactics.lifted_goals),a.tactics.lifted_goals.len() == b.tactics.lifted_goals.len())
+    r.same("TacticState.own_rules",a.tactics.own_rules.undo_same(b.tactics.own_rules))
+    r.same("TacticState.own_count",a.tactics.own_count.undo_same(b.tactics.own_count))
+    r.same("TacticState.own_procs",a.tactics.own_procs.undo_same(b.tactics.own_procs))
+    r.same("TacticState.made_equations",a.tactics.made_equations.undo_same(b.tactics.made_equations))
+    r.same("TacticState.simp_lemmas",a.tactics.simp_lemmas.undo_same(b.tactics.simp_lemmas))
+    r.same("TacticState.rule_lemmas",a.tactics.rule_lemmas.undo_same(b.tactics.rule_lemmas))
+    r.same("TacticState.trace_simp",a.tactics.trace_simp.undo_same(b.tactics.trace_simp))
+    r.same("TacticState.trace_rows",a.tactics.trace_rows.undo_same(b.tactics.trace_rows))
+    r.same("TacticState.ext_count",a.tactics.ext_count.undo_same(b.tactics.ext_count))
+    r.free("TacticState.ext","a cache: the entries of undone constants are removed or made again")
+    r.same("TacticState.refl_count",a.tactics.refl_count.undo_same(b.tactics.refl_count))
+    r.free("TacticState.refl","a cache: the entries of undone constants are removed or made again")
+    r.free("TacticState.elims","a cache: the entries of undone constants are removed or made again")
+    r.free("TacticState.coes","a cache: the entries of undone constants are removed or made again")
+    r.free("TacticState.simp","a cache: the entries of undone constants are removed or made again")
+    r.same("TacticState.indexed",a.tactics.indexed.undo_same(b.tactics.indexed))
+    r.same("TacticState.by_kind",a.tactics.by_kind.undo_same(b.tactics.by_kind))
+    r.same("CompiledTranscript.enabled",a.tactics.compiled.enabled.undo_same(b.tactics.compiled.enabled))
+    r.same("CompiledTranscript.token",a.tactics.compiled.token.undo_same(b.tactics.compiled.token))
+    r.same("CompiledTranscript.cursor",a.tactics.compiled.cursor.undo_same(b.tactics.compiled.cursor))
+    r.free("CompiledTranscript.pending","compiled_begin_attempt")
+    r.free("CompiledTranscript.answers","compiled_begin_command")
+    r.free("CompiledTranscript.decoded","compiled_begin_attempt")
+    r.same("CompiledTranscript.first",a.tactics.compiled.first.undo_same(b.tactics.compiled.first))
+    r.same("CompiledTranscript.made",a.tactics.compiled.made.undo_same(b.tactics.compiled.made))
+    r.same("CompiledTranscript.again",a.tactics.compiled.again.undo_same(b.tactics.compiled.again))
+    r.same("CompiledTranscript.in_proof",a.tactics.compiled.in_proof.undo_same(b.tactics.compiled.in_proof))
+    r.free("MetaState.inference","a cache: the entries of undone constants are removed or made again")
+    r.free("MetaState.reductions","a cache: the entries of undone constants are removed or made again")
+    r.free("MetaState.verdicts","a cache: the entries of undone constants are removed or made again")
+    r.free("MetaState.params","a cache: the entries of undone constants are removed or made again")
+    r.grows("MetaState.instance_typed",a.meta.instance_typed.undo_older(b.meta.instance_typed),a.meta.instance_typed.len() == b.meta.instance_typed.len())
+    r.same("MetaState.source_image",a.meta.source_image.undo_same(b.meta.source_image))
+    r.same("MetaState.source_instances",a.meta.source_instances.undo_same(b.meta.source_instances))
+    r.same("MetaState.local_instances",a.meta.local_instances.undo_same(b.meta.local_instances))
+    r.same("MetaState.stuck_ex",a.meta.stuck_ex.undo_same(b.meta.stuck_ex))
+    r.same("MetaState.zeta_delta",a.meta.zeta_delta.undo_same(b.meta.zeta_delta))
+    r.same("MetaState.zeta_set",a.meta.zeta_set.undo_same(b.meta.zeta_set))
+    r.same("MetaState.zeta_used",a.meta.zeta_used.undo_same(b.meta.zeta_used))
+    r.same("MetaState.univ_approx",a.meta.univ_approx.undo_same(b.meta.univ_approx))
+    r.same("MetaState.active_univ_approx",a.meta.active_univ_approx.undo_same(b.meta.active_univ_approx))
+    r.same("MetaState.assign_opaque",a.meta.assign_opaque.undo_same(b.meta.assign_opaque))
+    r.same("MetaState.proof_irrel",a.meta.proof_irrel.undo_same(b.meta.proof_irrel))
+    r.same("MetaState.ambient",a.meta.ambient.undo_same(b.meta.ambient))
+    r.same("MetaState.at_matcher",a.meta.at_matcher.undo_same(b.meta.at_matcher))
+    r.same("MetaState.cache_depth",a.meta.cache_depth.undo_same(b.meta.cache_depth))
+    r.same("MetaState.nesting",a.meta.nesting.undo_same(b.meta.nesting))
+    r.same("MetaState.check_locals",a.meta.check_locals.undo_same(b.meta.check_locals))
+    r.free("MetaState.locals_read","a cache: the entries of undone constants are removed or made again")
+    r.same("MetaState.fo_approx",a.meta.fo_approx.undo_same(b.meta.fo_approx))
+    r.same("MetaState.ctx_approx",a.meta.ctx_approx.undo_same(b.meta.ctx_approx))
+    r.same("MetaState.const_approx",a.meta.const_approx.undo_same(b.meta.const_approx))
+    r.same("MetaState.quasi_approx",a.meta.quasi_approx.undo_same(b.meta.quasi_approx))
+    r.same("MetaState.hints",a.meta.hints.undo_same(b.meta.hints))
+    r.same("MetaState.wildcard_hints",a.meta.wildcard_hints.undo_same(b.meta.wildcard_hints))
+    r.same("MetaState.scoped_hints",a.meta.scoped_hints.undo_same(b.meta.scoped_hints))
+    r.same("MetaState.active_hints",a.meta.active_hints.undo_same(b.meta.active_hints))
+    r.same("MetaState.hints_enabled",a.meta.hints_enabled.undo_same(b.meta.hints_enabled))
+    r.same("MetaState.postponed",a.meta.postponed.undo_same(b.meta.postponed))
+    r.same("MetaState.logged",a.meta.logged.undo_same(b.meta.logged))
+    r.same("MetaState.section_domains",a.meta.section_domains.undo_same(b.meta.section_domains))
+    r.same("MetaState.pending_depth",a.meta.pending_depth.undo_same(b.meta.pending_depth))
+    r.free("MetaState.trail","the next mark starts after it")
+    r.same("MetaState.level_assign_scope",a.meta.level_assign_scope.undo_same(b.meta.level_assign_scope))
+    r.grows("MetaState.level_depth",a.meta.level_depth.undo_older(b.meta.level_depth),a.meta.level_depth.len() == b.meta.level_depth.len())
+    r.same("MetaState.delayed",a.meta.delayed.undo_same(b.meta.delayed))
+    r.same("ParserState.tokens",a.parser.tokens.undo_same(b.parser.tokens))
+    r.free("ParserState.grammar","imported parsers, read on demand")
+    r.free("ParserState.runtime","imported code, read on demand")
+    r.same("ParserState.runtime_externs",a.parser.runtime_externs.undo_same(b.parser.runtime_externs))
+    r.same("ParserState.source",a.parser.source.undo_same(b.parser.source))
+    r.same("ParserState.prepare_runtime",a.parser.prepare_runtime.undo_same(b.parser.prepare_runtime))
+    r.same("ParserState.ir_errors",a.parser.ir_errors.undo_same(b.parser.ir_errors))
+    r.same("ParserState.all_imports",a.parser.all_imports.undo_same(b.parser.all_imports))
+    r.same("ParserState.public_imports",a.parser.public_imports.undo_same(b.parser.public_imports))
+    r.same("ParserState.furthest",a.parser.furthest.undo_same(b.parser.furthest))
+    r.free("ParserState.candidates","a cache: the entries of undone constants are removed or made again")
+    r.free("ParserState.cache","a cache: the entries of undone constants are removed or made again")
+    r.same("ParserRegistry.command_heads",a.parser.registry.command_heads.undo_same(b.parser.registry.command_heads))
+    r.same("ParserRegistry.clock",a.parser.registry.clock.undo_same(b.parser.registry.clock))
+    r.same("ParserRegistry.activations",a.parser.registry.activations.undo_same(b.parser.registry.activations))
+    r.same("ParserRegistry.abbreviations",a.parser.registry.abbreviations.undo_same(b.parser.registry.abbreviations))
+    r.same("ParserRegistry.unsupported_refs",a.parser.registry.unsupported_refs.undo_same(b.parser.registry.unsupported_refs))
+    r.same("ParserRegistry.local_executable",a.parser.registry.local_executable.undo_same(b.parser.registry.local_executable))
+    r.same("ParserRegistry.nonreserved_heads",a.parser.registry.nonreserved_heads.undo_same(b.parser.registry.nonreserved_heads))
+    r.free("ParserRegistry.native","a fixed table that the first use fills")
+    r.free("ParserRegistry.builtin_macro","a fixed table that the first use fills")
+    r.same("ParserRegistry.notation_targets",a.parser.registry.notation_targets.undo_same(b.parser.registry.notation_targets))
+    r.same("ParserRegistry.notation_locals",a.parser.registry.notation_locals.undo_same(b.parser.registry.notation_locals))
+    r.same("ParserRegistry.fallback",a.parser.registry.fallback.undo_same(b.parser.registry.fallback))
+    r.same("ParserRegistry.scoped_tokens",a.parser.registry.scoped_tokens.undo_same(b.parser.registry.scoped_tokens))
+    r.same("ParserRegistry.normalized",a.parser.registry.normalized.undo_same(b.parser.registry.normalized))
+    r.same("ParserRegistry.unfolded",a.parser.registry.unfolded.undo_same(b.parser.registry.unfolded))
+    r.same("ParserRegistry.visited",a.parser.registry.visited.undo_same(b.parser.registry.visited))
+    r.same("ParserRegistry.programs",a.parser.registry.programs.undo_same(b.parser.registry.programs))
+    r.same("ParserRegistry.skipped",a.parser.registry.skipped.undo_same(b.parser.registry.skipped))
+    r.same("ParserRegistry.imported",a.parser.registry.imported.undo_same(b.parser.registry.imported))
+    r.same("ParserRegistry.transformers",a.parser.registry.transformers.undo_same(b.parser.registry.transformers))
+    r.same("ParserRegistry.rejected_macros",a.parser.registry.rejected_macros.undo_same(b.parser.registry.rejected_macros))
+    r.same("ParserRegistry.imported_macros",a.parser.registry.imported_macros.undo_same(b.parser.registry.imported_macros))
+    r.same("ParserRegistry.clauses",a.parser.registry.clauses.undo_same(b.parser.registry.clauses))
+    r.same("ParserRegistry.rules",a.parser.registry.rules.undo_same(b.parser.registry.rules))
+    r.same("ParserRegistry.by_token",a.parser.registry.by_token.undo_same(b.parser.registry.by_token))
+    r.same("ParserRegistry.kinds",a.parser.registry.kinds.undo_same(b.parser.registry.kinds))
+    r.same("ParserRegistry.cats",a.parser.registry.cats.undo_same(b.parser.registry.cats))
+    r.grows("ParserRegistry.resolutions",a.parser.registry.resolutions.undo_older(b.parser.registry.resolutions),a.parser.registry.resolutions.len() == b.parser.registry.resolutions.len())
+    r.same("ParserRegistry.used_contexts",a.parser.registry.used_contexts.undo_same(b.parser.registry.used_contexts))
+    r.same("ParserRegistry.quot_context",a.parser.registry.quot_context.undo_same(b.parser.registry.quot_context))
+    r.start("ParserRegistry.scope",a.parser.registry.scope.undo_same(b.parser.registry.scope))
+    r.free("ClassState.tree","a cache: the entries of undone constants are removed or made again")
+    r.free("ClassState.locations","a cache: the entries of undone constants are removed or made again")
+    r.free("ClassState.leaf","a cache: the entries of undone constants are removed or made again")
+    r.same("ClassState.scope_event",a.classes.scope_event.undo_same(b.classes.scope_event))
+    r.same("ClassState.scoped_source",a.classes.scoped_source.undo_same(b.classes.scoped_source))
+    r.same("ClassState.scoped_count",a.classes.scoped_count.undo_same(b.classes.scoped_count))
+    r.same("ClassState.active",a.classes.active.undo_same(b.classes.active))
+    r.same("ClassState.activated",a.classes.activated.undo_same(b.classes.activated))
+    r.free("ClassState.grouped","a cache: the entries of undone constants are removed or made again")
+    r.free("ClassState.buckets","a cache: the entries of undone constants are removed or made again")
+    r.free("ClassState.pending","a cache: the entries of undone constants are removed or made again")
+    r.free("ClassState.orders","a cache: the entries of undone constants are removed or made again")
+    r.same("ClassState.out_levels",a.classes.out_levels.undo_same(b.classes.out_levels))
+    r.free("ClassState.cache","a cache: the entries of undone constants are removed or made again")
+    r.free("ClassState.cache_epoch","a cache: the entries of undone constants are removed or made again")
+    r.same("ClassState.max_size",a.classes.max_size.undo_same(b.classes.max_size))
+    r.same("ClassState.max_heartbeats",a.classes.max_heartbeats.undo_same(b.classes.max_heartbeats))
+    r.same("ScopeState.curr_namespace",a.scope.curr_namespace.undo_same(b.scope.curr_namespace))
+    r.same("ScopeState.main_module",a.scope.main_module.undo_same(b.scope.main_module))
+    r.same("ScopeState.module_mode",a.scope.module_mode.undo_same(b.scope.module_mode))
+    r.same("ScopeState.annotation_trail",a.scope.annotation_trail.undo_same(b.scope.annotation_trail))
+    r.same("ScopeState.var_uids",a.scope.var_uids.undo_same(b.scope.var_uids))
+    r.same("ScopeState.var_steps",a.scope.var_steps.undo_same(b.scope.var_steps))
+    r.same("ScopeState.strict_check",a.scope.strict_check.undo_same(b.scope.strict_check))
+    r.same("ScopeState.noncomputable_names",a.scope.noncomputable_names.undo_same(b.scope.noncomputable_names))
+    r.same("ScopeState.code_replacements",a.scope.code_replacements.undo_same(b.scope.code_replacements))
+    r.same("ScopeState.star_levels",a.scope.star_levels.undo_same(b.scope.star_levels))
+    r.same("ScopeState.variable_scopes",a.scope.variable_scopes.undo_same(b.scope.variable_scopes))
+    r.same("ScopeState.universes",a.scope.universes.undo_same(b.scope.universes))
+    r.same("ScopeState.opens",a.scope.opens.undo_same(b.scope.opens))
+    r.same("ScopeState.scoped",a.scope.scoped.undo_same(b.scope.scoped))
+    r.same("ScopeState.included",a.scope.included.undo_same(b.scope.included))
+    r.same("ScopeState.omitted",a.scope.omitted.undo_same(b.scope.omitted))
+    r.same("ScopeState.options",a.scope.options.undo_same(b.scope.options))
+    r.same("ScopeState.noncomputable",a.scope.noncomputable.undo_same(b.scope.noncomputable))
+    r.same("ScopeState.public_scope",a.scope.public_scope.undo_same(b.scope.public_scope))
+    r.same("ScopeState.expose",a.scope.expose.undo_same(b.scope.expose))
+    r.same("ScopeState.meta_scope",a.scope.meta_scope.undo_same(b.scope.meta_scope))
+    r.same("ScopeState.spellings",a.scope.spellings.undo_same(b.scope.spellings))
+    r.same("ScopeState.proof_keys",a.scope.proof_keys.undo_same(b.scope.proof_keys))
+    r.same("ScopeState.proof_owner",a.scope.proof_owner.undo_same(b.scope.proof_owner))
+    r.same("ScopeState.export_unnamed",a.scope.export_unnamed.undo_same(b.scope.export_unnamed))
+    r.same("ScopeState.proof_index",a.scope.proof_index.undo_same(b.scope.proof_index))
+    r.same("ScopeState.attr_aux",a.scope.attr_aux.undo_same(b.scope.attr_aux))
+    r.same("ScopeState.proof_cache",a.scope.proof_cache.undo_same(b.scope.proof_cache))
+    r.same("ScopeState.generator_scopes",a.scope.generator_scopes.len() == b.scope.generator_scopes.len())
+    r.same("ScopeState.failed_instances",a.scope.failed_instances.undo_same(b.scope.failed_instances))
+    r.same("ScopeState.generators",a.scope.generators.undo_same(b.scope.generators))
+    r.same("ScopeState.standalone_attr",a.scope.standalone_attr.undo_same(b.scope.standalone_attr))
+    r.same("ScopeState.pending_instance",a.scope.pending_instance.undo_same(b.scope.pending_instance))
+    r.same("ScopeState.gaps",a.scope.gaps.undo_same(b.scope.gaps))
+    r.same("ScopeState.unsupported",a.scope.unsupported.undo_same(b.scope.unsupported))
+    r.same("ScopeState.failed_source",a.scope.failed_source.undo_same(b.scope.failed_source))
+    r.same("ScopeState.local_helpers",a.scope.local_helpers.undo_same(b.scope.local_helpers))
+    r.same("ScopeState.no_code",a.scope.no_code.undo_same(b.scope.no_code))
+    r.same("ScopeState.top_command",a.scope.top_command.undo_same(b.scope.top_command))
+    r.same("ScopeState.init_target",a.scope.init_target.undo_same(b.scope.init_target))
+    r.same("ScopeState.init_opaque",a.scope.init_opaque.undo_same(b.scope.init_opaque))
+    r.same("ScopeState.letrecs",a.scope.letrecs.undo_same(b.scope.letrecs))
+    r.same("ScopeState.joint",a.scope.joint.undo_same(b.scope.joint))
+    r.same("ScopeState.partial_def",a.scope.partial_def.undo_same(b.scope.partial_def))
+    r.same("ScopeState.proofs_uncached",a.scope.proofs_uncached.undo_same(b.scope.proofs_uncached))
+    r.same("ScopeState.unexposed",a.scope.unexposed.undo_same(b.scope.unexposed))
+    r.same("ScopeState.inherited_docs",a.scope.inherited_docs.undo_same(b.scope.inherited_docs))
+    r.same("ScopeState.missing_generated",a.scope.missing_generated.undo_same(b.scope.missing_generated))
+    r.same("ScopeState.incomplete_aux",a.scope.incomplete_aux.undo_same(b.scope.incomplete_aux))
+    r.same("ScopeState.frames",a.scope.frames.undo_same(b.scope.frames))
+    r.same("ScopeState.simp_erased",a.scope.simp_erased.undo_same(b.scope.simp_erased))
+    r.same("TermElabState.level_names",a.terms_elab.level_names.undo_same(b.terms_elab.level_names))
+    r.same("TermElabState.header_levels",a.terms_elab.header_levels.undo_same(b.terms_elab.header_levels))
+    r.same("TermElabState.stars",a.terms_elab.stars.undo_same(b.terms_elab.stars))
+    r.same("TermElabState.star_places",a.terms_elab.star_places.undo_same(b.terms_elab.star_places))
+    r.same("TermElabState.no_implicit_at",a.terms_elab.no_implicit_at.undo_same(b.terms_elab.no_implicit_at))
+    r.same("TermElabState.lifted_at",a.terms_elab.lifted_at.undo_same(b.terms_elab.lifted_at))
+    r.same("TermElabState.auto_bound_levels",a.terms_elab.auto_bound_levels.undo_same(b.terms_elab.auto_bound_levels))
+    r.same("TermElabState.auto_header",a.terms_elab.auto_header.undo_same(b.terms_elab.auto_header))
+    r.same("TermElabState.auto_request",a.terms_elab.auto_request.undo_same(b.terms_elab.auto_request))
+    r.same("TermElabState.auto_forbidden",a.terms_elab.auto_forbidden.undo_same(b.terms_elab.auto_forbidden))
+    r.same("TermElabState.quotation_context",a.terms_elab.quotation_context.undo_same(b.terms_elab.quotation_context))
+    r.same("TermElabState.next_macro_scope",a.terms_elab.next_macro_scope.undo_same(b.terms_elab.next_macro_scope))
+    r.same("TermElabState.section_ctx",a.terms_elab.section_ctx.undo_same(b.terms_elab.section_ctx))
+    r.same("TermElabState.max_universe_offset",a.terms_elab.max_universe_offset.undo_same(b.terms_elab.max_universe_offset))
+    r.same("TermElabState.check_binder_annotations",a.terms_elab.check_binder_annotations.undo_same(b.terms_elab.check_binder_annotations))
+    r.same("TermElabState.aux_owner",a.terms_elab.aux_owner.undo_same(b.terms_elab.aux_owner))
+    r.same("TermElabState.rec_name",a.terms_elab.rec_name.undo_same(b.terms_elab.rec_name))
+    r.same("TermElabState.family_names",a.terms_elab.family_names.undo_same(b.terms_elab.family_names))
+    r.same("TermElabState.pattern_binders",a.terms_elab.pattern_binders.undo_same(b.terms_elab.pattern_binders))
+    r.same("TermElabState.auto_decls",a.terms_elab.auto_decls.undo_same(b.terms_elab.auto_decls))
+    r.same("TermElabState.auto_syntax",a.terms_elab.auto_syntax.undo_same(b.terms_elab.auto_syntax))
+    r.same("TermElabState.preresolved",a.terms_elab.preresolved.undo_same(b.terms_elab.preresolved))
+    r.same("TermElabState.references",a.terms_elab.references.undo_same(b.terms_elab.references))
+    r.same("TermElabState.section_refs",a.terms_elab.section_refs.undo_same(b.terms_elab.section_refs))
+    r.same("TermElabState.section_fields",a.terms_elab.section_fields.undo_same(b.terms_elab.section_fields))
+    r.same("TermElabState.synth_floor",a.terms_elab.synth_floor.undo_same(b.terms_elab.synth_floor))
+    r.same("TermElabState.may_postpone",a.terms_elab.may_postpone.undo_same(b.terms_elab.may_postpone))
+    r.same("TermElabState.ignore_instances",a.terms_elab.ignore_instances.undo_same(b.terms_elab.ignore_instances))
+    r.same("TermElabState.opaque_holes",a.terms_elab.opaque_holes.undo_same(b.terms_elab.opaque_holes))
+    r.same("TermElabState.observing",a.terms_elab.observing.undo_same(b.terms_elab.observing))
+    r.same("TermElabState.logged",a.terms_elab.logged.undo_same(b.terms_elab.logged))
+    r.same("TermElabState.pending",a.terms_elab.pending.undo_same(b.terms_elab.pending))
+    r.same("TermElabState.named_holes",a.terms_elab.named_holes.undo_same(b.terms_elab.named_holes))
+    r.same("MatchState.decl_name",a.matching.decl_name.undo_same(b.matching.decl_name))
+    r.same("MatchState.private_aux",a.matching.private_aux.undo_same(b.matching.private_aux))
+    r.same("MatchState.realized",a.matching.realized.undo_same(b.matching.realized))
+    r.same("MatchState.carried",a.matching.carried.undo_same(b.matching.carried))
+    r.same("MatchState.equation_forks",a.matching.equation_forks.undo_same(b.matching.equation_forks))
+    r.same("MatchState.fork_log",a.matching.fork_log.undo_same(b.matching.fork_log))
+    r.same("MatchState.header",a.matching.header.undo_same(b.matching.header))
+    r.same("MatchState.parent_indices",a.matching.parent_indices.undo_same(b.matching.parent_indices))
+    r.same("MatchState.aux_progress",a.matching.aux_progress.undo_same(b.matching.aux_progress))
+    r.grows("MatchState.inaccessible",a.matching.inaccessible.undo_older(b.matching.inaccessible),a.matching.inaccessible.len() == b.matching.inaccessible.len())
+    r.same("MatchState.in_pattern",a.matching.in_pattern.undo_same(b.matching.in_pattern))
+    r.same("MatchState.by_value",a.matching.by_value.undo_same(b.matching.by_value))
+    r.same("MatchState.lost",a.matching.lost.undo_same(b.matching.lost))
+    r.same("MatchState.sparse",a.matching.sparse.undo_same(b.matching.sparse))
+    r.free("MatchState.smart","a cache: the entries of undone constants are removed or made again")
+    r.same("MatchState.rec_info",a.matching.rec_info.undo_same(b.matching.rec_info))
+    r.same("MatchState.group_heads",a.matching.group_heads.undo_same(b.matching.group_heads))
+    r.free("MatchState.eqn_types","a cache: the entries of undone constants are removed or made again")
+    r.same("MatchState.structural",a.matching.structural.undo_same(b.matching.structural))
+    r.same("InductiveState.ancestors",a.inductives.ancestors.undo_same(b.inductives.ancestors))
+    r.same("InductiveState.families",a.inductives.families.undo_same(b.inductives.families))
+    r.same("InductiveState.params",a.inductives.params.undo_same(b.inductives.params))
+    r.same("InductiveState.block",a.inductives.block.undo_same(b.inductives.block))
+    r.same("DoState.conts",a.dos.conts.len() == b.dos.conts.len())
+    r.same("DoState.embeds",a.dos.embeds.len() == b.dos.embeds.len())
+    r.same("DoState.loops",a.dos.loops.len() == b.dos.loops.len())
+    r.same("DoState.stacks",a.dos.stacks.len() == b.dos.stacks.len())
+    r.same("ModuleState.import_mode",a.modules.import_mode.undo_same(b.modules.import_mode))
+    r.same("ModuleState.failed",a.modules.failed.undo_same(b.modules.failed))
+    r.same("ModuleState.search",a.modules.search.undo_same(b.modules.search))
+    r.free("ModuleState.recovery","an imported table, which no command changes")
+    r.same("ModuleState.files",a.modules.files.undo_same(b.modules.files))
+    r.free("ModuleState.kernel_private","a cache: the entries of undone constants are removed or made again")
+    r.same("ModuleState.owners",a.modules.owners.undo_same(b.modules.owners))
+    r.free("ModuleState.images","an imported table, which no command changes")
+    r.free("ModuleState.marks","set in a snapshot only")
+    r.same("ModuleState.loaded",a.modules.loaded.undo_same(b.modules.loaded))
+    r.same("ModuleState.check_on_read",a.modules.check_on_read.undo_same(b.modules.check_on_read))
+    r.free("ModuleState.constants","an imported table, which no command changes")
+    r.same("ModuleState.private_root_only",a.modules.private_root_only.undo_same(b.modules.private_root_only))
+    r.same("ModuleState.import_all",a.modules.import_all.undo_same(b.modules.import_all))
+    r.same("ModuleState.exported",a.modules.exported.undo_same(b.modules.exported))
+    r.free("ModuleState.opened","an imported table, which no command changes")
+    r.same("ModuleState.open_modules",a.modules.open_modules.undo_same(b.modules.open_modules))
+    r.same("ModuleState.open_images",a.modules.open_images.undo_same(b.modules.open_images))
+    r.same("ModuleState.open_followed",a.modules.open_followed.undo_same(b.modules.open_followed))
+    r.same("ModuleState.hidden_bodies",a.modules.hidden_bodies.undo_same(b.modules.hidden_bodies))
+    r.same("ModuleExtensions.additive",a.modules.extensions.additive.undo_same(b.modules.extensions.additive))
+    r.same("ModuleExtensions.dual",a.modules.extensions.dual.undo_same(b.modules.extensions.dual))
+    r.free("ModuleExtensions.simps","an imported table, which no command changes")
+    r.free("ModuleExtensions.descriptors","an imported table, which no command changes")
+    r.same("ModuleExtensions.descr_by_name",a.modules.extensions.descr_by_name.undo_same(b.modules.extensions.descr_by_name))
+    r.same("ModuleExtensions.descr_terms",a.modules.extensions.descr_terms.undo_same(b.modules.extensions.descr_terms))
+    r.same("ModuleExtensions.simp",a.modules.extensions.simp.undo_same(b.modules.extensions.simp))
+    r.same("ModuleExtensions.pull_fun",a.modules.extensions.pull_fun.undo_same(b.modules.extensions.pull_fun))
+    r.same("ModuleExtensions.simp_attrs",a.modules.extensions.simp_attrs.undo_same(b.modules.extensions.simp_attrs))
+    r.free("ModuleExtensions.attr_rules","an imported table, which no command changes")
+    r.same("ModuleExtensions.synth_order",a.modules.extensions.synth_order.undo_same(b.modules.extensions.synth_order))
+    r.free("ModuleExtensions.instance_keys","an imported table, which no command changes")
+    r.same("ModuleExtensions.class_levels",a.modules.extensions.class_levels.undo_same(b.modules.extensions.class_levels))
+    r.same("ModuleExtensions.implicit_reducible",a.modules.extensions.implicit_reducible.undo_same(b.modules.extensions.implicit_reducible))
+    r.free("ModuleExtensions.parsers","an imported table, which no command changes")
+    r.same("ModuleExtensions.macro_by_name",a.modules.extensions.macro_by_name.undo_same(b.modules.extensions.macro_by_name))
+    r.free("ModuleExtensions.macro_rules","an imported table, which no command changes")
+    r.same("ModuleExtensions.term_handlers",a.modules.extensions.term_handlers.undo_same(b.modules.extensions.term_handlers))
+    r.same("ModuleExtensions.equations",a.modules.extensions.equations.undo_same(b.modules.extensions.equations))
+    r.same("ModuleExtensions.tactic_handlers",a.modules.extensions.tactic_handlers.undo_same(b.modules.extensions.tactic_handlers))
+    r.same("ModuleExtensions.defeq",a.modules.extensions.defeq.undo_same(b.modules.extensions.defeq))
+    r.same("ModuleExtensions.macros",a.modules.extensions.macros.undo_same(b.modules.extensions.macros))
+    r.same("ModuleExtensions.scoped_instances",a.modules.extensions.scoped_instances.undo_same(b.modules.extensions.scoped_instances))
+    r.same("ModuleExtensions.scoped_attributes",a.modules.extensions.scoped_attributes.undo_same(b.modules.extensions.scoped_attributes))
+    r.same("ModuleExtensions.matchers",a.modules.extensions.matchers.undo_same(b.modules.extensions.matchers))
+    r.rows
+}
+
+/// What an undo did not put back. `again` is for an attempt that the same command repeats, `exact` for a snapshot.
+priv fn undo_left(a: State, b: State, again: bool, exact: bool) -> Vec<str> {
+    [r.field.clone() for r in undo_rows(a,b) if r.kind == "start" && again && !r.ok || r.kind != "start" && !r.ok || exact && !r.size]
+}
+
+/// The names of the fields of a struct in a source file.
+priv fn undo_fields(source: str, name: str) -> Option<Vec<str>> {
+    let lines = source.split("\n")
+    let .Some(first) = lines.find_index { l => l.starts_with("pub struct $name {") || l.starts_with("priv struct $name {") } else { return .None }
+    let out: Vec<str> = []
+    let depth = 0u64
+    let word = ""
+    for i in first..lines.len() {
+        let line = lines[i]
+        let j = 0u64
+        while j < line.len() {
+            let c = line.byte(j)
+            if c == 47 && j+1 < line.len() && line.byte(j+1) == 47 { break }
+            if c == 123 || c == 40 || c == 60 || c == 91 { depth += 1; word = "" }
+            else if c == 125 || c == 41 || c == 62 || c == 93 { depth -= 1; word = ""; if depth == 0 { return .Some(out) } }
+            else if c == 58 && depth == 1 && !word.is_empty() { out.push(word.clone()); word = "" }
+            else if c == 95 || (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) { word = word.concat(line[j..j+1].clone()) }
+            else { word = "" }
+            j += 1
+        }
+        word = ""
+    }
+    .None
+}
+
+priv fn undo_find(sources: Vec<str>, name: str) -> Vec<str> {
+    for s in sources { if undo_fields(s,name) is .Some(xs) { return xs } }
+    []
+}
+
+test "every field of the state says how it comes back after an undo" {
+    provide { std.sys.Host } {
+        let sources: Vec<str> = []
+        for dir in ["elab","runtime"] {
+            for entry in std.sys.Fs.list(dir)? { if entry.name.ends_with(".blood") { sources.push(std.sys.Fs.read_text("$dir/${entry.name}")?) } }
+        }
+        let rows = [r.field.clone() for r in undo_rows(State.new(),State.new())]
+        let wrong: Vec<str> = []
+        // The parts of the state, which have rows of their own.
+        let parts = ["State: env parser meta classes scope terms_elab tactics matching inductives modules dos","TacticState: compiled","ParserState: registry","ModuleState: extensions",
+            "Env:","CompiledTranscript:","MetaState:","ParserRegistry:","ClassState:","ScopeState:","TermElabState:","MatchState:","InductiveState:","DoState:","ModuleExtensions:"]
+        for p in parts {
+            let words = p.split(" ")
+            let name = words[0][0..words[0].len()-1].clone()
+            let fields = undo_find(sources,name)
+            if fields.is_empty() { wrong.push("no struct $name") }
+            for f in fields { if !words.contains(f) && !rows.contains("$name.$f") { wrong.push("$name.$f") } }
+            for r in rows { if r.starts_with("$name.") && !fields.contains(r[name.len()+1..r.len()].clone()) { wrong.push("no field $r") } }
+        }
+        for k in undo_known() {
+            let words = k.split(" ")
+            let name = words[0][0..words[0].len()-1].clone()
+            for f in undo_find(sources,name) { if !words.contains(f) { wrong.push("$name.$f") } }
+        }
+        assert std.text.join(wrong,", ") == ""
+    }
+}
+
+/// A state with the imports of the source, and the place of its first command.
+priv fn undo_start(src: str) -> (State,u64,Vec<u64>) needs { std.sys.Fs,std.sys.Env } fails { ElabError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+    let s = State.new()
+    s.scope.main_module = s.name("Undo")
+    let (imports,at) = parse_header(mut s,src)?
+    for m in imports { import_private_module(mut s,[path.clone()],m)? }
+    parser_prepare_imports(mut s)?
+    (s,at,imports)
+}
+
+priv fn undo_parse(mut s: State, src: str, at: u64) -> (u64,u64) fails { ElabError } {
+    s.start_command()
+    parse_command(mut s,src,at)? ?? (fail .Unsupported("no command"))
+}
+
+test "after a command is undone the state is the one before it" {
+    provide { std.sys.Host } {
+    let src = "prelude\nimport Init.Tactics\nuniverse u\naxiom N : Type\naxiom z : N\nclass C (α : Type) where\n  op : α → α\nnamespace A\nvariable {α : Type} (a : α)\nscoped notation \"⟪\" x \"⟫\" => C.op x\n@[reducible] def id' (x : α) : α := x\ninstance i : C N := ⟨fun x => x⟩\ninductive T where\n  | a\n  | b (t : T)\nstructure S (β : Type) where\n  x : β\n  y : β\ntheorem t1 (x y : N) (h : x = y) : x = y := by\n  intros\n  exact h\n@[simp] theorem t2 (x : N) : id' x = x := rfl\ndef f : T → T\n  | .a => .b .a\n  | .b t => t\ndef bad1 (x : N) : T := x\ntheorem bad2 : ∀ x : N, x = z := by\n  intros\n  exact rfl\ndef bad3 : N := bad3.x\ndef bad4 : T → N\n  | .a => .a\n  | .b t => t\nend A\n"
+    let (s,at,_) = undo_start(src)?
+    let wrong: Vec<str> = []
+    let count = (0u64,0u64)
+    loop {
+        s.start_command()
+        let .Some((cmd,next)) = parse_command(mut s,src,at)? else { break }
+        // Ending a scope, `variable` and the like are the last step of their command, so nothing undoes them.
+        if term_kind(s,cmd) == "Lean.Parser.Command.declaration" {
+            let before = s.clone()
+            let saved = s.terms_elab.clone()
+            let contexts = s.parser.registry.used_contexts.len()
+            let mark = command_mark(mut s)
+            let result = try elab_command(mut s,cmd)
+            count = if result is .Ok(_) { (count.0+1,count.1) } else { (count.0,count.1+1) }
+            s.terms_elab = move saved
+            command_undo(mut s,mark)?
+            command_set_cut(mut s.parser.registry.used_contexts,contexts)
+            for f in undo_left(before,s,false,false) { wrong.push("command_undo ${s.names.show(command_decl_name(mut s,cmd))}: $f") }
+            // The same through a snapshot.
+            let held = module_snapshot(mut s)
+            before = s.clone()
+            let _ = try elab_command(mut s,cmd)
+            module_continue(mut s,move held)?
+            for f in undo_left(before,s,true,true) { wrong.push("module_continue ${s.names.show(command_decl_name(mut s,cmd))}: $f") }
+            s.start_command()
+        }
+        let _ = try elab_command(mut s,cmd)
+        at = next
+    }
+    assert std.text.join(wrong,"\n") == ""
+    assert "${count.0} ok, ${count.1} failed" == "10 ok, 4 failed"
+    }
+}
+
+test "the second attempt at a command with a compiled tactic starts like the first" {
+    provide { std.sys.Host } {
+        let src = "prelude\nimport Init.Tactics\naxiom P : Prop\ntheorem later : P → P → P := by\n  intros\n  have : P := by assumption\n  omega\ntheorem bad : P → P := by\n  intros\n  exact nothing\n"
+        let (s,at,_) = undo_start(src)?
+        let (ax,next) = undo_parse(mut s,src,at)?
+        elab_command(mut s,ax)?
+        let (later,last) = undo_parse(mut s,src,next)?
+        let before = s.clone()
+        assert !command_runs_natively(mut s,later)?
+        assert std.text.join(undo_left(before,s,true,false),", ") == ""
+        let (bad,_) = undo_parse(mut s,src,last)?
+        before = s.clone()
+        assert (try command_runs_natively(mut s,bad)) is .Err(.Message { .. })
+        assert std.text.join(undo_left(before,s,false,false),", ") == ""
+    }
+}
+
+test "a command whose compiled tactic fails leaves the state as it was" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let src = "prelude\nimport Init.Tactics\naxiom P : Prop\ntheorem later : P → P → P := by\n  intros\n  omega\n"
+        let (s,at,imports) = undo_start(src)?
+        let (ax,next) = undo_parse(mut s,src,at)?
+        elab_command(mut s,ax)?
+        let (later,_) = undo_parse(mut s,src,next)?
+        // The runtime gets no search root with Lean's library, so the service of the first request fails.
+        let rt = file_runtime_new(s,src,"Undo.lean",[],imports)
+        let b = Bridge.new(10000)
+        let before = s.clone()
+        assert (try command_replay_tactics(mut s,mut b,mut rt,later)) is .Err(.Unsupported(_))
+        assert std.text.join(undo_left(before,s,false,false),", ") == ""
+    }
+}
