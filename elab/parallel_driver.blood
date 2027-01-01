@@ -9,7 +9,8 @@ priv enum ParallelItem {
 }
 
 priv struct ParallelRun {
-    jobs: u64, workers: Vec<ForkWorker> = [], items: Vec<ParallelItem> = [], done: u64 = 0,
+    /// With `every`, each theorem gets a worker. The tests need that, a file is slower with it.
+    jobs: u64, every: bool = false, workers: Vec<ForkWorker> = [], items: Vec<ParallelItem> = [], done: u64 = 0,
     /// The rows that are printed, and the auxiliaries of finished proofs. Those are on a branch of
     /// their own in Lean, so no later command sees them.
     printed: u64 = 0, hidden: Map<u64,u64> = Map.new(), reported: Set<u64> = Set.new(),
@@ -104,11 +105,11 @@ priv fn parallel_can_go_on(s: State, cmd: u64) -> bool {
     let c = parallel_inner(s,cmd)
     match term_kind(s,c) {
         "Lean.Parser.Command.declaration" => match term_kind(s,s.stx_arg(c,1)) {
-            "Lean.Parser.Command.definition" | "Lean.Parser.Command.abbrev" | "Lean.Parser.Command.instance" |
+            "Lean.Parser.Command.theorem" | "Lean.Parser.Command.definition" | "Lean.Parser.Command.abbrev" | "Lean.Parser.Command.instance" |
             "Lean.Parser.Command.inductive" | "Lean.Parser.Command.structure" => !parallel_generates(s,cmd),
             _ => false,
         },
-        "Lean.Parser.Command.attribute" | "Batteries.Tactic.Alias.alias" | "Batteries.Tactic.Alias.aliasLR" => !parallel_generates(s,cmd),
+        "lemma" | "Lean.Parser.Command.attribute" | "Batteries.Tactic.Alias.alias" | "Batteries.Tactic.Alias.aliasLR" => !parallel_generates(s,cmd),
         _ => false,
     }
 }
@@ -121,6 +122,12 @@ priv fn parallel_names_tactic(s: State, cmd: u64) -> bool {
         if s.stx[id].node is .Node { args,.. } { todo.append_copy(args) }
     }
     false
+}
+
+/// A `fork` takes longer than most proofs without a compiled tactic. The first compiled tactic runs in
+/// the main process, because every worker would repeat what the machine does only once.
+priv fn parallel_wants_worker(s: State, rt: FileRuntime, run: ParallelRun, cmd: u64) -> bool {
+    parallel_is_theorem(s,cmd) && (run.every || rt.session.is_some() && rt.blocked.is_none() && parallel_names_tactic(s,cmd) && !parallel_generates(s,cmd))
 }
 
 priv fn parallel_clear(mut s: State) {
@@ -409,9 +416,8 @@ priv fn parallel_accept(mut s: State, mut rt: FileRuntime, mut run: ParallelRun,
 /// Whether the theorem is in hand. If not, nothing is left of it, and it has to wait for all proofs.
 priv fn parallel_theorem(mut s: State, mut b: Bridge, mut rt: FileRuntime, mut run: ParallelRun, cmd: u64, parse_ns: u64) -> bool
     needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId,ForkSys } fails { ElabError,std.sys.IoError } {
-    // Every worker would start the machine for itself, so it starts here, with all earlier commands.
-    if rt.blocked.is_none() && (rt.session.is_some() || parallel_names_tactic(s,cmd)) {
-        if rt.session.is_none() { rt_share_files(mut rt.vm,mut s) }
+    // The mirror gets the commands before this one here, so that the next worker has them too.
+    if rt.blocked.is_none() && rt.session.is_some() && parallel_names_tactic(s,cmd) {
         file_runtime_prepare(mut rt,s)?
         rt.vm.undo_keep() ?? (fail parallel_give_up("undo log"))
     }
@@ -512,7 +518,8 @@ priv fn parallel_commands(source: str, search: Vec<str>, module_name: str, file:
         let parse_ns = std.sys.Clock.now()-begin
         if s.stx_kind(cmd) == s.name("Lean.Parser.Command.eoi") { break }
         if next <= offset || next > source.len() { fail parallel_give_up("invalid command boundary") }
-        if parallel_is_theorem(s,cmd) && parallel_theorem(mut s,mut b,mut rt,mut run,cmd,parse_ns)? {
+        let alone = parallel_wants_worker(s,rt,run,cmd)
+        if alone && parallel_theorem(mut s,mut b,mut rt,mut run,cmd,parse_ns)? {
             parallel_join(mut s,mut b,mut run,false)?
             continue(next)
         }
@@ -527,7 +534,7 @@ priv fn parallel_commands(source: str, search: Vec<str>, module_name: str, file:
         } else {
             let failed = false
             // Also when nothing is open: what a command sees must not depend on the time.
-            if parallel_can_go_on(s,cmd) {
+            if !alone && parallel_can_go_on(s,cmd) {
                 if parallel_ahead(mut s,mut rt,mut run,cmd,parse_ns)? { parallel_join(mut s,mut b,mut run,false)?; continue(next) }
                 s.start_command()
                 failed = true
@@ -558,11 +565,12 @@ priv fn parallel_commands(source: str, search: Vec<str>, module_name: str, file:
 }
 
 /// Elaborate a file with at most `jobs` proofs at the same time. The output is that of `run_elab_file`.
-pub fn parallel_elab_file(file: str, search: Vec<str>, options: Vec<(str,str)>, jobs: u64) -> u8
+pub fn parallel_elab_file(file: str, search: Vec<str>, options: Vec<(str,str)>, jobs: u64, every: bool = false) -> u8
     needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId,ForkSys } fails { std.sys.IoError,std.Malformed } {
     let source = std.sys.Fs.read_text(file)?
     let module_name = module_of_file(file,search)?
-    let run = ParallelRun { jobs: std.num.max(jobs,1),settled: Bridge { assumes_open: true,..Bridge.new(KERNEL_BUDGET) } }
+    if jobs < 2 && !every { return run_elab_file(source,search,module_name,file,false,.None,.None,options)? }
+    let run = ParallelRun { jobs: std.num.max(jobs,1),every,settled: Bridge { assumes_open: true,..Bridge.new(KERNEL_BUDGET) } }
     let why = ""
     let done = try { Option.Some(parallel_commands(source,search,module_name,file,options,mut run)?) } catch {
         ElabError.Unsupported { what } => { why = what.clone(); Option.None<u8> },

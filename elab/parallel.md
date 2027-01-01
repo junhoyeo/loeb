@@ -4,8 +4,11 @@ Not the default, and no option of `loeb` or `loeb-elab` starts it. The program i
 `blood build loeb.elab.parallel_proofs_cli.main --release -o .build/proofs`, then
 `.build/proofs JOBS MATHLIB FILE.lean`. It prints the rows of `loeb-elab`.
 
-For a theorem the main process elaborates the statement and goes on. A worker, a copy of the process
-made with `fork`, elaborates the whole command and sends back the constants that it made.
+For a theorem whose proof names a compiled tactic the main process elaborates the statement and goes on.
+A worker, a copy of the process made with `fork`, elaborates the whole command and sends back the constants
+that it made. All other commands stay in the main process: a `fork` takes longer than most of them. So does
+the first compiled tactic, because every worker would repeat what the machine does only once. With one job
+there is no worker, and the program is `loeb-elab`.
 
 ## The invariant
 
