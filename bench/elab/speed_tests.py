@@ -11,7 +11,7 @@ from speed import environment, lean_commands, offsets, own_ratio, verdict
 from compare import HERE
 from measure import MODULES
 from speed_bases import flagged, kind, least, moved, search, spent
-from speed_check import accepted, five, ratio
+from speed_check import accepted, five, ratio, reason
 from speed_commands import by_cause
 from speed_gate import GROUPS, judge
 from speed_report import mean
@@ -93,6 +93,14 @@ class Speed(unittest.TestCase):
         self.assertTrue(accepted(0, "axioms: a\nchecked: F.lean\n"))
         self.assertFalse(accepted(0, "not checked: F.lean\n"))
         self.assertFalse(accepted(3, "checked: F.lean\n"))
+
+    def test_reason_of_a_refusal(self):
+        self.assertEqual(reason("exit 1: /a/B.lean:138:32: Unknown constant `List.x`"), (1, "Unknown constant …", 138))
+        self.assertEqual(reason("exit 3: B.lean: not supported yet: registration of linter option linter.all at 23:1"),
+                         (3, "registration of linter option", 23))
+        self.assertEqual(reason("exit 3: B.lean: not supported yet: missing A.x for B.x: unsupported: "
+                                "validation of attribute gcongr at 85:1"), (3, "validation of attribute gcongr", 85))
+        self.assertEqual(reason("over 600 s"), (None, "over 600 s", None))
 
     def test_five_numbers(self):
         row = lambda file, group, tactics, ms, first=False: {
