@@ -32,33 +32,32 @@ again on the sequential path, which finds the first error.
 ## Limits
 
 One declaration may use a budget of 6,000,000, about 1 GB. N workers with that budget could use N
-times the memory. So the workers of a round take their fuel from one pool (`Kernel.pool`), which has
-half a budget, 4,096 at a time (`lease`). Steps and new terms both come from it: a step can fill the
-caches without a new term.
+times the memory. So the workers of a round share one pool, which has half a budget (`Pool`). Steps
+and new terms both come from it: a step can fill the caches without a new term.
 
 | Round | Workers | |
 | --- | --- | --- |
 | 1 | N, at most 64 | |
-| 2 | N/4 | the declarations that starved in round 1 |
+| 2 | N/4 | the declarations without an answer after round 1 |
 | ... | until one worker is left | |
-| last | the scan, 1 | the full budget and no pool, for those that starved in all rounds |
+| last | 1 | the full budget and no pool, for those without an answer after all rounds |
 
-Many files take the same rounds, with a file in the place of a declaration.
-
+- A worker starts with a small part of the pool (`Kernel.allowance`). A check that needs more is done
+  again at once with four times as much, if the pool has it. Otherwise it waits for the next round.
 - **Each check counts its own fuel as the sequential run does.** `Kernel.remaining` starts at the
   whole budget of the declaration. When it is used up, the answer is `OutOfFuel`, as with `-j 1`.
-- **An empty pool gives no answer.** The worker is then `starved`, and the declaration goes to the
-  next round. How much the pool has depends on the other threads, so it must never decide.
-- A lease pays for memory, and the buffers of a worker stay after a check. So the worker keeps the
-  lease for its next check. When it is large, the worker drops its kernel and then gives it back.
+- **A check that reaches the end of its allowance gives no answer** (`Kernel.starved`), not even an
+  error. How much the pool has depends on the other threads, so it must never decide.
+- A large allowance goes back to the pool after the worker dropped its kernel with the memory.
 - The pool has half a budget, because the allocator can keep memory of a round while the last one
   uses a whole budget.
 
 Large numbers have a limit of their own, because a step pays for 1 KB of a number. The new numbers of
-all workers together have at most 256 MB (`SHARED_LIMBS`), and a check that needs more starves too.
-The size is estimated before a number is made.
+all workers together have at most 256 MB (`SHARED_LIMBS`), and a check that needs more has no answer
+either. The size is estimated before a number is made.
 
-A worker's kernel goes away at the end of its round, with its memory.
+Many files take the same rounds, with a file in the place of a declaration. Each thread loads a file
+with one part of the pool and checks it with another one.
 
 ## Why a race cannot change a verdict
 
@@ -71,7 +70,7 @@ A worker's kernel goes away at the end of its round, with its memory.
 - A job has one input (the base below its mark) and no output but pass or an error. It does not
   read whether another job passed.
 - Three atomics choose who does which job, say which jobs are not worth doing because an earlier one
-  failed, and hold the fuel of the pool. If they gave wrong numbers, some jobs would have no answer,
+  failed, and count what is left of the pool. If they gave wrong numbers, some jobs would have no answer,
   and the scan would check them, or the memory would grow. **Only a job with the answer "pass" from `check_declaration` is taken as checked.**
 
 ## Why it is sound to use an unchecked declaration

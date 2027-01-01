@@ -68,46 +68,84 @@ priv fn check_job(k: Kernel, mut w: Kernel, job: Job) -> Option<Result<(), Error
     if w.starved { .None } else { .Some(checked) }
 }
 
+/// Fuel for `kernels` kernels that run at the same time. All of them together have half a budget: the
+/// allocator can keep that memory while the last round uses a whole one.
+priv struct Pool {
+    credits: std.sync.Atomic<u64>,
+    /// What each kernel starts with. Half of the pool is left for checks that need more.
+    part: u64,
+    /// The `limb_budget` of each kernel.
+    limbs: u64,
+}
+
+priv fn new_pool(budget: u64, kernels: u64) -> Pool {
+    Pool { credits: std.sync.Atomic.new(budget / 2), part: budget / (4 * kernels), limbs: limb_share(kernels) }
+}
+
+/// Takes `want` from the pool, or nothing.
+priv fn lease(pool: Pool, want: u64) -> bool {
+    let seen = pool.credits.load(.Relaxed)
+    while seen >= want {
+        let (now, done) = pool.credits.compare_exchange(seen, seen - want, .Relaxed, .Relaxed)
+        if done { return true }
+        seen = now
+    }
+    false
+}
+
+priv fn give_back(pool: Pool, credits: u64) { let _ = pool.credits.fetch_add(credits, .Relaxed) }
+
+/// The jobs of one round, which all its workers share.
+priv struct Round {
+    /// Numbers of jobs, in the order in which the workers take them.
+    order: Vec<u64>,
+    next: std.sync.Atomic<u64>,
+    /// The first job that failed, so far.
+    failed: std.sync.Atomic<u64>,
+}
+
+priv fn new_round(move order: Vec<u64>) -> Round {
+    Round { order: move order, next: std.sync.Atomic.new(0u64), failed: std.sync.Atomic.new(std.u64.MAX) }
+}
+
 /// The answers of one worker: the job and its result.
 priv struct Answers { rows: Vec<(u64, Result<(), Error>)> }
 
-/// One of `workers` kernels over the rows of `k` that take their fuel from `pool`.
-priv fn new_pool_worker(k: view Kernel, pool: view std.sync.Atomic<u64>, workers: u64) -> Kernel from { k, pool } {
+/// The work of one thread in a round: checks jobs of `k` until none is left. A job that starved is
+/// checked again at once with four times the fuel, as long as the pool has it. Otherwise it stays
+/// without an answer, and so can a job after one that failed.
+priv fn check_some(k: Kernel, round: Round, pool: Pool) -> Answers {
+    let out = Answers { rows: [] }
+    if !lease(pool, pool.part) { return out }
+    let credits = pool.part
     let w = new_worker(k)
-    w.pool = .Some(pool)
-    w.limb_budget = limb_share(workers)
-    w
-}
-
-/// Checks the jobs `order`. All workers take their fuel from one pool, which has half a budget: the
-/// allocator can keep that memory while the last round uses a whole one. A job that starved stays without an answer, and so can a job after one that failed.
-///
-/// A worker keeps its buffers for the next job, and what it leased for them. When that is much, it
-/// starts again without them and gives it back, so that the workers keep a quarter of the pool at most.
-priv fn check_round(k: Kernel, order: Vec<u64>, workers: u64) -> Vec<Answers> needs { std.tasks.Tasks } {
-    let next = std.sync.Atomic.new(0u64)
-    let failed = std.sync.Atomic.new(std.u64.MAX)
-    let pool = std.sync.Atomic.new(k.budget / 2)
-    std.tasks.run_workers(workers) { _ =>
-        let w = new_pool_worker(k, pool, workers)
-        let out = Answers { rows: [] }
-        while true {
-            let i = next.fetch_add(1, .Relaxed)
-            if i >= order.len() { break }
-            let j = order[i]
-            if j > failed.load(.Relaxed) { continue }
-            let answer = check_job(k, mut w, k.jobs[j])
-            if w.leased > k.budget / (8 * workers) {
-                let leased = w.leased
-                w = new_pool_worker(k, pool, workers)
-                let _ = pool.fetch_add(leased, .Relaxed)
-            }
-            let .Some(r) = answer else { continue }
-            if r.is_err() { lower_to(failed, j) }
-            out.rows.push((j, r))
+    w.limb_budget = pool.limbs
+    while true {
+        let i = round.next.fetch_add(1, .Relaxed)
+        if i >= round.order.len() { break }
+        let j = round.order[i]
+        if j > round.failed.load(.Relaxed) { continue }
+        w.allowance = credits
+        let answer = check_job(k, mut w, k.jobs[j])
+        // With no limbs left, more fuel does not help.
+        while answer.is_none() && w.limbs_left > 0 && lease(pool, 3 * credits) {
+            credits *= 4
+            w.allowance = credits
+            answer = check_job(k, mut w, k.jobs[j])
         }
-        out
+        if credits > pool.part {
+            // The buffers of the worker go before what it leased for them.
+            w = new_worker(k)
+            w.limb_budget = pool.limbs
+            give_back(pool, credits - pool.part)
+            credits = pool.part
+        }
+        let .Some(r) = answer else { continue }
+        if r.is_err() { lower_to(round.failed, j) }
+        out.rows.push((j, r))
     }
+    give_back(pool, credits)
+    out
 }
 
 priv fn lower_to(a: std.sync.Atomic<u64>, j: u64) {
@@ -119,14 +157,71 @@ priv fn lower_to(a: std.sync.Atomic<u64>, j: u64) {
     }
 }
 
+/// What a check of all waiting declarations found.
+priv enum Found {
+    AllRight
+    /// The first declaration in the order of the file that is wrong.
+    Wrong { job: Job, error: Error }
+    /// This declaration has no answer, and everything before it is right.
+    Starved { job: Job }
+}
+
 /// Checks every declaration that waits, on up to `workers` threads. The result is the first one in
-/// the order of the file that is wrong. Then the caller must drop it and everything after it. The
-/// budgets of all threads together are at most one budget.
+/// the order of the file that is wrong. Then the caller must drop it and everything after it.
 priv fn check_jobs(mut k: Kernel, workers: u64) -> Option<(Job, Error)> needs { std.tasks.Tasks } {
-    let failure = first_failure(k, workers)
+    let answers = no_answers(k)
+    // A thread costs more than the checks of a few terms.
+    let count = std.num.min(std.num.min(workers, MAX_WORKERS), k.nodes.len() / 256)
+    while count > 1 {
+        let round = new_round(open_jobs(k, answers))
+        if round.order.is_empty() { break }
+        let threads = std.num.min(count, round.order.len())
+        let pool = new_pool(k.budget, threads)
+        let parts = std.tasks.run_workers(threads) { _ => check_some(k, round, pool) }
+        for a in parts { for (j, r) in a.rows { answers[j] = .Some(r) } }
+        count /= 4
+    }
+    finish_answers(k, mut answers)
+    match take_first(mut k, answers) {
+        .AllRight => .None,
+        .Wrong { job, error } => .Some((move job, error)),
+        // `finish_answers` leaves none. Without an answer nothing is accepted.
+        .Starved { job } => .Some((move job, .OutOfFuel)),
+    }
+}
+
+/// `check_jobs` on this thread alone, with fuel from a pool that other threads use too.
+priv fn check_jobs_from(mut k: Kernel, pool: Pool) -> Found {
+    let answers = no_answers(k)
+    let round = new_round([j for j in 0..k.jobs.len()])
+    for (j, r) in check_some(k, round, pool).rows { answers[j] = .Some(r) }
+    take_first(mut k, answers)
+}
+
+priv fn no_answers(k: Kernel) -> Vec<Option<Result<(), Error>>> {
+    Vec.filled<Option<Result<(), Error>>>(k.jobs.len(), .None)
+}
+
+/// Checks the jobs without an answer before the first failure, with all of their fuel.
+priv fn finish_answers(k: Kernel, mut answers: Vec<Option<Result<(), Error>>>) {
+    let w = new_worker(k)
+    for j in 0..k.jobs.len() {
+        if answers[j].is_none() { answers[j] = check_job(k, mut w, k.jobs[j]) }
+        if answers[j] is .Some(.Err(_)) { return }
+    }
+}
+
+/// Reads the answers in the order of the file. Only an answer counts as a check.
+priv fn take_first(mut k: Kernel, answers: Vec<Option<Result<(), Error>>>) -> Found {
     let jobs = std.mem.take(mut k.jobs)
-    let .Some(first) = failure else { return .None }
-    .Some((jobs[first.0].clone(), first.1))
+    for j in 0..jobs.len() {
+        match answers[j] {
+            .Some(.Ok(_)) => (),
+            .Some(.Err(error)) => return .Wrong { job: jobs[j].clone(), error },
+            .None => return .Starved { job: jobs[j].clone() },
+        }
+    }
+    .AllRight
 }
 
 /// Takes the wrong declaration `job` and everything after it away, and gives its name.
@@ -134,32 +229,6 @@ priv fn drop_from(mut k: Kernel, job: Job) -> str {
     let name = k.env.at(job.decl).name.clone()
     rollback(mut k, job.start)
     name
-}
-
-/// The first job that fails.
-priv fn first_failure(k: Kernel, workers: u64) -> Option<(u64, Error)> needs { std.tasks.Tasks } {
-    let answers = Vec.filled<Option<Result<(), Error>>>(k.jobs.len(), .None)
-    // A thread costs more than the checks of a few terms.
-    let count = std.num.min(std.num.min(workers, MAX_WORKERS), k.nodes.len() / 256)
-    while count > 1 {
-        let order = open_jobs(k, answers)
-        if order.is_empty() { break }
-        for a in check_round(k, order, std.num.min(count, order.len())) {
-            for (j, r) in a.rows { answers[j] = .Some(r) }
-        }
-        count /= 4
-    }
-    let last = new_worker(k)
-    for j in 0..k.jobs.len() {
-        let job = k.jobs[j]
-        let answer = if answers[j].is_some() { answers[j] } else { check_job(k, mut last, job) }
-        match answer {
-            .Some(.Ok(_)) => (),
-            .Some(.Err(e)) => return .Some((j, e)),
-            .None => return .Some((j, .OutOfFuel)),
-        }
-    }
-    .None
 }
 
 /// The jobs without an answer before the first failure, those with the most terms first: a long
