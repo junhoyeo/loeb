@@ -25,11 +25,13 @@ priv struct DispatchAnswer {
     aux:loeb.rt.Value = .Tagged(0), aux_index:u64 = 1,
     /// The goals that a tactic left.
     goals:loeb.rt.Value = .Tagged(0),
+    /// The universe names after the call.
+    levels:loeb.rt.Value = .Tagged(0),
     /// The first error that Lean's code logged, or empty.
     logged:str = "",
 }
 
-priv struct DispatchDecoded { term:u64 = 0, aux:Vec<CompiledAux> = [], goals:Vec<RuntimeResidual> = [] }
+priv struct DispatchDecoded { term:u64 = 0, aux:Vec<CompiledAux> = [], goals:Vec<RuntimeResidual> = [], levels:Vec<u64> = [] }
 
 pub struct CompiledTranscript {
     enabled:bool = false, token:u64 = 0, cursor:u64 = 0,
@@ -38,6 +40,8 @@ pub struct CompiledTranscript {
     priv decoded:Vec<DispatchDecoded> = [],
     /// The first constant of the command, and the theorems of compiled tactics after it.
     priv first:u64 = 0,
+    /// How many names `s.matching.realized` had before the command.
+    priv realized:u64 = 0,
     priv made:Vec<(u64,bool)> = [],
     /// Constants of earlier commands that a compiled tactic of this one made again on its branch,
     /// with the number of constants before its answer.
@@ -54,6 +58,7 @@ pub fn compiled_begin_command(mut s:State,token:u64) fails {ElabError} {
     s.tactics.compiled.enabled = true
     s.tactics.compiled.token = token
     s.tactics.compiled.first = s.env.consts.len()
+    s.tactics.compiled.realized = s.matching.realized.len()
 }
 
 priv fn compiled_check_token(s:State,token:u64) fails {ElabError} {
@@ -84,7 +89,7 @@ pub fn compiled_finish_attempt(s:State,token:u64) fails {ElabError} {
 
 pub fn compiled_release_transcript(mut s:State,mut vm:loeb.rt.Vm) fails {loeb.rt.RtError} {
     let transcript = std.mem.replace(mut s.tactics.compiled,CompiledTranscript {})
-    for answer in transcript.answers {vm.dec(answer.value,1)?; vm.dec(answer.aux,1)?; vm.dec(answer.goals,1)?}
+    for answer in transcript.answers {vm.dec(answer.value,1)?; vm.dec(answer.aux,1)?; vm.dec(answer.goals,1)?; vm.dec(answer.levels,1)?}
 }
 
 pub fn compiled_end_command(mut s:State) fails {ElabError} {
@@ -174,6 +179,16 @@ priv fn dispatch_next(mut s:State,move req:DispatchRequest) -> (u64,u64,Vec<Runt
         if a.rejection is .Some(text) {fail .Message {text:text.clone(),pos:s.stx[req.syntax].start}}
         let next = a.next_scope
         let index = a.aux_index
+        if a.kind != .Macro {
+            // The names that stand for the driver's metavariables stay inside the request.
+            let levels = [n for n in s.tactics.compiled.decoded[cursor].levels if !req.closed.params.contains(n)]
+            let i = levels.len()
+            while i > 0 {
+                i -= 1
+                if !s.terms_elab.level_names.contains(levels[i]) { term_add_star(mut s,levels[i],if i+1 < levels.len() { [levels[i+1]] } else { [] }) }
+            }
+            s.terms_elab.level_names = move levels
+        }
         if a.logged != "" {
             s.meta.trail.push(.Logged)
             s.meta.logged.push((a.logged.clone(),s.stx[req.syntax].start))
@@ -205,7 +220,12 @@ pub fn compiled_prepare_replay(mut s:State,vm:loeb.rt.Vm,token:u64) fails {ElabE
         }
         let aux = compiled_read_aux(mut s,vm,s.tactics.compiled.answers[i].aux)?
         let goals = runtime_residuals(mut s,vm,s.tactics.compiled.answers[i].goals)?
-        s.tactics.compiled.decoded.push(DispatchDecoded {term:out,aux:move aux,goals:move goals})
+        let levels:Vec<u64> = []
+        if kind != .Macro {
+            try {for n in vm.items(s.tactics.compiled.answers[i].levels)? {levels.push(loeb.rt.name_from_vm(vm,mut s.names,n)?)}}
+            catch { _ => fail .Unsupported("invalid saved universe names") }
+        }
+        s.tactics.compiled.decoded.push(DispatchDecoded {term:out,aux:move aux,goals:move goals,levels:move levels})
     }
 }
 
@@ -216,7 +236,7 @@ pub fn compiled_service_request(mut s:State,mut vm:loeb.rt.Vm,env:loeb.rt.Value,
     if s.tactics.compiled.cursor!=s.tactics.compiled.answers.len() {fail .Unsupported("invalid compiled replay cursor")}
     vm.refused = .None
     let r = try dispatch_vm_answer(mut s,mut vm,env,req)
-    let (value,ty,next,aux,aux_index,goals,logged) = match move r {
+    let (value,ty,next,aux,aux_index,goals,levels,logged) = match move r {
         .Ok(payload) => payload,
         .Err(e) => {
             if e is .Lean {value:err} {
@@ -256,13 +276,14 @@ pub fn compiled_service_request(mut s:State,mut vm:loeb.rt.Vm,env:loeb.rt.Value,
         fail .Unsupported("invalid compiled type ownership")
     }
     if checked is .Err(e) {
+        if (try vm.dec(levels,1)).is_err() { if vm.refused.is_none() { vm.heap_fault = true }; fail .Unsupported("invalid compiled universe ownership") }
         if (try vm.dec(goals,1)).is_err() { if vm.refused.is_none() { vm.heap_fault = true }; fail .Unsupported("invalid compiled goal ownership") }
         if (try vm.dec(aux,1)).is_err() { if vm.refused.is_none() { vm.heap_fault = true }; fail .Unsupported("invalid compiled auxiliary ownership") }
         if (try vm.dec(value,1)).is_err() { if vm.refused.is_none() { vm.heap_fault = true }; fail .Unsupported("invalid compiled result ownership") }
         if vm.refused.is_none() && e is .Unsupported { what } && what.starts_with("invalid ") { vm.heap_fault = true }
         fail e.clone()
     }
-    s.tactics.compiled.answers.push(DispatchAnswer {key:req.key.clone(),kind:req.kind,value,next_scope:next,aux,aux_index,goals,logged:move logged})
+    s.tactics.compiled.answers.push(DispatchAnswer {key:req.key.clone(),kind:req.kind,value,next_scope:next,aux,aux_index,goals,levels,logged:move logged})
 }
 
 pub fn run_lean_term(mut s:State,stx:u64,expected:Option<u64>) -> u64 fails {ElabError} {
@@ -272,8 +293,8 @@ pub fn run_lean_term(mut s:State,stx:u64,expected:Option<u64>) -> u64 fails {Ela
     let req = dispatch_request(mut s,.Term,stx,g,expected.is_some(),0)?
     let (closed,_,_) = dispatch_next(mut s,move req)?
     let value = open_runtime_result(mut s,g,closed)?
-    if expected is .Some(t) && !is_def_eq(mut s,t,infer_type(mut s,value)?,.SemiReducible)? {
-        fail .Unsupported("compiled term no longer has its expected type")
+    if !unify_runtime_levels(mut s,g,closed)? {
+        fail .Unsupported("compiled term changes the type of its context")
     }
     value
 }
