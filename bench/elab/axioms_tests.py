@@ -120,6 +120,8 @@ SHARING = {
     # Nothing says which of the two proofs the file rests on.
     "Twins": ("module\nimport Twin1\nimport Twin2\ntheorem x : True := Twin.h\n",
               (0, "not checked again: 2 theorems ("), (1, "rejected by the kernel: Twin.h:")),
+    "TwinsTurned": ("module\nimport Twin2\nimport Twin1\ntheorem x : True := Twin.h\n",
+                    (0, "not checked again: 2 theorems ("), (1, "rejected by the kernel: Twin.h:")),
     "DuplicateWhere": ("module\nimport Other\ndef f : Nat := g 1 where g (n : Nat) : Nat := n\n", *[(1, DUPLICATE.format("f.g"))] * 2),
     "DuplicateField": ("module\nimport Other\nclass C (n : Nat) where\n  x : Nat\n", *[(1, DUPLICATE.format("C.x"))] * 2),
     "DuplicateParent": ("module\nimport Other\nstructure C where\n  y : Nat\nstructure D extends C where\n  x : Nat\n",
