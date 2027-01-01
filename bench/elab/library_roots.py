@@ -95,10 +95,12 @@ def analyze(source, origins, reference, commands, verdicts, exit_code):
             if loc[n]>=at:
                 assigned[n]=(root,"unvisited_suffix")
     buckets=defaultdict(Counter)
-    for root,kind in assigned.values():
+    members=defaultdict(list)
+    for n,(root,kind) in assigned.items():
         buckets[root][kind]+=1
+        members[root].append(n)
     for i,e in enumerate(events):
         e.update(command=buckets[i]["command"],dependent=buckets[i]["dependent"],
-                 unvisited_suffix=buckets[i]["unvisited_suffix"],blocked=sum(buckets[i].values()))
+                 unvisited_suffix=buckets[i]["unvisited_suffix"],blocked=sum(buckets[i].values()), names=sorted(members[i]))
     events.sort(key=lambda e:e["start"])
     return dict(events=events, unattributed=len(eligible)-len(assigned))
