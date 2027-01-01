@@ -107,10 +107,21 @@ structure Answer where
   /-- The first error that the code logged without an exception, or the empty string. -/
   logged : String
 
+/-- The private matcher of this module that has `n` as its splitter or as one of its equations. Lean makes them
+    on demand too, but `isReservedName` takes the private prefix away and then finds no such matcher. -/
+def privateMatcher? (env : Environment) : Name → Option Name
+  | .str p s => do
+    guard <| isPrivateName p && (isEqnReservedNameSuffix s || s == "splitter") && isMatcherCore env p
+    return p
+  | _ => none
+
+def isMadeOnDemand (env : Environment) (n : Name) : Bool :=
+  isReservedName env n || (privateMatcher? env n).isSome
+
 /-- The reserved name that Lean makes `n` for: `n` itself, or a prefix as in `m.splitter._sparseCasesOn_1`. -/
 def reservedOwner? (env : Environment) : Name → Option Name
   | .anonymous => none
-  | n@(.str p _) | n@(.num p _) => reservedOwner? env p <|> if isReservedName env n then some n else none
+  | n@(.str p _) | n@(.num p _) => reservedOwner? env p <|> if isMadeOnDemand env n then some n else none
 
 /-- Add a declaration that the native side made. Lean makes a reserved one, as `f.hcongr_2` or
     `f.eq_1`, on demand and registers data with it, so it has to come from Lean's own action. -/
@@ -118,7 +129,8 @@ def addNative (d : Declaration) (add : Declaration → CoreM Unit) : CoreM Unit 
   if let [n] := d.getNames then
     if let some owner := reservedOwner? (← getEnv) n then
       if (← getEnv).containsOnBranch n then return
-      executeReservedNameAction owner
+      if let some m := privateMatcher? (← getEnv) owner then discard <| MetaM.run' <| Match.getEquationsFor m
+      else executeReservedNameAction owner
       if (← getEnv).containsOnBranch n then return
   add d
 
