@@ -1,3 +1,4 @@
+-- lean: accept
 module
 public import Init.Data.Bool
 public import Init.Omega

@@ -1,3 +1,4 @@
+-- lean: accept
 /-! `case'` leaves the goals that it does not solve, in front of the others and with their tag. -/
 
 theorem keeps (p q : Prop) (hp : p) (hq : q) : p ∧ q := by

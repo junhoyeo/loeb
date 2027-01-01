@@ -1,3 +1,4 @@
+-- lean: accept
 def glue (S : Nat → Nat) (f : ∀ n, Fin (S n + 1)) (_ : ∀ n, (f n).val = 0) : Nat := S 0
 
 def target (n : Nat) : Nat := by
