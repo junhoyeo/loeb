@@ -112,7 +112,7 @@ repeated once and never recorded. `library_server.sh REVISION` builds the
 driver and does all of this with 16 GB.
 
 The driver loads compiled tactics from `LOEB_RUNTIME_DIR`, by default
-`runtime/compiled` of the working directory. Run the scripts from the checkout
+`runtime/compiled` beside the program or beside its folder. Run the scripts from the checkout
 that the driver was built from. The survey records the digests of these files
 and refuses to start without them.
 

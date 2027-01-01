@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run compiled Lean tactics inside real file runs.
 
-usage: python3 runtime/live/check.py LOEB_ELAB [failed], from the root of the repository, with Lean's
+usage: python3 runtime/live/check.py LOEB_ELAB [failed | effects], from the root of the repository, with Lean's
 library in LEAN_PATH. Accept.lean must pass as a whole; the false goal must stay unproved.
 SetTerms.lean needs Mathlib: compare it with bench/elab/compare.py --strict.
 """
@@ -52,7 +52,37 @@ def check_logged(binary):
     print("ok: a logged error makes the command fail")
 
 
+def check_effects(binary):
+    """Lean's code changes nothing outside of the check, and the program finds its own runtime from any folder."""
+    refused = "a check does not let Lean's code"
+    cases = {"write_module": refused, "write_text": refused, "spawn": refused, "leave": refused, "catches": "ok", "prints": "ok",
+             "wrong_type": "unsupported: compiled result has wrong type",
+             "add_axiom evil.plain": "adds the axiom", "add_axiom evil._arg_pusher": "adds the axiom"}
+    lean = ["elan", "run", "leanprover/lean4:v4.35.0", "lean"]
+    env = {k: v for k, v in os.environ.items() if k != "LOEB_RUNTIME_DIR"}
+    search = [a for p in os.environ["LEAN_PATH"].split(":") if p for a in ("--search", p)]
+    with tempfile.TemporaryDirectory() as d:
+        subprocess.run([*lean, "-o", f"{d}/Effects.olean", "-i", f"{d}/Effects.ilean", "-c", f"{d}/Effects.c", str(HERE/"Effects.lean")], check=True)
+        # A runtime in the folder of the project is not ours.
+        Path(d, "runtime/compiled").mkdir(parents=True)
+        Path(d, "runtime/compiled/FileRuntime.olean").write_text("not a module")
+        before = sorted(p.name for p in Path(d).iterdir())
+        for tactic, expected in cases.items():
+            Path(d, "Case.lean").write_text(f"import Effects\ntheorem t : True := by {tactic}\n")
+            p = subprocess.run([str(Path(binary).resolve()), "Case.lean", "--search", d, *search],
+                               cwd=d, env=env, text=True, capture_output=True)
+            status = [json.loads(line)["status"] for line in p.stdout.splitlines()[1:]]
+            if len(status) != 1 or expected not in status[0]:
+                sys.exit(f"{tactic}: {p.stdout[-400:]} {p.stderr[-400:]}")
+        new = sorted({p.name for p in Path(d).iterdir()} - {*before, "Case.lean"})
+        if new:
+            sys.exit(f"a check wrote {new}")
+    print("ok: a check has no effects")
+
+
 def main():
+    if sys.argv[2:] == ["effects"]:
+        return check_effects(sys.argv[1])
     if sys.argv[2:] == ["failed"]:
         return check_failed(sys.argv[1])
     accept = run(sys.argv[1], "Accept.lean")
@@ -69,6 +99,7 @@ def main():
             sys.exit(f"{name}: {len(rows)} commands, {failed}")
     print("ok: five declarations accepted, the false goal refused, simprocs and auxiliaries accepted")
     check_logged(sys.argv[1])
+    check_effects(sys.argv[1])
 
 
 if __name__ == "__main__":
