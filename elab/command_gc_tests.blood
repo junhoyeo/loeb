@@ -1,0 +1,122 @@
+namespace loeb.elab
+
+test "compact_above drops unreachable scratch terms and preserves reachable graphs" {
+    let ts = Terms.new()
+    let prop = ts.mk(.Sort { level: 0 })
+    let base = ts.mk(.Const { name: 1, levels: 0 })
+    let floor = ts.len()
+    let floor_extra = ts.extra.len()
+    let floor_big = ts.big.len()
+
+    // Create > 10,000 unreachable temporary terms, including Lam/Pi/Let/Proj/big BVar.
+    let dead = base
+    for i in 0..10000u64 {
+        let bv = ts.mk(.BVar { index: i })
+        dead = ts.mk(.App { fun: dead, arg: bv })
+    }
+    let _ = ts.mk(.BVar { index: 5000000000u64 })
+    let kept_child = ts.mk(.App { fun: base, arg: prop })
+    let kept_lam = ts.mk(.Lam { name: 2, info: .Implicit, ty: prop, body: kept_child })
+    let kept_let = ts.mk(.Let { name: 3, ty: prop, value: kept_child, body: kept_lam, nondep: true })
+    let kept_proj = ts.mk(.Proj { strukt: 4, index: 9000000000u64, value: kept_let })
+    assert ts.len() > floor + 10000
+
+    let remap = ts.compact_above(floor, floor_extra, floor_big, [kept_proj])
+    assert ts.len() == floor + 4
+    let np = remap.get_cloned(kept_proj) ?? 0
+    assert np >= floor
+    assert ts.at(np) is .Proj { strukt: 4, index: 9000000000u64, value }
+        && ts.at(value) is .Let { name: 3, ty, value: lv, body: lb, nondep: true }
+        && ty == prop
+        && ts.at(lv) is .App { fun, arg } && fun == base && arg == prop
+        && ts.at(lb) is .Lam { name: 2, info: .Implicit, ty: lty, body: lbody } && lty == prop && lbody == lv
+    // Subsequent hash-consing still finds the surviving node instead of duplicating it.
+    let again = ts.mk(.App { fun: base, arg: prop })
+    assert again == (remap.get_cloned(kept_child) ?? 0)
+    assert ts.len() == floor + 4
+    let _ = dead
+}
+
+test "command_gc_reclaim compacts scratch terms and preserves prior theorems and proof_cache" {
+    let s = State.new()
+    let src = "prelude\ntheorem t1 : ∀ (P : Prop), P → P := fun P h => h\ntheorem t2 : ∀ (P : Prop), P → P := fun P h => h\n"
+    let (_, at) = parse_header(mut s, src)?
+    let .Some((c1, next)) = parse_command(mut s, src, at)? else { assert false; return }
+    let .Some((c2, _)) = parse_command(mut s, src, next)? else { assert false; return }
+
+    s.start_command()
+    let m1 = command_gc_mark(s)
+    let saved1 = s.terms_elab.clone()
+    elab_command(mut s, c1)?
+    s.terms_elab = move saved1
+    let dead_a = s.terms.mk(.Sort { level: 0 })
+    for i in 0..5000u64 {
+        dead_a = s.terms.mk(.App { fun: dead_a, arg: s.terms.mk(.BVar { index: i }) })
+    }
+    let old_ctx = s.ctx
+    let _ = s.push_local(LocalDecl { name: 1, info: .Default, ty: s.terms.mk(.Sort { level: 0 }) })
+    s.ctx = old_ctx
+    let _ = mk_mvar(mut s, s.terms.mk(.Sort { level: 0 }), .Natural, 0)?
+    let before_gc = s.terms.len()
+    command_gc_reclaim(mut s, m1)
+    assert s.terms.len() < before_gc - 4000
+    assert s.meta.trail.len() == m1.trail_len
+    assert s.fvars.len() == m1.fvars_len
+    assert s.contexts.len() == m1.contexts_len
+    assert s.mvars.is_empty() && s.level_mvars.is_empty()
+    assert find_const(mut s, s.name("t1"))?.is_some()
+
+    s.start_command()
+    let m2 = command_gc_mark(s)
+    let saved2 = s.terms_elab.clone()
+    elab_command(mut s, c2)?
+    s.terms_elab = move saved2
+    command_gc_reclaim(mut s, m2)
+    let .Some(id1) = find_const(mut s, s.name("t1"))? else { assert false; return }
+    let .Some(id2) = find_const(mut s, s.name("t2"))? else { assert false; return }
+    assert s.env.consts[id1].ty == s.env.consts[id2].ty
+    assert s.env.consts[id1].kind is .Theorem { value: v1 } && s.env.consts[id2].kind is .Theorem { value: v2 } && v1 == v2
+}
+
+test "command_gc_reclaim preserves and remaps user simp theorems added after mark" {
+    let s = State.new()
+    let base = s.terms.mk(.Const { name: s.name("base"), levels: 0 })
+    let m = command_gc_mark(s)
+    let dead = base
+    for i in 0..5000u64 {
+        dead = s.terms.mk(.App { fun: dead, arg: s.terms.mk(.BVar { index: i }) })
+    }
+    let arg = s.terms.mk(.Const { name: s.name("proofArg"), levels: 0 })
+    let proof = s.terms.mk(.App { fun: base, arg })
+    let idx = s.modules.extensions.simp.len()
+    s.modules.extensions.simp.push((0, ModuleSimp.Theorem {
+        origin: s.name("userSimp"), levels: [], proof, priority: 1000, keys: [],
+        post: true, perm: false, inv: false, rfl: false, backward_rfl: false,
+    }))
+    let before_gc = s.terms.len()
+    command_gc_reclaim(mut s, m)
+    assert s.terms.len() < before_gc - 4000
+    assert s.modules.extensions.simp[idx].1 is .Theorem { proof: remapped, .. }
+        && s.terms.at(remapped) is .App { fun, arg: rarg }
+        && fun == base
+        && s.terms.at(rarg) is .Const { name, levels: 0 }
+        && name == s.name("proofArg")
+    let _ = dead
+}
+
+test "command_gc_reclaim clears matching.inaccessible and solved postponed constraints" {
+    let s = State.new()
+    let m = command_gc_mark(s)
+    let mv = mk_mvar(mut s, s.terms.mk(.Sort { level: 0 }), .Natural, 0)?
+    let .MVar { id } = s.terms.at(mv) else { assert false; return }
+    assert id == 0
+    let _ = s.matching.inaccessible.insert(id)
+    s.meta.postponed.push((0, 0, false))
+    command_gc_reclaim(mut s, m)
+    assert s.mvars.is_empty()
+    assert s.matching.inaccessible.is_empty()
+    assert s.meta.postponed.is_empty()
+    let mv2 = mk_mvar(mut s, s.terms.mk(.Sort { level: 0 }), .Natural, 0)?
+    let .MVar { id: id2 } = s.terms.at(mv2) else { assert false; return }
+    assert id2 == 0 && !s.matching.inaccessible.contains(id2)
+}

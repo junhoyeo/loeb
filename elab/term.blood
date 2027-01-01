@@ -39,14 +39,21 @@ pub enum Term {
 @derive(Copy)
 pub struct Facts { loose: u64, depth: u64 = 1, fvar: bool, mvar: bool, level_mvar: bool, level_param: bool }
 
+/// Compact 12-byte slot representation of a `Term`.
+@derive(Copy)
+pub struct TermSlot { tag: u8, aux: u8, pad: u16 = 0, a: u32, b: u32 }
+
 /// The arena of levels and terms. Equal nodes have equal ids.
 pub struct Terms {
     levels: Map<Level, u64>,
     priv instantiated: Map<(u64,u64,u64),u64> = Map.new(),
     level_flags: Vec<(bool, bool)> = [],
     lists: Map<Vec<u64>, u64>,
-    terms: Map<Term, u64>,
-    facts: Vec<Facts>,
+    slots: Vec<TermSlot> = [],
+    extra: Vec<u32> = [],
+    big: Vec<u64> = [],
+    buckets: Vec<u32> = [],
+    facts_bits: Vec<u64> = [],
     /// The height of the highest term since the command started. See `State.tick`.
     highest: u64 = 0,
     /// Decimal digits without leading zeros, so that literals have no size limit.
@@ -56,11 +63,210 @@ pub struct Terms {
 
 pub fn Terms.new() -> Terms {
     let ts = Terms {
-        levels: Map.new(), lists: Map.new(), terms: Map.new(), facts: [], nats: Map.new(), strs: Map.new(),
+        levels: Map.new(), lists: Map.new(), buckets: Vec.filled(1024, 0u32), nats: Map.new(), strs: Map.new(),
     }
     let _ = ts.level(.Zero)
     let _ = ts.list([])
     ts
+}
+
+pub fn Terms.len(ts: Terms) -> u64 { ts.slots.len() }
+
+priv fn pack_facts(f: Facts) -> u64 {
+    let loose = std.num.min(f.loose, 0xffff_ffffu64)
+    let depth = std.num.min(f.depth, 0x0fff_ffffu64)
+    let w = loose | (depth << 32)
+    if f.fvar { w |= 1u64 << 60 }
+    if f.mvar { w |= 1u64 << 61 }
+    if f.level_mvar { w |= 1u64 << 62 }
+    if f.level_param { w |= 1u64 << 63 }
+    w
+}
+
+priv fn unpack_facts(w: u64) -> Facts {
+    Facts {
+        loose: w & 0xffff_ffffu64,
+        depth: (w >> 32) & 0x0fff_ffffu64,
+        fvar: ((w >> 60) & 1u64) != 0,
+        mvar: ((w >> 61) & 1u64) != 0,
+        level_mvar: ((w >> 62) & 1u64) != 0,
+        level_param: ((w >> 63) & 1u64) != 0,
+    }
+}
+
+pub fn Terms.facts_of(ts: Terms, id: u64) -> Facts {
+    unpack_facts(ts.facts_bits[id])
+}
+
+priv fn info_code(info: BinderInfo) -> u8 {
+    match info { .Default => 0, .Implicit => 1, .StrictImplicit => 2, .InstImplicit => 3 }
+}
+
+priv fn info_of(code: u8) -> BinderInfo {
+    match code { 0 => .Default, 1 => .Implicit, 2 => .StrictImplicit, _ => .InstImplicit }
+}
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn term_hash4(tag: u8, aux: u8, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let h = mix64((tag.to_u64() << 8) | aux.to_u64())
+    h = mix64(h ^ a)
+    h = mix64(h ^ b)
+    h = mix64(h ^ c)
+    mix64(h ^ d)
+}
+
+priv fn term_hash(t: Term) -> u64 {
+    match t {
+        .BVar { index } => term_hash4(0, 0, index, 0, 0, 0),
+        .FVar { id } => term_hash4(1, 0, id, 0, 0, 0),
+        .MVar { id } => term_hash4(2, 0, id, 0, 0, 0),
+        .Sort { level } => term_hash4(3, 0, level, 0, 0, 0),
+        .Const { name, levels } => term_hash4(4, 0, name, levels, 0, 0),
+        .App { fun, arg } => term_hash4(5, 0, fun, arg, 0, 0),
+        .NatLit { id } => term_hash4(6, 0, id, 0, 0, 0),
+        .StrLit { id } => term_hash4(7, 0, id, 0, 0, 0),
+        .Lam { name, info, ty, body } => term_hash4(8, info_code(info), name, ty, body, 0),
+        .Pi { name, info, ty, body } => term_hash4(9, info_code(info), name, ty, body, 0),
+        .Let { name, ty, value, body, nondep } => term_hash4(10, if nondep { 1 } else { 0 }, name, ty, value, body),
+        .Proj { strukt, index, value } => term_hash4(11, 0, strukt, index, value, 0),
+    }
+}
+
+priv fn term_hash_existing(ts: Terms, id: u64) -> u64 {
+    let s = ts.slots[id]
+    match s.tag {
+        0 => term_hash4(0, 0, if s.aux == 0 { s.a.to_u64() } else { ts.big[s.a.to_u64()] }, 0, 0, 0),
+        1 => term_hash4(1, 0, if s.aux == 0 { s.a.to_u64() } else { ts.big[s.a.to_u64()] }, 0, 0, 0),
+        2 => term_hash4(2, 0, if s.aux == 0 { s.a.to_u64() } else { ts.big[s.a.to_u64()] }, 0, 0, 0),
+        3 => term_hash4(3, 0, s.a.to_u64(), 0, 0, 0),
+        4 => term_hash4(4, 0, s.a.to_u64(), s.b.to_u64(), 0, 0),
+        5 => term_hash4(5, 0, s.a.to_u64(), s.b.to_u64(), 0, 0),
+        6 => term_hash4(6, 0, s.a.to_u64(), 0, 0, 0),
+        7 => term_hash4(7, 0, s.a.to_u64(), 0, 0, 0),
+        8 | 9 => {
+            let e = s.b.to_u64()
+            term_hash4(s.tag, s.aux, s.a.to_u64(), ts.extra[e].to_u64(), ts.extra[e + 1].to_u64(), 0)
+        },
+        10 => {
+            let e = s.b.to_u64()
+            term_hash4(10, s.aux, s.a.to_u64(), ts.extra[e].to_u64(), ts.extra[e + 1].to_u64(), ts.extra[e + 2].to_u64())
+        },
+        _ => {
+            let e = s.b.to_u64()
+            let idx = if s.aux == 0 { ts.extra[e].to_u64() } else { ts.big[ts.extra[e].to_u64()] }
+            term_hash4(11, 0, s.a.to_u64(), idx, ts.extra[e + 1].to_u64(), 0)
+        },
+    }
+}
+
+priv fn term_eq_slot(ts: Terms, id: u64, t: Term) -> bool {
+    let s = ts.slots[id]
+    match t {
+        .BVar { index } => s.tag == 0 && (if s.aux == 0 { s.a.to_u64() } else { ts.big[s.a.to_u64()] }) == index,
+        .FVar { id: fv } => s.tag == 1 && (if s.aux == 0 { s.a.to_u64() } else { ts.big[s.a.to_u64()] }) == fv,
+        .MVar { id: mv } => s.tag == 2 && (if s.aux == 0 { s.a.to_u64() } else { ts.big[s.a.to_u64()] }) == mv,
+        .Sort { level } => s.tag == 3 && s.a.to_u64() == level,
+        .Const { name, levels } => s.tag == 4 && s.a.to_u64() == name && s.b.to_u64() == levels,
+        .App { fun, arg } => s.tag == 5 && s.a.to_u64() == fun && s.b.to_u64() == arg,
+        .NatLit { id: lit } => s.tag == 6 && s.a.to_u64() == lit,
+        .StrLit { id: lit } => s.tag == 7 && s.a.to_u64() == lit,
+        .Lam { name, info, ty, body } => {
+            if s.tag != 8 || s.aux != info_code(info) || s.a.to_u64() != name { return false }
+            let e = s.b.to_u64()
+            ts.extra[e].to_u64() == ty && ts.extra[e + 1].to_u64() == body
+        },
+        .Pi { name, info, ty, body } => {
+            if s.tag != 9 || s.aux != info_code(info) || s.a.to_u64() != name { return false }
+            let e = s.b.to_u64()
+            ts.extra[e].to_u64() == ty && ts.extra[e + 1].to_u64() == body
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let nd: u8 = if nondep { 1 } else { 0 }
+            if s.tag != 10 || s.aux != nd || s.a.to_u64() != name { return false }
+            let e = s.b.to_u64()
+            ts.extra[e].to_u64() == ty && ts.extra[e + 1].to_u64() == value && ts.extra[e + 2].to_u64() == body
+        },
+        .Proj { strukt, index, value } => {
+            if s.tag != 11 || s.a.to_u64() != strukt { return false }
+            let e = s.b.to_u64()
+            let idx = if s.aux == 0 { ts.extra[e].to_u64() } else { ts.big[ts.extra[e].to_u64()] }
+            idx == index && ts.extra[e + 1].to_u64() == value
+        },
+    }
+}
+
+priv fn Terms.encode_slot(mut ts: Terms, t: Term) -> TermSlot {
+    match t {
+        .BVar { index } => if index <= 0xffff_ffffu64 {
+            TermSlot { tag: 0, aux: 0, a: index.to_u32(), b: 0 }
+        } else {
+            let bi = ts.big.len().to_u32(); ts.big.push(index)
+            TermSlot { tag: 0, aux: 1, a: bi, b: 0 }
+        },
+        .FVar { id } => if id <= 0xffff_ffffu64 {
+            TermSlot { tag: 1, aux: 0, a: id.to_u32(), b: 0 }
+        } else {
+            let bi = ts.big.len().to_u32(); ts.big.push(id)
+            TermSlot { tag: 1, aux: 1, a: bi, b: 0 }
+        },
+        .MVar { id } => if id <= 0xffff_ffffu64 {
+            TermSlot { tag: 2, aux: 0, a: id.to_u32(), b: 0 }
+        } else {
+            let bi = ts.big.len().to_u32(); ts.big.push(id)
+            TermSlot { tag: 2, aux: 1, a: bi, b: 0 }
+        },
+        .Sort { level } => TermSlot { tag: 3, aux: 0, a: level.to_u32(), b: 0 },
+        .Const { name, levels } => TermSlot { tag: 4, aux: 0, a: name.to_u32(), b: levels.to_u32() },
+        .App { fun, arg } => TermSlot { tag: 5, aux: 0, a: fun.to_u32(), b: arg.to_u32() },
+        .NatLit { id } => TermSlot { tag: 6, aux: 0, a: id.to_u32(), b: 0 },
+        .StrLit { id } => TermSlot { tag: 7, aux: 0, a: id.to_u32(), b: 0 },
+        .Lam { name, info, ty, body } => {
+            let e = ts.extra.len().to_u32()
+            ts.extra.push(ty.to_u32()); ts.extra.push(body.to_u32())
+            TermSlot { tag: 8, aux: info_code(info), a: name.to_u32(), b: e }
+        },
+        .Pi { name, info, ty, body } => {
+            let e = ts.extra.len().to_u32()
+            ts.extra.push(ty.to_u32()); ts.extra.push(body.to_u32())
+            TermSlot { tag: 9, aux: info_code(info), a: name.to_u32(), b: e }
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let e = ts.extra.len().to_u32()
+            ts.extra.push(ty.to_u32()); ts.extra.push(value.to_u32()); ts.extra.push(body.to_u32())
+            TermSlot { tag: 10, aux: if nondep { 1 } else { 0 }, a: name.to_u32(), b: e }
+        },
+        .Proj { strukt, index, value } => {
+            let e = ts.extra.len().to_u32()
+            if index <= 0xffff_ffffu64 {
+                ts.extra.push(index.to_u32()); ts.extra.push(value.to_u32())
+                TermSlot { tag: 11, aux: 0, a: strukt.to_u32(), b: e }
+            } else {
+                let bi = ts.big.len().to_u32(); ts.big.push(index)
+                ts.extra.push(bi); ts.extra.push(value.to_u32())
+                TermSlot { tag: 11, aux: 1, a: strukt.to_u32(), b: e }
+            }
+        },
+    }
+}
+
+priv fn Terms.grow_buckets(mut ts: Terms) {
+    let new_cap = if ts.buckets.len() == 0 { 1024u64 } else { ts.buckets.len() * 2 }
+    let nb = Vec.filled(new_cap, 0u32)
+    let mask = new_cap - 1
+    for i in 0..ts.slots.len() {
+        let p = term_hash_existing(ts, i) & mask
+        while nb[p] != 0 { p = (p + 1) & mask }
+        nb[p] = (i + 1).to_u32()
+    }
+    ts.buckets = move nb
 }
 
 /// Level 0 is `Zero`, list 0 is empty.
@@ -106,18 +312,171 @@ pub fn Terms.string(mut ts: Terms, text: str) -> u64 {
     ts.mk(.StrLit { id })
 }
 
-pub fn Terms.at(ts: Terms, id: u64) -> Term { ts.terms.keys_view()[id] }
+pub fn Terms.at(ts: Terms, id: u64) -> Term {
+    let s = ts.slots[id]
+    match s.tag {
+        0 => .BVar { index: if s.aux == 0 { s.a.to_u64() } else { ts.big[s.a.to_u64()] } },
+        1 => .FVar { id: if s.aux == 0 { s.a.to_u64() } else { ts.big[s.a.to_u64()] } },
+        2 => .MVar { id: if s.aux == 0 { s.a.to_u64() } else { ts.big[s.a.to_u64()] } },
+        3 => .Sort { level: s.a.to_u64() },
+        4 => .Const { name: s.a.to_u64(), levels: s.b.to_u64() },
+        5 => .App { fun: s.a.to_u64(), arg: s.b.to_u64() },
+        6 => .NatLit { id: s.a.to_u64() },
+        7 => .StrLit { id: s.a.to_u64() },
+        8 => {
+            let e = s.b.to_u64()
+            .Lam { name: s.a.to_u64(), info: info_of(s.aux), ty: ts.extra[e].to_u64(), body: ts.extra[e + 1].to_u64() }
+        },
+        9 => {
+            let e = s.b.to_u64()
+            .Pi { name: s.a.to_u64(), info: info_of(s.aux), ty: ts.extra[e].to_u64(), body: ts.extra[e + 1].to_u64() }
+        },
+        10 => {
+            let e = s.b.to_u64()
+            .Let { name: s.a.to_u64(), ty: ts.extra[e].to_u64(), value: ts.extra[e + 1].to_u64(), body: ts.extra[e + 2].to_u64(), nondep: s.aux != 0 }
+        },
+        _ => {
+            let e = s.b.to_u64()
+            let index = if s.aux == 0 { ts.extra[e].to_u64() } else { ts.big[ts.extra[e].to_u64()] }
+            .Proj { strukt: s.a.to_u64(), index, value: ts.extra[e + 1].to_u64() }
+        },
+    }
+}
 
 pub fn Terms.mk(mut ts: Terms, t: Term) -> u64 {
-    // An id is the position in the map, so one probe finds the term or adds it.
-    let next = ts.terms.len()
-    let id = ts.terms.ensure(t, next)
-    if id == next {
-        let facts = facts_of(ts, t)
-        ts.facts.push(facts)
+    if (ts.slots.len() + 1) * 10 >= ts.buckets.len() * 7 { ts.grow_buckets() }
+    let mask = ts.buckets.len() - 1
+    let h = term_hash(t)
+    let p = h & mask
+    loop {
+        let entry = ts.buckets[p]
+        if entry == 0 { break }
+        let id = entry.to_u64() - 1
+        if term_eq_slot(ts, id, t) {
+            ts.highest = std.num.max(ts.highest, ts.facts_of(id).depth)
+            return id
+        }
+        p = (p + 1) & mask
     }
-    ts.highest = std.num.max(ts.highest, ts.facts[id].depth)
+    let id = ts.slots.len()
+    let slot = ts.encode_slot(t)
+    ts.slots.push(slot)
+    let facts = compute_facts(ts, t)
+    ts.facts_bits.push(pack_facts(facts))
+    ts.buckets[p] = (id + 1).to_u32()
+    ts.highest = std.num.max(ts.highest, facts.depth)
     id
+}
+
+priv fn term_push_children_above(ts: Terms, id: u64, floor: u64, mut stack: Vec<(u64, bool)>) {
+    let s = ts.slots[id]
+    match s.tag {
+        5 => {
+            let f = s.a.to_u64()
+            let a = s.b.to_u64()
+            if f >= floor { stack.push((f, false)) }
+            if a >= floor { stack.push((a, false)) }
+        },
+        8 | 9 => {
+            let e = s.b.to_u64()
+            let ty = ts.extra[e].to_u64()
+            let body = ts.extra[e + 1].to_u64()
+            if ty >= floor { stack.push((ty, false)) }
+            if body >= floor { stack.push((body, false)) }
+        },
+        10 => {
+            let e = s.b.to_u64()
+            let ty = ts.extra[e].to_u64()
+            let val = ts.extra[e + 1].to_u64()
+            let body = ts.extra[e + 2].to_u64()
+            if ty >= floor { stack.push((ty, false)) }
+            if val >= floor { stack.push((val, false)) }
+            if body >= floor { stack.push((body, false)) }
+        },
+        11 => {
+            let e = s.b.to_u64()
+            let val = ts.extra[e + 1].to_u64()
+            if val >= floor { stack.push((val, false)) }
+        },
+        _ => {},
+    }
+}
+
+priv fn term_remap_id(remap: Map<u64, u64>, floor: u64, id: u64) -> u64 {
+    if id < floor { id } else { remap.get_cloned(id) ?? id }
+}
+
+priv fn term_remap_node(t: Term, floor: u64, remap: Map<u64, u64>) -> Term {
+    match t {
+        .App { fun, arg } => .App { fun: term_remap_id(remap, floor, fun), arg: term_remap_id(remap, floor, arg) },
+        .Lam { name, info, ty, body } => .Lam { name, info, ty: term_remap_id(remap, floor, ty), body: term_remap_id(remap, floor, body) },
+        .Pi { name, info, ty, body } => .Pi { name, info, ty: term_remap_id(remap, floor, ty), body: term_remap_id(remap, floor, body) },
+        .Let { name, ty, value, body, nondep } => .Let {
+            name,
+            ty: term_remap_id(remap, floor, ty),
+            value: term_remap_id(remap, floor, value),
+            body: term_remap_id(remap, floor, body),
+            nondep,
+        },
+        .Proj { strukt, index, value } => .Proj { strukt, index, value: term_remap_id(remap, floor, value) },
+        _ => t,
+    }
+}
+
+/// Reclaim all terms at id >= `floor` not reachable from `roots`.
+/// Uses `.slice` rather than `.truncate` so oversized backing buffers are returned to the allocator.
+pub fn Terms.compact_above(mut ts: Terms, floor: u64, floor_extra: u64, floor_big: u64, roots: Vec<u64>) -> Map<u64, u64> {
+    let total = ts.slots.len()
+    if floor >= total { return Map.new() }
+    let marks = Vec.filled(total - floor, 0u8)
+    let stack: Vec<(u64, bool)> = []
+    let kept_ids: Vec<u64> = []
+    let kept: Vec<Term> = []
+    for r in roots {
+        if r >= floor && r < total && marks[r - floor] == 0 {
+            stack.push((r, false))
+        }
+    }
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let (id, expanded) = stack[last]
+        stack.truncate(last)
+        let rel = id - floor
+        if expanded {
+            if marks[rel] != 2 {
+                marks[rel] = 2
+                kept_ids.push(id)
+                kept.push(ts.at(id))
+            }
+        } else {
+            if marks[rel] != 0 { continue }
+            marks[rel] = 1
+            stack.push((id, true))
+            term_push_children_above(ts, id, floor, mut stack)
+        }
+    }
+    ts.slots = ts.slots.slice(0, floor)
+    ts.extra = ts.extra.slice(0, floor_extra)
+    ts.big = ts.big.slice(0, floor_big)
+    ts.facts_bits = ts.facts_bits.slice(0, floor)
+    ts.instantiated = Map.new()
+    let need = floor + kept.len() + 1
+    let cap = 1024u64
+    while need * 10 >= cap * 7 { cap *= 2 }
+    let nb = Vec.filled(cap, 0u32)
+    let mask = cap - 1
+    for i in 0..floor {
+        let p = term_hash_existing(ts, i) & mask
+        while nb[p] != 0 { p = (p + 1) & mask }
+        nb[p] = (i + 1).to_u32()
+    }
+    ts.buckets = move nb
+    let remap: Map<u64, u64> = Map.new()
+    for i in 0..kept.len() {
+        let new_id = ts.mk(term_remap_node(kept[i], floor, remap))
+        remap.insert(kept_ids[i], new_id)
+    }
+    remap
 }
 
 priv fn join_facts(a: Facts, b: Facts) -> Facts {
@@ -129,17 +488,20 @@ priv fn join_facts(a: Facts, b: Facts) -> Facts {
 
 priv fn above(f: Facts) -> Facts { Facts { depth: f.depth + 1, ..f } }
 
-priv fn under_binder(f: Facts) -> Facts { Facts { loose: if f.loose == 0 { 0 } else { f.loose - 1 }, ..f } }
+priv fn under_binder(f: Facts) -> Facts {
+    let loose = if f.loose == 0 { 0 } else if f.loose == 0xffff_ffffu64 { 0xffff_ffffu64 } else { f.loose - 1 }
+    Facts { loose, ..f }
+}
 
 /// Whether the level contains a metavariable, and whether it contains a parameter.
 pub fn Terms.level_has(ts: Terms, level: u64) -> (bool, bool) {
     ts.level_flags[level]
 }
 
-priv fn facts_of(ts: Terms, t: Term) -> Facts {
+priv fn compute_facts(ts: Terms, t: Term) -> Facts {
     let none = Facts { loose: 0, fvar: false, mvar: false, level_mvar: false, level_param: false }
     match t {
-        .BVar { index } => Facts { loose: index + 1, ..none },
+        .BVar { index } => Facts { loose: if index >= 0xffff_ffffu64 { 0xffff_ffffu64 } else { index + 1 }, ..none },
         .FVar { .. } => Facts { fvar: true, ..none },
         .MVar { .. } => Facts { mvar: true, ..none },
         .Sort { level } => {
@@ -154,12 +516,12 @@ priv fn facts_of(ts: Terms, t: Term) -> Facts {
             }
             f
         },
-        .App { fun, arg } => above(join_facts(ts.facts[fun], ts.facts[arg])),
-        .Lam { ty, body, .. } | .Pi { ty, body, .. } => above(join_facts(ts.facts[ty], under_binder(ts.facts[body]))),
+        .App { fun, arg } => above(join_facts(ts.facts_of(fun), ts.facts_of(arg))),
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } => above(join_facts(ts.facts_of(ty), under_binder(ts.facts_of(body)))),
         .Let { ty, value, body, .. } =>
-            above(join_facts(join_facts(ts.facts[ty], ts.facts[value]), under_binder(ts.facts[body]))),
+            above(join_facts(join_facts(ts.facts_of(ty), ts.facts_of(value)), under_binder(ts.facts_of(body)))),
         .NatLit { .. } | .StrLit { .. } => none,
-        .Proj { value, .. } => above(ts.facts[value]),
+        .Proj { value, .. } => above(ts.facts_of(value)),
     }
 }
 
@@ -204,26 +566,26 @@ priv enum Subst {
 
 /// Lean's `instantiateRev`: `values` are in the order of the binders, outermost first.
 pub fn Terms.instantiate(mut ts: Terms, t: u64, values: Vec<u64>) -> u64 {
-    if values.is_empty() || ts.facts[t].loose == 0 { return t }
+    if values.is_empty() || ts.facts_of(t).loose == 0 { return t }
     let memo = SubstMemo {}
     instantiate_at(mut ts, mut memo, values, t, 0)
 }
 
 /// Lean's `Expr.abstract`. `fvars` are terms (`FVar` or `MVar`), outermost binder first.
 pub fn Terms.abstract_over(mut ts: Terms, t: u64, fvars: Vec<u64>) -> u64 {
-    if fvars.is_empty() || (!ts.facts[t].fvar && !ts.facts[t].mvar) { return t }
+    if fvars.is_empty() || (!ts.facts_of(t).fvar && !ts.facts_of(t).mvar) { return t }
     substitute(mut ts, t, .Abstract { fvars: fvars.clone() })
 }
 
 /// Add `amount` to every loose variable.
 pub fn Terms.lift(mut ts: Terms, t: u64, amount: u64) -> u64 {
-    if amount == 0 || ts.facts[t].loose == 0 { return t }
+    if amount == 0 || ts.facts_of(t).loose == 0 { return t }
     substitute(mut ts, t, .Lift { amount })
 }
 
 /// Lean's `instantiateLevelParams`.
 pub fn Terms.instantiate_params(mut ts: Terms, t: u64, params: Vec<u64>, levels: Vec<u64>) -> u64 {
-    if params.is_empty() || !ts.facts[t].level_param { return t }
+    if params.is_empty() || !ts.facts_of(t).level_param { return t }
     substitute(mut ts, t, .Params { params: params.clone(), levels: levels.clone() })
 }
 
@@ -270,7 +632,7 @@ priv fn SubstMemo.keep(mut m: SubstMemo, t: u64, depth: u64, r: u64) {
 
 /// The loose variable i becomes values[values.len() - 1 - i].
 priv fn instantiate_at(mut ts: Terms, mut memo: SubstMemo, values: Vec<u64>, t: u64, depth: u64) -> u64 {
-    if ts.facts[t].loose <= depth { return t }
+    if ts.facts_of(t).loose <= depth { return t }
     let node = ts.at(t)
     if node is .BVar { index } {
         let i = index - depth
@@ -324,7 +686,7 @@ priv fn untouched(f: Facts, s: Subst, depth: u64) -> bool {
 }
 
 priv fn subst_at(mut ts: Terms, mut done: SubstMemo, s: Subst, t: u64, depth: u64) -> u64 {
-    if untouched(ts.facts[t], s, depth) { return t }
+    if untouched(ts.facts_of(t), s, depth) { return t }
     if done.find(t, depth) is .Some(r) { return r }
     let r = match ts.at(t) {
         .BVar { index } => match s {
