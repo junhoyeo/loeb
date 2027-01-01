@@ -111,7 +111,7 @@ test "a theorem with an open proof has the statement of the finished one" {
     let .Some(two) = find_const(mut worker,worker.name("two"))? else { assert false; return }
     let _ = worker.env.open_proofs.insert(one)
     worker.env.open_trusted = true
-    let b = Bridge.new(10000)
+    let b = Bridge { assumes_open: true,..Bridge.new(10000) }
     let visiting: Set<u64> = Set.new()
     command_admit_tree(mut b,mut worker,two,mut visiting)?
     assert b.admitted.contains(two)
@@ -158,9 +158,108 @@ test "a file with worker processes gives the rows of the sequential run" {
 }
 
 test "a worker whose proof fails takes over, and the rows are those of the sequential run" {
-    let source = "prelude\naxiom P : Prop\naxiom Q : Prop\ntheorem good (h : P) : P := h\ntheorem bad (h : P) : Q := h\ntheorem after (h : Q) : Q := h\ntheorem bad (h : P) : Q := good h\ntheorem last (h : P) : P := good h\n"
+    let source = "prelude\naxiom P : Prop\naxiom Q : Prop\ntheorem good (h : P) : P := h\ntheorem bad (h : P) : Q := h\ntheorem after (h : Q) : Q := h\ntheorem bad (h : P) : Q := good h\ntheorem uses (h : P) : Q := bad h\ntheorem last (h : P) : P := good h\n"
     let (want,got,said) = provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId,ForkSys } { parallel_compare(source)? }
-    assert want.len() == 8 && got == want
+    assert want.len() == 9 && got == want
     assert (want.filter { r => r.contains("status=\"error") }).len() == 2
+    assert want.any { r => r.contains("depends on failed bad") }
     assert said.contains("again without open proofs: bad") && !said.contains("sequential run")
+}
+
+/// What the main process does with the message of a worker that says: the proof of `name` is `value`.
+priv fn parallel_forged(mut s: State, mut b: Bridge, mut run: ParallelRun, name: str, value: u64, ty: Option<u64> = .None) -> (str,str)
+    needs { std.sys.Fs,std.sys.Clock,ForkSys } fails { ElabError } {
+    let .Some(id) = find_const(mut s,s.name(name))? else { fail .Unsupported("missing $name") }
+    let worker = s.clone()
+    worker.env.consts[id].kind = .Theorem { value }
+    if ty is .Some(t) { worker.env.consts[id].ty = t }
+    // The message starts with 1 for a finished proof, and its time.
+    let bytes: Vec<u8> = [1,0]
+    bytes.append_move(pack_constants(worker,[id])?)
+    for i in 0..run.items.len() {
+        let item = run.items[i].clone()
+        if item is .Proof { worker: at,main,.. } && main == id {
+            run.workers[at].bytes = move bytes
+            return provide { std.sys.Stdio.Capture } {
+                let why = try { parallel_finish(mut s,mut b,mut run,item)?; "" } catch {
+                    ElabError.Unsupported { what } => what.clone(), ElabError.Kernel { name: refused,.. } => "kernel rejected $refused",
+                    ElabError.Message { text,.. } => text.clone(), ElabError.Timeout | ElabError.Depth | ElabError.Postpone => "limit",
+                    std.sys.IoError { .. } => "output",
+                }
+                (why,std.sys.Stdio.Capture.stdout_text() ?? "")
+            }
+        }
+    }
+    fail .Unsupported("no open proof of $name")
+}
+
+priv fn parallel_main(mut s: State) -> ParallelRun fails { ElabError } {
+    let _ = parallel_run(mut s,"prelude\nuniverse u\ninductive Bool : Type where | false | true\naxiom sorryAx (α : Sort u) (synthetic : Bool) : α\naxiom P : Prop\naxiom Q : Prop\ntheorem one (h : P) : P := h\ntheorem two (h : P) : P := h\ntheorem three (h : P) : P := one h\n",true)?
+    let run = ParallelRun { jobs: 1,settled: Bridge { assumes_open: true,..Bridge.new(10000) } }
+    for id in s.env.open_proofs.items_view() {
+        run.items.push(.Proof { worker: run.workers.len(),main: id,own: [id],cmd: 0,parse_ns: 0 })
+        run.workers.push(ForkWorker { pid: 0,fd: 0,code: .Some(0) })
+    }
+    run
+}
+
+test "the main process believes no worker" {
+    provide { std.sys.Host,ForkSys } {
+        let start = State.new()
+        let run = parallel_main(mut start)?
+        assert run.items.len() == 3
+        let p = start.terms.mk(.Const { name: start.name("P"),levels: 0 })
+        let q = start.terms.mk(.Const { name: start.name("Q"),levels: 0 })
+        let v = start.terms.mk(.BVar { index: 0 })
+        let h = start.name("h")
+        let good = start.terms.mk(.Lam { name: h,info: .Default,ty: p,body: v })
+        let itself = start.terms.mk(.Const { name: start.name("one"),levels: 0 })
+        let later = start.terms.mk(.Const { name: start.name("two"),levels: 0 })
+        let other = start.terms.mk(.Pi { name: h,info: .Default,ty: p,body: q })
+        // (name, proof, statement, answer): a wrong proof, the theorem itself, a later theorem, another
+        // statement, and a theorem whose own proof is still open.
+        let cases: Vec<(str,u64,Option<u64>,str)> = [
+            ("one",p,.None,"kernel rejected one"),("one",itself,.None,"cyclic declaration dependency"),
+            ("one",later,.None,"parallel: one uses the later two"),("one",good,.Some(other),"parallel: another statement of one"),
+            ("three",itself,.None,"open proof of one"),
+        ]
+        for c in cases {
+            let s = start.clone()
+            let b = Bridge.new(10000)
+            let r = run.clone()
+            let (why,said) = parallel_forged(mut s,mut b,mut r,c.0,c.1,c.2)?
+            assert why == c.3
+            assert said.is_empty() && r.printed == 0
+            let .Some(id) = find_const(mut s,s.name(c.0))? else { assert false; return }
+            assert !b.admitted.contains(id)
+        }
+        let b = Bridge.new(10000)
+        for c in [("one",good),("two",good),("three",itself)] {
+            let (why,said) = parallel_forged(mut start,mut b,mut run,c.0,c.1)?
+            assert why.is_empty() && said.contains("\"status\":\"ok\"") && !said.contains("sorryAx")
+            run.done += 1
+        }
+        assert run.printed == 3 && start.env.open_proofs.is_empty() && !b.assumes_open
+        // A worker that crashed has no answer at all.
+        run.workers[0].code = .Some(256)
+        let (why,said) = parallel_forged(mut start,mut b,mut run,"one",good)?
+        assert why == "parallel: a worker stopped" && said.is_empty()
+    }
+}
+
+test "a mirror with open proofs is marked and cannot be saved" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let s = State.new()
+        let run = parallel_main(mut s)?
+        let rt = file_runtime_new(s,"prelude\n","File.lean",["."],[])
+        let .Some(id) = find_const(mut s,s.name("one"))? else { assert false; return }
+        file_runtime_accept(mut rt,s,Bridge.new(10000),0,[id])
+        assert !rt.assumed && rt.blocked == .Some("not accepted by the kernel: one")
+        let other = file_runtime_new(s,"prelude\n","File.lean",["."],[])
+        parallel_accept(mut s,mut other,mut run,0,[id])?
+        assert other.assumed && other.blocked.is_none() && !s.env.open_trusted
+        assert (try projects_save(mut other,"unused.olean")) is .Err(.Missing { .. })
+        // An emptied kernel stays what it was.
+        assert run.settled.emptied().assumes_open && !Bridge.new(1).emptied().assumes_open
+    }
 }
