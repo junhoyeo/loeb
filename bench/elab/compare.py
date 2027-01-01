@@ -140,6 +140,26 @@ def root_pair(reference, candidate, **options):
     return roots(reference, intern, **options), roots(candidate, intern, **options)
 
 
+def by_position(ref, got):
+    """Löb's record with the universe parameters renamed to Lean's by their position."""
+    if len(ref["params"]) != len(got["params"]):
+        return got
+    names = {json.dumps(g): r for g, r in zip(got["params"], ref["params"])}
+    nodes = [["param", names.get(json.dumps(n[1]), n[1])] if n[0] == "param" else n for n in got["nodes"]]
+    return dict(got, nodes=nodes, params=ref["params"])
+
+
+def verdict(ref, got):
+    """How the type and universe parameters of a declaration differ from Lean's."""
+    a, b = root_pair(ref, got, ignore_binder_names=True, ignore_nondep=True)
+    if a[1] != b[1]:
+        a, b = root_pair(ref, by_position(ref, got), ignore_binder_names=True, ignore_nondep=True)
+        return "another type" if a[1] != b[1] else "names of universe parameters"
+    if a[0] == b[0]:
+        return "equal"
+    return "order of universe parameters" if sorted(map(str, ref["params"])) == sorted(map(str, got["params"])) else "other universe parameters"
+
+
 def compare(reference, commands, verify):
     out, extra, pending = {}, [], {}
     indexed = {}
@@ -303,7 +323,9 @@ def audit_types(file, mod, wrong, cmds, reference):
     kernel = {id_names[json_key(k["id"])]:k for k in checks}
     if set(kernel)!=wrong or len(kernel)!=len(checks):
         raise ValueError("incomplete kernel type comparison")
-    return classify_types(records,kernel,positions,failed)
+    lean_records = {r["name"]: r for r in reference}
+    return [dict(row, difference=verdict(lean_records[row["name"]], records[row["name"]]))
+            for row in classify_types(records,kernel,positions,failed)]
 
 
 def report(file, exe, mathlib=None, evidence=None, trust_olean=False, *, reference=None, command_log=None):
