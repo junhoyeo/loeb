@@ -8,3 +8,10 @@ theorem last (p : Prop) (h : p) : p := by grind
 theorem filtered (l : List Nat) (p : Nat → Bool) : (l.filter p).length ≤ l.length := by induction l with grind
 -- The default value of an argument calls `omega`; the command itself has no compiled syntax.
 theorem finIndex (l : List Nat) (n : Fin l.length) : l[n.val] = l.get n := rfl
+-- `grind` sees the annotation that `have` and `suffices` leave on the goal, so it does not introduce.
+theorem afterHave (l : List Nat) (h : ∀ x ∈ l, x = 1) : ∀ x ∈ l, x + 0 = 1 := by
+  have : ∀ x ∈ l, x = 1 := h
+  grind
+theorem inSuffices (l : List Nat) (h : ∀ x ∈ l, x = 1) : ∀ x ∈ l, x + 0 = 1 := by
+  suffices h2 : ∀ x ∈ l, x = 1 by grind
+  exact h

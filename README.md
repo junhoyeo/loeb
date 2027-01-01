@@ -455,7 +455,8 @@ Other limits:
   when they read it: its bounds, tag, size, text and backward pointers, but
   not that a pointer leads to the start of an object. Damage in a part that is
   never read is not reported. `loeb-replay-olean` checks the whole file first.
-- A compiled tactic such as `omega` runs Lean's own code. The state of that
+- A compiled tactic such as `omega` runs Lean's own code, from `.ir` files that
+  are checked in the same way, object by object when they are read. The state of that
   code after Lean's initializers is kept in `$XDG_CACHE_HOME/loeb`, or
   `~/.cache/loeb`, and only in a folder that no other user can open. Löb uses
   the file when the program, each module file of Lean that the state comes
