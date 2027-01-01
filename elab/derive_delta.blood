@@ -16,7 +16,7 @@ priv fn derive_def_clause(mut s: State, decl: u64, clause: u64) fails { ElabErro
         let point = save(mut s)?
         let pending = s.terms_elab.pending.len()
         let holes = s.terms_elab.named_holes.len()
-        let result = try derive_delta(mut s, decl, stx, s.scope.noncomputable, true)
+        let result = try derive_delta(mut s, derive_delta_const(mut s, decl)?, stx, s.scope.noncomputable, true)
         s.terms_elab.pending.truncate(pending)
         s.terms_elab.named_holes.truncate(holes)
         let .Err(e) = result else { continue }
@@ -34,21 +34,26 @@ priv fn derive_def_clause(mut s: State, decl: u64, clause: u64) fails { ElabErro
 
 /// `deriving instance ... for ...` is delta deriving when one of the names is a definition.
 priv fn derive_def_command(mut s: State, stx: u64) -> bool fails { ElabError } {
-    let targets: Vec<u64> = []
+    // A term, or the name of a constant.
+    let targets: Vec<(u64, u64)> = []
     let definition = false
     for t in term_children(s, s.stx_arg(stx, 5)) {
         if command_atom(s, t) == "," { continue }
-        if !(s.stx[t].node is .Ident { .. }) { fail .Unsupported("deriving instance for a term") }
+        if !(s.stx[t].node is .Ident { .. }) { definition = true; targets.push((t, 0)); continue }
         let n = command_resolve_unique(mut s, t)?
         if find_const(mut s, n)? is .Some(id) && s.env.consts[id].kind is .Definition { .. } { definition = true }
-        targets.push(n)
+        targets.push((0, n))
     }
     if !definition { return false }
     let classes = term_children(s, s.stx_arg(stx, 3))
-    for n in targets {
+    for (t, n) in targets {
+        let levels = s.terms_elab.level_names.clone()
+        defer s.terms_elab.level_names = levels
+        s.terms_elab.level_names = s.scope.universes.clone()
+        let decl = if t == 0 { derive_delta_const(mut s, n)? } else { elab_term_and_synthesize(mut s, t, .None)? }
         let i: u64 = 0
         while i < classes.len() {
-            derive_delta(mut s, n, s.stx_arg(classes[i], 1), s.scope.noncomputable || command_present(s, s.stx_arg(stx, 1)), false)?
+            derive_delta(mut s, decl, s.stx_arg(classes[i], 1), s.scope.noncomputable || command_present(s, s.stx_arg(stx, 1)), false)?
             i += 2
         }
     }
@@ -64,9 +69,18 @@ priv fn command_source_text(s: State, stx: u64) -> str {
     }
 }
 
-/// `processDefDeriving` for a constant with its own universe parameters. The class of a clause can
-/// name the parameters of the definition, `named`. The one of `deriving instance` cannot.
-priv fn derive_delta(mut s: State, name: u64, class_stx: u64, noncomputable: bool, named: bool) fails { ElabError } {
+/// A definition with its own universe parameters.
+priv fn derive_delta_const(mut s: State, name: u64) -> u64 fails { ElabError } {
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("missing definition to derive for") }
+    s.terms.mk(.Const { name, levels: s.terms.list([s.terms.level(.Param(n)) for n in s.env.consts[id].params]) })
+}
+
+/// `processDefDeriving` for a definition, or one applied to some of its arguments. The class of a
+/// clause can name the parameters of the definition, `named`. The one of `deriving instance` cannot,
+/// but both it and the definition can use the section variables.
+priv fn derive_delta(mut s: State, target_term: u64, class_stx: u64, noncomputable: bool, named: bool) fails { ElabError } {
+    let decl = meta_whnf_core(mut s, target_term, .SemiReducible, false)?
+    let .Const { name, levels: own } = s.terms.at(s.terms.head(decl)) else { fail .Message { text: "failed to delta derive instance, not a constant", pos: s.stx[class_stx].start } }
     let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("missing definition to derive for") }
     let .Definition { value, .. } = s.env.consts[id].kind else { fail .Message { text: "failed to delta derive instance, not a definition", pos: s.stx[class_stx].start } }
     let ctx = s.ctx
@@ -89,14 +103,14 @@ priv fn derive_delta(mut s: State, name: u64, class_stx: u64, noncomputable: boo
         s.scope.proof_index = proof_index
         s.terms_elab.rec_name = rec_name
     }
-    s.ctx = 0
+    if named { s.ctx = 0 }
     s.terms_elab.rec_name = .None
     s.terms_elab.level_names = s.scope.universes.clone()
     let is_private = command_project(s.names, name) == s.name("_private")
     // The body of the instance is as visible as the body of the definition.
     s.matching.private_aux = s.scope.module_mode && (is_private || s.scope.unexposed.contains(name) || s.modules.hidden_bodies.contains(name))
-    let decl = s.terms.mk(.Const { name, levels: s.terms.list([s.terms.level(.Param(n)) for n in s.env.consts[id].params]) })
-    let body = value
+    let body = s.terms.instantiate_params(value, s.env.consts[id].params, s.terms.list_at(own))
+    body = meta_beta_apps(mut s.terms, body, s.terms.args(decl))
     while s.terms.at(body) is .Lam { name: user, info, ty, body: rest } {
         let x = s.push_local(LocalDecl { name: if named { user } else { derive_delta_fresh(mut s, user) }, info, ty })
         decl = s.terms.mk(.App { fun: decl, arg: x })
@@ -120,7 +134,7 @@ priv fn derive_delta(mut s: State, name: u64, class_stx: u64, noncomputable: boo
     s.scope.proof_owner = 0
     s.scope.proof_index = 1
     let depth = meta_enter_depth(mut s, false)
-    let wrapped = try instance_wrap(mut s, inst, ty, false)
+    let wrapped: Result<Option<u64>, ElabError> = if instance_wraps(mut s, "") { try instance_wrap(mut s, inst, ty, false) } else { .Ok(.Some(inst)) }
     meta_leave_depth(mut s, depth)
     let result = match wrapped { .Ok(.Some(v)) => v, .Ok(.None) => fail .Unsupported("instance wrapping"), .Err(e) => fail e.clone() }
     let _ = command_proof_aux(mut s, target, ty, result, target, s.scope.proof_index)?
