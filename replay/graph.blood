@@ -20,8 +20,12 @@ pub struct Graph {
     /// Every constant to admit, the module's and the needed imports, each after the ones it uses.
     order: Vec<u64> = [],
     order_set: Set<u64> = Set.new(),
-    /// `unsafe` and `partial` declarations: counted, not checked.
-    skipped: Map<u64, str> = Map.new(),
+    /// The `unsafe` and `partial` definitions. They can use themselves and each other.
+    unsafe_defs: Vec<u64> = [],
+    /// Those that use each other, at the first of them, where the kernel admits the whole block.
+    /// `DefinitionVal.all` is no help: Lean's kernel does not read it, and in the definitions of
+    /// Mathlib's `compile_inductive` it has the names of the inductive types.
+    blocks: Map<u64, Vec<u64>> = Map.new(),
     /// Constants that could not be read, and why.
     unreadable: Map<u64, str> = Map.new(),
     /// The constants each one uses directly. An inductive type lists those of its constructors.
@@ -113,25 +117,22 @@ priv fn uses(mut s: loeb.elab.State, c: loeb.elab.ConstInfo) -> Vec<u64> fails {
 }
 
 /// Read `name` and what it uses, and so on. A constant that cannot be read is remembered with
-/// its reason; an `unsafe` or `partial` one is not read further.
+/// its reason.
 priv fn decode(mut g: Graph, mut s: loeb.elab.State, name: u64) {
     let todo: Vec<u64> = [name]
     while !todo.is_empty() {
         let n = todo.pop() ?? name
-        if g.deps.contains(n) || g.unreadable.contains(n) || g.skipped.contains(n) { continue }
+        if g.deps.contains(n) || g.unreadable.contains(n) { continue }
         let found = try { loeb.elab.find_const(mut s, n)? }
         if found is .Err(e) { g.unreadable.insert(n, describe(e)); continue }
         let .Ok(.Some(id)) = found else { g.unreadable.insert(n, "not in the module or its imports"); continue }
-        if s.env.consts[id].safety != .Safe {
-            g.skipped.insert(n, if s.env.consts[id].safety is .Unsafe { "unsafe" } else { "partial" })
-            continue
-        }
         let c = s.env.consts[id].clone()
         let deps = try { uses(mut s, c)? }
         if deps is .Err(e) { g.unreadable.insert(n, describe(e)); continue }
         let .Ok(ds) = deps else { continue }
         for d in ds { todo.push(d) }
         g.deps.insert(n, move ds)
+        if c.kind is .Definition { .. } && c.safety != .Safe { g.unsafe_defs.push(n) }
         // The kernel makes the recursors of the block; bridge.blood reads their stored types.
         // The kernel adds the quotient group at once; bridge.blood reads each of its four.
         if c.kind is .Quot {
@@ -155,9 +156,65 @@ priv fn decode(mut g: Graph, mut s: loeb.elab.State, name: u64) {
     }
 }
 
+/// Find the blocks: the strongly connected components of the unsafe and partial definitions, with
+/// Tarjan's algorithm. The first member then lists what all members use, and the others list it.
+priv fn find_blocks(mut g: Graph) {
+    let nodes: Set<u64> = Set.new()
+    for n in g.unsafe_defs { let _ = nodes.insert(n) }
+    let index: Map<u64, u64> = Map.new()
+    let low: Map<u64, u64> = Map.new()
+    let open: Vec<u64> = []
+    let is_open: Set<u64> = Set.new()
+    let found: Vec<Vec<u64>> = []
+    for root in g.unsafe_defs {
+        if index.contains(root) { continue }
+        let stack: Vec<Frame> = [Frame { name: root }]
+        while !stack.is_empty() {
+            let last = stack.len()-1
+            let n = stack[last].name
+            if !index.contains(n) {
+                stack[last].deps = [d for d in g.deps.get_cloned(n) ?? [] if nodes.contains(d)]
+                low.insert(n, index.len())
+                index.insert(n, index.len())
+                open.push(n)
+                let _ = is_open.insert(n)
+            }
+            let next = stack[last].next
+            if next < stack[last].deps.len() {
+                let d = stack[last].deps[next]
+                // A dependency that is visited here comes back to this place with its own result.
+                if !index.contains(d) { stack.push(Frame { name: d }); continue }
+                if is_open.contains(d) { low.insert(n, std.num.min(low.get_cloned(n) ?? 0, low.get_cloned(d) ?? 0)) }
+                stack[last].next += 1
+                continue
+            }
+            stack.truncate(last)
+            if low.get_cloned(n) != index.get_cloned(n) { continue }
+            let block: Vec<u64> = []
+            loop {
+                let m = open.pop() ?? n
+                let _ = is_open.remove(m)
+                block.push(m)
+                if m == n { break }
+            }
+            block.sort()
+            found.push(move block)
+        }
+    }
+    for block in found {
+        let used: Set<u64> = Set.new()
+        for m in block { for d in g.deps.get_cloned(m) ?? [] { if !block.contains(d) { let _ = used.insert(d) } } }
+        let deps = used.items_view().to_vec()
+        deps.sort()
+        g.deps.insert(block[0], move deps)
+        for m in block[1..].to_vec() { g.deps.insert(m, [block[0]]) }
+        g.blocks.insert(block[0], block.clone())
+    }
+}
+
 /// Put `name` into the order after everything it uses. A cycle marks its member unreadable.
 priv fn place(mut g: Graph, mut mark: Map<u64,u8>, name: u64) {
-    if g.unreadable.contains(name) || g.skipped.contains(name) || mark.contains(name) { return }
+    if g.unreadable.contains(name) || mark.contains(name) { return }
     let stack: Vec<Frame> = [Frame { name, deps: g.deps.get_cloned(name) ?? Vec.new<u64>() }]
     mark.insert(name, 1)
     while !stack.is_empty() {
@@ -167,7 +224,7 @@ priv fn place(mut g: Graph, mut mark: Map<u64,u8>, name: u64) {
         if next < count {
             stack[last].next += 1
             let d = stack[last].deps[next]
-            if g.unreadable.contains(d) || g.skipped.contains(d) { continue }
+            if g.unreadable.contains(d) { continue }
             let m = mark.get_view(d) ?? 0
             if m == 0 {
                 mark.insert(d, 1)
@@ -212,6 +269,7 @@ pub fn Graph.build(mut s: loeb.elab.State, target: u64, trust_import_axioms: boo
     for n in loeb.elab.module_constant_names(mut s,target)? { g.own.push(n); let _ = g.own_set.insert(n) }
     let own = g.own.clone()
     for n in own { decode(mut g, mut s, n) }
+    find_blocks(mut g)
     let mark: Map<u64,u8> = Map.new()
     for n in own { place(mut g, mut mark, n) }
     let sorry = s.name("sorryAx")
