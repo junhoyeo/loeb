@@ -13,3 +13,6 @@ theorem t5 (a b c : Nat) (h₁ : a = b) (h₂ : b = c) (h₃ : c = 0) (h₄ : a 
 theorem t6 (p q r s : Prop) (h₁ : p ∧ (q ∨ r)) (h₂ : ¬ q) (h₃ : r → s) : s ∧ r := by simp_all
 theorem t7 (p q : Nat → Prop) (h₁ : ∀ x, p x → q x) (h₂ : p 0) (h₃ : p 1 ∧ True) : q 0 ∧ q 1 := by simp_all
 theorem t8 (a b : Nat) (h₁ : a = b) (h₂ : b = 2 ∧ a = 2) (P : Nat → Prop) (h₃ : P (a + b)) : P 4 := by simp_all
+theorem w5 (x : Nat) (h : 0 < x) : x.pred.succ = x := by
+  have := Nat.succ_pred_eq_of_pos h
+  simp_all
