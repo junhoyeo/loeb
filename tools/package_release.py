@@ -17,11 +17,14 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     path = args.out / f"{name}.tar.gz"
 
-    # Include the two portable adapters, never a locally linked loeb-worker.
+    # Include the portable adapters (4.35.0 and 4.37.1), never a locally linked loeb-worker.
     with tarfile.open(path, "w:gz") as archive:
         archive.add(args.binary, f"{name}/loeb")
         for file in ("LICENSE", "NOTICE", "README.md", "runtime/compiled/FileRuntime.olean",
-                     "runtime/compiled/TacticAdapter.olean", "examples/project/lakefile.toml",
+                     "runtime/compiled/TacticAdapter.olean",
+                     "runtime/compiled/v4.37.1/FileRuntime.olean",
+                     "runtime/compiled/v4.37.1/TacticAdapter.olean",
+                     "examples/project/lakefile.toml",
                      "examples/project/lean-toolchain"):
             archive.add(file, f"{name}/{file}")
         for folder in ("examples", "examples/project", "examples/project/Fixture"):

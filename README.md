@@ -24,7 +24,7 @@ settings from `lakefile.lean` and adds native support for more Mathlib tactics.
 [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
 as pinned in [package.blood](package.blood). With the Blood launcher, run
 `blood toolchain install 0.0.28` first. `audit` and `import` need no other
-packages. `check` reads Lean's compiled library and needs Lean 4.35.0
+packages. `check` reads Lean's compiled library and needs Lean 4.35.0 or 4.37.1
 through `elan`.
 
 ```sh
@@ -180,11 +180,11 @@ cd loeb-0.4.0-macos-arm64
 ```
 
 Use `./loeb` from the extracted directory, or add that directory to `PATH`.
-Keep `runtime/compiled/{FileRuntime,TacticAdapter}.olean` with the binary.
-The archives run compiled tactics in the Blood VM. They omit `loeb-worker`
-because it links to a machine-specific Lean installation. To build this
-optional worker from source, install Lean 4.35.0 through `elan` and run
-`sh runtime/live/bundle.sh` in the repository root.
+Keep `runtime/compiled/` (the 4.35.0 and 4.37.1 adapter `.olean` files) with
+the binary. The archives run compiled tactics in the Blood VM. They omit
+`loeb-worker` because it links to a machine-specific Lean installation. To
+build this optional worker from source, install Lean 4.35.0 and/or 4.37.1
+through `elan` and run `sh runtime/live/bundle.sh` in the repository root.
 
 The macOS binary is signed ad hoc. The release build does not use an Apple
 Developer ID certificate or submit binaries for notarization.
@@ -287,8 +287,8 @@ proof can report an accepted replay. Semantic findings have a separate path.
 
 `loeb check FILE.lean` elaborates a Lean 4 file and gives every declaration
 to the kernel. It reads the imports of the file as the `.olean` files that
-Lean 4.35.0 compiled, so it needs that toolchain through `elan`, and for a
-project its built packages. `loeb check DIR` checks a folder or a Lake project.
+Lean 4.35.0 (`.olean` v2) or 4.37.1 (`.olean` v4) compiled, so it needs the
+project's toolchain through `elan`, and for a project its built packages. `loeb check DIR` checks a folder or a Lake project.
 Löb reads `lakefile.toml` and can extract static package and library settings
 from `lakefile.lean` without running it. Use `-D NAME=VALUE` for options that
 need to be supplied manually. `--search DIR` adds a folder of compiled modules.
@@ -595,12 +595,12 @@ Other limits:
   reverse-edge traversal if any non-standard axiom or `sorryAx` is reachable).
   `loeb check --deep` rechecks every imported proof body.
 - When built locally via `sh runtime/live/bundle.sh`, `runtime/compiled/loeb-worker`
-  runs compiled tactics in a separate Lean 4.35.0 process. It uses
-  `/usr/bin/sandbox-exec` on macOS or `/usr/bin/bwrap` on Linux when available.
-  Without the platform helper, the worker runs without that sandbox. Pass
-  `--pure` or set `LOEB_WORKER=0` to force the pure-Blood VM. Prebuilt release
-  tarballs omit `loeb-worker` because it dynamically links a machine-specific
-  Lean 4.35.0 `leanshared` rpath.
+  (and `runtime/compiled/v4.37.1/loeb-worker` for 4.37.1) runs compiled tactics
+  in a separate Lean process. It uses `/usr/bin/sandbox-exec` on macOS or
+  `/usr/bin/bwrap` on Linux when available. Without the platform helper, the
+  worker runs without that sandbox. Pass `--pure` or set `LOEB_WORKER=0` to
+  force the pure-Blood VM. Prebuilt release tarballs omit `loeb-worker` because
+  it dynamically links a machine-specific Lean `leanshared` rpath.
 - The Lean side of compiled tactics is in `runtime/compiled`. The program looks
   for it in `LOEB_RUNTIME_DIR` if that is set, then beside the program, then
   beside the folder of the program. It never looks in the current folder, which

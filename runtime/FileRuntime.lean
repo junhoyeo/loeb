@@ -52,9 +52,19 @@ def runAt (s : Session) (pos : Nat) (action : Command.CommandElabM Unit) : IO Se
   | .error err => throw (IO.userError (← err.toMessageData.toString))
   | .ok (_, cmd) => return {s with cmd := ← settle cmd}
 
+/-- Normalize syntax shapes that changed between Lean 4.35.0 and 4.37.1. -/
+private def normalizeCommand (stx : Syntax) : Syntax :=
+  if stx.getKind == ``Parser.Command.variable && stx.getNumArgs == 2 && Lean.versionString != "4.35.0" then
+    match stx with
+    | .node info k #[kw, binders] => .node info k #[mkNullNode, kw, binders]
+    | _ => stx
+  else stx
+
 /-- `Command.elabCommandTopLevel` without the linters. They run after the command, and Lean
     discards the environment that they return. -/
 def replay (s : Session) (pos : Nat) (stx : Syntax) : IO Session := runAt s pos <| withRef stx do
+  if stx.getKind == ``Parser.Command.moduleDoc then return
+  let stx := normalizeCommand stx
   let text := stx.getSubstring? (withLeading := false) (withTrailing := false)
   Command.withInitQuotContext (text.map (hash ·.toString.trimAscii.copy)) do
     Command.elabCommand stx
@@ -66,7 +76,8 @@ def addVariables (s : Session) (pos : Nat) (stx : Syntax) (scope : Nat) : IO Ses
   let text := stx.getSubstring? (withLeading := false) (withTrailing := false)
   Command.withInitQuotContext (text.map (hash ·.toString.trimAscii.copy)) do
     modify ({ · with nextMacroScope := scope })
-    for binder in stx[1].getArgs do
+    let binders := if stx.getNumArgs == 3 then stx[2] else stx[1]
+    for binder in binders.getArgs do
       let ids ← Command.getBracketedBinderIds binder
       let uids ← ids.mapM (withFreshMacroScope ∘ MonadQuotation.addMacroScope)
       Command.modifyScope fun scope =>

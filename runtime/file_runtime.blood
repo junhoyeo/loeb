@@ -124,20 +124,44 @@ priv fn fr_io(mut vm:loeb.rt.Vm,fun:str,move xs:Vec<loeb.rt.Value>) -> loeb.rt.V
     v
 }
 
+/// Detect the `.olean` format version (`4` for Lean 4.37.1, `2` for Lean 4.35.0) for this file.
+priv fn fr_olean_version(rt:FileRuntime,s:State) -> u8 needs {std.sys.Fs} {
+    let v = state_olean_version(s)
+    if v != 2 || !s.modules.images.is_empty() { return v }
+    for dir in rt.search {
+        let p = "$dir/Init/Prelude.olean"
+        if (try std.sys.Fs.exists(p)) is .Ok(true) {
+            if (try {
+                let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(p),std.sys.OpenHow.Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.read_exact_at(fd,0,6)?
+            }) is .Ok(hdr) && hdr.len() >= 6 && hdr[5] == 4 { return 4 }
+            return 2
+        }
+    }
+    2
+}
+
 /// The Lean side of the bridge belongs to the program: it is never taken from the folder of the
 /// project that is checked. `runtime/compiled` is beside the program or beside its build folder.
-priv fn fr_bundle() -> str needs {std.sys.Fs,std.sys.Env,std.os.Libc} fails {loeb.rt.RtError} {
-    if std.sys.Env.var("LOEB_RUNTIME_DIR") is .Some(dir) { return dir }
+priv fn fr_bundle(olean_ver:u8 = 2) -> str needs {std.sys.Fs,std.sys.Env,std.os.Libc} fails {loeb.rt.RtError} {
+    let sub = if olean_ver == 4 { "/v4.37.1" } else { "" }
+    if std.sys.Env.var("LOEB_RUNTIME_DIR") is .Some(dir) {
+        if olean_ver == 4 && (try std.sys.Fs.exists("$dir/v4.37.1/FileRuntime.olean")) is .Ok(true) { return "$dir/v4.37.1" }
+        return dir
+    }
     let path = try { std.sys.Fs.resolve(std.os.self_path()?)? } catch { _ => fail .Missing("the path of this program is unknown; set LOEB_RUNTIME_DIR") }
     let dir = std.path.parent(path) ?? "."
     for d in [dir.clone(),std.path.parent(dir) ?? "."] {
-        if (try std.sys.Fs.exists("$d/runtime/compiled/FileRuntime.olean")) is .Ok(true) { return "$d/runtime/compiled" }
+        if (try std.sys.Fs.exists("$d/runtime/compiled$sub/FileRuntime.olean")) is .Ok(true) { return "$d/runtime/compiled$sub" }
     }
-    fail .Missing("no runtime/compiled beside the program in $dir; set LOEB_RUNTIME_DIR")
+    fail .Missing("no runtime/compiled$sub beside the program in $dir; set LOEB_RUNTIME_DIR")
 }
 
-priv fn fr_roots(rt:FileRuntime) -> Vec<str> needs {std.sys.Fs,std.sys.Env,std.os.Libc} fails {loeb.rt.RtError} {
-    let bundle = if rt.bundle == "" { fr_bundle()? } else { rt.bundle.clone() }
+priv fn fr_roots(rt:FileRuntime,olean_ver:u8) -> Vec<str> needs {std.sys.Fs,std.sys.Env,std.os.Libc} fails {loeb.rt.RtError} {
+    let bundle = if rt.bundle == "" { fr_bundle(olean_ver)? }
+        else if olean_ver == 4 && !rt.bundle.ends_with("/v4.37.1") && (try std.sys.Fs.exists("${rt.bundle}/v4.37.1/FileRuntime.olean")) is .Ok(true) { "${rt.bundle}/v4.37.1" }
+        else { rt.bundle.clone() }
     let roots:Vec<str> = [bundle]
     roots.append_cloned(rt.search)
     roots
@@ -169,7 +193,9 @@ priv fn fr_start(mut rt:FileRuntime,s:State,use_saved:bool = true)
     needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
     // Bundled code is loaded from a separate search root. The module under
     // elaboration is never added to the interpreted environment.
-    let roots = fr_roots(rt)?
+    let olean_ver = fr_olean_version(rt,s)
+    rt.vm.olean_ver = olean_ver
+    let roots = fr_roots(rt,olean_ver)?
     let bundle = roots[0].clone()
     let ir_start = std.time.Timer.start()
     rt.vm.stdout_taken = true
@@ -525,7 +551,7 @@ priv fn fr_update(mut rt:FileRuntime,s:State,use_saved:bool = true)
 pub fn file_runtime_recover_heap(mut rt:FileRuntime,s:State) -> bool
     needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} {
     if !rt.restored { return false }
-    if (try fr_roots(rt)) is .Ok(roots) { loeb.rt.heap_remove(roots) }
+    if (try fr_roots(rt,fr_olean_version(rt,s))) is .Ok(roots) { loeb.rt.heap_remove(roots) }
     fr_reset_vm(mut rt)
     rt.blocked = .None
     let rebuilt = try fr_update(mut rt,s,false)
@@ -545,9 +571,11 @@ priv fn fr_worker_flush_undo(mut w:NativeWorker,mut rt:FileRuntime) needs { std.
     }
 }
 
-priv fn fr_worker_start(mut rt:FileRuntime, mut worker:Option<NativeWorker>, s:State, bin:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.os.Libc } fails { ElabError } {
+priv fn fr_worker_start(mut rt:FileRuntime, mut worker:Option<NativeWorker>, s:State, bin:str, olean_ver:u8) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.os.Libc } fails { ElabError } {
     let bundle = if rt.bundle == "" {
-        fr_bundle() catch { _ => fail .Unsupported("missing runtime/compiled bundle") }
+        fr_bundle(olean_ver) catch { _ => fail .Unsupported("missing runtime/compiled bundle") }
+    } else if olean_ver == 4 && !rt.bundle.ends_with("/v4.37.1") && (try std.sys.Fs.exists("${rt.bundle}/v4.37.1/FileRuntime.olean")) is .Ok(true) {
+        "${rt.bundle}/v4.37.1"
     } else { rt.bundle.clone() }
     let w = worker_spawn(bin)?
     let req = WireWrite {}
@@ -690,9 +718,13 @@ pub fn file_runtime_prepare(mut rt:FileRuntime, mut worker:Option<NativeWorker>,
     needs {std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {ElabError} {
     if rt.blocked is .Some(reason) {fail .Unsupported(reason.clone())}
     if worker.is_none() && rt.session.is_none() && !rt.pure_vm {
-        if worker_find_binary(rt.bundle) is .Some(bin) {
+        let olean_ver = fr_olean_version(rt,s)
+        let bundle = if rt.bundle == "" { (try fr_bundle(olean_ver)).ok() ?? "" }
+            else if olean_ver == 4 && !rt.bundle.ends_with("/v4.37.1") && (try std.sys.Fs.exists("${rt.bundle}/v4.37.1/FileRuntime.olean")) is .Ok(true) { "${rt.bundle}/v4.37.1" }
+            else { rt.bundle.clone() }
+        if worker_find_binary(bundle, olean_ver) is .Some(bin) {
             let start = std.time.Timer.start()
-            let started = try fr_worker_start(mut rt, mut worker, s, bin)
+            let started = try fr_worker_start(mut rt, mut worker, s, bin, olean_ver)
             if started is .Err(e) {
                 file_runtime_unavailable(mut rt, command_status(e))
                 fail e.clone()
@@ -732,7 +764,7 @@ pub fn file_runtime_prepare(mut rt:FileRuntime, mut worker:Option<NativeWorker>,
     }
     let result = try { fr_update(mut rt,s,true)?; rt.vm.undo_begin()? }
     if result is .Err(_) && rt.restored {
-        if (try fr_roots(rt)) is .Ok(roots) { loeb.rt.heap_remove(roots) }
+        if (try fr_roots(rt,fr_olean_version(rt,s))) is .Ok(roots) { loeb.rt.heap_remove(roots) }
         fr_reset_vm(mut rt)
         result = try { fr_update(mut rt,s,false)?; rt.vm.undo_begin()? }
     }

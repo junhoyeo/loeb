@@ -57,6 +57,13 @@ priv fn lean_opcode(symbol: str) -> Option<u64> {
         "lean_mk_cases_on" => .Some(LEAN_OP+47),
         "lean_get_stdin" => .Some(LEAN_OP+43),
         "lean_get_stderr" => .Some(LEAN_OP+44),
+        "lean_mark_non_native_module" => .Some(LEAN_OP+48),
+        "lean_imported_consts_cache_new" => .Some(LEAN_OP+49),
+        "lean_imported_consts_find_entry_cached" => .Some(LEAN_OP+50),
+        "lean_imported_consts_find_mod_idx_cached" => .Some(LEAN_OP+51),
+        "lean_imported_extra_consts_find_entry_cached" => .Some(LEAN_OP+52),
+        "lean_imported_extra_consts_find_mod_idx_cached" => .Some(LEAN_OP+53),
+        "lean_expr_instantiate_level_params" => .Some(LEAN_OP+54),
         "lean_io_wait" => .Some(LEAN_OP+100),
         _ => .None,
     }
@@ -127,7 +134,36 @@ priv fn call_lean_extern(mut vm: Vm, id: u64, raw: [Value]) -> Value needs { Lea
             .Bits { .. } => fail .Panic,
         }
     }
-    if id == LEAN_OP+3 && args.len() == 1 { return vm.alloc(.String { text: "https://lean-lang.org/doc/reference/4.35.0/" }) }
+    if id == LEAN_OP+3 && args.len() == 1 {
+        let ver = if vm.olean_ver == 4 { "4.37.1" } else { "4.35.0" }
+        return vm.alloc(.String { text: "https://lean-lang.org/doc/reference/$ver/" })
+    }
+    if id == LEAN_OP+48 && args.len() == 1 { return .Tagged(0) }
+    if id == LEAN_OP+49 && args.is_empty() { return .Tagged(0) }
+    if (id == LEAN_OP+50 || id == LEAN_OP+52) && args.len() == 3 {
+        let sym = if id == LEAN_OP+50 { "lean_imported_consts_find_entry_core" } else { "lean_imported_extra_consts_find_entry_core" }
+        let fallback = if id == LEAN_OP+50 { "Lean.ImportedConsts.findEntryCore" } else { "Lean.ImportedConsts.findExtraEntryCore" }
+        let f = vm.ir.exports.get_cloned_str(sym) ?? vm.ir.names.of(fallback)
+        vm.inc(args[1],1)?
+        vm.inc(args[2],1)?
+        return LeanCall.call(mut vm,f,[args[1],args[2]])?
+    }
+    if (id == LEAN_OP+51 || id == LEAN_OP+53) && args.len() == 3 {
+        let sym = if id == LEAN_OP+51 { "lean_imported_consts_find_entry_core" } else { "lean_imported_extra_consts_find_entry_core" }
+        let fallback = if id == LEAN_OP+51 { "Lean.ImportedConsts.findEntryCore" } else { "Lean.ImportedConsts.findExtraEntryCore" }
+        let f = vm.ir.exports.get_cloned_str(sym) ?? vm.ir.names.of(fallback)
+        vm.inc(args[1],1)?
+        vm.inc(args[2],1)?
+        let res = LeanCall.call(mut vm,f,[args[1],args[2]])?
+        if res == .Tagged(0) { return .Tagged(0) }
+        let pair = vm.field(res,0)?
+        let idx = extern_nat(vm,vm.field(pair,1)?)?
+        vm.dec(res,1)?
+        return extern_box_nat(mut vm,idx.succ())
+    }
+    if id == LEAN_OP+54 && args.len() == 3 {
+        return lean_instantiate_level_params(mut vm,args[0],args[1],args[2])?
+    }
     if id == LEAN_OP+4 && args.is_empty() { return vm.alloc(.External { class: LEAN_OP+4,handle: 0 }) }
     if id == LEAN_OP+5 && args.len() == 1 { return .Tagged(0) }
     if id == LEAN_OP+6 && args.len() == 1 { return .Bits(1) }
@@ -176,4 +212,119 @@ priv fn lean_stream(mut vm: Vm, fd: u64, swap: Option<Value>) -> Value fails { R
     let .Some(old) = vm.streams[fd] else { fail .Panic }
     if swap is .Some(new) { vm.streams[fd] = .Some(new) } else { vm.inc(old,1)? }
     old
+}
+
+priv fn lean_instantiate_level_params(mut vm: Vm, e: Value, ps: Value, ls: Value) -> Value needs { LeanCall } fails { RtError } {
+    let memo: Map<u64,Value> = Map.new()
+    let out = try lean_inst_lvl_walk(mut vm,e,ps,ls,mut memo,0)
+    let dec_err: Option<RtError> = .None
+    for k in memo.keys_view() {
+        if memo.get_cloned(k) is .Some(v) {
+            if (try vm.dec(v,1)) is .Err(err) && dec_err.is_none() { dec_err = .Some(err) }
+        }
+    }
+    let val = out?
+    if dec_err is .Some(err) { fail err }
+    val
+}
+
+priv fn lean_inst_lvl_one(mut vm: Vm, u: Value, ps: Value, ls: Value) -> Value needs { LeanCall } fails { RtError } {
+    let f = vm.ir.names.of("Lean.Level.instantiateParams")
+    vm.inc(u,1)?
+    vm.inc(ps,1)?
+    vm.inc(ls,1)?
+    LeanCall.call(mut vm,f,[u,ps,ls])?
+}
+
+priv fn lean_inst_lvl_walk(mut vm: Vm, e: Value, ps: Value, ls: Value, mut memo: Map<u64,Value>, depth: u64) -> Value needs { LeanCall } fails { RtError } {
+    if vm.fuel == 0 || depth > 4096 { fail .Timeout }
+    vm.fuel -= 1
+    let data = expr_data(vm,e)?
+    // Bit 43 is `hasLevelParam`.
+    if (data >> 43) & 1 == 0 { return expr_copy(mut vm,e)? }
+    let id = vm.object_id(e)?
+    if memo.get_cloned(id) is .Some(r) { return expr_copy(mut vm,r)? }
+    let tag = vm.tag(e)?
+    let out = match tag {
+        3 => {
+            let u = vm.field(e,0)?
+            let u2 = lean_inst_lvl_one(mut vm,u,ps,ls)?
+            if u2 == u { vm.dec(u2,1)?; expr_copy(mut vm,e)? }
+            else { LeanCall.call(mut vm,vm.ir.names.of("Lean.Expr.sort._override"),[u2])? }
+        },
+        4 => {
+            let items = list_items(vm,vm.field(e,1)?)?
+            let changed = false
+            let mapped: Vec<Value> = Vec.with_capacity(items.len())
+            for u in items {
+                let u2 = lean_inst_lvl_one(mut vm,u,ps,ls)?
+                if u2 != u { changed = true }
+                mapped.push(u2)
+            }
+            if !changed {
+                for u2 in mapped { vm.dec(u2,1)? }
+                expr_copy(mut vm,e)?
+            } else {
+                let nl: Value = .Tagged(0)
+                let i = mapped.len()
+                while i > 0 { i -= 1; nl = vm.ctor(1,[mapped[i],nl],0)? }
+                let n = expr_copy(mut vm,vm.field(e,0)?)?
+                LeanCall.call(mut vm,vm.ir.names.of("Lean.Expr.const._override"),[n,nl])?
+            }
+        },
+        5 => {
+            let f0 = vm.field(e,0)?; let a0 = vm.field(e,1)?
+            let f1 = lean_inst_lvl_walk(mut vm,f0,ps,ls,mut memo,depth+1)?
+            let a1 = try lean_inst_lvl_walk(mut vm,a0,ps,ls,mut memo,depth+1)
+            let .Ok(a1) = a1 else { vm.dec(f1,1)?; fail a1.err() ?? .Panic }
+            if f1 == f0 && a1 == a0 { vm.dec(f1,1)?; vm.dec(a1,1)?; expr_copy(mut vm,e)? }
+            else { expr_smart(mut vm,5,[f1,a1])? }
+        },
+        6 | 7 => {
+            let t0 = vm.field(e,1)?; let b0 = vm.field(e,2)?
+            let t1 = lean_inst_lvl_walk(mut vm,t0,ps,ls,mut memo,depth+1)?
+            let b1 = try lean_inst_lvl_walk(mut vm,b0,ps,ls,mut memo,depth+1)
+            let .Ok(b1) = b1 else { vm.dec(t1,1)?; fail b1.err() ?? .Panic }
+            if t1 == t0 && b1 == b0 { vm.dec(t1,1)?; vm.dec(b1,1)?; expr_copy(mut vm,e)? }
+            else {
+                let n = expr_copy(mut vm,vm.field(e,0)?)?
+                let bi = vm.scalar(e,3,8,1)?
+                expr_smart(mut vm,tag,[n,t1,b1,.Bits(bi)])?
+            }
+        },
+        8 => {
+            let t0 = vm.field(e,1)?; let v0 = vm.field(e,2)?; let b0 = vm.field(e,3)?
+            let t1 = lean_inst_lvl_walk(mut vm,t0,ps,ls,mut memo,depth+1)?
+            let v1 = try lean_inst_lvl_walk(mut vm,v0,ps,ls,mut memo,depth+1)
+            let .Ok(v1) = v1 else { vm.dec(t1,1)?; fail v1.err() ?? .Panic }
+            let b1 = try lean_inst_lvl_walk(mut vm,b0,ps,ls,mut memo,depth+1)
+            let .Ok(b1) = b1 else { vm.dec(t1,1)?; vm.dec(v1,1)?; fail b1.err() ?? .Panic }
+            if t1 == t0 && v1 == v0 && b1 == b0 { vm.dec(t1,1)?; vm.dec(v1,1)?; vm.dec(b1,1)?; expr_copy(mut vm,e)? }
+            else {
+                let n = expr_copy(mut vm,vm.field(e,0)?)?
+                let nd = vm.scalar(e,4,8,1)?
+                expr_smart(mut vm,8,[n,t1,v1,b1,.Bits(nd)])?
+            }
+        },
+        10 => {
+            let b0 = vm.field(e,1)?
+            let b1 = lean_inst_lvl_walk(mut vm,b0,ps,ls,mut memo,depth+1)?
+            if b1 == b0 { vm.dec(b1,1)?; expr_copy(mut vm,e)? }
+            else { let m = expr_copy(mut vm,vm.field(e,0)?)?; expr_smart(mut vm,10,[m,b1])? }
+        },
+        11 => {
+            let b0 = vm.field(e,2)?
+            let b1 = lean_inst_lvl_walk(mut vm,b0,ps,ls,mut memo,depth+1)?
+            if b1 == b0 { vm.dec(b1,1)?; expr_copy(mut vm,e)? }
+            else {
+                let n = expr_copy(mut vm,vm.field(e,0)?)?
+                let idx = expr_copy(mut vm,vm.field(e,1)?)?
+                expr_smart(mut vm,11,[n,idx,b1])?
+            }
+        },
+        _ => expr_copy(mut vm,e)?,
+    }
+    vm.inc(out,1)?
+    memo.insert(id,out)
+    out
 }
