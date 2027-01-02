@@ -1,0 +1,94 @@
+namespace loeb.elab
+
+/// pushCore of Mathlib's `push`, for a constant other than `Not`, which has rules of its own.
+priv fn push_const(mut s: State, name: u64, e: u64) -> TacticSimpStep fails { ElabError } {
+    tactic_simp_index(mut s)?
+    let set = TacticSimpSet { push: .Some(name) }
+    set.config.zeta = false
+    set.config.proj = false
+    set.config.discharge_depth = 0
+    for i in 0..s.modules.extensions.push_rules.len() {
+        let (scope,entry) = s.modules.extensions.push_rules[i].clone()
+        let .Theorem { origin, proof, levels, priority, keys, perm, inv, rfl, backward_rfl, .. } = move entry else { continue }
+        if scope != 0 && !s.scope.scoped.contains(scope) { continue }
+        let path = imported_instance_path(mut s,keys)?
+        tactic_index_insert(mut set.pre,path,TacticIndexedRule { index: set.thms.len(),scope: tactic_local_scope(),priority })
+        set.thms.push(TacticSimpThm { proof,params: levels,priority,perm,rfl: rfl || (backward_rfl && tactic_use_backward(mut s)),origin: .Decl { name: origin,inv } })
+    }
+    tactic_simp_run(mut s,e,mut set)?
+}
+
+/// pushStep: rewrite a term with the head `name`, and then visit the result again.
+priv fn push_step(mut s: State, name: u64, e: u64, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    if push_head(s,whnf(mut s,e,.Reducible)?) != .Some(PushHead.Const { name }) { return .None }
+    tactic_simp_rewrite(mut s,e,mut set,false)?
+}
+
+/// mkAppOptM at reducible transparency. None when Lean throws.
+priv fn tactic_app_opt(mut s: State, name: str, xs: Vec<Option<u64>>) -> Option<u64> fails { ElabError } {
+    let scope = meta_enter_depth(mut s,false)
+    defer meta_leave_depth(mut s,scope)
+    let fun = term_const(mut s,s.name(name),[],0)?
+    let ty = infer_type(mut s,fun)?
+    let args: Vec<u64> = []
+    let insts: Vec<u64> = []
+    for x in xs {
+        if !(s.terms.at(ty) is .Pi) { ty = whnf(mut s,ty,.SemiReducible)? }
+        let .Pi { name: n,info,ty: dom,body } = s.terms.at(ty) else { return .None }
+        let arg = if x is .Some(given) {
+            if !is_def_eq(mut s,dom,infer_type(mut s,given)?,.Reducible)? { return .None }
+            given
+        } else {
+            let m = mk_mvar(mut s,dom,if info == .InstImplicit { MVarKind.Synthetic } else { MVarKind.Natural },n)?
+            if info == .InstImplicit { insts.push(m) }
+            m
+        }
+        args.push(arg)
+        ty = s.terms.instantiate(body,[arg])
+    }
+    for m in insts {
+        let dom = instantiate_mvars(mut s,infer_type(mut s,m)?)?
+        let .Some(v) = synth_instance(mut s,dom)? else { return .None }
+        if s.mvars[tactic_id(s,m)?].value.is_none() && !assign(mut s,m,v)? { return .None }
+    }
+    let r = instantiate_mvars(mut s,s.terms.apps(fun,args))?
+    if tactic_assignable(s,r) { .None } else { .Some(r) }
+}
+
+priv fn cancel_same(mut s: State, a: u64, b: u64) -> bool fails { ElabError } {
+    let scope = meta_enter_depth(mut s,false)
+    defer meta_leave_depth(mut s,scope)
+    is_def_eq(mut s,a,b,.Reducible)?
+}
+
+/// tryCancelPair: a proof of `inv f = g` for `f : x ⟶ y` and `g : y ⟶ z`.
+priv fn cancel_pair(mut s: State, c: u64, x: u64, y: u64, z: u64, f: u64, g: u64) -> Option<u64> fails { ElabError } {
+    if !cancel_same(mut s,z,x)? { return .None }
+    let .Some(inv) = tactic_app_opt(mut s,"CategoryTheory.inv",[.Some(c),.None,.Some(x),.Some(y),.Some(f),.None])? else { return .None }
+    let head = s.name("CategoryTheory.inv")
+    let a = push_const(mut s,head,inv)?
+    let b = push_const(mut s,head,g)?
+    if !cancel_same(mut s,a.expr,b.expr)? { return .None }
+    let left = a.proof ?? tactic_mk_refl(mut s,inv)?
+    let .Some(h) = b.proof else { return .Some(tactic_mk_trans(mut s,left,tactic_mk_refl(mut s,g)?)?) }
+    let (ty,p,q) = tactic_proof_eq(mut s,h)?
+    .Some(tactic_mk_trans(mut s,left,tactic_mk_symm(mut s,[ty,p,q],h)?)?)
+}
+
+/// cancelIsoSimproc: `f ≫ g` and `f ≫ g ≫ h` where `g` is the inverse of `f`.
+priv fn cancel_iso(mut s: State, e: u64) -> Option<TacticSimpStep> fails { ElabError } {
+    let .Some(a) = tactic_app_of(mut s,e,"CategoryTheory.CategoryStruct.comp",7) else { return .None }
+    let prefix = "Mathlib.Tactic.CategoryTheory.CancelIso.hom_inv_id_of_eq"
+    let base: Vec<Option<u64>> = [.Some(a[0]),.None,.Some(a[2]),.Some(a[3]),.Some(a[5]),.None]
+    if tactic_app_of(mut s,a[6],"CategoryTheory.CategoryStruct.comp",7) is .Some(b) {
+        let .Some(h) = cancel_pair(mut s,a[0],a[2],a[3],b[3],a[5],b[5])? else { return .None }
+        base.append_copy([.Some(b[5]),.Some(h),.None,.Some(b[6])])
+        let .Some(proof) = tactic_app_opt(mut s,"${prefix}_assoc",base)? else { fail .Unsupported("simproc: cancelIso (application)") }
+        return .Some(TacticSimpStep { expr: b[6],proof: .Some(proof),done: true })
+    }
+    let .Some(h) = cancel_pair(mut s,a[0],a[2],a[3],a[4],a[5],a[6])? else { return .None }
+    base.append_copy([.Some(a[6]),.Some(h)])
+    let .Some(proof) = tactic_app_opt(mut s,prefix,base)? else { fail .Unsupported("simproc: cancelIso (application)") }
+    let .Some(id) = tactic_app_opt(mut s,"CategoryTheory.CategoryStruct.id",[.Some(a[0]),.Some(a[1]),.Some(a[2])])? else { fail .Unsupported("simproc: cancelIso (identity)") }
+    .Some(TacticSimpStep { expr: id,proof: .Some(proof),done: true })
+}
