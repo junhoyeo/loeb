@@ -48,16 +48,16 @@ Across 1,600 kernel-checked theorems (200 per tactic), native Blood tactics fini
 
 ## Semantic proof auditing: catch redefined literals, hidden axioms, and spec drift
 
-A valid Lean proof does not prove that a theorem says what it looks like. A local instance can silently redefine `7`, `+`, or `<` so `(7 : Nat) = 0` checks cleanly with `rfl` and zero axioms.
+A valid Lean proof does not prove that a theorem says what it looks like. A local instance can silently redefine `1`, `+`, or `<` so `(0 : Nat) = 1` checks cleanly with `rfl` and zero axioms.
 
 **`loeb audit` catches it** — along with hidden axioms and definition drift (`--against`) — locally from a standard `lean4export` file, without running the author's Lean project:
 
-[![Lean accepts 7 = 0, Löb flags it](.github/assets/audit-7-equals-0.png)](https://loeb.sh/#audit)
+[![Lean accepts 0 = 1, Löb flags it](.github/assets/audit-0-equals-1.png)](https://loeb.sh/#audit)
 
-Try it directly on the repo fixture ([Samples.lean](reference/audit/Samples.lean)):
+Try it directly on the repo fixture ([ZeroIsOne.lean](site/proofs/ZeroIsOne.lean)):
 
 ```sh
-.build/loeb audit reference/audit/numeral.ndjson --decl AuditDemo.numeral
+.build/loeb audit site/proofs/ZeroIsOne.ndjson --decl zeroIsOne
 ```
 
 ```text
@@ -67,13 +67,16 @@ Blood replay: accepted — checked proof and dependencies
 Statement comparison: not requested
 Meaning: 1 different, 0 unresolved, 1 matched
 
-type.arg[1] · OfNat.ofNat · different
-  expected: 7
+type.arg[2] · OfNat.ofNat · different
+  expected: 1
   actual: 0
-  instance: AuditDemo.shifted
-  → Nat literal: OfNat.ofNat at index 7 should denote 7
+  instance: trick
+  → Nat literal: OfNat.ofNat at index 1 should denote 1
   → unfold OfNat.ofNat
-  → unfold AuditDemo.shifted
+  → unfold trick
+  → project OfNat[0]
+  → unfold OfNat.ofNat
+  → unfold instOfNatNat
   → project OfNat[0]
   → Selected application reduces to 0
 ```

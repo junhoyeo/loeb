@@ -12,7 +12,7 @@ const site = path.resolve(__dirname, '../../site');
 const read = name => fs.readFileSync(path.join(site, name), 'utf8');
 const policy = JSON.parse(read('vercel.json')).headers[0].headers.find(h => h.key === 'Content-Security-Policy').value;
 const pages = { '/': 'index.html', '/compatibility': 'compatibility.html' };
-const verdicts = { Mismatch: 'type mismatch', Unequal: 'type mismatch', SevenIsZero: '1 different', FiveIsTwo: '1 different', FourBelowTwo: '1 different' };
+const verdicts = { Mismatch: 'type mismatch', Unequal: 'type mismatch', ZeroIsOne: '1 different', FiveIsTwo: '1 different', FourBelowTwo: '1 different' };
 
 async function open(browser, errors, options = {}) {
   const page = await (await browser.newContext(options)).newPage();
