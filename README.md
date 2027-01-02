@@ -36,7 +36,7 @@ curl -fsSL https://loeb.sh/install.sh | sh
 
 ---
 
-## Native Blood tactics beat Lean by 1.49×
+## Native tactic engine: 18 arithmetic & algebraic tactics in Blood
 
 Löb runs **18 arithmetic and algebraic tactics natively in Blood** — including `omega`, `linarith`, `nlinarith`, `bound`, `norm_num`, `positivity`, `ring`, `ring_nf`, `field_simp`, `gcongr`, `convert`, `convert_to`, and `norm_cast` inside `conv` — with zero VM startups. Unsupported tactics fall back to a pure-Blood VM (`--pure`) or an optional OS-sandboxed worker, and **every returned proof term is verified by Löb's kernel**.
 
@@ -46,7 +46,7 @@ Across 1,600 kernel-checked theorems (200 per tactic), native Blood tactics fini
 
 ---
 
-## Lean accepts `7 = 0`. Löb flags it.
+## Semantic proof auditing: catch redefined literals, hidden axioms, and spec drift
 
 A valid Lean proof does not prove that a theorem says what it looks like. A local instance can silently redefine `7`, `+`, or `<` so `(7 : Nat) = 0` checks cleanly with `rfl` and zero axioms.
 
