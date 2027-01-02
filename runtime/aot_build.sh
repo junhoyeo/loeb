@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build a program of this repository with Lean's own code translated, see runtime/aot.md.
-# usage: runtime/aot_build.sh [ENTRY] [OUTPUT], from the root of the repository.
+# usage: runtime/aot_build.sh [ENTRY] [OUTPUT] [TARGET], from the root of the repository.
 # LEAN_LIB is the lib/lean directory of Lean 4.35.0. AOT_MATHLIB=1 also translates the tactics of
 # Mathlib, Batteries, Aesop and Qq, which must be in LEAN_PATH. The source tree with the generated files is
 # .build/aot, so the working tree does not change.
@@ -27,4 +27,7 @@ rsync -c "$tree/new/"*.blood "$tree/src/runtime/"
 rm -rf "$tree/new"
 case $out in /*) ;; *) out=$root/$out ;; esac
 cd "$tree/src"
-${BLOOD:-blood} build "$entry" --release -o "$out"
+target=${3:-}
+set -- build "$entry" --release -o "$out"
+if [ -n "$target" ]; then set -- "$@" --target "$target"; fi
+${BLOOD:-blood} "$@"
