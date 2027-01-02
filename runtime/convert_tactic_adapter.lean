@@ -65,8 +65,18 @@ structure AuxTheorem where
 
 def AuxTheorem.toDeclaration (d : AuxTheorem) : Declaration :=
   if d.cached >= 2 then
-    .defnDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value, hints := .abbrev, safety := .safe}
-  else .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value}
+    if d.cached == 2 && d.data[0]? == some 3 then
+      .opaqueDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value, isUnsafe := false, all := [d.name]}
+    else
+      let hints : ReducibilityHints :=
+        if d.cached == 2 then
+          match d.data[0]? with
+          | some 1 => .regular (d.data[1]?.getD 0).toUInt32
+          | some 2 => .opaque
+          | _ => .abbrev
+        else .abbrev
+      .defnDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value, hints, safety := .safe, all := [d.name]}
+  else .thmDecl {name := d.name, levelParams := d.levelParams, type := d.type, value := d.value, all := [d.name]}
 
 /-- Scope at the source position, passed independently from the command's environment. -/
 structure DispatchScope where
