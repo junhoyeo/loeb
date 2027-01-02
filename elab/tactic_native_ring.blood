@@ -1038,3 +1038,247 @@ priv fn native_ring_run(mut s: State, mut f: TacticFrame, stx: u64, bang: bool) 
     let proof = native_ring_prove_eq(mut s, mut cache, eq_args[0], eq_args[1], eq_args[2], bang, stx)?
     native_close_goal(mut s, mut f, g, proof, stx)?
 }
+
+// ------------------------------------------------------------ ring_nf / ring1_nf
+
+priv const RING_NF_POST_LEMMAS: [str; 5] = [
+    "add_zero", "mul_one", "pow_one",
+    "Mathlib.Tactic.RingNF.mul_neg", "Mathlib.Tactic.RingNF.add_neg",
+]
+
+priv const RING_NF_PRE_LEMMAS: [str; 8] = [
+    "Mathlib.Tactic.RingNF.nat_rawCast_0",
+    "Mathlib.Tactic.RingNF.nat_rawCast_1",
+    "Mathlib.Tactic.RingNF.nat_rawCast_2",
+    "Mathlib.Tactic.RingNF.int_rawCast_neg",
+    "Mathlib.Tactic.RingNF.nnrat_rawCast",
+    "Mathlib.Tactic.RingNF.rat_rawCast_neg",
+    "Mathlib.Tactic.RingNF.add_assoc_rev",
+    "Mathlib.Tactic.RingNF.mul_assoc_rev",
+]
+
+priv fn ring_nf_cleanup_set(mut s: State) -> TacticSimpSet fails { ElabError } {
+    tactic_simp_index(mut s)?
+    let set = TacticSimpSet { env: false }
+    for nm in RING_NF_POST_LEMMAS {
+        let cname = s.name(nm)
+        if find_const(mut s, cname)?.is_some() {
+            match try tactic_simp_add_const(mut s, cname, false, true, 1000, mut set) {
+                .Ok(_) | .Err(_) => {},
+            }
+        }
+    }
+    for nm in RING_NF_PRE_LEMMAS {
+        let cname = s.name(nm)
+        if find_const(mut s, cname)?.is_some() {
+            match try tactic_simp_add_const(mut s, cname, false, false, 1000, mut set) {
+                .Ok(_) | .Err(_) => {},
+            }
+        }
+    }
+    set
+}
+
+priv fn ring_nf_is_ring_op(s: State, e: u64) -> bool {
+    let head = s.terms.head(e)
+    let .Const { name, .. } = s.terms.at(head) else { return false }
+    match s.names.show(name) {
+        "HAdd.hAdd" | "Add.add" | "Nat.add" | "Int.add"
+        | "HSub.hSub" | "Sub.sub" | "Int.sub"
+        | "HMul.hMul" | "Mul.mul" | "Nat.mul" | "Int.mul"
+        | "HPow.hPow" | "Pow.pow" | "Nat.pow" | "Int.pow"
+        | "Neg.neg" | "Int.neg"
+        | "Inv.inv" | "HDiv.hDiv" | "Div.div"
+        | "HSMul.hSMul" | "SMul.smul" => true,
+        _ => false,
+    }
+}
+
+/// Normalize a single ring expression `e` using Horner normal form + SOP cleanup, sharing `arena`
+/// across the whole `ring_nf` pass so atoms (including under `!`) get a single consistent ordering.
+priv fn ring_nf_eval_one(mut s: State, mut cache: Map<u64, u64>, mut arena: RingArena, mut clean_set: TacticSimpSet, e0: u64, stx: u64) -> Option<TacticSimpStep> fails { ElabError } {
+    let e = instantiate_mvars(mut s, e0)?
+    let w = whnf(mut s, e, .Reducible)?
+    if !ring_nf_is_ring_op(s, w) && !nn_looks_numeric(s, w) { return .None }
+    let ty = instantiate_mvars(mut s, infer_type(mut s, w)?)?
+    let ctx_res = try ring_mk_ctx(mut s, mut cache, ty, stx)
+    let .Ok(c) = ctx_res else { return .None }
+    // If `w` is only a numeral/constant, only normalize if `ring_try_derive_const` simplifies it
+    // (avoid rewriting bare `0`/`1`/`n` literals unnecessarily).
+    if !ring_nf_is_ring_op(s, w) {
+        if !(w != e || s.terms.args(w).len() > 0) { return .None }
+    }
+    let eval_res = try ring_eval(mut s, mut cache, mut arena, c, w, stx)
+    let .Ok((sid, pf_horner)) = eval_res else { return .None }
+    let horner_e = ring_sum_expr(arena, sid)
+    let step1 = TacticSimpStep { expr: horner_e, proof: .Some(pf_horner) }
+    let step2 = tactic_simp_run(mut s, horner_e, mut clean_set)?
+    let combined = tactic_trans(mut s, step1, step2)?
+    if combined.expr == e { return .None }
+    .Some(combined)
+}
+
+/// Recursively walk `e`, normalizing commutative (semi)ring subexpressions via Horner + SOP cleanup.
+priv fn ring_nf_walk(mut s: State, mut cache: Map<u64, u64>, mut arena: RingArena, mut clean_set: TacticSimpSet, e0: u64, stx: u64) -> TacticSimpStep fails { ElabError } {
+    s.tick()?
+    let e = instantiate_mvars(mut s, e0)?
+    let w = whnf(mut s, e, .Reducible)?
+    if ring_nf_is_ring_op(s, w) {
+        let sub_step = ring_nf_walk_args(mut s, mut cache, mut arena, mut clean_set, w, true, stx)?
+        let cur = sub_step.expr
+        if ring_nf_eval_one(mut s, mut cache, mut arena, mut clean_set, cur, stx)? is .Some(r_step) {
+            return tactic_trans(mut s, sub_step, r_step)?
+        }
+        return sub_step
+    }
+    if s.terms.at(w) is .App { .. } {
+        return ring_nf_walk_args(mut s, mut cache, mut arena, mut clean_set, w, false, stx)?
+    }
+    TacticSimpStep { expr: e }
+}
+
+/// Walk the arguments of an application `e`, preserving proofs and instances via `tactic_fun_info`.
+priv fn ring_nf_walk_args(mut s: State, mut cache: Map<u64, u64>, mut arena: RingArena, mut clean_set: TacticSimpSet, e: u64, inside_ring: bool, stx: u64) -> TacticSimpStep fails { ElabError } {
+    let head = s.terms.head(e)
+    let args = s.terms.args(e)
+    if args.is_empty() { return TacticSimpStep { expr: e } }
+    let infos = tactic_fun_info(mut s, head, .Some(args.len()))?
+    let step = TacticSimpStep { expr: head }
+    let prefix = head
+    for i in 0..args.len() {
+        let arg = args[i]
+        let full = s.terms.mk(.App { fun: prefix, arg })
+        let free = i < infos.len() && !infos[i].forward && !infos[i].prop && !infos[i].instance && !infos[i].decidable
+        if free {
+            let a_step = if inside_ring && ring_nf_is_ring_op(s, whnf(mut s, arg, .Reducible)?) {
+                // Keep outer ring structure intact for the enclosing `ring_eval`; only descend into non-ring atoms.
+                ring_nf_walk_args(mut s, mut cache, mut arena, mut clean_set, arg, true, stx)?
+            } else {
+                ring_nf_walk(mut s, mut cache, mut arena, mut clean_set, arg, stx)?
+            }
+            step = tactic_congr_pair(mut s, full, prefix, arg, step, a_step)?
+        } else {
+            step = tactic_congr_fixed(mut s, full, prefix, step, arg)?
+        }
+        prefix = full
+    }
+    step
+}
+
+/// Entry point for `ring_nf`, `ring_nf!`, `ring_nf at ...`, `ring1_nf`, and `conv => ring_nf`.
+priv fn native_ring_nf_run(mut s: State, mut f: TacticFrame, stx: u64, kind: str) fails { ElabError } {
+    if !native_has_const(mut s, "Mathlib.Tactic.Ring.of_eq")? {
+        fail .Unsupported("native ring_nf: Mathlib.Tactic.Ring not imported")
+    }
+    let is_conv = kind == "Mathlib.Tactic.RingNF.ringNFConv"
+    let is_ring1 = kind == "Mathlib.Tactic.RingNF.ring1NF"
+    let is_bang_macro = kind == "Mathlib.Tactic.RingNF.tacticRing_nf!__" || kind == "Mathlib.Tactic.RingNF.ringNF!"
+    let bang = is_bang_macro || (!is_bang_macro && tactic_arity(s, stx) > 1 && tactic_arity(s, s.stx_arg(stx, 1)) != 0)
+    let cfg_idx = if is_bang_macro { 1u64 } else { 2u64 }
+    if tactic_arity(s, stx) > cfg_idx {
+        let cfg = s.stx_arg(stx, cfg_idx)
+        if cfg != 0 && tactic_arity(s, s.stx_arg(cfg, 0)) != 0 {
+            fail .Unsupported("native ring_nf: custom config")
+        }
+    }
+    let clean_set = ring_nf_cleanup_set(mut s)?
+    let cache: Map<u64, u64> = Map.new()
+    let arena = RingArena { red: if bang { .SemiReducible } else { .Reducible } }
+
+    if is_conv {
+        let old_ctx = s.ctx
+        defer s.ctx = old_ctx
+        let g = conv_main(mut s, f, stx)?
+        let lhs = instantiate_mvars(mut s, conv_sides(mut s, g, stx)?.0)?
+        meta_begin(mut s)
+        defer meta_end(mut s)
+        let step = ring_nf_walk(mut s, mut cache, mut arena, mut clean_set, lhs, stx)?
+        if step.proof.is_none() && step.expr == lhs {
+            fail .Unsupported("native ring_nf conv: made no progress")
+        }
+        tactic_replace(mut f, [conv_apply_step(mut s, g, step, stx)?])
+        return
+    }
+
+    let g = tactic_main(s, f, stx)?
+    let d = s.mvars[tactic_id(s, g)?]
+    let old_ctx = s.ctx
+    defer s.ctx = old_ctx
+    s.ctx = d.ctx
+
+    if is_ring1 {
+        meta_begin(mut s)
+        defer meta_end(mut s)
+        let target = whnf(mut s, instantiate_mvars(mut s, d.ty)?, .Reducible)?
+        let .Some(eq_args) = tactic_app_of(mut s, target, "Eq", 3) else {
+            fail .Unsupported("native ring1_nf: target is not an equality")
+        }
+        let s1 = ring_nf_walk(mut s, mut cache, mut arena, mut clean_set, eq_args[1], stx)?
+        let s2 = ring_nf_walk(mut s, mut cache, mut arena, mut clean_set, eq_args[2], stx)?
+        if !is_def_eq(mut s, s1.expr, s2.expr, if bang { .SemiReducible } else { .Reducible })? {
+            fail .Unsupported("native ring1_nf: normal forms differ")
+        }
+        let p1 = tactic_eq_proof(mut s, eq_args[1], s1)?
+        let p2 = tactic_eq_proof(mut s, eq_args[2], s2)?
+        let eq_u = term_type_level(mut s, eq_args[0])?
+        let p2_sym = tactic_constant_app(mut s, "Eq.symm", [eq_u], [eq_args[0], eq_args[2], s2.expr, p2])?
+        let proof = tactic_constant_app(mut s, "Eq.trans", [eq_u], [eq_args[0], eq_args[1], s1.expr, eq_args[2], p1, p2_sym])?
+        native_close_goal(mut s, mut f, g, proof, stx)?
+        return
+    }
+
+    let loc_idx = if is_bang_macro { 2u64 } else { 3u64 }
+    let (hyp_ids, do_target) = if tactic_arity(s, stx) > loc_idx && tactic_arity(s, s.stx_arg(stx, loc_idx)) != 0 {
+        let loc = s.stx_arg(s.stx_arg(stx, loc_idx), 0)
+        tactic_simp_location(mut s, g, loc)?
+    } else {
+        (Vec.new<u64>(), true)
+    }
+
+    meta_begin(mut s)
+    defer meta_end(mut s)
+    let progressed = false
+    let names: Vec<u64> = []
+    let types: Vec<u64> = []
+    let values: Vec<u64> = []
+    let clear: Vec<u64> = []
+    for id in hyp_ids {
+        let hty = instantiate_mvars(mut s, s.fvars[id].ty)?
+        let step = ring_nf_walk(mut s, mut cache, mut arena, mut clean_set, hty, stx)?
+        if step.proof.is_none() && step.expr == hty { continue }
+        let eq_pf = tactic_eq_proof(mut s, hty, step)?
+        let new_pr = tactic_constant_app(mut s, "Eq.mp", [0], [hty, step.expr, eq_pf, s.terms.mk(.FVar { id })])?
+        names.push(s.fvars[id].name)
+        types.push(step.expr)
+        values.push(new_pr)
+        clear.push(id)
+    }
+    if !values.is_empty() {
+        let (sub, _) = tactic_assert_all(mut s, mut f, g, names, types, values, clear, stx)?
+        g = sub
+        s.ctx = s.mvars[tactic_id(s, g)?].ctx
+        progressed = true
+    }
+    if !do_target {
+        if !progressed { fail .Unsupported("native ring_nf: made no progress") }
+        tactic_replace(mut f, [g])
+        return
+    }
+    let target = instantiate_mvars(mut s, s.mvars[tactic_id(s, g)?].ty)?
+    let step = ring_nf_walk(mut s, mut cache, mut arena, mut clean_set, target, stx)?
+    if step.proof.is_none() && step.expr == target {
+        if progressed { tactic_replace(mut f, [g]); return }
+        fail .Unsupported("native ring_nf: made no progress")
+    }
+    // If the normalized target is a reflexive equality `a = a`, close it immediately (matching Mathlib's `ring_nf`).
+    if tactic_app_of(mut s, step.expr, "Eq", 3) is .Some(ea) && is_def_eq(mut s, ea[1], ea[2], if bang { .SemiReducible } else { .Reducible })? {
+        let refl_pf = native_eq_refl(mut s, ea[1])?
+        let proof = if step.proof is .Some(hp) {
+            tactic_constant_app(mut s, "Eq.mpr", [0], [target, step.expr, hp, refl_pf])?
+        } else { refl_pf }
+        native_close_goal(mut s, mut f, g, proof, stx)?
+        return
+    }
+    let sub = tactic_simp_retarget(mut s, g, target, step, stx)?
+    tactic_replace(mut f, [sub])
+}
