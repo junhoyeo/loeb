@@ -11,7 +11,7 @@ namespace loeb.elab
 // cleanly and falls through to the compiled Lean runtime.
 
 priv const OM_MAX_CONSTRAINTS: u64 = 256
-priv const OM_MAX_SPLITS: u64 = 4
+priv const OM_MAX_SPLITS: u64 = 8
 
 /// Sparse linear polynomial `∑ c_i * x_{v_i} + konst <= 0`, with `terms` sorted strictly
 /// descending by variable id `v` (matching `Init.Data.Int.Linear.Poly`).
@@ -46,6 +46,24 @@ priv enum OmExpr {
 @derive(Copy)
 priv struct OmBaseIneq { lhs: u64, rhs: u64, proof: u64 }
 
+/// Active case-split assumptions passed down recursive `om_derive_false` branches.
+priv struct OmAssums {
+    /// Active `Nat.sub` assumptions: `(a, b, is_ge, proof_of_branch)`.
+    sub_assums: Vec<(u64, u64, bool, u64)> = [],
+    /// Active `Int.natAbs` / `Int.toNat` sign assumptions: `(x, is_nonneg, proof_of_branch)`.
+    abs_assums: Vec<(u64, bool, u64)> = [],
+    /// Active `ite` / `dite` condition assumptions: `(cond, is_true, proof_of_branch)`.
+    ite_assums: Vec<(u64, bool, u64)> = [],
+}
+
+priv fn om_assums_clone(a: OmAssums) -> OmAssums {
+    OmAssums {
+        sub_assums: a.sub_assums.clone(),
+        abs_assums: a.abs_assums.clone(),
+        ite_assums: a.ite_assums.clone(),
+    }
+}
+
 priv struct OmBuilder {
     exprs: Vec<OmExpr> = [],
     /// Deduplicated `Int`-typed atoms (for `Nat` atoms `x`, stores `Int.ofNat x`).
@@ -55,8 +73,18 @@ priv struct OmBuilder {
     ineqs: Vec<OmBaseIneq> = [],
     /// Track `Nat.sub` pairs `(a, b)` encountered so we can split on `b <= a \/ a < b`.
     nat_subs: Vec<(u64, u64)> = [],
-    /// Track active `Nat.sub` assumptions: `(a, b, is_ge, proof_of_branch)`.
-    sub_assums: Vec<(u64, u64, bool, u64)> = [],
+    /// Track constant-divisor `Nat.div`/`Nat.mod` pairs `(a, k_expr, k_val)` (`k_val > 1`).
+    nat_divs: Vec<(u64, u64, std.bigint.BigInt)> = [],
+    /// Track constant-divisor `Int.ediv`/`Int.emod` pairs `(a, k_expr, k_val)` (`k_val > 1`).
+    int_divs: Vec<(u64, u64, std.bigint.BigInt)> = [],
+    /// Track `Int` terms `x` whose `Int.natAbs` needs `x ≤ ↑x.natAbs` and `-x ≤ ↑x.natAbs`.
+    nat_abs_bounds: Vec<u64> = [],
+    /// Track `Int` terms `x` under `Int.natAbs` / `Int.toNat` for case splitting `x < 0 ∨ 0 ≤ x`.
+    nat_abs_vars: Vec<u64> = [],
+    /// Track unseen `ite` / `dite` conditions `(cond, dec_inst)` inside terms.
+    ite_conds: Vec<(u64, u64)> = [],
+    /// Active case-split assumptions for this branch.
+    assums: OmAssums = OmAssums {},
 }
 
 // ------------------------------------------------------------ OmPoly arithmetic
@@ -324,6 +352,84 @@ priv fn om_mk_eq_trans(mut s: State, p1: u64, p2: u64, stx: u64) -> u64 fails { 
     native_mk_app(mut s, "Eq.trans", [p1, p2], stx)?
 }
 
+priv fn om_mk_nat_sub(mut s: State, x: u64, y: u64) -> u64 fails { ElabError } {
+    let nat_ty = meta_const(mut s, "Nat")
+    let i = tactic_constant_app(mut s, "instHSub", [0], [nat_ty, meta_const(mut s, "instSubNat")])?
+    tactic_constant_app(mut s, "HSub.hSub", [0, 0, 0], [nat_ty, nat_ty, nat_ty, i, x, y])?
+}
+
+priv fn om_mk_nat_mul(mut s: State, x: u64, y: u64) -> u64 fails { ElabError } {
+    let nat_ty = meta_const(mut s, "Nat")
+    let i = tactic_constant_app(mut s, "instHMul", [0], [nat_ty, meta_const(mut s, "instMulNat")])?
+    tactic_constant_app(mut s, "HMul.hMul", [0, 0, 0], [nat_ty, nat_ty, nat_ty, i, x, y])?
+}
+
+priv fn om_mk_nat_add(mut s: State, x: u64, y: u64) -> u64 fails { ElabError } {
+    let nat_ty = meta_const(mut s, "Nat")
+    let i = tactic_constant_app(mut s, "instHAdd", [0], [nat_ty, meta_const(mut s, "instAddNat")])?
+    tactic_constant_app(mut s, "HAdd.hAdd", [0, 0, 0], [nat_ty, nat_ty, nat_ty, i, x, y])?
+}
+
+priv fn om_mk_nat_div(mut s: State, x: u64, y: u64) -> u64 fails { ElabError } {
+    let nat_ty = meta_const(mut s, "Nat")
+    let i = tactic_constant_app(mut s, "instHDiv", [0], [nat_ty, meta_const(mut s, "Nat.instDiv")])?
+    tactic_constant_app(mut s, "HDiv.hDiv", [0, 0, 0], [nat_ty, nat_ty, nat_ty, i, x, y])?
+}
+
+priv fn om_mk_nat_mod(mut s: State, x: u64, y: u64) -> u64 fails { ElabError } {
+    let nat_ty = meta_const(mut s, "Nat")
+    let i = tactic_constant_app(mut s, "instHMod", [0], [nat_ty, meta_const(mut s, "Nat.instMod")])?
+    tactic_constant_app(mut s, "HMod.hMod", [0, 0, 0], [nat_ty, nat_ty, nat_ty, i, x, y])?
+}
+
+priv fn om_mk_int_div(mut s: State, x: u64, y: u64) -> u64 fails { ElabError } {
+    let int_ty = meta_const(mut s, "Int")
+    let i = tactic_constant_app(mut s, "instHDiv", [0], [int_ty, meta_const(mut s, "Int.instDiv")])?
+    tactic_constant_app(mut s, "HDiv.hDiv", [0, 0, 0], [int_ty, int_ty, int_ty, i, x, y])?
+}
+
+priv fn om_mk_int_mod(mut s: State, x: u64, y: u64) -> u64 fails { ElabError } {
+    let int_ty = meta_const(mut s, "Int")
+    let i = tactic_constant_app(mut s, "instHMod", [0], [int_ty, meta_const(mut s, "Int.instMod")])?
+    tactic_constant_app(mut s, "HMod.hMod", [0, 0, 0], [int_ty, int_ty, int_ty, i, x, y])?
+}
+
+priv fn om_record_ite(mut s: State, mut b: OmBuilder, cond: u64, inst: u64) fails { ElabError } {
+    if s.terms.facts_of(cond).loose != 0 { return }
+    let already = for p in b.ite_conds {
+        if p.0 == cond || is_def_eq(mut s, p.0, cond, .Reducible)? { break true }
+    } else { false }
+    if !already { b.ite_conds.push((cond, inst)) }
+}
+
+priv fn om_record_abs_var(mut s: State, mut b: OmBuilder, x: u64) fails { ElabError } {
+    let already = for v in b.nat_abs_vars {
+        if v == x || is_def_eq(mut s, v, x, .Reducible)? { break true }
+    } else { false }
+    if !already { b.nat_abs_vars.push(x) }
+}
+
+priv fn om_record_abs_bound(mut s: State, mut b: OmBuilder, x: u64) fails { ElabError } {
+    let already = for v in b.nat_abs_bounds {
+        if v == x || is_def_eq(mut s, v, x, .Reducible)? { break true }
+    } else { false }
+    if !already { b.nat_abs_bounds.push(x) }
+}
+
+priv fn om_record_nat_div(mut s: State, mut b: OmBuilder, x: u64, y: u64, dv: std.bigint.BigInt) fails { ElabError } {
+    let already = for p in b.nat_divs {
+        if p.2 == dv && (p.0 == x || is_def_eq(mut s, p.0, x, .Reducible)?) { break true }
+    } else { false }
+    if !already { b.nat_divs.push((x, y, dv.clone())) }
+}
+
+priv fn om_record_int_div(mut s: State, mut b: OmBuilder, x: u64, y: u64, dv: std.bigint.BigInt) fails { ElabError } {
+    let already = for p in b.int_divs {
+        if p.2 == dv && (p.0 == x || is_def_eq(mut s, p.0, x, .Reducible)?) { break true }
+    } else { false }
+    if !already { b.int_divs.push((x, y, dv.clone())) }
+}
+
 /// Lift a `Nat` expression `e : Nat` to `(int_term, om_expr, eq_proof : Int.ofNat e = int_term)`.
 priv fn om_parse_nat(mut s: State, mut b: OmBuilder, e0: u64, stx: u64) -> (u64, u64, u64) fails { ElabError } {
     s.tick()?
@@ -342,11 +448,100 @@ priv fn om_parse_nat(mut s: State, mut b: OmBuilder, e0: u64, stx: u64) -> (u64,
         let p1 = native_mk_app(mut s, "congrArg", [s.terms.mk(.Lam { name: s.name("z"), info: .Default, ty: meta_const(mut s, "Int"), body: om_mk_int_add(mut s, s.terms.mk(.BVar { index: 0 }), one_int)? }), x_eq], stx)?
         return (sum_int, oe, p1)
     }
+    if tactic_app_of(mut s, e, "Nat.pred", 1) is .Some(a) {
+        let one_nat = match_nat_lit(mut s, "1")
+        let sub_e = om_mk_nat_sub(mut s, a[0], one_nat)?
+        let p0 = native_mk_app(mut s, "congrArg", [meta_const(mut s, "Int.ofNat"), tactic_constant_app(mut s, "Nat.pred_eq_sub_one", [], [a[0]])?], stx)?
+        let (si, soe, seq) = om_parse_nat(mut s, mut b, sub_e, stx)?
+        return (si, soe, om_mk_eq_trans(mut s, p0, seq, stx)?)
+    }
+    if tactic_app_of(mut s, e, "Int.natAbs", 1) is .Some(a) {
+        let x = a[0]
+        if om_eval_int_const(mut s, x)? is .Some(z) {
+            let n = nbi_abs(z)
+            let it = native_ctor_int(mut s, n)?
+            let oe = om_push_expr(mut b, .Num { k: move n })
+            return (it, oe, native_eq_refl(mut s, it)?)
+        }
+        for aa in b.assums.abs_assums {
+            if aa.0 == x || is_def_eq(mut s, aa.0, x, .Reducible)? {
+                if aa.1 {
+                    let p0 = tactic_constant_app(mut s, "Int.natAbs_of_nonneg", [], [x, aa.2])?
+                    let (xi, xoe, xeq) = om_parse_int(mut s, mut b, x, stx)?
+                    return (xi, xoe, om_mk_eq_trans(mut s, p0, xeq, stx)?)
+                } else {
+                    let zero_int = native_ctor_int(mut s, nbi_zero())?
+                    let hle = tactic_constant_app(mut s, "Int.le_of_lt", [], [x, zero_int, aa.2])?
+                    let p0 = tactic_constant_app(mut s, "Int.ofNat_natAbs_of_nonpos", [], [x, hle])?
+                    let (xi, xoe, xeq) = om_parse_int(mut s, mut b, x, stx)?
+                    let neg_int = om_mk_int_neg(mut s, xi)?
+                    let oe = om_push_expr(mut b, .Neg { a: xoe })
+                    let neg_fn = s.terms.mk(.Lam { name: s.name("z"), info: .Default, ty: meta_const(mut s, "Int"), body: om_mk_int_neg(mut s, s.terms.mk(.BVar { index: 0 }))? })
+                    let p1 = native_mk_app(mut s, "congrArg", [neg_fn, xeq], stx)?
+                    return (neg_int, oe, om_mk_eq_trans(mut s, p0, p1, stx)?)
+                }
+            }
+        }
+        om_record_abs_bound(mut s, mut b, x)?
+        om_record_abs_var(mut s, mut b, x)?
+    }
+    if tactic_app_of(mut s, e, "Int.toNat", 1) is .Some(a) {
+        let x = a[0]
+        if om_eval_int_const(mut s, x)? is .Some(z) {
+            let n = if nbi_is_neg(z) { nbi_zero() } else { z.clone() }
+            let it = native_ctor_int(mut s, n)?
+            let oe = om_push_expr(mut b, .Num { k: move n })
+            return (it, oe, native_eq_refl(mut s, it)?)
+        }
+        for aa in b.assums.abs_assums {
+            if aa.0 == x || is_def_eq(mut s, aa.0, x, .Reducible)? {
+                if aa.1 {
+                    let p0 = tactic_constant_app(mut s, "Int.toNat_of_nonneg", [], [x, aa.2])?
+                    let (xi, xoe, xeq) = om_parse_int(mut s, mut b, x, stx)?
+                    return (xi, xoe, om_mk_eq_trans(mut s, p0, xeq, stx)?)
+                } else {
+                    let zero_int = native_ctor_int(mut s, nbi_zero())?
+                    let hle = tactic_constant_app(mut s, "Int.le_of_lt", [], [x, zero_int, aa.2])?
+                    let eq0 = tactic_constant_app(mut s, "Int.toNat_of_nonpos", [], [x, hle])?
+                    let p0 = native_mk_app(mut s, "congrArg", [meta_const(mut s, "Int.ofNat"), eq0], stx)?
+                    let oe = om_push_expr(mut b, .Num { k: nbi_zero() })
+                    return (zero_int, oe, p0)
+                }
+            }
+        }
+        om_record_abs_var(mut s, mut b, x)?
+    }
     let head = s.terms.head(e)
     if s.terms.at(head) is .Const { name, .. } {
         let fnm = s.names.show(name)
         let a = s.terms.args(e)
         let k = a.len()
+        if (fnm == "ite" || fnm == "dite") && k == 5 && tactic_is_const(mut s, a[0], "Nat") {
+            let cond = a[1]
+            let inst = a[2]
+            let t_br = a[3]
+            let e_br = a[4]
+            let one_lvl = s.terms.level(.Succ { of: 0 })
+            for ia in b.assums.ite_assums {
+                if ia.0 == cond || is_def_eq(mut s, ia.0, cond, .Reducible)? {
+                    let (br, p_ite) = if fnm == "ite" {
+                        if ia.1 {
+                            (t_br, tactic_constant_app(mut s, "ite_eq_left", [one_lvl], [cond, inst, ia.2, a[0], t_br, e_br])?)
+                        } else {
+                            (e_br, tactic_constant_app(mut s, "ite_eq_right", [one_lvl], [cond, inst, ia.2, a[0], t_br, e_br])?)
+                        }
+                    } else if ia.1 {
+                        (meta_beta_apps(mut s.terms, t_br, [ia.2]), tactic_constant_app(mut s, "dite_eq_left", [one_lvl], [cond, inst, ia.2, a[0], t_br, e_br])?)
+                    } else {
+                        (meta_beta_apps(mut s.terms, e_br, [ia.2]), tactic_constant_app(mut s, "dite_eq_right", [one_lvl], [cond, inst, ia.2, a[0], t_br, e_br])?)
+                    }
+                    let p0 = native_mk_app(mut s, "congrArg", [meta_const(mut s, "Int.ofNat"), p_ite], stx)?
+                    let (bi, boe, beq) = om_parse_nat(mut s, mut b, br, stx)?
+                    return (bi, boe, om_mk_eq_trans(mut s, p0, beq, stx)?)
+                }
+            }
+            om_record_ite(mut s, mut b, cond, inst)?
+        }
         if (fnm == "HAdd.hAdd" && k == 6) || (fnm == "Add.add" && k == 4) || (fnm == "Nat.add" && k == 2) {
             let x = a[k - 2]
             let y = a[k - 1]
@@ -379,11 +574,73 @@ priv fn om_parse_nat(mut s: State, mut b: OmBuilder, e0: u64, stx: u64) -> (u64,
                 return (prod_int, oe, p1)
             }
         }
+        if (fnm == "HDiv.hDiv" && k == 6) || (fnm == "Div.div" && k == 4) || (fnm == "Nat.div" && k == 2) {
+            let x = a[k - 2]
+            let y = a[k - 1]
+            if om_eval_nat_const(mut s, y)? is .Some(dv) {
+                if om_eval_nat_const(mut s, x)? is .Some(xv) {
+                    let qv = if dv.is_zero() { nbi_zero() } else { xv.div(dv) ?? nbi_zero() }
+                    let it = native_ctor_int(mut s, qv)?
+                    let oe = om_push_expr(mut b, .Num { k: move qv })
+                    return (it, oe, native_eq_refl(mut s, it)?)
+                }
+                if dv.is_zero() {
+                    let zero_int = native_ctor_int(mut s, nbi_zero())?
+                    let oe = om_push_expr(mut b, .Num { k: nbi_zero() })
+                    let p0 = native_mk_app(mut s, "congrArg", [meta_const(mut s, "Int.ofNat"), tactic_constant_app(mut s, "Nat.div_zero", [], [x])?], stx)?
+                    return (zero_int, oe, p0)
+                }
+                if dv == nbi_one() {
+                    let p0 = native_mk_app(mut s, "congrArg", [meta_const(mut s, "Int.ofNat"), tactic_constant_app(mut s, "Nat.div_one", [], [x])?], stx)?
+                    let (xi, xoe, xeq) = om_parse_nat(mut s, mut b, x, stx)?
+                    return (xi, xoe, om_mk_eq_trans(mut s, p0, xeq, stx)?)
+                }
+                let canon = om_mk_nat_div(mut s, x, y)?
+                om_record_nat_div(mut s, mut b, x, y, dv)?
+                let of_nat = tactic_constant_app(mut s, "Int.ofNat", [], [canon])?
+                let oe = om_intern_atom(mut s, mut b, of_nat, .Some(canon))?
+                return (of_nat, oe, native_eq_refl(mut s, of_nat)?)
+            }
+        }
+        if (fnm == "HMod.hMod" && k == 6) || (fnm == "Mod.mod" && k == 4) || (fnm == "Nat.mod" && k == 2) {
+            let x = a[k - 2]
+            let y = a[k - 1]
+            if om_eval_nat_const(mut s, y)? is .Some(dv) {
+                if om_eval_nat_const(mut s, x)? is .Some(xv) {
+                    let rv = if dv.is_zero() { xv.clone() } else { xv.rem(dv) ?? xv.clone() }
+                    let it = native_ctor_int(mut s, rv)?
+                    let oe = om_push_expr(mut b, .Num { k: move rv })
+                    return (it, oe, native_eq_refl(mut s, it)?)
+                }
+                if dv.is_zero() {
+                    let p0 = native_mk_app(mut s, "congrArg", [meta_const(mut s, "Int.ofNat"), tactic_constant_app(mut s, "Nat.mod_zero", [], [x])?], stx)?
+                    let (xi, xoe, xeq) = om_parse_nat(mut s, mut b, x, stx)?
+                    return (xi, xoe, om_mk_eq_trans(mut s, p0, xeq, stx)?)
+                }
+                if dv == nbi_one() {
+                    let zero_int = native_ctor_int(mut s, nbi_zero())?
+                    let oe = om_push_expr(mut b, .Num { k: nbi_zero() })
+                    let p0 = native_mk_app(mut s, "congrArg", [meta_const(mut s, "Int.ofNat"), tactic_constant_app(mut s, "Nat.mod_one", [], [x])?], stx)?
+                    return (zero_int, oe, p0)
+                }
+                let canon = om_mk_nat_mod(mut s, x, y)?
+                om_record_nat_div(mut s, mut b, x, y, dv)?
+                let of_nat = tactic_constant_app(mut s, "Int.ofNat", [], [canon])?
+                let oe = om_intern_atom(mut s, mut b, of_nat, .Some(canon))?
+                return (of_nat, oe, native_eq_refl(mut s, of_nat)?)
+            }
+        }
         if (fnm == "HSub.hSub" && k == 6) || (fnm == "Sub.sub" && k == 4) || (fnm == "Nat.sub" && k == 2) {
             let x = a[k - 2]
             let y = a[k - 1]
+            if om_eval_nat_const(mut s, x)? is .Some(xv) && om_eval_nat_const(mut s, y)? is .Some(yv) {
+                let sv = if xv < yv { nbi_zero() } else { xv.sub(yv) }
+                let it = native_ctor_int(mut s, sv)?
+                let oe = om_push_expr(mut b, .Num { k: move sv })
+                return (it, oe, native_eq_refl(mut s, it)?)
+            }
             // Check if a case split assumption for `x - y` is active.
-            for sa in b.sub_assums {
+            for sa in b.assums.sub_assums {
                 if (sa.0 == x && sa.1 == y) || (is_def_eq(mut s, sa.0, x, .Reducible)? && is_def_eq(mut s, sa.1, y, .Reducible)?) {
                     if sa.2 {
                         // `y <= x`: `Int.ofNat (x - y) = Int.ofNat x - Int.ofNat y`
@@ -407,7 +664,9 @@ priv fn om_parse_nat(mut s: State, mut b: OmBuilder, e0: u64, stx: u64) -> (u64,
                 }
             }
             // Record unseen `Nat.sub` for potential case-splitting.
-            let already = for p in b.nat_subs { if p.0 == x && p.1 == y { break true } } else { false }
+            let already = for p in b.nat_subs {
+                if (p.0 == x && p.1 == y) || (is_def_eq(mut s, p.0, x, .Reducible)? && is_def_eq(mut s, p.1, y, .Reducible)?) { break true }
+            } else { false }
             if !already { b.nat_subs.push((x, y)) }
         }
     }
@@ -431,11 +690,52 @@ priv fn om_parse_int(mut s: State, mut b: OmBuilder, e0: u64, stx: u64) -> (u64,
     if tactic_app_of(mut s, e, "Nat.cast", 3) is .Some(a) && tactic_is_const(mut s, a[0], "Int") {
         return om_parse_nat(mut s, mut b, a[2], stx)?
     }
+    if tactic_app_of(mut s, e, "NatCast.natCast", 3) is .Some(a) && tactic_is_const(mut s, a[0], "Int") {
+        return om_parse_nat(mut s, mut b, a[2], stx)?
+    }
+    if tactic_app_of(mut s, e, "Int.negSucc", 1) is .Some(a) {
+        let p0 = tactic_constant_app(mut s, "Int.negSucc_eq", [], [a[0]])?
+        let (xi, xoe, xeq) = om_parse_nat(mut s, mut b, a[0], stx)?
+        let one_int = native_ctor_int(mut s, nbi_one())?
+        let sum_int = om_mk_int_add(mut s, xi, one_int)?
+        let neg_int = om_mk_int_neg(mut s, sum_int)?
+        let one_oe = om_push_expr(mut b, .Num { k: nbi_one() })
+        let sum_oe = om_push_expr(mut b, .Add { a: xoe, b: one_oe })
+        let oe = om_push_expr(mut b, .Neg { a: sum_oe })
+        let f_lam = s.terms.mk(.Lam { name: s.name("z"), info: .Default, ty: meta_const(mut s, "Int"), body: om_mk_int_neg(mut s, om_mk_int_add(mut s, s.terms.mk(.BVar { index: 0 }), one_int)?)? })
+        let p1 = native_mk_app(mut s, "congrArg", [f_lam, xeq], stx)?
+        return (neg_int, oe, om_mk_eq_trans(mut s, p0, p1, stx)?)
+    }
     let head = s.terms.head(e)
     if s.terms.at(head) is .Const { name, .. } {
         let fnm = s.names.show(name)
         let a = s.terms.args(e)
         let k = a.len()
+        if (fnm == "ite" || fnm == "dite") && k == 5 && tactic_is_const(mut s, a[0], "Int") {
+            let cond = a[1]
+            let inst = a[2]
+            let t_br = a[3]
+            let e_br = a[4]
+            let one_lvl = s.terms.level(.Succ { of: 0 })
+            for ia in b.assums.ite_assums {
+                if ia.0 == cond || is_def_eq(mut s, ia.0, cond, .Reducible)? {
+                    let (br, p_ite) = if fnm == "ite" {
+                        if ia.1 {
+                            (t_br, tactic_constant_app(mut s, "ite_eq_left", [one_lvl], [cond, inst, ia.2, a[0], t_br, e_br])?)
+                        } else {
+                            (e_br, tactic_constant_app(mut s, "ite_eq_right", [one_lvl], [cond, inst, ia.2, a[0], t_br, e_br])?)
+                        }
+                    } else if ia.1 {
+                        (meta_beta_apps(mut s.terms, t_br, [ia.2]), tactic_constant_app(mut s, "dite_eq_left", [one_lvl], [cond, inst, ia.2, a[0], t_br, e_br])?)
+                    } else {
+                        (meta_beta_apps(mut s.terms, e_br, [ia.2]), tactic_constant_app(mut s, "dite_eq_right", [one_lvl], [cond, inst, ia.2, a[0], t_br, e_br])?)
+                    }
+                    let (bi, boe, beq) = om_parse_int(mut s, mut b, br, stx)?
+                    return (bi, boe, om_mk_eq_trans(mut s, p_ite, beq, stx)?)
+                }
+            }
+            om_record_ite(mut s, mut b, cond, inst)?
+        }
         if (fnm == "Neg.neg" && k == 3) || (fnm == "Int.neg" && k == 1) {
             let (xi, xoe, xeq) = om_parse_int(mut s, mut b, a[k - 1], stx)?
             let neg_int = om_mk_int_neg(mut s, xi)?
@@ -482,6 +782,48 @@ priv fn om_parse_int(mut s: State, mut b: OmBuilder, e0: u64, stx: u64) -> (u64,
                 let mul_c = s.terms.mk(.Lam { name: s.name("z"), info: .Default, ty: meta_const(mut s, "Int"), body: om_mk_int_mul(mut s, s.terms.mk(.BVar { index: 0 }), ci)? })
                 let pr = native_mk_app(mut s, "congrArg", [mul_c, xeq], stx)?
                 return (prod_int, oe, pr)
+            }
+        }
+        if (fnm == "HDiv.hDiv" && k == 6) || (fnm == "Div.div" && k == 4) || (fnm == "Int.ediv" && k == 2) {
+            let x = a[k - 2]
+            let y = a[k - 1]
+            if om_eval_int_const(mut s, y)? is .Some(dv) && !nbi_is_neg(dv) {
+                if dv.is_zero() {
+                    let zero_int = native_ctor_int(mut s, nbi_zero())?
+                    let oe = om_push_expr(mut b, .Num { k: nbi_zero() })
+                    let p0 = tactic_constant_app(mut s, "Int.ediv_zero", [], [x])?
+                    return (zero_int, oe, p0)
+                }
+                if dv == nbi_one() {
+                    let p0 = tactic_constant_app(mut s, "Int.ediv_one", [], [x])?
+                    let (xi, xoe, xeq) = om_parse_int(mut s, mut b, x, stx)?
+                    return (xi, xoe, om_mk_eq_trans(mut s, p0, xeq, stx)?)
+                }
+                let canon = om_mk_int_div(mut s, x, y)?
+                om_record_int_div(mut s, mut b, x, y, dv)?
+                let oe = om_intern_atom(mut s, mut b, canon, .None)?
+                return (canon, oe, native_eq_refl(mut s, canon)?)
+            }
+        }
+        if (fnm == "HMod.hMod" && k == 6) || (fnm == "Mod.mod" && k == 4) || (fnm == "Int.emod" && k == 2) {
+            let x = a[k - 2]
+            let y = a[k - 1]
+            if om_eval_int_const(mut s, y)? is .Some(dv) && !nbi_is_neg(dv) {
+                if dv.is_zero() {
+                    let p0 = tactic_constant_app(mut s, "Int.emod_zero", [], [x])?
+                    let (xi, xoe, xeq) = om_parse_int(mut s, mut b, x, stx)?
+                    return (xi, xoe, om_mk_eq_trans(mut s, p0, xeq, stx)?)
+                }
+                if dv == nbi_one() {
+                    let zero_int = native_ctor_int(mut s, nbi_zero())?
+                    let oe = om_push_expr(mut b, .Num { k: nbi_zero() })
+                    let p0 = tactic_constant_app(mut s, "Int.emod_one", [], [x])?
+                    return (zero_int, oe, p0)
+                }
+                let canon = om_mk_int_mod(mut s, x, y)?
+                om_record_int_div(mut s, mut b, x, y, dv)?
+                let oe = om_intern_atom(mut s, mut b, canon, .None)?
+                return (canon, oe, native_eq_refl(mut s, canon)?)
             }
         }
     }
@@ -539,21 +881,49 @@ priv fn om_ingest_hyp(mut s: State, mut b: OmBuilder, prop0: u64, proof: u64, st
         om_ingest_hyp(mut s, mut b, a[1], tactic_constant_app(mut s, "And.right", [], [a[0], a[1], proof])?, stx)?
         return
     }
+    if fnm == "Nat.le" && k == 2 { om_add_nat_le(mut s, mut b, a[0], a[1], proof, stx)?; return }
+    if fnm == "Nat.lt" && k == 2 { om_add_nat_lt(mut s, mut b, a[0], a[1], proof, stx)?; return }
+    if fnm == "Int.le" && k == 2 { om_add_int_le(mut s, mut b, a[0], a[1], proof, stx)?; return }
+    if fnm == "Int.lt" && k == 2 { om_add_int_lt(mut s, mut b, a[0], a[1], proof, stx)?; return }
     if fnm == "LE.le" && k == 4 {
         if tactic_is_const(mut s, a[0], "Int") { om_add_int_le(mut s, mut b, a[2], a[3], proof, stx)?; return }
         if tactic_is_const(mut s, a[0], "Nat") { om_add_nat_le(mut s, mut b, a[2], a[3], proof, stx)?; return }
+        if tactic_app_of(mut s, a[0], "Fin", 1) is .Some(fa) {
+            let v1 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], a[2]])?
+            let v2 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], a[3]])?
+            om_add_nat_le(mut s, mut b, v1, v2, proof, stx)?
+            return
+        }
     }
     if fnm == "GE.ge" && k == 4 {
         if tactic_is_const(mut s, a[0], "Int") { om_add_int_le(mut s, mut b, a[3], a[2], proof, stx)?; return }
         if tactic_is_const(mut s, a[0], "Nat") { om_add_nat_le(mut s, mut b, a[3], a[2], proof, stx)?; return }
+        if tactic_app_of(mut s, a[0], "Fin", 1) is .Some(fa) {
+            let v1 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], a[3]])?
+            let v2 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], a[2]])?
+            om_add_nat_le(mut s, mut b, v1, v2, proof, stx)?
+            return
+        }
     }
     if fnm == "LT.lt" && k == 4 {
         if tactic_is_const(mut s, a[0], "Int") { om_add_int_lt(mut s, mut b, a[2], a[3], proof, stx)?; return }
         if tactic_is_const(mut s, a[0], "Nat") { om_add_nat_lt(mut s, mut b, a[2], a[3], proof, stx)?; return }
+        if tactic_app_of(mut s, a[0], "Fin", 1) is .Some(fa) {
+            let v1 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], a[2]])?
+            let v2 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], a[3]])?
+            om_add_nat_lt(mut s, mut b, v1, v2, proof, stx)?
+            return
+        }
     }
     if fnm == "GT.gt" && k == 4 {
         if tactic_is_const(mut s, a[0], "Int") { om_add_int_lt(mut s, mut b, a[3], a[2], proof, stx)?; return }
         if tactic_is_const(mut s, a[0], "Nat") { om_add_nat_lt(mut s, mut b, a[3], a[2], proof, stx)?; return }
+        if tactic_app_of(mut s, a[0], "Fin", 1) is .Some(fa) {
+            let v1 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], a[3]])?
+            let v2 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], a[2]])?
+            om_add_nat_lt(mut s, mut b, v1, v2, proof, stx)?
+            return
+        }
     }
     if fnm == "Eq" && k == 3 {
         if tactic_is_const(mut s, a[0], "Int") {
@@ -568,9 +938,39 @@ priv fn om_ingest_hyp(mut s: State, mut b: OmBuilder, prop0: u64, proof: u64, st
             om_add_nat_le(mut s, mut b, a[2], a[1], tactic_constant_app(mut s, "Nat.le_of_eq", [], [a[2], a[1], sym])?, stx)?
             return
         }
+        if tactic_app_of(mut s, a[0], "Fin", 1) is .Some(fa) {
+            let v1 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], a[1]])?
+            let v2 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], a[2]])?
+            let fval_fn = tactic_constant_app(mut s, "Fin.val", [], [fa[0]])?
+            let eq_val = native_mk_app(mut s, "congrArg", [fval_fn, proof], stx)?
+            om_add_nat_le(mut s, mut b, v1, v2, tactic_constant_app(mut s, "Nat.le_of_eq", [], [v1, v2, eq_val])?, stx)?
+            let sym = tactic_constant_app(mut s, "Eq.symm", [s.terms.level(.Succ { of: 0 })], [meta_const(mut s, "Nat"), v1, v2, eq_val])?
+            om_add_nat_le(mut s, mut b, v2, v1, tactic_constant_app(mut s, "Nat.le_of_eq", [], [v2, v1, sym])?, stx)?
+            return
+        }
     }
     if fnm == "Not" && k == 1 {
         let inner = instantiate_mvars(mut s, a[0])?
+        if tactic_app_of(mut s, inner, "Nat.le", 2) is .Some(ia) {
+            let lt_pr = tactic_constant_app(mut s, "Nat.gt_of_not_le", [], [ia[0], ia[1], proof])?
+            om_add_nat_lt(mut s, mut b, ia[1], ia[0], lt_pr, stx)?
+            return
+        }
+        if tactic_app_of(mut s, inner, "Nat.lt", 2) is .Some(ia) {
+            let le_pr = tactic_constant_app(mut s, "Nat.ge_of_not_lt", [], [ia[0], ia[1], proof])?
+            om_add_nat_le(mut s, mut b, ia[1], ia[0], le_pr, stx)?
+            return
+        }
+        if tactic_app_of(mut s, inner, "Int.le", 2) is .Some(ia) {
+            let lt_pr = native_mk_app(mut s, "Iff.mp", [tactic_constant_app(mut s, "Int.not_le", [], [ia[0], ia[1]])?, proof], stx)?
+            om_add_int_lt(mut s, mut b, ia[1], ia[0], lt_pr, stx)?
+            return
+        }
+        if tactic_app_of(mut s, inner, "Int.lt", 2) is .Some(ia) {
+            let le_pr = native_mk_app(mut s, "Iff.mp", [tactic_constant_app(mut s, "Int.not_lt", [], [ia[0], ia[1]])?, proof], stx)?
+            om_add_int_le(mut s, mut b, ia[1], ia[0], le_pr, stx)?
+            return
+        }
         if tactic_app_of(mut s, inner, "LE.le", 4) is .Some(ia) {
             if tactic_is_const(mut s, ia[0], "Int") {
                 let lt_pr = native_mk_app(mut s, "Iff.mp", [tactic_constant_app(mut s, "Int.not_le", [], [ia[2], ia[3]])?, proof], stx)?
@@ -580,6 +980,13 @@ priv fn om_ingest_hyp(mut s: State, mut b: OmBuilder, prop0: u64, proof: u64, st
             if tactic_is_const(mut s, ia[0], "Nat") {
                 let lt_pr = tactic_constant_app(mut s, "Nat.gt_of_not_le", [], [ia[2], ia[3], proof])?
                 om_add_nat_lt(mut s, mut b, ia[3], ia[2], lt_pr, stx)?
+                return
+            }
+            if tactic_app_of(mut s, ia[0], "Fin", 1) is .Some(fa) {
+                let v1 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], ia[2]])?
+                let v2 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], ia[3]])?
+                let lt_pr = tactic_constant_app(mut s, "Nat.gt_of_not_le", [], [v1, v2, proof])?
+                om_add_nat_lt(mut s, mut b, v2, v1, lt_pr, stx)?
                 return
             }
         }
@@ -594,6 +1001,13 @@ priv fn om_ingest_hyp(mut s: State, mut b: OmBuilder, prop0: u64, proof: u64, st
                 om_add_nat_lt(mut s, mut b, ia[2], ia[3], lt_pr, stx)?
                 return
             }
+            if tactic_app_of(mut s, ia[0], "Fin", 1) is .Some(fa) {
+                let v1 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], ia[3]])?
+                let v2 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], ia[2]])?
+                let lt_pr = tactic_constant_app(mut s, "Nat.gt_of_not_le", [], [v1, v2, proof])?
+                om_add_nat_lt(mut s, mut b, v2, v1, lt_pr, stx)?
+                return
+            }
         }
         if tactic_app_of(mut s, inner, "LT.lt", 4) is .Some(ia) {
             if tactic_is_const(mut s, ia[0], "Int") {
@@ -606,6 +1020,13 @@ priv fn om_ingest_hyp(mut s: State, mut b: OmBuilder, prop0: u64, proof: u64, st
                 om_add_nat_le(mut s, mut b, ia[3], ia[2], le_pr, stx)?
                 return
             }
+            if tactic_app_of(mut s, ia[0], "Fin", 1) is .Some(fa) {
+                let v1 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], ia[2]])?
+                let v2 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], ia[3]])?
+                let le_pr = tactic_constant_app(mut s, "Nat.ge_of_not_lt", [], [v1, v2, proof])?
+                om_add_nat_le(mut s, mut b, v2, v1, le_pr, stx)?
+                return
+            }
         }
         if tactic_app_of(mut s, inner, "GT.gt", 4) is .Some(ia) {
             if tactic_is_const(mut s, ia[0], "Int") {
@@ -616,6 +1037,13 @@ priv fn om_ingest_hyp(mut s: State, mut b: OmBuilder, prop0: u64, proof: u64, st
             if tactic_is_const(mut s, ia[0], "Nat") {
                 let le_pr = tactic_constant_app(mut s, "Nat.ge_of_not_lt", [], [ia[3], ia[2], proof])?
                 om_add_nat_le(mut s, mut b, ia[2], ia[3], le_pr, stx)?
+                return
+            }
+            if tactic_app_of(mut s, ia[0], "Fin", 1) is .Some(fa) {
+                let v1 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], ia[3]])?
+                let v2 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], ia[2]])?
+                let le_pr = tactic_constant_app(mut s, "Nat.ge_of_not_lt", [], [v1, v2, proof])?
+                om_add_nat_le(mut s, mut b, v2, v1, le_pr, stx)?
                 return
             }
         }
@@ -680,29 +1108,33 @@ priv fn om_reflect_poly(mut s: State, p: OmPoly) -> u64 fails { ElabError } {
     cur
 }
 
-/// Choose a Markowitz atom->Var permutation: atoms with smallest `pos * neg` get the HIGHEST `Var`
-/// ids so they are eliminated first. Returns `(perm, inv_atoms)`.
+/// Choose a Markowitz atom->Var permutation: unit-coefficient atoms (`max |c| == 1`) with
+/// smallest `pos * neg` get the HIGHEST `Var` ids so exact eliminations happen first, preserving
+/// integer divisibility constraints (e.g. `2 * q = a` + `a = 2 * b + 1`) for GCD tightening.
 priv fn om_markowitz_perm(b: OmBuilder) -> (Vec<u64>, Vec<u64>) {
     let n = b.atoms.len()
     if n == 0 { return ([], []) }
     let id_perm: Vec<u64> = [i for i in 0..n]
     let pos_cnt = Vec.filled(n, 0u64)
     let neg_cnt = Vec.filled(n, 0u64)
+    let non_unit = Vec.filled(n, 0u64)
     for ineq in b.ineqs {
         let p = om_build_poly(b.exprs, id_perm, ineq.lhs, ineq.rhs)
         for t in p.terms {
             if nbi_is_pos(t.1) { pos_cnt[t.0] += 1 } else { neg_cnt[t.0] += 1 }
+            let ac = nbi_abs(t.1)
+            if ac > nbi_one() { non_unit[t.0] += 1 }
         }
     }
-    // Score each atom by `pos * neg * 16 + pos + neg`; larger score -> smaller Var id (eliminated last).
+    // Larger score -> smaller Var id (eliminated last). Non-unit variables stay until unit ones finish.
     let order: Vec<u64> = [i for i in 0..n]
     for i in 1..n {
         let j = i
         while j > 0 {
             let a = order[j]
             let c = order[j - 1]
-            let sa = pos_cnt[a] * neg_cnt[a] * 16 + pos_cnt[a] + neg_cnt[a]
-            let sc = pos_cnt[c] * neg_cnt[c] * 16 + pos_cnt[c] + neg_cnt[c]
+            let sa = non_unit[a] * 100000 + pos_cnt[a] * neg_cnt[a] * 16 + pos_cnt[a] + neg_cnt[a]
+            let sc = non_unit[c] * 100000 + pos_cnt[c] * neg_cnt[c] * 16 + pos_cnt[c] + neg_cnt[c]
             if sa > sc { order.swap(j, j - 1); j -= 1 } else { break }
         }
     }
@@ -792,22 +1224,135 @@ priv fn om_flatten_hyps(mut s: State, hyps: Vec<(u64, u64)>) -> Vec<(u64, u64)> 
                 work.push((nna[0], pa))
                 continue
             }
+            if has_cc && s.terms.at(inner) is .Pi { ty: dom, body, .. } && s.terms.facts_of(body).loose == 0 && (try term_type_level(mut s, dom)) is .Ok(0) {
+                let saved = s.ctx
+                let hnp = s.push_local(LocalDecl { name: s.name("_om_np"), info: .Default, ty: tactic_constant_app(mut s, "Not", [], [dom])? })
+                let hp = s.push_local(LocalDecl { name: s.name("_om_p"), info: .Default, ty: dom })
+                let bot = s.terms.mk(.App { fun: hnp, arg: hp })
+                let body_from_bot = tactic_constant_app(mut s, "False.elim", [0], [body, bot])?
+                let imp_lam = mk_lambda(mut s, [hp], body_from_bot)?
+                let outer_lam = mk_lambda(mut s, [hnp], s.terms.mk(.App { fun: pr, arg: imp_lam }))?
+                s.ctx = saved
+                let p_dom = tactic_constant_app(mut s, "Classical.byContradiction", [], [dom, outer_lam])?
+                let hq = s.push_local(LocalDecl { name: s.name("_om_q"), info: .Default, ty: body })
+                let hp2 = s.push_local(LocalDecl { name: s.name("_om_p2"), info: .Default, ty: dom })
+                let imp_const = mk_lambda(mut s, [hp2], hq)?
+                let p_nb = mk_lambda(mut s, [hq], s.terms.mk(.App { fun: pr, arg: imp_const }))?
+                s.ctx = saved
+                work.push((dom, p_dom))
+                work.push((tactic_constant_app(mut s, "Not", [], [body])?, p_nb))
+                continue
+            }
         }
         out.push((p, pr))
     }
     out
 }
 
-/// Try to derive `False` from `hyps` (and optional `sub_assums`), returning `proof : False`.
-priv fn om_derive_false(mut s: State, hyps0: Vec<(u64, u64)>, sub_assums: Vec<(u64, u64, bool, u64)>, splits_left: u64, stx: u64) -> u64 fails { ElabError } {
+/// Emit Euclidean linearization axioms for constant-divisor `Nat.div`/`Nat.mod`, `Int.ediv`/`Int.emod`,
+/// and direct `Int.natAbs` lower bounds discovered during ingestion (with fixpoint for nested terms).
+priv fn om_emit_aux_axioms(mut s: State, mut b: OmBuilder, stx: u64) fails { ElabError } {
+    let nat_div_done = 0u64
+    let int_div_done = 0u64
+    let abs_done = 0u64
+    let one_lvl = s.terms.level(.Succ { of: 0 })
+    let nat_ty = meta_const(mut s, "Nat")
+    let int_ty = meta_const(mut s, "Int")
+    for _ in 0..4 {
+        let progressed = false
+        while nat_div_done < b.nat_divs.len() {
+            let x = b.nat_divs[nat_div_done].0
+            let y = b.nat_divs[nat_div_done].1
+            let dv = b.nat_divs[nat_div_done].2.clone()
+            nat_div_done += 1
+            progressed = true
+            let q = om_mk_nat_div(mut s, x, y)?
+            let r = om_mk_nat_mod(mut s, x, y)?
+            let lhs = om_mk_nat_add(mut s, om_mk_nat_mul(mut s, y, q)?, r)?
+            let eq_pr = tactic_constant_app(mut s, "Nat.div_add_mod", [], [x, y])?
+            om_add_nat_le(mut s, mut b, lhs, x, tactic_constant_app(mut s, "Nat.le_of_eq", [], [lhs, x, eq_pr])?, stx)?
+            let sym = tactic_constant_app(mut s, "Eq.symm", [one_lvl], [nat_ty, lhs, x, eq_pr])?
+            om_add_nat_le(mut s, mut b, x, lhs, tactic_constant_app(mut s, "Nat.le_of_eq", [], [x, lhs, sym])?, stx)?
+            let pos_pr = tactic_constant_app(mut s, "Nat.zero_lt_succ", [], [native_raw_nat(mut s, dv.sub(nbi_one()))])?
+            let lt_pr = tactic_constant_app(mut s, "Nat.mod_lt", [], [x, y, pos_pr])?
+            om_add_nat_lt(mut s, mut b, r, y, lt_pr, stx)?
+        }
+        while int_div_done < b.int_divs.len() {
+            let x = b.int_divs[int_div_done].0
+            let y = b.int_divs[int_div_done].1
+            let dv = b.int_divs[int_div_done].2.clone()
+            int_div_done += 1
+            progressed = true
+            let q = om_mk_int_div(mut s, x, y)?
+            let r = om_mk_int_mod(mut s, x, y)?
+            let lhs = om_mk_int_add(mut s, om_mk_int_mul(mut s, y, q)?, r)?
+            let eq_pr = tactic_constant_app(mut s, "Int.mul_ediv_add_emod", [], [x, y])?
+            om_add_int_le(mut s, mut b, lhs, x, tactic_constant_app(mut s, "Int.le_of_eq", [], [lhs, x, eq_pr])?, stx)?
+            let sym = tactic_constant_app(mut s, "Eq.symm", [one_lvl], [int_ty, lhs, x, eq_pr])?
+            om_add_int_le(mut s, mut b, x, lhs, tactic_constant_app(mut s, "Int.le_of_eq", [], [x, lhs, sym])?, stx)?
+            let raw0 = native_raw_nat(mut s, nbi_zero())
+            let raw_dv = native_raw_nat(mut s, dv)
+            let raw_pred = native_raw_nat(mut s, dv.sub(nbi_one()))
+            let nat_nz = tactic_constant_app(mut s, "Nat.succ_ne_zero", [], [raw_pred])?
+            let int_nz = native_mk_app(mut s, "Iff.mpr", [tactic_constant_app(mut s, "Int.ofNat_ne_zero", [], [raw_dv])?, nat_nz], stx)?
+            let nonneg_pr = tactic_constant_app(mut s, "Int.emod_nonneg", [], [x, y, int_nz])?
+            let zero_int = native_ctor_int(mut s, nbi_zero())?
+            om_add_int_le(mut s, mut b, zero_int, r, nonneg_pr, stx)?
+            let nat_pos = tactic_constant_app(mut s, "Nat.zero_lt_succ", [], [raw_pred])?
+            let int_pos = native_mk_app(mut s, "Iff.mpr", [tactic_constant_app(mut s, "Int.ofNat_lt", [], [raw0, raw_dv])?, nat_pos], stx)?
+            let lt_pr = tactic_constant_app(mut s, "Int.emod_lt_of_pos", [], [x, y, int_pos])?
+            om_add_int_lt(mut s, mut b, r, y, lt_pr, stx)?
+        }
+        while abs_done < b.nat_abs_bounds.len() {
+            let x = b.nat_abs_bounds[abs_done]
+            abs_done += 1
+            progressed = true
+            let abs_nat = tactic_constant_app(mut s, "Int.natAbs", [], [x])?
+            let abs_int = tactic_constant_app(mut s, "Int.ofNat", [], [abs_nat])?
+            let p_pos = tactic_constant_app(mut s, "Int.le_natAbs", [], [x])?
+            om_add_int_le(mut s, mut b, x, abs_int, p_pos, stx)?
+            let nx = om_mk_int_neg(mut s, x)?
+            let p1 = tactic_constant_app(mut s, "Int.le_natAbs", [], [nx])?
+            let p2 = tactic_constant_app(mut s, "Int.natAbs_neg", [], [x])?
+            let p3 = native_mk_app(mut s, "congrArg", [meta_const(mut s, "Int.ofNat"), p2], stx)?
+            let le_nx = s.terms.mk(.Lam { name: s.name("z"), info: .Default, ty: int_ty, body: om_mk_int_le(mut s, nx, s.terms.mk(.BVar { index: 0 }))? })
+            let p_neg = native_mk_app(mut s, "Eq.mp", [native_mk_app(mut s, "congrArg", [le_nx, p3], stx)?, p1], stx)?
+            om_add_int_le(mut s, mut b, nx, abs_int, p_neg, stx)?
+        }
+        if !progressed { break }
+    }
+}
+
+/// Fast direct propositional contradiction check (`False`, `¬True`, or `h : P` + `nh : ¬P`).
+priv fn om_direct_contra(mut s: State, hyps: Vec<(u64, u64)>) -> Option<u64> fails { ElabError } {
+    for h in hyps {
+        if tactic_is_const(mut s, h.0, "False") { return .Some(h.1) }
+        if tactic_app_of(mut s, h.0, "Not", 1) is .Some(na) {
+            if tactic_is_const(mut s, na[0], "True") {
+                return .Some(s.terms.mk(.App { fun: h.1, arg: meta_const(mut s, "True.intro") }))
+            }
+            for other in hyps {
+                if other.0 == na[0] || is_def_eq(mut s, other.0, na[0], .Reducible)? {
+                    return .Some(s.terms.mk(.App { fun: h.1, arg: other.1 }))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Try to derive `False` from `hyps` and active `assums`, returning `proof : False`.
+priv fn om_derive_false(mut s: State, hyps0: Vec<(u64, u64)>, assums: OmAssums, splits_left: u64, stx: u64) -> u64 fails { ElabError } {
     s.tick()?
     let entry_ctx = s.ctx
     defer s.ctx = entry_ctx
     let hyps = om_flatten_hyps(mut s, hyps0)?
-    let b = OmBuilder { sub_assums: sub_assums.clone() }
+    if om_direct_contra(mut s, hyps)? is .Some(bot) { return bot }
+    let b = OmBuilder { assums: om_assums_clone(assums) }
     for h in hyps {
         om_ingest_hyp(mut s, mut b, h.0, h.1, stx)?
     }
+    om_emit_aux_axioms(mut s, mut b, stx)?
     // Add `0 <= Int.ofNat x` for every Nat atom `x`.
     let nonneg_copy = b.nonneg_atoms.clone()
     for pair in nonneg_copy {
@@ -826,9 +1371,80 @@ priv fn om_derive_false(mut s: State, hyps0: Vec<(u64, u64)>, sub_assums: Vec<(u
         let true_refl = native_bool_refl(mut s, true)?
         return tactic_constant_app(mut s, "Int.Internal.Linear.le_unsat", [], [ctx, pe, true_refl, pf])?
     }
-    // If direct FM didn't refute yet and we saw `Nat.sub` or `Or` / `Ne` hypotheses, branch cleanly.
+    // If direct FM didn't refute yet, branch cleanly on `ite`/`dite`, `Nat.sub`, `natAbs`, `Or`, `Iff`, `Ne`, etc.
     if splits_left == 0 { fail .Unsupported("native omega: no refutation") }
-    // 1. Split on first unseen `Nat.sub x y` via `Nat.lt_or_ge x y`.
+    let falsum = meta_const(mut s, "False")
+    // 1. Split on first unseen term-level `ite`/`dite` condition `(cond, inst)` via `Decidable.byCases`.
+    if !b.ite_conds.is_empty() {
+        let (cond, inst) = b.ite_conds[0]
+        let neg_cond = tactic_constant_app(mut s, "Not", [], [cond])?
+        let old_ctx = s.ctx
+        let h1 = s.push_local(LocalDecl { name: s.name("_om_it"), info: .Default, ty: cond })
+        let hs1 = hyps.clone(); hs1.push((cond, h1))
+        let as1 = om_assums_clone(assums); as1.ite_assums.push((cond, true, h1))
+        let b1 = om_derive_false(mut s, hs1, as1, splits_left - 1, stx)?
+        let l1 = mk_lambda(mut s, [h1], b1)?
+        s.ctx = old_ctx
+        let h2 = s.push_local(LocalDecl { name: s.name("_om_if"), info: .Default, ty: neg_cond })
+        let hs2 = hyps.clone(); hs2.push((neg_cond, h2))
+        let as2 = om_assums_clone(assums); as2.ite_assums.push((cond, false, h2))
+        let b2 = om_derive_false(mut s, hs2, as2, splits_left - 1, stx)?
+        let l2 = mk_lambda(mut s, [h2], b2)?
+        s.ctx = old_ctx
+        return tactic_constant_app(mut s, "Decidable.byCases", [0], [cond, falsum, inst, l1, l2])?
+    }
+    // 2. Split on Prop-level `ite`/`dite` or `Not (ite/dite)` hypotheses via `Decidable.byCases`.
+    for i in 0..hyps.len() {
+        let p = instantiate_mvars(mut s, hyps[i].0)?
+        let pr = hyps[i].1
+        let (negated, inner) = if tactic_app_of(mut s, p, "Not", 1) is .Some(na) { (true, instantiate_mvars(mut s, na[0])?) } else { (false, p) }
+        let ite_opt: Option<(bool, Vec<u64>)> = if tactic_app_of(mut s, inner, "ite", 5) is .Some(ia) {
+            .Some((false, move ia))
+        } else if tactic_app_of(mut s, inner, "dite", 5) is .Some(ia) {
+            .Some((true, move ia))
+        } else { .None }
+        if ite_opt is .Some((is_dite, ia)) && s.terms.facts_of(ia[1]).loose == 0 {
+            let rest: Vec<(u64, u64)> = [hyps[k] for k in 0..hyps.len() if k != i]
+            let cond = ia[1]
+            let inst = ia[2]
+            let neg_cond = tactic_constant_app(mut s, "Not", [], [cond])?
+            let prop_ty = ia[0]
+            let old_ctx = s.ctx
+            // True branch
+            let one_lvl = s.terms.level(.Succ { of: 0 })
+            let h1 = s.push_local(LocalDecl { name: s.name("_om_pt"), info: .Default, ty: cond })
+            let br1 = if is_dite { meta_beta_apps(mut s.terms, ia[3], [h1]) } else { ia[3] }
+            let eq1 = tactic_constant_app(mut s, if is_dite { "dite_eq_left" } else { "ite_eq_left" }, [one_lvl], [cond, inst, h1, prop_ty, ia[3], ia[4]])?
+            let (ty1, pr1) = if negated {
+                let neq1 = native_mk_app(mut s, "congrArg", [meta_const(mut s, "Not"), eq1], stx)?
+                (tactic_constant_app(mut s, "Not", [], [br1])?, native_mk_app(mut s, "Eq.mp", [neq1, pr], stx)?)
+            } else {
+                (br1, native_mk_app(mut s, "Eq.mp", [eq1, pr], stx)?)
+            }
+            let hs1 = rest.clone(); hs1.push((cond, h1)); hs1.push((ty1, pr1))
+            let as1 = om_assums_clone(assums); as1.ite_assums.push((cond, true, h1))
+            let b1 = om_derive_false(mut s, hs1, as1, splits_left - 1, stx)?
+            let l1 = mk_lambda(mut s, [h1], b1)?
+            s.ctx = old_ctx
+            // False branch
+            let h2 = s.push_local(LocalDecl { name: s.name("_om_pf"), info: .Default, ty: neg_cond })
+            let br2 = if is_dite { meta_beta_apps(mut s.terms, ia[4], [h2]) } else { ia[4] }
+            let eq2 = tactic_constant_app(mut s, if is_dite { "dite_eq_right" } else { "ite_eq_right" }, [one_lvl], [cond, inst, h2, prop_ty, ia[3], ia[4]])?
+            let (ty2, pr2) = if negated {
+                let neq2 = native_mk_app(mut s, "congrArg", [meta_const(mut s, "Not"), eq2], stx)?
+                (tactic_constant_app(mut s, "Not", [], [br2])?, native_mk_app(mut s, "Eq.mp", [neq2, pr], stx)?)
+            } else {
+                (br2, native_mk_app(mut s, "Eq.mp", [eq2, pr], stx)?)
+            }
+            let hs2 = rest.clone(); hs2.push((neg_cond, h2)); hs2.push((ty2, pr2))
+            let as2 = om_assums_clone(assums); as2.ite_assums.push((cond, false, h2))
+            let b2 = om_derive_false(mut s, hs2, as2, splits_left - 1, stx)?
+            let l2 = mk_lambda(mut s, [h2], b2)?
+            s.ctx = old_ctx
+            return tactic_constant_app(mut s, "Decidable.byCases", [0], [cond, falsum, inst, l1, l2])?
+        }
+    }
+    // 3. Split on first unseen `Nat.sub x y` via `Nat.lt_or_ge x y`.
     if !b.nat_subs.is_empty() {
         let (x, y) = b.nat_subs[0]
         let nat_ty = meta_const(mut s, "Nat")
@@ -839,20 +1455,46 @@ priv fn om_derive_false(mut s: State, hyps0: Vec<(u64, u64)>, sub_assums: Vec<(u
         // Branch 1: `h1 : y <= x`
         let h1 = s.push_local(LocalDecl { name: s.name("_om_le"), info: .Default, ty: le_ty })
         let hyps1 = hyps.clone(); hyps1.push((le_ty, h1))
-        let sa1 = sub_assums.clone(); sa1.push((x, y, true, h1))
-        let bot1 = om_derive_false(mut s, hyps1, sa1, splits_left - 1, stx)?
+        let as1 = om_assums_clone(assums); as1.sub_assums.push((x, y, true, h1))
+        let bot1 = om_derive_false(mut s, hyps1, as1, splits_left - 1, stx)?
         let lam1 = mk_lambda(mut s, [h1], bot1)?
         s.ctx = old_ctx
         // Branch 2: `h2 : x < y`
         let h2 = s.push_local(LocalDecl { name: s.name("_om_lt"), info: .Default, ty: lt_ty })
         let hyps2 = hyps.clone(); hyps2.push((lt_ty, h2))
-        let sa2 = sub_assums.clone(); sa2.push((x, y, false, h2))
-        let bot2 = om_derive_false(mut s, hyps2, sa2, splits_left - 1, stx)?
+        let as2 = om_assums_clone(assums); as2.sub_assums.push((x, y, false, h2))
+        let bot2 = om_derive_false(mut s, hyps2, as2, splits_left - 1, stx)?
         let lam2 = mk_lambda(mut s, [h2], bot2)?
         s.ctx = old_ctx
-        return tactic_constant_app(mut s, "Or.elim", [], [lt_ty, le_ty, meta_const(mut s, "False"), disj, lam2, lam1])?
+        return tactic_constant_app(mut s, "Or.elim", [], [lt_ty, le_ty, falsum, disj, lam2, lam1])?
     }
-    // 2. Split on `a != b` (Nat/Int) or `Or p q` hypothesis.
+    // 4. Split on first unseen `Int.natAbs x` / `Int.toNat x` via `Int.lt_or_le x 0`.
+    if !b.nat_abs_vars.is_empty() {
+        let x = b.nat_abs_vars[0]
+        let int_ty = meta_const(mut s, "Int")
+        let zero_int = native_ctor_int(mut s, nbi_zero())?
+        let lt_ty = tactic_constant_app(mut s, "LT.lt", [0], [int_ty, meta_const(mut s, "Int.instLTInt"), x, zero_int])?
+        let le_ty = tactic_constant_app(mut s, "LE.le", [0], [int_ty, meta_const(mut s, "Int.instLEInt"), zero_int, x])?
+        let disj = tactic_constant_app(mut s, "Int.lt_or_le", [], [x, zero_int])?
+        let old_ctx = s.ctx
+        // Branch 1: `h1 : 0 <= x`
+        let h1 = s.push_local(LocalDecl { name: s.name("_om_nn"), info: .Default, ty: le_ty })
+        let hyps1 = hyps.clone(); hyps1.push((le_ty, h1))
+        let as1 = om_assums_clone(assums); as1.abs_assums.push((x, true, h1))
+        let bot1 = om_derive_false(mut s, hyps1, as1, splits_left - 1, stx)?
+        let lam1 = mk_lambda(mut s, [h1], bot1)?
+        s.ctx = old_ctx
+        // Branch 2: `h2 : x < 0`
+        let h2 = s.push_local(LocalDecl { name: s.name("_om_ng"), info: .Default, ty: lt_ty })
+        let hyps2 = hyps.clone(); hyps2.push((lt_ty, h2))
+        let as2 = om_assums_clone(assums); as2.abs_assums.push((x, false, h2))
+        let bot2 = om_derive_false(mut s, hyps2, as2, splits_left - 1, stx)?
+        let lam2 = mk_lambda(mut s, [h2], bot2)?
+        s.ctx = old_ctx
+        return tactic_constant_app(mut s, "Or.elim", [], [lt_ty, le_ty, falsum, disj, lam2, lam1])?
+    }
+    // 5. Split on `Or`, `Ne` (Nat/Int/Fin), `Not (And ...)`, `Iff`, `Not (Iff ...)`, or `Prop → Prop`.
+    let has_em = native_has_const(mut s, "Classical.em")?
     for i in 0..hyps.len() {
         let p = instantiate_mvars(mut s, hyps[i].0)?
         let pr = hyps[i].1
@@ -861,44 +1503,163 @@ priv fn om_derive_false(mut s: State, hyps0: Vec<(u64, u64)>, sub_assums: Vec<(u
             let old_ctx = s.ctx
             let h1 = s.push_local(LocalDecl { name: s.name("_om_l"), info: .Default, ty: oa[0] })
             let hs1 = rest.clone(); hs1.push((oa[0], h1))
-            let b1 = om_derive_false(mut s, hs1, sub_assums, splits_left - 1, stx)?
+            let b1 = om_derive_false(mut s, hs1, assums, splits_left - 1, stx)?
             let l1 = mk_lambda(mut s, [h1], b1)?
             s.ctx = old_ctx
             let h2 = s.push_local(LocalDecl { name: s.name("_om_r"), info: .Default, ty: oa[1] })
             let hs2 = rest.clone(); hs2.push((oa[1], h2))
-            let b2 = om_derive_false(mut s, hs2, sub_assums, splits_left - 1, stx)?
+            let b2 = om_derive_false(mut s, hs2, assums, splits_left - 1, stx)?
             let l2 = mk_lambda(mut s, [h2], b2)?
             s.ctx = old_ctx
-            return tactic_constant_app(mut s, "Or.elim", [], [oa[0], oa[1], meta_const(mut s, "False"), pr, l1, l2])?
+            return tactic_constant_app(mut s, "Or.elim", [], [oa[0], oa[1], falsum, pr, l1, l2])?
         }
-        let ne_pair: Option<(bool, u64, u64)> = if tactic_app_of(mut s, p, "Ne", 3) is .Some(na) {
-            if tactic_is_const(mut s, na[0], "Int") { .Some((true, na[1], na[2])) }
-            else if tactic_is_const(mut s, na[0], "Nat") { .Some((false, na[1], na[2])) }
-            else { .None }
+        let ne_pair: Option<(u64, u64, u64, u64)> = if tactic_app_of(mut s, p, "Ne", 3) is .Some(na) {
+            if tactic_is_const(mut s, na[0], "Int") { .Some((1u64, na[1], na[2], pr)) }
+            else if tactic_is_const(mut s, na[0], "Nat") { .Some((0u64, na[1], na[2], pr)) }
+            else if tactic_app_of(mut s, na[0], "Fin", 1) is .Some(fa) {
+                let v1 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], na[1]])?
+                let v2 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], na[2]])?
+                let saved = s.ctx
+                let eq_v = tactic_constant_app(mut s, "Eq", [s.terms.level(.Succ { of: 0 })], [meta_const(mut s, "Nat"), v1, v2])?
+                let hv = s.push_local(LocalDecl { name: s.name("_om_fv"), info: .Default, ty: eq_v })
+                let eq_f = tactic_constant_app(mut s, "Fin.eq_of_val_eq", [], [fa[0], na[1], na[2], hv])?
+                let ne_v = mk_lambda(mut s, [hv], s.terms.mk(.App { fun: pr, arg: eq_f }))?
+                s.ctx = saved
+                .Some((0u64, v1, v2, ne_v))
+            } else { .None }
         } else if tactic_app_of(mut s, p, "Not", 1) is .Some(no) && tactic_app_of(mut s, no[0], "Eq", 3) is .Some(ea) {
-            if tactic_is_const(mut s, ea[0], "Int") { .Some((true, ea[1], ea[2])) }
-            else if tactic_is_const(mut s, ea[0], "Nat") { .Some((false, ea[1], ea[2])) }
-            else { .None }
+            if tactic_is_const(mut s, ea[0], "Int") { .Some((1u64, ea[1], ea[2], pr)) }
+            else if tactic_is_const(mut s, ea[0], "Nat") { .Some((0u64, ea[1], ea[2], pr)) }
+            else if tactic_app_of(mut s, ea[0], "Fin", 1) is .Some(fa) {
+                let v1 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], ea[1]])?
+                let v2 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], ea[2]])?
+                let saved = s.ctx
+                let eq_v = tactic_constant_app(mut s, "Eq", [s.terms.level(.Succ { of: 0 })], [meta_const(mut s, "Nat"), v1, v2])?
+                let hv = s.push_local(LocalDecl { name: s.name("_om_fv"), info: .Default, ty: eq_v })
+                let eq_f = tactic_constant_app(mut s, "Fin.eq_of_val_eq", [], [fa[0], ea[1], ea[2], hv])?
+                let ne_v = mk_lambda(mut s, [hv], s.terms.mk(.App { fun: pr, arg: eq_f }))?
+                s.ctx = saved
+                .Some((0u64, v1, v2, ne_v))
+            } else { .None }
         } else { .None }
-        if ne_pair is .Some((is_int, x, y)) {
+        if ne_pair is .Some((kind_int, x, y, ne_pr)) {
+            let is_int = kind_int == 1
             let rest: Vec<(u64, u64)> = [hyps[k] for k in 0..hyps.len() if k != i]
             let ty = meta_const(mut s, if is_int { "Int" } else { "Nat" })
             let lt_inst = meta_const(mut s, if is_int { "Int.instLTInt" } else { "instLTNat" })
             let lt1 = tactic_constant_app(mut s, "LT.lt", [0], [ty, lt_inst, x, y])?
             let lt2 = tactic_constant_app(mut s, "LT.lt", [0], [ty, lt_inst, y, x])?
-            let disj = native_mk_app(mut s, if is_int { "Int.lt_or_gt_of_ne" } else { "Nat.lt_or_gt_of_ne" }, [pr], stx)?
+            let disj = native_mk_app(mut s, if is_int { "Int.lt_or_gt_of_ne" } else { "Nat.lt_or_gt_of_ne" }, [ne_pr], stx)?
             let old_ctx = s.ctx
             let h1 = s.push_local(LocalDecl { name: s.name("_om_lt1"), info: .Default, ty: lt1 })
             let hs1 = rest.clone(); hs1.push((lt1, h1))
-            let b1 = om_derive_false(mut s, hs1, sub_assums, splits_left - 1, stx)?
+            let b1 = om_derive_false(mut s, hs1, assums, splits_left - 1, stx)?
             let l1 = mk_lambda(mut s, [h1], b1)?
             s.ctx = old_ctx
             let h2 = s.push_local(LocalDecl { name: s.name("_om_lt2"), info: .Default, ty: lt2 })
             let hs2 = rest.clone(); hs2.push((lt2, h2))
-            let b2 = om_derive_false(mut s, hs2, sub_assums, splits_left - 1, stx)?
+            let b2 = om_derive_false(mut s, hs2, assums, splits_left - 1, stx)?
             let l2 = mk_lambda(mut s, [h2], b2)?
             s.ctx = old_ctx
-            return tactic_constant_app(mut s, "Or.elim", [], [lt1, lt2, meta_const(mut s, "False"), disj, l1, l2])?
+            return tactic_constant_app(mut s, "Or.elim", [], [lt1, lt2, falsum, disj, l1, l2])?
+        }
+        if has_em && tactic_app_of(mut s, p, "Not", 1) is .Some(na) && tactic_app_of(mut s, na[0], "And", 2) is .Some(aa) {
+            let rest: Vec<(u64, u64)> = [hyps[k] for k in 0..hyps.len() if k != i]
+            let a0 = aa[0]; let a1 = aa[1]
+            let na0 = tactic_constant_app(mut s, "Not", [], [a0])?
+            let na1 = tactic_constant_app(mut s, "Not", [], [a1])?
+            let disj = tactic_constant_app(mut s, "Classical.em", [], [a0])?
+            let old_ctx = s.ctx
+            let h1 = s.push_local(LocalDecl { name: s.name("_om_a0"), info: .Default, ty: a0 })
+            let hb = s.push_local(LocalDecl { name: s.name("_om_a1"), info: .Default, ty: a1 })
+            let pair = tactic_constant_app(mut s, "And.intro", [], [a0, a1, h1, hb])?
+            let p_na1 = mk_lambda(mut s, [hb], s.terms.mk(.App { fun: pr, arg: pair }))?
+            let hs1 = rest.clone(); hs1.push((a0, h1)); hs1.push((na1, p_na1))
+            let b1 = om_derive_false(mut s, hs1, assums, splits_left - 1, stx)?
+            let l1 = mk_lambda(mut s, [h1], b1)?
+            s.ctx = old_ctx
+            let h2 = s.push_local(LocalDecl { name: s.name("_om_na0"), info: .Default, ty: na0 })
+            let hs2 = rest.clone(); hs2.push((na0, h2))
+            let b2 = om_derive_false(mut s, hs2, assums, splits_left - 1, stx)?
+            let l2 = mk_lambda(mut s, [h2], b2)?
+            s.ctx = old_ctx
+            return tactic_constant_app(mut s, "Or.elim", [], [a0, na0, falsum, disj, l1, l2])?
+        }
+        if has_em && tactic_app_of(mut s, p, "Iff", 2) is .Some(ia) {
+            let rest: Vec<(u64, u64)> = [hyps[k] for k in 0..hyps.len() if k != i]
+            let a0 = ia[0]; let a1 = ia[1]
+            let na0 = tactic_constant_app(mut s, "Not", [], [a0])?
+            let na1 = tactic_constant_app(mut s, "Not", [], [a1])?
+            let disj = tactic_constant_app(mut s, "Classical.em", [], [a0])?
+            let old_ctx = s.ctx
+            let h1 = s.push_local(LocalDecl { name: s.name("_om_il"), info: .Default, ty: a0 })
+            let pa1 = native_mk_app(mut s, "Iff.mp", [pr, h1], stx)?
+            let hs1 = rest.clone(); hs1.push((a0, h1)); hs1.push((a1, pa1))
+            let b1 = om_derive_false(mut s, hs1, assums, splits_left - 1, stx)?
+            let l1 = mk_lambda(mut s, [h1], b1)?
+            s.ctx = old_ctx
+            let h2 = s.push_local(LocalDecl { name: s.name("_om_nil"), info: .Default, ty: na0 })
+            let hb = s.push_local(LocalDecl { name: s.name("_om_ir"), info: .Default, ty: a1 })
+            let p_na1 = mk_lambda(mut s, [hb], s.terms.mk(.App { fun: h2, arg: native_mk_app(mut s, "Iff.mpr", [pr, hb], stx)? }))?
+            let hs2 = rest.clone(); hs2.push((na0, h2)); hs2.push((na1, p_na1))
+            let b2 = om_derive_false(mut s, hs2, assums, splits_left - 1, stx)?
+            let l2 = mk_lambda(mut s, [h2], b2)?
+            s.ctx = old_ctx
+            return tactic_constant_app(mut s, "Or.elim", [], [a0, na0, falsum, disj, l1, l2])?
+        }
+        if has_em && tactic_app_of(mut s, p, "Not", 1) is .Some(na) && tactic_app_of(mut s, na[0], "Iff", 2) is .Some(ia) {
+            let rest: Vec<(u64, u64)> = [hyps[k] for k in 0..hyps.len() if k != i]
+            let a0 = ia[0]; let a1 = ia[1]
+            let na0 = tactic_constant_app(mut s, "Not", [], [a0])?
+            let na1 = tactic_constant_app(mut s, "Not", [], [a1])?
+            let disj = tactic_constant_app(mut s, "Classical.em", [], [a0])?
+            let old_ctx = s.ctx
+            // Branch 1: `h1 : a0`, derive `¬ a1`
+            let h1 = s.push_local(LocalDecl { name: s.name("_om_ni1"), info: .Default, ty: a0 })
+            let hb = s.push_local(LocalDecl { name: s.name("_om_nib"), info: .Default, ty: a1 })
+            let ha_c = s.push_local(LocalDecl { name: s.name("_om_c1"), info: .Default, ty: a0 })
+            let f_mp = mk_lambda(mut s, [ha_c], hb)?
+            let hb_c = s.push_local(LocalDecl { name: s.name("_om_c2"), info: .Default, ty: a1 })
+            let f_mpr = mk_lambda(mut s, [hb_c], h1)?
+            let iff_mk = tactic_constant_app(mut s, "Iff.intro", [], [a0, a1, f_mp, f_mpr])?
+            let p_na1 = mk_lambda(mut s, [hb], s.terms.mk(.App { fun: pr, arg: iff_mk }))?
+            let hs1 = rest.clone(); hs1.push((a0, h1)); hs1.push((na1, p_na1))
+            let b1 = om_derive_false(mut s, hs1, assums, splits_left - 1, stx)?
+            let l1 = mk_lambda(mut s, [h1], b1)?
+            s.ctx = old_ctx
+            // Branch 2: `h2 : ¬ a0`, derive `a1` by contradiction
+            let h2 = s.push_local(LocalDecl { name: s.name("_om_ni2"), info: .Default, ty: na0 })
+            let hnb = s.push_local(LocalDecl { name: s.name("_om_nnb"), info: .Default, ty: na1 })
+            let ha_e = s.push_local(LocalDecl { name: s.name("_om_e1"), info: .Default, ty: a0 })
+            let f_mp2 = mk_lambda(mut s, [ha_e], tactic_constant_app(mut s, "False.elim", [0], [a1, s.terms.mk(.App { fun: h2, arg: ha_e })])?)?
+            let hb_e = s.push_local(LocalDecl { name: s.name("_om_e2"), info: .Default, ty: a1 })
+            let f_mpr2 = mk_lambda(mut s, [hb_e], tactic_constant_app(mut s, "False.elim", [0], [a0, s.terms.mk(.App { fun: hnb, arg: hb_e })])?)?
+            let iff_mk2 = tactic_constant_app(mut s, "Iff.intro", [], [a0, a1, f_mp2, f_mpr2])?
+            let cc_lam = mk_lambda(mut s, [hnb], s.terms.mk(.App { fun: pr, arg: iff_mk2 }))?
+            let p_a1 = tactic_constant_app(mut s, "Classical.byContradiction", [], [a1, cc_lam])?
+            let hs2 = rest.clone(); hs2.push((na0, h2)); hs2.push((a1, p_a1))
+            let b2 = om_derive_false(mut s, hs2, assums, splits_left - 1, stx)?
+            let l2 = mk_lambda(mut s, [h2], b2)?
+            s.ctx = old_ctx
+            return tactic_constant_app(mut s, "Or.elim", [], [a0, na0, falsum, disj, l1, l2])?
+        }
+        if has_em && s.terms.at(p) is .Pi { ty: dom, body, .. } && s.terms.facts_of(body).loose == 0 && (try term_type_level(mut s, dom)) is .Ok(0) {
+            let rest: Vec<(u64, u64)> = [hyps[k] for k in 0..hyps.len() if k != i]
+            let ndom = tactic_constant_app(mut s, "Not", [], [dom])?
+            let disj = tactic_constant_app(mut s, "Classical.em", [], [dom])?
+            let old_ctx = s.ctx
+            let h1 = s.push_local(LocalDecl { name: s.name("_om_imp"), info: .Default, ty: dom })
+            let pb = s.terms.mk(.App { fun: pr, arg: h1 })
+            let hs1 = rest.clone(); hs1.push((dom, h1)); hs1.push((body, pb))
+            let b1 = om_derive_false(mut s, hs1, assums, splits_left - 1, stx)?
+            let l1 = mk_lambda(mut s, [h1], b1)?
+            s.ctx = old_ctx
+            let h2 = s.push_local(LocalDecl { name: s.name("_om_nimp"), info: .Default, ty: ndom })
+            let hs2 = rest.clone(); hs2.push((ndom, h2))
+            let b2 = om_derive_false(mut s, hs2, assums, splits_left - 1, stx)?
+            let l2 = mk_lambda(mut s, [h2], b2)?
+            s.ctx = old_ctx
+            return tactic_constant_app(mut s, "Or.elim", [], [dom, ndom, falsum, disj, l1, l2])?
         }
     }
     fail .Unsupported("native omega: unsolved")
@@ -924,7 +1685,7 @@ priv fn om_collect_context(mut s: State, ctx: u64, stx: u64) -> Vec<(u64, u64)> 
     hyps
 }
 
-/// Prove `target : Prop` natively by omega, introducing binders and splitting conjunctions.
+/// Prove `target : Prop` natively by omega, introducing binders and splitting conjunctions/iff/if.
 priv fn om_prove_target(mut s: State, target0: u64, stx: u64) -> u64 fails { ElabError } {
     s.tick()?
     let entry_ctx = s.ctx
@@ -946,17 +1707,67 @@ priv fn om_prove_target(mut s: State, target0: u64, stx: u64) -> u64 fails { Ela
         let p2 = om_prove_target(mut s, aa[1], stx)?
         return tactic_constant_app(mut s, "And.intro", [], [aa[0], aa[1], p1, p2])?
     }
+    // Split `P ↔ Q` goals into `(P → Q)` and `(Q → P)`.
+    if tactic_app_of(mut s, target, "Iff", 2) is .Some(ia) {
+        let old_ctx = s.ctx
+        let h1 = s.push_local(LocalDecl { name: s.name("_om_mp"), info: .Default, ty: ia[0] })
+        let p1 = om_prove_target(mut s, ia[1], stx)?
+        let l1 = mk_lambda(mut s, [h1], p1)?
+        s.ctx = old_ctx
+        let h2 = s.push_local(LocalDecl { name: s.name("_om_mpr"), info: .Default, ty: ia[1] })
+        let p2 = om_prove_target(mut s, ia[0], stx)?
+        let l2 = mk_lambda(mut s, [h2], p2)?
+        s.ctx = old_ctx
+        return tactic_constant_app(mut s, "Iff.intro", [], [ia[0], ia[1], l1, l2])?
+    }
+    // Split Prop-level `ite` / `dite` goals via `Decidable.byCases`.
+    if (tactic_app_of(mut s, target, "ite", 5) is .Some(ia)) && s.terms.facts_of(ia[1]).loose == 0 {
+        let cond = ia[1]; let inst = ia[2]
+        let one_lvl = s.terms.level(.Succ { of: 0 })
+        let neg_cond = tactic_constant_app(mut s, "Not", [], [cond])?
+        let old_ctx = s.ctx
+        let h1 = s.push_local(LocalDecl { name: s.name("_om_gt"), info: .Default, ty: cond })
+        let p1 = om_prove_target(mut s, ia[3], stx)?
+        let eq1 = tactic_constant_app(mut s, "ite_eq_left", [one_lvl], [cond, inst, h1, ia[0], ia[3], ia[4]])?
+        let l1 = mk_lambda(mut s, [h1], native_mk_app(mut s, "Eq.mpr", [eq1, p1], stx)?)?
+        s.ctx = old_ctx
+        let h2 = s.push_local(LocalDecl { name: s.name("_om_gf"), info: .Default, ty: neg_cond })
+        let p2 = om_prove_target(mut s, ia[4], stx)?
+        let eq2 = tactic_constant_app(mut s, "ite_eq_right", [one_lvl], [cond, inst, h2, ia[0], ia[3], ia[4]])?
+        let l2 = mk_lambda(mut s, [h2], native_mk_app(mut s, "Eq.mpr", [eq2, p2], stx)?)?
+        s.ctx = old_ctx
+        return tactic_constant_app(mut s, "Decidable.byCases", [0], [cond, target, inst, l1, l2])?
+    }
+    if (tactic_app_of(mut s, target, "dite", 5) is .Some(ia)) && s.terms.facts_of(ia[1]).loose == 0 {
+        let cond = ia[1]; let inst = ia[2]
+        let one_lvl = s.terms.level(.Succ { of: 0 })
+        let neg_cond = tactic_constant_app(mut s, "Not", [], [cond])?
+        let old_ctx = s.ctx
+        let h1 = s.push_local(LocalDecl { name: s.name("_om_dgt"), info: .Default, ty: cond })
+        let br1 = meta_beta_apps(mut s.terms, ia[3], [h1])
+        let p1 = om_prove_target(mut s, br1, stx)?
+        let eq1 = tactic_constant_app(mut s, "dite_eq_left", [one_lvl], [cond, inst, h1, ia[0], ia[3], ia[4]])?
+        let l1 = mk_lambda(mut s, [h1], native_mk_app(mut s, "Eq.mpr", [eq1, p1], stx)?)?
+        s.ctx = old_ctx
+        let h2 = s.push_local(LocalDecl { name: s.name("_om_dgf"), info: .Default, ty: neg_cond })
+        let br2 = meta_beta_apps(mut s.terms, ia[4], [h2])
+        let p2 = om_prove_target(mut s, br2, stx)?
+        let eq2 = tactic_constant_app(mut s, "dite_eq_right", [one_lvl], [cond, inst, h2, ia[0], ia[3], ia[4]])?
+        let l2 = mk_lambda(mut s, [h2], native_mk_app(mut s, "Eq.mpr", [eq2, p2], stx)?)?
+        s.ctx = old_ctx
+        return tactic_constant_app(mut s, "Decidable.byCases", [0], [cond, target, inst, l1, l2])?
+    }
     if tactic_is_const(mut s, target, "True") { return meta_const(mut s, "True.intro") }
     let hyps = om_collect_context(mut s, s.ctx, stx)?
     if tactic_is_const(mut s, target, "False") {
-        return om_derive_false(mut s, hyps, [], OM_MAX_SPLITS, stx)?
+        return om_derive_false(mut s, hyps, OmAssums {}, OM_MAX_SPLITS, stx)?
     }
     // For `Not P` or `a != b`, assume `P` directly without Classical.byContradiction.
     if tactic_app_of(mut s, target, "Not", 1) is .Some(na) {
         let old_ctx = s.ctx
         let h = s.push_local(LocalDecl { name: s.name("_om_h"), info: .Default, ty: na[0] })
         hyps.push((na[0], h))
-        let bot = om_derive_false(mut s, hyps, [], OM_MAX_SPLITS, stx)?
+        let bot = om_derive_false(mut s, hyps, OmAssums {}, OM_MAX_SPLITS, stx)?
         let lam = mk_lambda(mut s, [h], bot)?
         s.ctx = old_ctx
         return lam
@@ -966,7 +1777,7 @@ priv fn om_prove_target(mut s: State, target0: u64, stx: u64) -> u64 fails { Ela
         let old_ctx = s.ctx
         let h = s.push_local(LocalDecl { name: s.name("_om_h"), info: .Default, ty: eq_ty })
         hyps.push((eq_ty, h))
-        let bot = om_derive_false(mut s, hyps, [], OM_MAX_SPLITS, stx)?
+        let bot = om_derive_false(mut s, hyps, OmAssums {}, OM_MAX_SPLITS, stx)?
         let lam = mk_lambda(mut s, [h], bot)?
         s.ctx = old_ctx
         return lam
@@ -976,7 +1787,7 @@ priv fn om_prove_target(mut s: State, target0: u64, stx: u64) -> u64 fails { Ela
     let old_ctx = s.ctx
     let h = s.push_local(LocalDecl { name: s.name("_om_nh"), info: .Default, ty: neg_ty })
     hyps.push((neg_ty, h))
-    let bot = om_derive_false(mut s, hyps, [], OM_MAX_SPLITS, stx)?
+    let bot = om_derive_false(mut s, hyps, OmAssums {}, OM_MAX_SPLITS, stx)?
     let lam = mk_lambda(mut s, [h], bot)?
     s.ctx = old_ctx
     tactic_constant_app(mut s, "Classical.byContradiction", [], [target, lam])?

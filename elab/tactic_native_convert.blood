@@ -1,0 +1,281 @@
+namespace loeb.elab
+
+// Native Blood implementation of Mathlib's `convert`, `convert!`, and `convert_to` tactics.
+//
+// Runs transactionally inside `native_arith_tactic`: builds the equality goal `tgt = src`
+// (or `src = tgt` with `←`), assigns `Eq.mpr v e` (or `Eq.mp v e`), and decomposes `v` with
+// `congr!`-style congruence (including `Subsingleton.elim`, proof irrelevance, `funext`,
+// `forall_congr'`, `propext`, `using n` depth limiting, and `with` `rintro` patterns).
+
+priv fn convert_try_close(mut s: State, goal: u64, mode: Reducibility, stx: u64) -> Option<u64> fails { ElabError } {
+    let .Some(g) = tactic_congr_pre(mut s, goal, mode, stx)? else { return .None }
+    let old = s.ctx
+    defer s.ctx = old
+    let d = s.mvars[tactic_id(s, g)?]
+    s.ctx = d.ctx
+    let ty = instantiate_mvars(mut s, d.ty)?
+    let w = whnf(mut s, ty, mode)?
+    if tactic_app_of(mut s, w, "Eq", 3) is .Some(a) {
+        let eq_ty = instantiate_mvars(mut s, a[0])?
+        let lhs = instantiate_mvars(mut s, a[1])?
+        let rhs = instantiate_mvars(mut s, a[2])?
+        // Proof irrelevance: if `eq_ty : Prop`, `proof_irrel` closes `lhs = rhs`.
+        if (try term_type_level(mut s, eq_ty)) is .Ok(0) {
+            let pr = tactic_constant_app(mut s, "proof_irrel", [], [eq_ty, lhs, rhs])?
+            tactic_assign(mut s, g, pr, stx)?
+            return .None
+        }
+        // `Subsingleton.elim` for subsingleton types (e.g. `Decidable`, `NeZero`, `Prop` fields).
+        if native_has_const(mut s, "Subsingleton.elim")? {
+            let u = term_type_level(mut s, eq_ty)?
+            let ss_ty = tactic_constant_app(mut s, "Subsingleton", [u], [eq_ty])?
+            let syn = try synth_instance(mut s, ss_ty)
+            if syn is .Ok(.Some(inst)) {
+                let pr = tactic_constant_app(mut s, "Subsingleton.elim", [u], [eq_ty, inst, lhs, rhs])?
+                tactic_assign(mut s, g, pr, stx)?
+                return .None
+            }
+        }
+        // Symmetric local hypothesis match (`h : rhs = lhs`).
+        let cx = s.ctx
+        while cx != 0 {
+            let local = s.contexts[cx]
+            let ld = s.fvars[local.fvar]
+            if !ld.hidden {
+                let lwh = whnf(mut s, instantiate_mvars(mut s, ld.ty)?, mode)?
+                if tactic_app_of(mut s, lwh, "Eq", 3) is .Some(la) {
+                    if is_def_eq(mut s, la[0], eq_ty, mode)?
+                        && is_def_eq(mut s, la[1], rhs, mode)?
+                        && is_def_eq(mut s, la[2], lhs, mode)? {
+                        let u = term_type_level(mut s, eq_ty)?
+                        let sym = tactic_constant_app(mut s, "Eq.symm", [u], [eq_ty, rhs, lhs, s.terms.mk(.FVar { id: local.fvar })])?
+                        tactic_assign(mut s, g, sym, stx)?
+                        return .None
+                    }
+                }
+            }
+            cx = local.parent
+        }
+    }
+    .Some(g)
+}
+
+/// Apply one `rintro` pattern (if available) or a fresh `intro` to a universally quantified goal.
+priv fn convert_intro_one(mut s: State, mut f: TacticFrame, g: u64, mut pats: Vec<u64>, stx: u64) -> Vec<u64> fails { ElabError } {
+    if !pats.is_empty() {
+        let pat = pats[0]
+        let rest = pats.slice(1, pats.len())
+        pats = move rest
+        return tactic_rintro(mut s, mut f, g, [pat], stx)?
+    }
+    let saved = f.goals.clone()
+    let hole = s.stx_node(s.name("Lean.Parser.Term.hole"), [], 0, 0)
+    let args = s.stx_node(s.name("null"), [hole], 0, 0)
+    let intro = s.stx_node(s.name("Lean.Parser.Tactic.intro"), [0, args], s.stx[stx].start, s.stx[stx].end)
+    f.goals = [g]
+    tactic_eval(mut s, mut f, intro)?
+    let out = std.mem.take(mut f.goals)
+    f.goals = move saved
+    out
+}
+
+/// One structural congruence step for `convert` / `convert!`.
+priv fn convert_congr_step(mut s: State, mut f: TacticFrame, g: u64, same_fun: bool, mut pats: Vec<u64>, stx: u64) -> Option<Vec<u64>> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let d = s.mvars[tactic_id(s, g)?]
+    s.ctx = d.ctx
+    let target = whnf(mut s, instantiate_mvars(mut s, d.ty)?, .SemiReducible)?
+    if tactic_app_of(mut s, target, "Eq", 3) is .Some(a) {
+        let eq_ty = instantiate_mvars(mut s, a[0])?
+        let lhs = instantiate_mvars(mut s, a[1])?
+        let rhs = instantiate_mvars(mut s, a[2])?
+
+        // Function extensionality: `(fun x => b1) = (fun x => b2)`
+        if s.terms.at(lhs) is .Lam && s.terms.at(rhs) is .Lam {
+            if tactic_try_const(mut s, g, "funext", stx, .SemiReducible)? is .Some(gs) && gs.len() == 1 {
+                return .Some(convert_intro_one(mut s, mut f, gs[0], mut pats, stx)?)
+            }
+        }
+        // Dependent / non-dependent forall congruence on Prop: `(∀ x : α, p x) = (∀ x : α, q x)`
+        if s.terms.at(lhs) is .Pi { ty: d1, body: b1, .. } && s.terms.at(rhs) is .Pi { ty: d2, body: b2, .. } {
+            if s.terms.facts_of(b1).loose == 0 && s.terms.facts_of(b2).loose == 0 {
+                if tactic_try_const(mut s, g, "implies_congr", stx, .SemiReducible)? is .Some(gs) && gs.len() >= 2 {
+                    return .Some([gs[0], gs[1]])
+                }
+            }
+            if is_def_eq(mut s, d1, d2, .Reducible)? && native_has_const(mut s, "forall_congr'")? {
+                let point = save(mut s)?
+                if tactic_try_const(mut s, g, "propext", stx, .SemiReducible)? is .Some(pgs) && pgs.len() == 1 {
+                    if tactic_try_const(mut s, pgs[0], "forall_congr'", stx, .SemiReducible)? is .Some(gs) && gs.len() == 1 {
+                        return .Some(convert_intro_one(mut s, mut f, gs[0], mut pats, stx)?)
+                    }
+                }
+                restore(mut s, point)?
+            }
+        }
+        // Application congruence: respect `same_fun` (default for `convert`, disabled for `convert!`).
+        let h1 = s.terms.head(lhs)
+        let h2 = s.terms.head(rhs)
+        let a1 = s.terms.args(lhs)
+        let a2 = s.terms.args(rhs)
+        if !a1.is_empty() && !a2.is_empty() {
+            if same_fun {
+                if a1.len() != a2.len() { return .None }
+                if h1 != h2 && !is_def_eq(mut s, h1, h2, .Reducible)? { return .None }
+            }
+            if tactic_congr_core(mut s, g, stx)? is .Some(gs) { return .Some(move gs) }
+            // Fallback binary `congr` when `same_fun` is false (`convert!`) and heads differ.
+            if !same_fun && tactic_try_const(mut s, g, "congr", stx, .SemiReducible)? is .Some(gs) && gs.len() >= 2 {
+                return .Some([gs[0], gs[1]])
+            }
+        }
+        let _ = eq_ty
+        return .None
+    }
+    if tactic_app_of(mut s, target, "HEq", 4) is .Some(a) {
+        let h1 = s.terms.head(a[1])
+        let h2 = s.terms.head(a[3])
+        if same_fun && h1 != h2 && !is_def_eq(mut s, h1, h2, .Reducible)? { return .None }
+        return tactic_congr_core(mut s, g, stx)?
+    }
+    .None
+}
+
+/// Recursive `congr!`-style goal decomposition used by `convert` / `convert_to`.
+priv fn convert_congr_go(mut s: State, mut f: TacticFrame, goal: u64, depth: u64, expensive: bool, mut pats: Vec<u64>, stx: u64) -> Vec<u64> fails { ElabError } {
+    s.tick()?
+    let pre_mode = Reducibility.Instances
+    let post_mode = if expensive { Reducibility.SemiReducible } else { Reducibility.Reducible }
+    let .Some(g) = convert_try_close(mut s, goal, pre_mode, stx)? else { return [] }
+    if depth != 0 {
+        if convert_congr_step(mut s, mut f, g, !expensive, mut pats, stx)? is .Some(subs) {
+            let out: Vec<u64> = []
+            for sub in subs {
+                out.append_move(convert_congr_go(mut s, mut f, sub, depth - 1, expensive, mut pats, stx)?)
+            }
+            return out
+        }
+    }
+    let .Some(rest) = convert_try_close(mut s, g, post_mode, stx)? else { return [] }
+    // Convert leftover Prop equalities `P = Q` to `P ↔ Q` via `propext`, matching Mathlib's `congr!`.
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = s.mvars[tactic_id(s, rest)?].ctx
+    let rty = whnf(mut s, instantiate_mvars(mut s, s.mvars[tactic_id(s, rest)?].ty)?, .Reducible)?
+    if tactic_app_of(mut s, rty, "Eq", 3) is .Some(ea) && s.terms.at(ea[0]) is .Sort { level: 0 } {
+        if tactic_try_const(mut s, rest, "propext", stx, .Reducible)? is .Some(gs) && gs.len() == 1 {
+            return [gs[0]]
+        }
+    }
+    [rest]
+}
+
+priv fn convert_parse_using(s: State, node: u64) -> u64 fails { ElabError } {
+    if node == 0 || tactic_arity(s, node) < 2 { return 1000u64 }
+    let num = s.stx_arg(node, 1)
+    std.num.parse_u64(term_nat_digits(s, num)?) ?? (fail .Unsupported("native convert: using depth"))
+}
+
+priv fn convert_parse_with(mut s: State, node: u64) -> Vec<u64> {
+    if node == 0 || tactic_arity(s, node) < 2 { return [] }
+    tactic_rintro_patterns(mut s, s.stx_arg(node, 1), 0)
+}
+
+/// Apply `convert` on `g` given elaborated term `e : src` and target `tgt`.
+priv fn convert_goal_with_term(mut s: State, mut f: TacticFrame, g: u64, e: u64, symm: bool, depth: u64, expensive: bool, mut pats: Vec<u64>, stx: u64) -> Vec<u64> fails { ElabError } {
+    let d = s.mvars[tactic_id(s, g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    let tgt = instantiate_mvars(mut s, d.ty)?
+    let src = instantiate_mvars(mut s, infer_type(mut s, e)?)?
+    let u = term_type_level(mut s, tgt)?
+    let src_u = term_type_level(mut s, src)?
+    let sort_ty = s.terms.mk(.Sort { level: u })
+    if !is_def_eq(mut s, sort_ty, s.terms.mk(.Sort { level: src_u }), .SemiReducible)? {
+        fail .Unsupported("native convert: universe mismatch")
+    }
+    let lhs = if symm { src } else { tgt }
+    let rhs = if symm { tgt } else { src }
+    let eq_ty = tactic_constant_app(mut s, "Eq", [s.terms.level(.Succ { of: u })], [sort_ty, lhs, rhs])?
+    let v = mk_mvar(mut s, eq_ty, .SyntheticOpaque, d.user)?
+    let proof = if symm {
+        tactic_constant_app(mut s, "Eq.mp", [u], [src, tgt, v, e])?
+    } else {
+        tactic_constant_app(mut s, "Eq.mpr", [u], [tgt, src, v, e])?
+    }
+    tactic_assign(mut s, g, proof, stx)?
+    convert_congr_go(mut s, mut f, v, depth, expensive, mut pats, stx)?
+}
+
+/// Entry point for `Mathlib.Tactic.convert` and `Mathlib.Tactic.convert!`.
+priv fn native_convert_run(mut s: State, mut f: TacticFrame, stx: u64, is_bang_stx: bool) fails { ElabError } {
+    let expensive = is_bang_stx || (tactic_arity(s, stx) > 1 && tactic_arity(s, s.stx_arg(stx, 1)) != 0)
+    let off = if is_bang_stx { 0u64 } else { 1u64 }
+    let cfg = s.stx_arg(stx, 1 + off)
+    if cfg != 0 && tactic_arity(s, s.stx_arg(cfg, 0)) != 0 {
+        fail .Unsupported("native convert: custom config")
+    }
+    let symm = tactic_arity(s, s.stx_arg(stx, 2 + off)) != 0
+    let term_stx = s.stx_arg(stx, 3 + off)
+    let depth = convert_parse_using(s, s.stx_arg(stx, 4 + off))?
+    let pats = convert_parse_with(mut s, s.stx_arg(stx, 5 + off))
+
+    let g = tactic_main(s, f, stx)?
+    let d = s.mvars[tactic_id(s, g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+
+    let first_mvar = s.mvars.len()
+    let tgt = instantiate_mvars(mut s, d.ty)?
+    let u = term_type_level(mut s, tgt)?
+    let expected = mk_mvar(mut s, s.terms.mk(.Sort { level: u }), .Natural, 0)?
+    let e = tactic_elab_natural(mut s, term_stx, .Some(expected))?
+    let hole_goals = tactic_hole_goals(mut s, e, first_mvar, d.user, "convert")
+    let congr_goals = convert_goal_with_term(mut s, mut f, g, e, symm, depth, expensive, mut pats, stx)?
+    let all_goals = move congr_goals
+    for hg in hole_goals {
+        if s.mvars[tactic_id(s, hg)?].value.is_none() { all_goals.push(hg) }
+    }
+    tactic_replace(mut f, move all_goals)
+}
+
+/// Entry point for `Mathlib.Tactic.convertTo` and `Mathlib.Tactic.convert_to!`.
+priv fn native_convert_to_run(mut s: State, mut f: TacticFrame, stx: u64, is_bang_stx: bool) fails { ElabError } {
+    let expensive = is_bang_stx || (tactic_arity(s, stx) > 1 && tactic_arity(s, s.stx_arg(stx, 1)) != 0)
+    let off = if is_bang_stx { 0u64 } else { 1u64 }
+    let cfg = s.stx_arg(stx, 1 + off)
+    if cfg != 0 && tactic_arity(s, s.stx_arg(cfg, 0)) != 0 {
+        fail .Unsupported("native convert_to: custom config")
+    }
+    let symm = tactic_arity(s, s.stx_arg(stx, 2 + off)) != 0
+    let ty_stx = s.stx_arg(stx, 3 + off)
+    let using_node = s.stx_arg(stx, 4 + off)
+    let depth = if using_node != 0 && tactic_arity(s, using_node) >= 2 { convert_parse_using(s, using_node)? } else { 1u64 }
+    let pats = convert_parse_with(mut s, s.stx_arg(stx, 5 + off))
+    if tactic_arity(s, stx) > 6 + off && tactic_arity(s, s.stx_arg(stx, 6 + off)) != 0 {
+        fail .Unsupported("native convert_to: at location")
+    }
+
+    let g = tactic_main(s, f, stx)?
+    let d = s.mvars[tactic_id(s, g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+
+    let first_mvar = s.mvars.len()
+    let tgt = instantiate_mvars(mut s, d.ty)?
+    let u = term_type_level(mut s, tgt)?
+    let new_ty = tactic_elab_natural(mut s, ty_stx, .Some(s.terms.mk(.Sort { level: u })))?
+    let hole_goals = tactic_hole_goals(mut s, new_ty, first_mvar, d.user, "convert_to")
+    let main_new = mk_mvar(mut s, new_ty, .SyntheticOpaque, d.user)?
+    let congr_goals = convert_goal_with_term(mut s, mut f, g, main_new, symm, depth, expensive, mut pats, stx)?
+    let all_goals = move congr_goals
+    all_goals.push(main_new)
+    for hg in hole_goals {
+        if s.mvars[tactic_id(s, hg)?].value.is_none() { all_goals.push(hg) }
+    }
+    tactic_replace(mut f, move all_goals)
+}
