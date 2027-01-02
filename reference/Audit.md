@@ -126,7 +126,7 @@ proof.
 
 | Stage | Main bounds |
 | --- | --- |
-| Input | 32 MiB per file, 1 MiB per line, 500,000 records, 32,768 declarations, 512 levels of term/level nesting, 1,024 entries per inductive block |
+| Input | 256 MiB per file, 1 MiB per line, 4,000,000 records, 65,536 declarations, 512 levels of term/level nesting, 1,024 entries per inductive block |
 | Evaluation | Unsigned 64-bit naturals, 2,048 steps per evaluation, depth below 64, up to 16 reduction steps shown plus policy and outcome |
 | Type scan | 16,384 visits, path and application limits of 128, 64 findings plus an incomplete marker |
 | Comparison | 1,000,000 work units per pass, including incoming edges and text comparisons |
