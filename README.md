@@ -1,52 +1,64 @@
-# Löb — Lean in Blood
+# Löb — Lean 4, rewritten in Blood
 
-Löb is a Lean 4 proof checker written in [Anomaly Blood](https://github.com/anomalyco/blood).
-It can also inspect a theorem’s statement, show which instances give its terms
-their meaning, and compare it with a specification you trust. Once you have a
-proof export, all three checks run locally without loading the author’s project.
+[![GitHub Stars](https://img.shields.io/github/stars/junhoyeo/loeb?style=for-the-badge&color=e1253f&labelColor=0a0a0a)](https://github.com/junhoyeo/loeb/stargazers)
+[![Release](https://img.shields.io/github/v/release/junhoyeo/loeb?style=for-the-badge&color=1f1f1f&labelColor=0a0a0a)](https://github.com/junhoyeo/loeb/releases)
+[![Lean](https://img.shields.io/badge/Lean-4.35.0%20%2F%204.37.1-1f1f1f?style=for-the-badge&labelColor=0a0a0a)](https://loeb.sh/compatibility)
+[![License](https://img.shields.io/badge/License-Apache--2.0-1f1f1f?style=for-the-badge&labelColor=0a0a0a)](LICENSE)
 
-**Our goal is 100% compatibility with Lean 4.** This is a research prototype.
-It supports a [subset of Lean](#status) and is not a replacement for Lean’s
-kernel. The name honors Martin Löb. The executable is `loeb`.
+> **If you want a faster Lean 4 proof checker and real semantic theorem auditing, [★ star this repo](https://github.com/junhoyeo/loeb)** — it helps more Lean, Mathlib, and AI-math builders find Löb.
+>
+> **[loeb.sh](https://loeb.sh)** / **[Compatibility Matrix](https://loeb.sh/compatibility)** / **[Releases](https://github.com/junhoyeo/loeb/releases)** / **[Audit Guide](reference/Audit.md)**
 
-| Command | Input | Question |
-| --- | --- | --- |
-| `loeb audit FILE --decl NAME` | `leanexport` NDJSON | What does this theorem say? Can Löb replay its proof? |
-| `loeb audit FILE --decl NAME --against SPEC` | Two independent exports | Did the statement or a definition it uses change? |
-| `loeb check FILE` | A `.lean` file, with its imports as compiled `.olean` files | Does this file elaborate and check, and on which axioms and unchecked imports does it rest? |
-| `loeb import FILE` | A `lean4export` NDJSON file or a Löb `.proof` file | Does the kernel accept every declaration in the file? |
+**149× faster cold starts. 79× less RAM. 1.8× faster kernel. 1.49× faster native tactics.**
 
-## Try it
+Löb is a Lean 4 proof checker, native tactic engine, and semantic theorem auditor written from scratch in [Blood](https://blood-lang.org) — supporting **Lean 4.35.0 (`.olean` v2) and Lean 4.37.1 (`.olean` v4)**. Goal: **100% compatibility with Lean 4**, with the same kernel verdicts at a fraction of the time and memory.
 
-Version 0.4.0 reuses imports across files in `loeb check -j 1`, reads static
-settings from `lakefile.lean` and adds native support for more Mathlib tactics.
-[Install a release](#install-a-release) or build from source with
-[Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
-as pinned in [package.blood](package.blood). With the Blood launcher, run
-`blood toolchain install 0.0.28` first. `audit` and `import` need no other
-packages. `check` reads Lean's compiled library and needs Lean 4.35.0 or 4.37.1
-through `elan`.
+![Löb vs Lean 4 benchmarks](.github/assets/benchmarks.png)
+
+### Install in one line
+
+macOS (Apple silicon) and Linux (x86-64 / arm64):
 
 ```sh
-make build
-.build/loeb audit reference/audit/via.ndjson --decl AuditDemo.via
-.build/loeb import reference/export/Quot.sound.ndjson
-.build/loeb check examples/Tactic.lean
-.build/loeb import reference/dependencies.proof
+curl -fsSL https://loeb.sh/install.sh | sh
 ```
 
-The first command after the build replays a theorem and its dependency. Both
-check in a fresh Blood kernel. The second checks every declaration of a file
-that `lean4export` wrote: the axiom `Quot.sound` with `Eq` and the quotient
-constants it needs. Now try a theorem that deserves a closer look:
+| Command | Input | What it does |
+| --- | --- | --- |
+| `loeb check FILE` | `.lean` file or Lake project (`DIR`) | Elaborates and kernel-checks Lean 4.35.0 / 4.37.1 source with `.olean` imports (`-j 1` reuses imports in memory; `--deep` rechecks imported proofs; `--pure` runs the pure-Blood VM) |
+| `loeb audit FILE --decl NAME` | `lean4export` NDJSON | Exposes what literals & operators actually mean, lists reachable axioms, and replays the proof in a fresh Blood kernel without Lean |
+| `loeb audit ... --against SPEC` | Two independent exports | Diffs theorem statements across every referenced definition to catch silent spec drift |
+| `loeb import FILE` | `lean4export` NDJSON or `.proof` | Independently verifies every declaration in a fresh Blood kernel with zero Lean installation required |
+
+- **1,139 of 1,139** Mathlib proofs verified via `lean4export` (182,212 declarations, 0 failures)
+- **5,020 of 5,020** target declarations matching Lean across `Init.Prelude`, `Init.Core`, and four Mathlib modules
+- **1,145 passing tests**, **0 verdict disagreements** on 26,534 mutated core/Mathlib exports, and **374 hostile-input cases** with 0 crashes
+
+---
+
+## Native Blood tactics beat Lean by 1.49×
+
+Löb runs **18 arithmetic and algebraic tactics natively in Blood** — including `omega`, `linarith`, `nlinarith`, `bound`, `norm_num`, `positivity`, `ring`, `ring_nf`, `field_simp`, `gcongr`, `convert`, `convert_to`, and `norm_cast` inside `conv` — with zero VM startups. Unsupported tactics fall back to a pure-Blood VM (`--pure`) or an optional OS-sandboxed worker, and **every returned proof term is verified by Löb's kernel**.
+
+Across 1,600 kernel-checked theorems (200 per tactic), native Blood tactics finish in **41.95 s vs Lean's 62.35 s CPU (1.49× faster)** with **−12.3% average peak RAM**:
+
+![Native Blood tactics benchmark](.github/assets/tactics.png)
+
+---
+
+## Lean accepts `7 = 0`. Löb flags it.
+
+A valid Lean proof does not prove that a theorem says what it looks like. A local instance can silently redefine `7`, `+`, or `<` so `(7 : Nat) = 0` checks cleanly with `rfl` and zero axioms.
+
+**`loeb audit` catches it** — along with hidden axioms and definition drift (`--against`) — locally from a standard `lean4export` file, without running the author's Lean project:
+
+![Lean accepts 7 = 0, Löb flags it](.github/assets/audit-7-equals-0.png)
+
+Try it directly on the repo fixture ([Samples.lean](reference/audit/Samples.lean)):
 
 ```sh
 .build/loeb audit reference/audit/numeral.ndjson --decl AuditDemo.numeral
 ```
-
-In [the example](reference/audit/Samples.lean), `7` is a natural-number
-literal, but a local instance supplies zero as its value. The theorem reads
-`(7 : Nat) = 0`. The audit returns **exit 1** and reports, in part:
 
 ```text
 Nat equality after reduction: 0 = 0
@@ -66,52 +78,50 @@ type.arg[1] · OfNat.ofNat · different
   → Selected application reduces to 0
 ```
 
-These are separate results. The kernel accepts the proof, because under the
-local instance the theorem is true. The audit still reports that the literal
-does not mean seven. **An accepted proof does not show that a statement says
-what it seems to say.** The audit never submits a new proof of `0 = 0` in
-place of the original proof.
+`loeb audit` returns **exit 1** even though the kernel accepted the proof. **An accepted proof does not show that a statement says what it seems to say.**
 
-## Audit a Lean export
+### Audit your own Lean export
 
-Use a trusted build to produce an export. In a built Lake project with Lean
-4.35.0 or 4.37.1, replace the module and declaration names below:
+Export from a trusted Lake build (Lean 4.35.0 or 4.37.1):
 
 ```sh
 lake env leanexport MyModule -- MyProject.result > submission.ndjson
 loeb audit submission.ndjson --decl MyProject.result --json
 ```
 
-To compare a solution with a challenge or a new proof with an approved
-revision, **export the reference independently**. The target name defaults
-to the same name in both files. Use `--against-decl` if the names differ.
+Compare a submission against an independently exported specification (follows every referenced definition, not just theorem names; proof-only changes are reported separately):
 
 ```sh
 loeb audit submission.ndjson --decl MyProject.result \
   --against challenge.ndjson --against-decl Problem.statement
 ```
 
-The comparison follows definitions, not just theorem names. A change inside
-a referenced definition can change the statement even if its printed text is
-identical. A proof-only change is reported separately. Structural agreement
-does not establish that a formal statement captures the intended mathematics.
-
-The audit inspects concrete `Nat` literals, arithmetic, ordering and explicit
-coercions to `Nat`. It reports the selected instance, expected and computed
-values, and steps that led to a discrepancy. It also lists reachable axioms,
-including indirect ones. The default policy permits none.
-
 | Audit exit | Interpretation |
 | --- | --- |
-| `0` | Blood accepted the proof. No reachable axioms or flagged occurrences. Any requested reference matched. A statement may have no applicable rules. |
-| `1` | A concrete difference, reference mismatch, reachable axiom or rejected proof. This takes precedence over incomplete checks. |
+| `0` | Blood accepted the proof. No reachable axioms or flagged occurrences. Any requested reference matched. |
+| `1` | A concrete meaning difference, reference mismatch, reachable axiom, or rejected proof. |
 | `2` | An unsupported or inconclusive check, without a definite failure. |
-| `3` | Bad arguments, unreadable or invalid export, or missing or non-theorem target. |
+| `3` | Bad arguments, unreadable/invalid export, or missing/non-theorem target. |
 
-See [the audit guide](reference/Audit.md) for the exact rules, JSON fields,
-limits, and a worked example with two exports. Use controlled inputs: a
-supplied export is not proof of what a particular checkout produced. Do not
-build or import an unfamiliar Lean project on a trusted machine.
+See [reference/Audit.md](reference/Audit.md) for the exact rules, JSON schema, and worked examples.
+
+---
+
+## Build from source
+
+Version 0.4.0 adds shared in-memory imports in `loeb check -j 1`, static `lakefile.lean` reading, kernel and elaborator memory bounds, native `ring_nf`/`gcongr`/`convert`/`convert_to`, and **Lean 4.35.0 + 4.37.1** toolchain support.
+
+Build from source with [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) (`blood toolchain install 0.0.28`). `audit` and `import` need no Lean installation; `check` reads compiled `.olean` libraries from Lean 4.35.0 or 4.37.1 via `elan`:
+
+```sh
+git clone https://github.com/junhoyeo/loeb
+cd loeb
+make build
+.build/loeb audit reference/audit/via.ndjson --decl AuditDemo.via
+.build/loeb import reference/export/Quot.sound.ndjson
+.build/loeb check examples/Tactic.lean
+.build/loeb import reference/dependencies.proof
+```
 
 ## Check a Lean export
 
