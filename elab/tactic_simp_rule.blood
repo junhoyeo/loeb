@@ -58,6 +58,19 @@ priv fn tactic_simp_active(s: State, set: TacticSimpSet, hit: TacticIndexedRule,
     true
 }
 
+priv fn tactic_env_edge(s: State, post: bool, node: u64, key: InstanceKey) -> Option<u64> {
+    if post { s.tactics.simp.post.edges.get_cloned((node,key)) } else { s.tactics.simp.pre.edges.get_cloned((node,key)) }
+}
+
+priv fn tactic_env_non_star(s: State, post: bool, node: u64) -> bool {
+    if post { s.tactics.simp.post.non_star.contains(node) } else { s.tactics.simp.pre.non_star.contains(node) }
+}
+
+priv fn tactic_env_push_leaves(s: State, post: bool, node: u64, mut out: Vec<TacticIndexedRule>) {
+    let leaves = if post { s.tactics.simp.post.leaves.get_view(node) } else { s.tactics.simp.pre.leaves.get_view(node) }
+    if leaves is .Some(entries) { for e in entries { out.push(e) } }
+}
+
 /// getMatchWithExtra on the default set and the arguments, which are one tree in Lean. The
 /// number is the count of arguments after the matched prefix.
 priv fn tactic_simp_hits(mut s: State, e: u64, set: TacticSimpSet, post: bool, procs: bool) -> Vec<(TacticIndexedRule,u64)> fails { ElabError } {
@@ -67,14 +80,27 @@ priv fn tactic_simp_hits(mut s: State, e: u64, set: TacticSimpSet, post: bool, p
     if !use_env && local.size == 1 { return out }
     let t = e
     let extra = 0u64
+    let todo: Vec<u64> = []
     while true {
-        let path = instance_path(mut s,t,std.u64.MAX,false,true)?
-        if use_env && !path.is_empty() { tactic_simp_ensure_head(mut s,path[0])? }
+        let (key0, children0) = instance_simp_key_step(mut s,t,true)?
+        if use_env { tactic_simp_ensure_head(mut s,key0)? }
         let hits: Vec<TacticIndexedRule> = []
-        let env: view TacticRuleTrie = if post { s.tactics.simp.post } else { s.tactics.simp.pre }
-        tactic_merged_hits(env,local,path,instance_ends(path),if use_env { Option.Some(0u64) } else { Option.None<u64> },.Some(0),0,mut hits)
+        let star = InstanceKey.Star
+        let sa = if use_env { tactic_env_edge(s,post,0,star) } else { Option.None<u64> }
+        let sb = local.edges.get_cloned((0,star))
+        if sa is .Some(n) { tactic_env_push_leaves(s,post,n,mut hits) }
+        if sb is .Some(n) && local.leaves.get_view(n) is .Some(entries) { for r in entries { hits.push(r) } }
+        let ka = if key0 != star && use_env { tactic_env_edge(s,post,0,key0) } else { Option.None<u64> }
+        let kb = if key0 != star { local.edges.get_cloned((0,key0)) } else { Option.None<u64> }
+        if ka.is_some() || kb.is_some() {
+            todo.clear()
+            let k = children0.len()
+            while k > 0 { k -= 1; todo.push(children0[k]) }
+            tactic_merged_hits_lazy(mut s,post,ka,kb,local,mut todo,mut hits)?
+        }
         for hit in hits { if (if procs && set.all_procs { comm_proc_active(s,set,hit) } else { tactic_simp_active(s,set,hit,procs) }) { out.push((hit,extra)) } }
-        if extra == 0 && !path.is_empty() && !tactic_simp_prefix(env,local,path[0]) { break }
+        let has_prefix = if post { tactic_simp_prefix(s.tactics.simp.post,local,key0) } else { tactic_simp_prefix(s.tactics.simp.pre,local,key0) }
+        if extra == 0 && !has_prefix { break }
         let .App { fun, .. } = s.terms.at(t) else { break }
         t = fun
         extra += 1
@@ -97,21 +123,39 @@ priv fn tactic_simp_prefix(a: TacticRuleTrie, b: TacticRuleTrie, key: InstanceKe
     false
 }
 
-priv fn tactic_merged_hits(a: TacticRuleTrie, b: TacticRuleTrie, path: Vec<InstanceKey>, ends: Vec<u64>, na: Option<u64>, nb: Option<u64>, at: u64, mut out: Vec<TacticIndexedRule>) {
+/// Top-down discrimination tree lookup that only reduces subterms where a non-wildcard edge exists.
+priv fn tactic_merged_hits_lazy(mut s: State, post: bool, na: Option<u64>, nb: Option<u64>, b: TacticRuleTrie,
+                                mut todo: Vec<u64>, mut out: Vec<TacticIndexedRule>) fails { ElabError } {
     if na.is_none() && nb.is_none() { return }
-    if at == path.len() {
-        if na is .Some(n) && a.leaves.get_view(n) is .Some(entries) { for e in entries { out.push(e) } }
+    if todo.is_empty() {
+        if na is .Some(n) { tactic_env_push_leaves(s,post,n,mut out) }
         if nb is .Some(n) && b.leaves.get_view(n) is .Some(entries) { for e in entries { out.push(e) } }
         return
     }
+    let term = todo.pop() ?? (return)
     let star = InstanceKey.Star
-    let sa = if na is .Some(n) { a.edges.get_cloned((n,star)) } else { Option.None<u64> }
+    let sa = if na is .Some(n) { tactic_env_edge(s,post,n,star) } else { Option.None<u64> }
+    let want_a = if na is .Some(n) { tactic_env_non_star(s,post,n) } else { false }
     let sb = if nb is .Some(n) { b.edges.get_cloned((n,star)) } else { Option.None<u64> }
-    tactic_merged_hits(a,b,path,ends,sa,sb,ends[at],mut out)
-    if path[at] == star { return }
-    let ka = if na is .Some(n) { a.edges.get_cloned((n,path[at])) } else { Option.None<u64> }
-    let kb = if nb is .Some(n) { b.edges.get_cloned((n,path[at])) } else { Option.None<u64> }
-    tactic_merged_hits(a,b,path,ends,ka,kb,at+1,mut out)
+    let want_b = if nb is .Some(n) { b.non_star.contains(n) } else { false }
+    if sa.is_some() || sb.is_some() {
+        tactic_merged_hits_lazy(mut s,post,sa,sb,b,mut todo,mut out)?
+    }
+    if want_a || want_b {
+        let (key, children) = instance_simp_key_step(mut s,term,false)?
+        if key != star {
+            let ka = if na is .Some(n) { tactic_env_edge(s,post,n,key) } else { Option.None<u64> }
+            let kb = if nb is .Some(n) { b.edges.get_cloned((n,key)) } else { Option.None<u64> }
+            if ka.is_some() || kb.is_some() {
+                let saved_len = todo.len()
+                let k = children.len()
+                while k > 0 { k -= 1; todo.push(children[k]) }
+                tactic_merged_hits_lazy(mut s,post,ka,kb,b,mut todo,mut out)?
+                todo.truncate(saved_len)
+            }
+        }
+    }
+    todo.push(term)
 }
 
 /// rewrite?

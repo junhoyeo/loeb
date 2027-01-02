@@ -870,6 +870,9 @@ priv fn om_add_nat_lt(mut s: State, mut b: OmBuilder, a: u64, rhs: u64, proof: u
 /// Ingest a hypothesis `(prop, proof)` into `OmBuilder`. Ignores non-linear hypotheses cleanly.
 priv fn om_ingest_hyp(mut s: State, mut b: OmBuilder, prop0: u64, proof: u64, stx: u64) fails { ElabError } {
     let prop = instantiate_mvars(mut s, prop0)?
+    if s.terms.at(s.terms.head(prop)) is .Lam || s.terms.at(prop) is .Let { .. } {
+        prop = meta_whnf_core(mut s, prop, .Reducible, false)?
+    }
     let head = s.terms.head(prop)
     let .Const { name, .. } = s.terms.at(head) else { return }
     let fnm = s.names.show(name)
@@ -1095,17 +1098,65 @@ priv fn om_reflect_expr(mut s: State, exprs: Vec<OmExpr>, perm: Vec<u64>, id: u6
     }
 }
 
-/// Reflect `OmPoly` into `Int.Linear.Poly`.
-priv fn om_reflect_poly(mut s: State, p: OmPoly) -> u64 fails { ElabError } {
+/// Reflect `OmPoly` into `Int.Linear.Poly`, applying `var_remap` to variable indices.
+priv fn om_reflect_poly(mut s: State, p: OmPoly, var_remap: Vec<u64>) -> u64 fails { ElabError } {
     let cur = tactic_constant_app(mut s, "Int.Internal.Linear.Poly.num", [], [native_ctor_int(mut s, p.konst)?])?
     let i = p.terms.len()
     while i > 0 {
         i -= 1
-        let v = native_raw_nat(mut s, nbi_u64(p.terms[i].0))
+        let v = native_raw_nat(mut s, nbi_u64(var_remap[p.terms[i].0]))
         let k = native_ctor_int(mut s, p.terms[i].1)?
         cur = tactic_constant_app(mut s, "Int.Internal.Linear.Poly.add", [], [k, v, cur])?
     }
     cur
+}
+
+/// Mark all variable IDs (`perm[atom]`) referenced inside `OmExpr` `id`.
+priv fn om_collect_expr_vars(exprs: Vec<OmExpr>, perm: Vec<u64>, id: u64, mut used: Vec<bool>) {
+    let stack: Vec<u64> = [id]
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? break
+        match exprs[cur] {
+            .Num { .. } => {},
+            .Atom { idx } => { used[perm[idx]] = true },
+            .Add { a, b } | .Sub { a, b } => { stack.push(a); stack.push(b) },
+            .Neg { a } | .MulL { a, .. } | .MulR { a, .. } => { stack.push(a) },
+        }
+    }
+}
+
+/// Collect the variable IDs actually used anywhere in the refutation DAG rooted at `unsat_idx`,
+/// returning a monotonic compaction `(var_remap, used_perm, used_inv_atoms)` so unused local
+/// variables (such as `Fin.isLt` of unrelated lambda binders) never leak into `RArray` contexts.
+priv fn om_compact_refutation_vars(b: OmBuilder, perm: Vec<u64>, inv_atoms: Vec<u64>,
+                                   nodes: Vec<OmNode>, unsat_idx: u64) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    let n = inv_atoms.len()
+    let used = Vec.filled(n, false)
+    let visited: Set<u64> = Set.new()
+    let work: Vec<u64> = [unsat_idx]
+    while !work.is_empty() {
+        let nid = work.pop() ?? break
+        if !visited.insert(nid) { continue }
+        for t in nodes[nid].poly.terms { used[t.0] = true }
+        match nodes[nid].step {
+            .Base { idx } => {
+                om_collect_expr_vars(b.exprs, perm, b.ineqs[idx].lhs, mut used)
+                om_collect_expr_vars(b.exprs, perm, b.ineqs[idx].rhs, mut used)
+            },
+            .Combine { a, b: bi } | .CombineTighten { a, b: bi, .. } => { work.push(a); work.push(bi) },
+            .Tighten { src, .. } => { work.push(src) },
+        }
+    }
+    let var_remap = Vec.filled(n, 0u64)
+    let used_inv: Vec<u64> = []
+    for v in 0..n {
+        if used[v] {
+            var_remap[v] = used_inv.len()
+            used_inv.push(inv_atoms[v])
+        }
+    }
+    let used_perm = [var_remap[v] for v in perm]
+    (move var_remap, move used_perm, move used_inv)
 }
 
 /// Choose a Markowitz atom->Var permutation: unit-coefficient atoms (`max |c| == 1`) with
@@ -1149,12 +1200,12 @@ priv fn om_markowitz_perm(b: OmBuilder) -> (Vec<u64>, Vec<u64>) {
 }
 
 /// Emit `p_node.denote' ctx <= 0` for `node_id` lazily with memoization.
-priv fn om_emit_node(mut s: State, ctx: u64, b: OmBuilder, perm: Vec<u64>, nodes: Vec<OmNode>,
+priv fn om_emit_node(mut s: State, ctx: u64, b: OmBuilder, perm: Vec<u64>, var_remap: Vec<u64>, nodes: Vec<OmNode>,
                      node_id: u64, mut memo_pf: Map<u64, u64>, mut memo_poly: Map<u64, u64>) -> (u64, u64) fails { ElabError } {
     if memo_pf.get_cloned(node_id) is .Some(pf) && memo_poly.get_cloned(node_id) is .Some(pe) {
         return (pf, pe)
     }
-    let pe = om_reflect_poly(mut s, nodes[node_id].poly)?
+    let pe = om_reflect_poly(mut s, nodes[node_id].poly, var_remap)?
     let true_refl = native_bool_refl(mut s, true)?
     let pf = match nodes[node_id].step {
         .Base { idx } => {
@@ -1164,18 +1215,18 @@ priv fn om_emit_node(mut s: State, ctx: u64, b: OmBuilder, perm: Vec<u64>, nodes
             tactic_constant_app(mut s, "Int.Internal.Linear.le_norm_expr", [], [ctx, lhs_e, rhs_e, pe, true_refl, ineq.proof])?
         },
         .Combine { a, b: bi } => {
-            let (pa, pea) = om_emit_node(mut s, ctx, b, perm, nodes, a, mut memo_pf, mut memo_poly)?
-            let (pb, peb) = om_emit_node(mut s, ctx, b, perm, nodes, bi, mut memo_pf, mut memo_poly)?
+            let (pa, pea) = om_emit_node(mut s, ctx, b, perm, var_remap, nodes, a, mut memo_pf, mut memo_poly)?
+            let (pb, peb) = om_emit_node(mut s, ctx, b, perm, var_remap, nodes, bi, mut memo_pf, mut memo_poly)?
             tactic_constant_app(mut s, "Int.Internal.Linear.le_combine", [], [ctx, pea, peb, pe, true_refl, pa, pb])?
         },
         .Tighten { src, k } => {
-            let (ps, pes) = om_emit_node(mut s, ctx, b, perm, nodes, src, mut memo_pf, mut memo_poly)?
+            let (ps, pes) = om_emit_node(mut s, ctx, b, perm, var_remap, nodes, src, mut memo_pf, mut memo_poly)?
             let kt = native_ctor_int(mut s, k)?
             tactic_constant_app(mut s, "Int.Internal.Linear.le_coeff", [], [ctx, pes, pe, kt, true_refl, ps])?
         },
         .CombineTighten { a, b: bi, k } => {
-            let (pa, pea) = om_emit_node(mut s, ctx, b, perm, nodes, a, mut memo_pf, mut memo_poly)?
-            let (pb, peb) = om_emit_node(mut s, ctx, b, perm, nodes, bi, mut memo_pf, mut memo_poly)?
+            let (pa, pea) = om_emit_node(mut s, ctx, b, perm, var_remap, nodes, a, mut memo_pf, mut memo_poly)?
+            let (pb, peb) = om_emit_node(mut s, ctx, b, perm, var_remap, nodes, bi, mut memo_pf, mut memo_poly)?
             let kt = native_ctor_int(mut s, k)?
             tactic_constant_app(mut s, "Int.Internal.Linear.le_combine_coeff", [], [ctx, pea, peb, pe, kt, true_refl, pa, pb])?
         },
@@ -1364,10 +1415,11 @@ priv fn om_derive_false(mut s: State, hyps0: Vec<(u64, u64)>, assums: OmAssums, 
     let (perm, inv_atoms) = om_markowitz_perm(b)
     let base_polys: Vec<OmPoly> = [om_build_poly(b.exprs, perm, ineq.lhs, ineq.rhs) for ineq in b.ineqs]
     if om_solve_fm(base_polys, inv_atoms.len()) is .Some((nodes, unsat_idx)) {
-        let ctx = om_mk_rarray(mut s, inv_atoms, 0, inv_atoms.len())?
+        let (var_remap, used_perm, used_inv) = om_compact_refutation_vars(b, perm, inv_atoms, nodes, unsat_idx)
+        let ctx = om_mk_rarray(mut s, used_inv, 0, used_inv.len())?
         let memo_pf: Map<u64, u64> = Map.new()
         let memo_poly: Map<u64, u64> = Map.new()
-        let (pf, pe) = om_emit_node(mut s, ctx, b, perm, nodes, unsat_idx, mut memo_pf, mut memo_poly)?
+        let (pf, pe) = om_emit_node(mut s, ctx, b, used_perm, var_remap, nodes, unsat_idx, mut memo_pf, mut memo_poly)?
         let true_refl = native_bool_refl(mut s, true)?
         return tactic_constant_app(mut s, "Int.Internal.Linear.le_unsat", [], [ctx, pe, true_refl, pf])?
     }
@@ -1691,6 +1743,9 @@ priv fn om_prove_target(mut s: State, target0: u64, stx: u64) -> u64 fails { Ela
     let entry_ctx = s.ctx
     defer s.ctx = entry_ctx
     let target = instantiate_mvars(mut s, target0)?
+    if s.terms.at(s.terms.head(target)) is .Lam || s.terms.at(target) is .Let { .. } {
+        target = meta_whnf_core(mut s, target, .Reducible, false)?
+    }
     // Introduce leading Pi / implication binders.
     if s.terms.at(target) is .Pi { name, info, ty, body } {
         let old_ctx = s.ctx
@@ -1758,6 +1813,36 @@ priv fn om_prove_target(mut s: State, target0: u64, stx: u64) -> u64 fails { Ela
         return tactic_constant_app(mut s, "Decidable.byCases", [0], [cond, target, inst, l1, l2])?
     }
     if tactic_is_const(mut s, target, "True") { return meta_const(mut s, "True.intro") }
+    // Split arithmetic equality goals into two linear inequalities before negating so `om_derive_false`
+    // gets a direct linear contradiction without first case-splitting unrelated `ite`/`Nat.sub` terms.
+    if tactic_app_of(mut s, target, "Eq", 3) is .Some(ea) {
+        if ea[1] == ea[2] { return native_eq_refl(mut s, ea[1])? }
+        if tactic_is_const(mut s, ea[0], "Nat") && native_has_const(mut s, "Nat.le_antisymm")? && native_has_const(mut s, "instLENat")? {
+            let nat_ty = meta_const(mut s, "Nat")
+            let le_inst = meta_const(mut s, "instLENat")
+            let le1_ty = tactic_constant_app(mut s, "LE.le", [0], [nat_ty, le_inst, ea[1], ea[2]])?
+            let le2_ty = tactic_constant_app(mut s, "LE.le", [0], [nat_ty, le_inst, ea[2], ea[1]])?
+            let p1 = om_prove_target(mut s, le1_ty, stx)?
+            let p2 = om_prove_target(mut s, le2_ty, stx)?
+            return tactic_constant_app(mut s, "Nat.le_antisymm", [], [ea[1], ea[2], p1, p2])?
+        }
+        if tactic_is_const(mut s, ea[0], "Int") && native_has_const(mut s, "Int.le_antisymm")? && native_has_const(mut s, "Int.instLEInt")? {
+            let int_ty = meta_const(mut s, "Int")
+            let le_inst = meta_const(mut s, "Int.instLEInt")
+            let le1_ty = tactic_constant_app(mut s, "LE.le", [0], [int_ty, le_inst, ea[1], ea[2]])?
+            let le2_ty = tactic_constant_app(mut s, "LE.le", [0], [int_ty, le_inst, ea[2], ea[1]])?
+            let p1 = om_prove_target(mut s, le1_ty, stx)?
+            let p2 = om_prove_target(mut s, le2_ty, stx)?
+            return tactic_constant_app(mut s, "Int.le_antisymm", [], [ea[1], ea[2], p1, p2])?
+        }
+        if tactic_app_of(mut s, ea[0], "Fin", 1) is .Some(fa) && native_has_const(mut s, "Fin.ext")? {
+            let v1 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], ea[1]])?
+            let v2 = tactic_constant_app(mut s, "Fin.val", [], [fa[0], ea[2]])?
+            let eq_v = tactic_constant_app(mut s, "Eq", [s.terms.level(.Succ { of: 0 })], [meta_const(mut s, "Nat"), v1, v2])?
+            let pv = om_prove_target(mut s, eq_v, stx)?
+            return tactic_constant_app(mut s, "Fin.ext", [], [fa[0], ea[1], ea[2], pv])?
+        }
+    }
     let hyps = om_collect_context(mut s, s.ctx, stx)?
     if tactic_is_const(mut s, target, "False") {
         return om_derive_false(mut s, hyps, OmAssums {}, OM_MAX_SPLITS, stx)?
@@ -1810,6 +1895,8 @@ priv fn native_omega_run(mut s: State, mut f: TacticFrame, stx: u64) fails { Ela
     let old_ctx = s.ctx
     defer s.ctx = old_ctx
     s.ctx = d.ctx
+    meta_begin(mut s)
+    defer { meta_end(mut s) }
     let target = instantiate_mvars(mut s, d.ty)?
     let proof = om_prove_target(mut s, target, stx)?
     native_close_goal(mut s, mut f, g, proof, stx)?

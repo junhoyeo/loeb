@@ -5,6 +5,8 @@ namespace loeb.elab
 
 /// Run simp on a term, with the local definitions folded unless the set names them.
 priv fn tactic_simp_run(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticSimpStep fails { ElabError } {
+    if set.discharger == 0 { meta_begin(mut s) }
+    defer { if set.discharger == 0 { meta_end(mut s) } }
     let ctx = set.base_ctx
     let delta = s.meta.zeta_delta
     defer { set.base_ctx = ctx; s.meta.zeta_delta = delta }
@@ -44,6 +46,14 @@ priv fn tactic_simp_loop(mut s: State, e: u64, mut set: TacticSimpSet) -> Tactic
     if tactic_simp_post(mut s,r.expr,mut set)? is .Some(p) {
         r = tactic_trans(mut s,r,p)?
         if p.done { return r }
+    } else if r.done {
+        r.done = false
+        if set.config.single_pass || tactic_eqv(mut s,r.expr,e) { return r }
+        if tactic_simp_pre(mut s,r.expr,mut set)? is .Some(p) {
+            r = tactic_trans(mut s,r,p)?
+            return if p.done { r } else { tactic_trans(mut s,r,tactic_simp_expr(mut s,r.expr,mut set)?)? }
+        }
+        return r
     }
     if set.config.single_pass || tactic_eqv(mut s,r.expr,e) { return r }
     tactic_trans(mut s,r,tactic_simp_expr(mut s,r.expr,mut set)?)?
@@ -56,7 +66,7 @@ priv fn tactic_simp_step(mut s: State, e: u64, mut set: TacticSimpSet) -> Tactic
         .Lam { .. } => tactic_simp_lambda(mut s,e,mut set)?,
         .Pi { .. } => tactic_simp_forall(mut s,e,mut set)?,
         .Let { .. } => tactic_simp_let(mut s,e,mut set)?,
-        .Const { .. } => TacticSimpStep { expr: tactic_reduce_all(mut s,e,mut set)? },
+        .Const { .. } => TacticSimpStep { expr: e },
         .MVar { .. } => TacticSimpStep { expr: instantiate_mvars(mut s,e)? },
         .FVar { .. } => TacticSimpStep { expr: tactic_reduce_fvar(s,e,set) },
         _ => TacticSimpStep { expr: e },
@@ -84,9 +94,9 @@ priv fn tactic_reduce_fvar(s: State, e: u64, set: TacticSimpSet) -> u64 {
 priv fn tactic_reduce_all(mut s: State, e: u64, mut set: TacticSimpSet) -> u64 fails { ElabError } {
     let t = e
     while true {
-        s.tick()?
         let v = tactic_reduce_step(mut s,t,mut set)?
         if v == t { break }
+        s.tick()?
         t = v
     }
     t
@@ -178,7 +188,9 @@ priv fn tactic_simp_unfold(mut s: State, e: u64, args: Vec<u64>, set: TacticSimp
     let .Definition { value, .. } = s.env.consts[id].kind else { return .None }
     if s.scope.options.get_cloned(s.name("smartUnfolding")) != .Some("false") && (smart || find_const(mut s,s.names.str(name,"_sunfold"))?.is_some()) {
         if args.is_empty() { return .None }
-        return match_smart_unfold(mut s,name,levels,args,.Reducible)?
+        let .Some(r) = match_smart_unfold(mut s,name,levels,args,.Reducible)? else { return .None }
+        if !meta_smart_major_ready(mut s,value,args,.Reducible)? { return .None }
+        return .Some(r)
     }
     let body = value
     let n = 0u64
@@ -225,8 +237,14 @@ priv fn tactic_simp_app(mut s: State, e: u64, mut set: TacticSimpSet) -> TacticS
 
 priv fn tactic_infos(mut s: State, fun: u64, limit: Option<u64>, mut set: TacticSimpSet) -> Vec<TacticParam> fails { ElabError } {
     if set.infos.get_cloned((fun,limit)) is .Some(v) { return v }
+    let closed_const = s.terms.at(fun) is .Const { .. }
+    if closed_const && s.tactics.fun_infos.get_cloned((fun,limit)) is .Some(v) {
+        set.infos.insert((fun,limit),v.clone())
+        return v
+    }
     let v = tactic_fun_info(mut s,fun,limit)?
     if !s.terms.facts_of(fun).mvar { set.infos.insert((fun,limit),v.clone()) }
+    if closed_const { s.tactics.fun_infos.insert((fun,limit),v.clone()) }
     v
 }
 
@@ -310,7 +328,7 @@ priv fn tactic_generated_congr(mut s: State, e: u64, mut set: TacticSimpSet) -> 
     let args = s.terms.args(e)
     let known = set.congrs.get_cloned(fun)
     let thm = if known is .Some(t) { t } else {
-        let t = tactic_simp_congr_theorem(mut s,fun)?
+        let t = tactic_simp_congr_theorem(mut s,fun,set.config.congr_consts)?
         set.congrs.insert(fun,t.clone())
         t
     }
@@ -509,7 +527,8 @@ priv fn tactic_simp_forall(mut s: State, e: u64, mut set: TacticSimpSet) -> Tact
     if term_type_level(mut s,e)? != 0 { return TacticSimpStep { expr: tactic_dsimp(mut s,e,mut set)? } }
     let old = s.ctx
     defer s.ctx = old
-    if term_type_level(mut s,ty)? == 0 {
+    let prop_dom = term_type_level(mut s,ty)? == 0
+    if prop_dom {
         let rd = tactic_simp_expr(mut s,ty,mut set)?
         if rd.proof is .Some(h) {
             let x = s.push_local(LocalDecl { name,info,ty: rd.expr })
@@ -524,11 +543,17 @@ priv fn tactic_simp_forall(mut s: State, e: u64, mut set: TacticSimpSet) -> Tact
             return TacticSimpStep { expr: mk_pi(mut s,[x],r.expr)?,proof: .Some(proof) }
         }
     }
-    let x = s.push_local(LocalDecl { name,info,ty: tactic_dsimp(mut s,ty,mut set)? })
+    let dom = tactic_dsimp(mut s,ty,mut set)?
+    let x = s.push_local(LocalDecl { name,info,ty: dom })
     let r = tactic_simp_under(mut s,s.terms.instantiate(body,[x]),[x],mut set)?
     let expr = mk_pi(mut s,[x],r.expr)?
-    let .Some(h) = r.proof else { return TacticSimpStep { expr } }
-    TacticSimpStep { expr,proof: .Some(tactic_app_m(mut s,"forall_congr",[mk_lambda(mut s,[x],h)?],.Reducible)?) }
+    // A dependent ∀ over a non-Prop domain whose domain is dsimp-normalized and whose body just
+    // reached a simp fixed point cannot make further progress inside `tactic_simp_step` on a
+    // second pass (with a fresh fvar), so only `post` or `pre` at the `∀` itself could fire.
+    let settled = !prop_dom && !set.config.arith && !set.split && !set.split_ifs && set.discharger == 0 &&
+        s.terms.at(expr) is .Pi { body: b, .. } && s.terms.facts_of(b).loose != 0
+    let .Some(h) = r.proof else { return TacticSimpStep { expr,done: settled } }
+    TacticSimpStep { expr,proof: .Some(tactic_app_m(mut s,"forall_congr",[mk_lambda(mut s,[x],h)?],.Reducible)?),done: settled }
 }
 
 // ------------------------------------------------------------ dsimp

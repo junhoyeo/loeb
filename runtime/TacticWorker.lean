@@ -507,12 +507,20 @@ unsafe def handleReq (st : IO.Ref WorkerState) (frame : ByteArray) : IO ByteArra
   try
     match op with
     | 1 => -- BEGIN_FILE
-      let (src, path, modName, roots) ← runDecode (do
+      let (src, path, modName, roots, files) ← runDecode (do
         let s ← Reader.getStr; let p ← Reader.getStr; let m ← Reader.getName
         let rs ← Reader.getArray Reader.getStr
-        return (s, p, m, rs)) frame
+        let r ← get
+        let fs ← if r.pos < r.buf.size then
+          Reader.getArray (do
+            let mn ← Reader.getName
+            let olean ← Reader.getArray Reader.getStr
+            let ir ← Reader.getArray Reader.getStr
+            return (mn, #[olean.map System.FilePath.mk, ir.map System.FilePath.mk]))
+        else pure #[]
+        return (s, p, m, rs, fs)) frame
       Lean.searchPathRef.set (roots.toList.map System.FilePath.mk)
-      let sess ← Loeb.FileRuntime.beginFile src path modName #[]
+      let sess ← Loeb.FileRuntime.beginFile src path modName files
       st.set { session := some sess, source := src, undo := [] }
       return okEmpty
     | 2 => -- COMMIT_DIRECT

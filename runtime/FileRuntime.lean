@@ -53,12 +53,25 @@ def runAt (s : Session) (pos : Nat) (action : Command.CommandElabM Unit) : IO Se
   | .ok (_, cmd) => return {s with cmd := ← settle cmd}
 
 /-- Normalize syntax shapes that changed between Lean 4.35.0 and 4.37.1. -/
-private def normalizeCommand (stx : Syntax) : Syntax :=
-  if stx.getKind == ``Parser.Command.variable && stx.getNumArgs == 2 && Lean.versionString != "4.35.0" then
+private partial def normalizeCommand (stx : Syntax) : Syntax :=
+  if Lean.versionString == "4.35.0" then stx
+  else
+    let stx : Syntax := match stx with
+      | .node info k args => .node info k (args.map normalizeCommand)
+      | other => other
     match stx with
-    | .node info k #[kw, binders] => .node info k #[mkNullNode, kw, binders]
+    | .node info k #[kw, binders] =>
+      if k == ``Parser.Command.variable then
+        .node info k #[mkNullNode, kw, binders]
+      else if k == ``Parser.Command.docComment then
+        match binders with
+        | .atom ainfo val =>
+          let body := if val.endsWith "-/" then (val.dropEnd 2).copy else val
+          let bodyNode : Syntax := .node .none `Lean.Parser.Command.commentBody #[.atom ainfo body, .atom .none "-/"]
+          .node info k #[kw, bodyNode]
+        | _ => stx
+      else stx
     | _ => stx
-  else stx
 
 /-- `Command.elabCommandTopLevel` without the linters. They run after the command, and Lean
     discards the environment that they return. -/
@@ -214,6 +227,13 @@ private def isOnDemand (env : Environment) (n : Name) : ConstantInfo → Bool
   | .defnInfo _ => hasOnDemandName env n
   | _ => false
 
+/-- Lean 4.37+ adds an unsafe `@[implemented_by]` helper `T.ctorIdx._impl` alongside `T.ctorIdx`. -/
+private def isCtorIdxImpl (expected : Array Name) (n : Name) : ConstantInfo → Bool
+  | .defnInfo v => v.safety == .unsafe && match n with
+    | .str p@(.str _ "ctorIdx") "_impl" => expected.contains p
+    | _ => false
+  | _ => false
+
 /-- A constant in which the change differs from `expected`, apart from those that Lean makes on
     demand. With `kind` 1 the code of a syntax command may be new too, with 2 all but axioms. -/
 def difference (old new : Session) (expected : Array Name) (kind : Nat) : Option Name := Id.run do
@@ -225,7 +245,7 @@ def difference (old new : Session) (expected : Array Name) (kind : Nat) : Option
     if (before.find? n).isSome && !isOnDemand env n c then return n
   return after.constants.foldStage2 (s := none) fun found n c =>
     if found.isSome || (before.find? n).isSome || expected.contains n || isOnDemand env n c ||
-      (kind == 2 && !(c matches .axiomInfo _)) || (kind == 1 && isSyntaxCode c) then found
+      isCtorIdxImpl expected n c || (kind == 2 && !(c matches .axiomInfo _)) || (kind == 1 && isSyntaxCode c) then found
     else some n
 
 def isAxiom (s : Session) (n : Name) : Bool := s.cmd.env.toKernelEnv.find? n matches some (.axiomInfo _)
