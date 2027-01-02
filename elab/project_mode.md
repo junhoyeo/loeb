@@ -34,7 +34,7 @@ that decides the design: **a file gives the same output, byte for byte, as in a 
   through a module that is not checked, is reported as `not checked`. The exit code is 1 when a file
   has an error, else 3 when Löb cannot tell for one, else 0.
 
-## Level B: one process (design, on the branch of its author, not merged)
+## Level B: one process (`ModuleStore`, active for multi-file `loeb-elab` and `loeb check -j 1`)
 
 Lean starts one process per file, and each one imports everything again. One process can read each
 module once.

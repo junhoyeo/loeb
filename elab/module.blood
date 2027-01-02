@@ -34,7 +34,6 @@ pub struct ModuleState {
     import_all: Set<u64> = Set.new(),
     /// The images that an importer of this file sees too.
     exported: Option<Set<u64>> = .None,
-    opened: Map<u64,ModuleImage> = Map.new(),
     open_modules: Vec<u64> = [],
     open_images: Map<u64,u64> = Map.new(),
     open_followed: Set<u64> = Set.new(),
@@ -75,6 +74,10 @@ priv fn module_file(ns: Names, search: Vec<str>, name: u64) -> str needs { std.s
 }
 
 priv fn module_load_part(mut img: ModuleImage, mut files: ModuleFiles, path: str) needs { std.sys.Fs } fails { ElabError } {
+    if !img.spare.is_empty() {
+        img.parts.push(img.spare.pop() ?? (fail module_bad(0)))
+        return
+    }
     module_map_part(mut img,mut files,path)?
 }
 
@@ -132,77 +135,68 @@ priv fn module_read_parts(mut img: ModuleImage, mut ns: Names, mut ts: Terms, mu
 }
 
 // An `import all` of the file is followed through the `import all` of the modules it reaches.
-priv fn module_import_all(mut s: State, search: Vec<str>) needs { std.sys.Fs } fails { ElabError } {
+priv fn module_import_all(mut s: State, mut st: ModuleStore, search: Vec<str>) needs { std.sys.Fs } fails { ElabError } {
     let todo = s.parser.all_imports.clone()
     while !todo.is_empty() {
         let name = todo.pop() ?? break
         if !s.modules.import_all.insert(name) { continue }
         if s.modules.loaded.contains(name) { fail .Unsupported("import all of a loaded module") }
-        let (img, _) = module_read(mut s.names, mut s.terms, mut s.parser.runtime.files, search, name, true, s.modules.check_on_read)?
-        for dep in module_imports(mut s, mut img)? { if dep.1 { todo.push(dep.0) } }
-        s.modules.opened.insert(name, move img)
+        let id = store_module(mut s,mut st,search,name,true)?
+        for dep in st.modules[id].imports.clone() { if dep.1 { todo.push(dep.0) } }
     }
 }
 
-priv fn module_visit(mut s: State, search: Vec<str>, name: u64, mut visiting: Set<u64>, private_parts: bool, all: bool) needs { std.sys.Fs } fails { ElabError } {
+priv fn module_visit(mut s: State, mut st: ModuleStore, search: Vec<str>, name: u64, mut visiting: Set<u64>, private_parts: bool, all: bool) needs { std.sys.Fs } fails { ElabError } {
     if s.modules.loaded.contains(name) {
         // Lean visits the imports again when a known module becomes an `import all`.
         if all && s.modules.open_followed.insert(name) && s.modules.open_images.get_cloned(name) is .Some(id) {
             let img = std.mem.replace(mut s.modules.images[id], ModuleImage {})
             let deps = try module_imports(mut s, mut img)
             s.modules.images[id] = move img
-            for dep in deps? { module_visit(mut s, search, dep.0, mut visiting, private_parts, dep.1)? }
+            for dep in deps? { module_visit(mut s, mut st, search, dep.0, mut visiting, private_parts, dep.1)? }
         }
         return
     }
     if !visiting.insert(name) { fail module_error("cyclic module import") }
     if visiting.len() > 512 { fail .Unsupported("deep .olean import chain") }
     let opened = !private_parts && s.modules.import_all.contains(name)
-    let file = module_file(s.names, search, name)?
-    let img = if s.modules.opened.remove(name) is .Some(i) { i } else { module_read(mut s.names, mut s.terms, mut s.parser.runtime.files, search, name, private_parts || opened, s.modules.check_on_read)?.0 }
-    if !private_parts && module_byte(img,module_root(img)?,0)? == 0 { fail module_error("cannot import a non-module from a module") }
+    let id = store_module(mut s,mut st,search,name,private_parts || opened)?
+    if !private_parts && !st.modules[id].system { fail module_error("cannot import a non-module from a module") }
     if opened && all { let _ = s.modules.open_followed.insert(name) }
-    let deps = module_imports(mut s, mut img)?
+    let deps = st.modules[id].imports.clone()
     for dep in deps {
         if !private_parts && !s.modules.private_root_only && !dep.2 && !(opened && all) { continue }
-        module_visit(mut s, search, dep.0, mut visiting, private_parts && !s.modules.private_root_only, opened && all && dep.1)?
+        module_visit(mut s, mut st, search, dep.0, mut visiting, private_parts && !s.modules.private_root_only, opened && all && dep.1)?
     }
-    try { module_index(mut s, mut img)?; module_extensions(mut s, mut img)? } catch { e => fail module_blame(img.file,e) }
-    module_cool(mut img)
-    s.modules.owners.insert(s.modules.images.len(),name)
-    if module_flat(s) { s.modules.below.add(name,[dep.0 for dep in deps])? }
-    if opened {
-        s.modules.open_images.insert(name,s.modules.images.len())
-        s.modules.open_modules.push(name)
-    }
-    s.modules.files.push(file)
-    s.modules.images.push(move img)
+    store_enter(mut s,mut st,id,name,opened,deps)?
     let _ = visiting.remove(name)
     let _ = s.modules.loaded.insert(name)
     module_simp_sets(mut s,s.modules.images.len()-1)?
 }
 
-priv fn module_import_mode(mut s: State, search: Vec<str>, name: u64, private_parts: bool) needs { std.sys.Fs } fails { ElabError } {
+priv fn module_import_mode(mut s: State, mut st: ModuleStore, search: Vec<str>, name: u64, private_parts: bool) needs { std.sys.Fs } fails { ElabError } {
     if s.modules.failed { fail module_error("previous module import failed") }
     if s.modules.import_mode is .Some(mode) && mode != private_parts { fail .Unsupported("mixed public and private import views") }
     s.modules.import_mode = .Some(private_parts)
     s.modules.listed = false
     s.modules.search = search.clone()
     errdefer { s.modules.failed = true }
-    if !private_parts { module_import_all(mut s,search)? }
+    if !private_parts { module_import_all(mut s,mut st,search)? }
     let visiting: Set<u64> = Set.new()
-    module_visit(mut s,search,name,mut visiting,private_parts,!private_parts && s.parser.all_imports.contains(name))?
+    module_visit(mut s,mut st,search,name,mut visiting,private_parts,!private_parts && s.parser.all_imports.contains(name))?
 }
 
 /// Ordinary, module-system import. The private and server parts do not shadow exported axioms.
 pub fn import_module(mut s: State, search: Vec<str>, name: u64) needs { std.sys.Fs } fails { ElabError } {
-    module_import_mode(mut s,search,name,false)?
+    let st = ModuleStore {}
+    module_import_mode(mut s,mut st,search,name,false)?
 }
 
 /// Read the complete environment used by non-module Lean files, including private proof bodies.
 /// Select a single import mode for a State.
 pub fn import_private_module(mut s: State, search: Vec<str>, name: u64) needs { std.sys.Fs } fails { ElabError } {
-    module_import_mode(mut s,search,name,true)?
+    let st = ModuleStore {}
+    module_import_mode(mut s,mut st,search,name,true)?
 }
 
 /// Environment.hasExposedBody: whether the exporting environment has the value of a definition.
