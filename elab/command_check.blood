@@ -60,8 +60,16 @@ priv fn check_module_state(mut s: State, mut store: ModuleStore, file: str, sour
     defer file_runtime_shutdown(mut rt, move worker)
     defer rt_return_files(mut rt.vm,mut s)
     let report = check_commands_io(mut rt,mut worker,mut s,mut index,source,at,mut pos,mut axioms,deep)?
-    if !save.is_empty() { projects_publish(mut rt,mut s,save)? }
+    if !save.is_empty() && !report_has_sorry(report) {
+        projects_publish(mut rt,mut s,save)?
+        if store.keep { store_publish_file(mut s,mut store,s.scope.main_module,save)? }
+    }
     report
+}
+
+priv fn report_has_sorry(report: AxiomReport) -> bool {
+    for (axiom,_) in report.axioms { if axiom == "sorryAx" { return true } }
+    false
 }
 
 priv fn check_commands(mut s: State, source: str, at: u64, mut pos: u64, mut axioms: Vec<str>) fails { ElabError } {
@@ -87,12 +95,27 @@ priv fn check_commands_io(mut rt: FileRuntime,mut worker: Option<NativeWorker>,m
     let b = Bridge.new(loeb.DECLARATION_BUDGET)
     b.trust_imports = !deep
     let offset = at
+    let arena_cap = command_arena_cap_from_env()
+    let arena_base = command_arena_usage(s)
+    command_arena_check(s, arena_base, arena_cap)?
     // The bridge can start again in the middle of a file, so it does not know all of these at the end.
     let ids: Vec<u64> = []
     while check_next_command(mut s,source,offset,mut pos)? is .Some((cmd,next)) {
         let gc_mark = command_gc_mark(s)
+        let uncapped_max = s.max_entries
+        command_arena_apply_limit(mut s, arena_base, arena_cap)?
         let saved = s.terms_elab.clone()
-        let first = try { command_replay_tactics(mut s,mut b,mut rt,mut worker,cmd)? } catch { e => fail command_limit_error(s,e) }
+        let first = try { command_replay_tactics(mut s,mut b,mut rt,mut worker,cmd)? } catch {
+            e => {
+                if e is .Timeout {
+                    if command_arena_exceeded(s, arena_base, arena_cap) is .Some(why) { fail .Unsupported(why) }
+                    if s.max_entries < uncapped_max && s.entries() > s.max_entries {
+                        fail .Unsupported("elaborator arena memory cap exceeded")
+                    }
+                }
+                fail command_limit_error(s,e)
+            },
+        }
         s.terms_elab = move saved
         // The kernel follows private references inside the imported declarations.
         for i in first..s.env.consts.len() {
@@ -100,7 +123,7 @@ priv fn check_commands_io(mut rt: FileRuntime,mut worker: Option<NativeWorker>,m
         }
         check_admit_command(mut rt,mut s,mut b,cmd,first,mut axioms)?
         for i in first..s.env.consts.len() { if b.admitted.contains(i) && !bridge_imported(s,i) { ids.push(i) } }
-        command_gc_reclaim(mut s, gc_mark)
+        command_gc_reclaim_capped(mut s, gc_mark, arena_base, arena_cap)?
         offset = next
     }
     if deep { b = bridge_deep(mut s,mut index,ids)? }
@@ -189,23 +212,75 @@ priv fn check_option(text: str) -> Option<(str,str)> {
     let at = text.find("=") ?? (return .None)
     let name = text[0..at].clone()
     let value = text[at+1..text.len()].clone()
+    let boolean = value == "true" || value == "false"
     let number = value.len() > 0 && value.len() < 10 && memory_number(value) is .Some(n) && "$n" == value
     let good = match name {
-        "autoImplicit" | "relaxedAutoImplicit" => value == "true" || value == "false",
-        "maxSynthPendingDepth" => number,
+        "autoImplicit" |
+        "relaxedAutoImplicit" |
+        "backward.defeqAttrib.useBackward" |
+        "backward.dsimp.instances" |
+        "backward.inferInstanceAs.wrap" |
+        "backward.inferInstanceAs.wrap.data" |
+        "backward.inferInstanceAs.wrap.instances" |
+        "backward.inferInstanceAs.wrap.reuseSubInstances" |
+        "backward.isDefEq.implicitBump" |
+        "backward.isDefEq.lazyProjDelta" |
+        "backward.isDefEq.respectTransparency" |
+        "backward.isDefEq.respectTransparency.types" |
+        "backward.isDefEq.respectTransparency.instanceSearchTypes" |
+        "backward.linearNoConfusionType" |
+        "backward.match.sparseCases" |
+        "backward.privateInPublic" |
+        "backward.proofsInPublic" |
+        "backward.whnf.reducibleClassField" |
+        "bootstrap.genMatcherCode" |
+        "bootstrap.inductiveCheckResultingUniverse" |
+        "checkBinderAnnotations" |
+        "cleanup.letToHave" |
+        "debug.rawDecreasingByGoal" |
+        "debugAssertions" |
+        "Elab.async" |
+        "genCtorIdx" |
+        "genInjectivity" |
+        "genSizeOf" |
+        "genSizeOfSpec" |
+        "inductive.autoPromoteIndices" |
+        "match.ignoreUnusedAlts" |
+        "quotPrecheck" |
+        "quotPrecheck.allowSectionVars" |
+        "simprocs" |
+        "smartUnfolding" |
+        "tactic.skipAssignedInstances" |
+        "wf.preprocess" => boolean,
+        // Enabling Verso docstrings requires docstring role validation that strict check does not do.
+        "doc.verso" | "doc.verso.module" => value == "false",
+        // Legacy modes are rejected during elaboration (`do.blood`, `tactic_split.blood`).
+        "backward.do.legacy" => value == "false",
+        "backward.split" => value == "true",
+        "maxSynthPendingDepth" |
+        "maxHeartbeats" |
+        "synthInstance.maxHeartbeats" |
+        "synthInstance.maxSize" |
+        "maxUniverseOffset" |
+        "exponentiation.threshold" |
+        "deriving.beq.linear_construction_threshold" |
+        "deriving.ord.linear_construction_threshold" => number,
         _ => false,
     }
     if good { .Some((move name,move value)) } else { .None }
 }
 
 /// Check one file and report the result under the name `file`.
-priv fn check_one(file: str, absolute: str, roots: Vec<str>, mod: str, save: str, deep: bool, options: Vec<(str,str)>, pure: bool = false) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError, std.Malformed } {
+priv fn check_one(file: str, absolute: str, roots: Vec<str>, mod: str, save: str, deep: bool, options: Vec<(str,str)>, pure: bool = false) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError } {
     let store = ModuleStore {}
     check_one_store(mut store,file,absolute,roots,mod,save,deep,options,pure)?
 }
 
-priv fn check_one_store(mut store: ModuleStore, file: str, absolute: str, roots: Vec<str>, mod: str, save: str, deep: bool, options: Vec<(str,str)>, pure: bool = false) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError, std.Malformed } {
-    let source = std.sys.Fs.read_text(absolute)?
+priv fn check_one_store(mut store: ModuleStore, file: str, absolute: str, roots: Vec<str>, mod: str, save: str, deep: bool, options: Vec<(str,str)>, pure: bool = false) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError } {
+    let source = std.sys.Fs.read_text(absolute) catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("$file:1:1: invalid UTF-8"); return 1 },
+        _ => ?,
+    }
     let pos = 0u64
     let axioms: Vec<str> = []
     let result = try check_module_store(mut store,absolute,source,roots,mod,mut pos,mut axioms,save,deep,options,pure)

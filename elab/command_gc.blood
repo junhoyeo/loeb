@@ -1,5 +1,140 @@
 namespace loeb.elab
 
+priv const ARENA_MB: u64 = 1048576
+priv const DEFAULT_ARENA_MAX_FILE_BYTES: u64 = 1024 * ARENA_MB
+priv const DEFAULT_ARENA_MAX_TOTAL_BYTES: u64 = 1536 * ARENA_MB
+priv const DEFAULT_ARENA_MAX_FILE_ENTRIES: u64 = 20_000_000
+priv const DEFAULT_ARENA_MAX_STX_NODES: u64 = 4_000_000
+priv const ARENA_BYTES_PER_ENTRY_EST: u64 = 48
+
+/// Snapshot of elaborator arena footprint used for bounded memory enforcement.
+@derive(Copy)
+pub struct CommandArenaUsage {
+    bytes: u64 = 0,
+    entries: u64 = 0,
+    stx: u64 = 0,
+}
+
+/// Configurable bounds on elaborator arena growth and optional process RSS.
+/// Exceeding any bound returns a clean `ElabError.Unsupported` (exit 3) instead of OOMing.
+@derive(Copy)
+pub struct CommandArenaCap {
+    max_file_bytes: u64 = DEFAULT_ARENA_MAX_FILE_BYTES,
+    max_total_bytes: u64 = DEFAULT_ARENA_MAX_TOTAL_BYTES,
+    max_file_entries: u64 = DEFAULT_ARENA_MAX_FILE_ENTRIES,
+    max_stx_nodes: u64 = DEFAULT_ARENA_MAX_STX_NODES,
+    max_rss_bytes: u64 = 0,
+}
+
+/// Estimate current elaborator arena bytes, entries, and syntax node count.
+pub fn command_arena_usage(s: State) -> CommandArenaUsage {
+    let terms_bytes = s.terms.len() * 20
+        + s.terms.buckets.len() * 4
+        + s.terms.extra.len() * 4
+        + s.terms.big.len() * 8
+    let levels_bytes = s.terms.levels.len() * 48
+        + s.terms.lists.len() * 64
+        + s.terms.nats.len() * 64
+        + s.terms.strs.len() * 64
+    let names_bytes = s.names.nodes.len() * 48 + s.names.texts.len() * 48
+    let stx_bytes = s.stx.len() * 56
+    let local_bytes = s.fvars.len() * 72
+        + s.contexts.len() * 16
+        + s.mvars.len() * 64
+        + s.level_mvars.len() * 16
+    let env_bytes = s.env.consts.len() * 128
+    CommandArenaUsage {
+        bytes: terms_bytes + levels_bytes + names_bytes + stx_bytes + local_bytes + env_bytes,
+        entries: s.entries(),
+        stx: s.stx.len(),
+    }
+}
+
+priv fn command_env_u64(key: str) -> Option<u64> needs { std.sys.Env } {
+    let raw = std.sys.Env.var(key) ?? (return .None)
+    let n = std.num.parse_u64(raw.trim()) ?? (return .None)
+    if n == 0 { .None } else { .Some(n) }
+}
+
+/// Read optional memory cap overrides from the environment:
+/// `LOEB_MAX_ARENA_MB`, `LOEB_MAX_TOTAL_ARENA_MB`, `LOEB_MAX_ARENA_ENTRIES`,
+/// `LOEB_MAX_STX_NODES`, `LOEB_MAX_RSS_MB`.
+pub fn command_arena_cap_from_env() -> CommandArenaCap needs { std.sys.Env } {
+    let cap = CommandArenaCap {}
+    if command_env_u64("LOEB_MAX_ARENA_MB") is .Some(mb) {
+        let bytes = mb * ARENA_MB
+        cap.max_file_bytes = bytes
+        cap.max_total_bytes = std.num.max(cap.max_total_bytes, bytes)
+    }
+    if command_env_u64("LOEB_MAX_TOTAL_ARENA_MB") is .Some(mb) {
+        cap.max_total_bytes = mb * ARENA_MB
+    }
+    if command_env_u64("LOEB_MAX_ARENA_ENTRIES") is .Some(n) {
+        cap.max_file_entries = n
+    }
+    if command_env_u64("LOEB_MAX_STX_NODES") is .Some(n) {
+        cap.max_stx_nodes = n
+    }
+    if command_env_u64("LOEB_MAX_RSS_MB") is .Some(mb) {
+        cap.max_rss_bytes = mb * ARENA_MB
+    }
+    cap
+}
+
+/// Return a human-readable reason if any configured memory cap is exceeded.
+pub fn command_arena_exceeded(s: State, baseline: CommandArenaUsage, cap: CommandArenaCap) -> Option<str> {
+    let usage = command_arena_usage(s)
+    let delta_bytes = if usage.bytes > baseline.bytes { usage.bytes - baseline.bytes } else { 0 }
+    let delta_entries = if usage.entries > baseline.entries { usage.entries - baseline.entries } else { 0 }
+    let delta_stx = if usage.stx > baseline.stx { usage.stx - baseline.stx } else { 0 }
+    if cap.max_file_bytes > 0 && delta_bytes > cap.max_file_bytes {
+        return .Some("elaborator arena memory cap exceeded (${delta_bytes / ARENA_MB} MB > ${cap.max_file_bytes / ARENA_MB} MB)")
+    }
+    if cap.max_total_bytes > 0 && usage.bytes > cap.max_total_bytes {
+        return .Some("elaborator total arena memory cap exceeded (${usage.bytes / ARENA_MB} MB > ${cap.max_total_bytes / ARENA_MB} MB)")
+    }
+    if cap.max_file_entries > 0 && delta_entries > cap.max_file_entries {
+        return .Some("elaborator arena entry cap exceeded ($delta_entries > ${cap.max_file_entries})")
+    }
+    if cap.max_stx_nodes > 0 && delta_stx > cap.max_stx_nodes {
+        return .Some("elaborator syntax arena cap exceeded ($delta_stx > ${cap.max_stx_nodes})")
+    }
+    if cap.max_rss_bytes > 0 && std.perf.peak_rss_bytes() is .Some(rss) && rss > cap.max_rss_bytes {
+        return .Some("process memory cap exceeded (${rss / ARENA_MB} MB > ${cap.max_rss_bytes / ARENA_MB} MB)")
+    }
+    .None
+}
+
+/// Fail cleanly with `ElabError.Unsupported` (exit 3) if any configured memory cap is exceeded.
+pub fn command_arena_check(s: State, baseline: CommandArenaUsage, cap: CommandArenaCap) fails { ElabError } {
+    if command_arena_exceeded(s, baseline, cap) is .Some(reason) { fail .Unsupported(reason) }
+}
+
+/// Enforce the arena cap and tighten `s.max_entries` before a command runs so a single adversarial
+/// command stops cleanly inside `State.tick()` instead of exhausting memory.
+pub fn command_arena_apply_limit(mut s: State, baseline: CommandArenaUsage, cap: CommandArenaCap) fails { ElabError } {
+    command_arena_check(s, baseline, cap)?
+    let usage = command_arena_usage(s)
+    let rem = std.u64.MAX
+    if cap.max_file_entries > 0 {
+        let used = if usage.entries > baseline.entries { usage.entries - baseline.entries } else { 0 }
+        let left = if cap.max_file_entries > used { cap.max_file_entries - used } else { 0 }
+        rem = std.num.min(rem, left)
+    }
+    if cap.max_file_bytes > 0 {
+        let used = if usage.bytes > baseline.bytes { usage.bytes - baseline.bytes } else { 0 }
+        let left = if cap.max_file_bytes > used { cap.max_file_bytes - used } else { 0 }
+        rem = std.num.min(rem, left / ARENA_BYTES_PER_ENTRY_EST)
+    }
+    if cap.max_total_bytes > 0 {
+        let left = if cap.max_total_bytes > usage.bytes { cap.max_total_bytes - usage.bytes } else { 0 }
+        rem = std.num.min(rem, left / ARENA_BYTES_PER_ENTRY_EST)
+    }
+    if rem < std.u64.MAX && s.entries() <= std.u64.MAX - rem {
+        s.max_entries = std.num.min(s.max_entries, s.entries() + rem)
+    }
+}
+
 /// Watermark taken immediately before a top-level command runs.
 /// Used by `command_gc_reclaim` to drop scratch arenas and compact dead terms.
 pub struct CommandGcMark {
@@ -142,6 +277,22 @@ priv fn gc_reset_scratch(mut s: State, mark: CommandGcMark) {
 /// Reclaim command-local scratch arenas and compact dead terms created since `mark`.
 /// Never touches `s.stx` because `FileRuntime.journal` keeps syntax IDs across commands.
 pub fn command_gc_reclaim(mut s: State, mark: CommandGcMark) {
+    command_gc_reclaim_threshold(mut s, mark, 4096)
+}
+
+/// Reclaim command-local scratch arenas, compacting more aggressively when arena pressure exceeds
+/// half of `cap`, and fail cleanly with `ElabError.Unsupported` if post-GC usage still exceeds `cap`.
+pub fn command_gc_reclaim_capped(mut s: State, mark: CommandGcMark, baseline: CommandArenaUsage, cap: CommandArenaCap) fails { ElabError } {
+    let usage = command_arena_usage(s)
+    let delta_bytes = if usage.bytes > baseline.bytes { usage.bytes - baseline.bytes } else { 0 }
+    let delta_entries = if usage.entries > baseline.entries { usage.entries - baseline.entries } else { 0 }
+    let high_pressure = (cap.max_file_bytes > 0 && delta_bytes >= cap.max_file_bytes / 2)
+        || (cap.max_file_entries > 0 && delta_entries >= cap.max_file_entries / 2)
+    command_gc_reclaim_threshold(mut s, mark, if high_pressure { 256 } else { 4096 })
+    command_arena_check(s, baseline, cap)?
+}
+
+priv fn command_gc_reclaim_threshold(mut s: State, mark: CommandGcMark, min_terms: u64) {
     let safe = s.meta.trail.len() >= mark.trail_len
         && s.meta.delayed.is_empty()
         && s.meta.postponed.len() >= mark.postponed_len
@@ -167,7 +318,7 @@ pub fn command_gc_reclaim(mut s: State, mark: CommandGcMark) {
     gc_reset_scratch(mut s, mark)
 
     let floor = mark.terms_len
-    let can_compact = s.terms.len() >= floor + 4096
+    let can_compact = s.terms.len() >= floor + min_terms
         && s.matching.by_value.len() == mark.by_value_len
         && s.matching.lost.len() == mark.lost_len
         && s.matching.sparse.len() == mark.sparse_len
