@@ -98,8 +98,8 @@ def section(result):
     pages = "\n".join(f'<div id="{i}" role="tabpanel" aria-labelledby="tab-{i}">\n{panels[i]}\n</div>' for i, _ in TABS)
     return f"""<section class="band" id="bench">
 <div class="rail"><h2>faster than Lean</h2>
-<p>every Mathlib theorem that Löb can load, checked by Löb and by the kernel of Lean {result["lean"]}.</p>
-<p>that is {count} of the {result["scanned"]:,} theorems in 12 modules. the others need features that Löb does not have yet.</p>
+<p>every Mathlib theorem that Löb could load in the <code>.proof</code> format, checked by Löb and by the kernel of Lean {result["lean"]}.</p>
+<p>that was {count} of the {result["scanned"]:,} theorems in 12 modules.</p>
 <p>measured with version {VERSION}.</p>
 <a class="more" href="/compatibility#bench">how it was measured {ARROW}</a></div>
 <div class="body">

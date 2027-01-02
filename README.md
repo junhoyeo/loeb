@@ -18,11 +18,9 @@ kernel. The name honors Martin Löb. The executable is `loeb`.
 
 ## Try it
 
-`audit` needs version 0.1.1 or later. `import` of a `lean4export` file and
-`check` with `.olean` imports are included in version 0.2.0. Version 0.3.0
-expands native Blood tactics to 14, adds an OS-sandboxed native Lean tactic
-worker with `--pure` pure-VM fallback, and speeds up `loeb check` without
-`--deep`. To build from source, use
+Version 0.4.0 reuses imports across files in `loeb check -j 1`, reads static
+settings from `lakefile.lean` and adds native support for more Mathlib tactics.
+[Install a release](#install-a-release) or build from source with
 [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
 as pinned in [package.blood](package.blood). With the Blood launcher, run
 `blood toolchain install 0.0.28` first. `audit` and `import` need no other
@@ -155,10 +153,10 @@ follows Lean 4.35.0.
 
 | Component | Supported | Limits |
 | --- | --- | --- |
-| Standard exports | `loeb import` checks every declaration of a `lean4export` 3.1.0 NDJSON file from Lean 4.35.0: definitions, theorems, opaque constants, inductive types with their recursors, quotients and the three standard axioms. `loeb audit` inspects the same files. | No direct `.olean` input ([#16](https://github.com/junhoyeo/loeb/issues/16)). Unsafe and partial declarations are refused. |
+| Standard exports | `loeb import` checks every declaration of a `lean4export` 3.1.0 NDJSON file from Lean 4.35.0: definitions, theorems, opaque constants, inductive types with their recursors, quotients and the three standard axioms. `loeb audit` inspects the same files. | For `.olean` imports, use `loeb check` instead. Unsafe and partial declarations are refused. |
 | Kernel | A port of the type checker of Lean 4.35.0: dependent types, universes, β, δ, ζ and ι reduction, lazy unfolding by reducibility hints, unfolding of theorems, projections, η for functions and structures, unit-like types, proof irrelevance, the K rule, `Nat` and string literals with fast arithmetic, and quotients. | `loeb import` is stricter than Lean's kernel in [four places](#limits), and it stops at fixed [limits of size](#limits) that Lean does not have. |
-| Inductive types | Arbitrary `inductive` declarations as Lean's kernel admits them: parameters, indices, mutual, nested and reflexive types, structures and classes, with generated recursors and their rules. The 37 constants of the `.proof` format are ordinary declarations of this kind. | No unsafe declarations. |
-| Source | `loeb check` reads files with imports, definitions, inductive types, type classes, notation, macros and tactics. The kernel checks every declaration. 14 tactics have native Blood implementations; other compiled Lean tactics run in an OS-sandboxed native Lean 4.35.0 worker (when built from source via `runtime/live/bundle.sh`) or in the pure-Blood VM (`--pure` / `LOEB_WORKER=0`). The output names each axiom beyond Lean's three and counts the imported proofs that were not checked again; `--deep` checks them. | In development ([#13](https://github.com/junhoyeo/loeb/issues/13)). A file that needs a missing feature ends with `not supported yet` and exit status 3. |
+| Inductive types | Arbitrary `inductive` declarations as Lean's kernel admits them: parameters, indices, mutual, nested and reflexive types, structures and classes, with generated recursors and their rules. The 37 constants of the `.proof` format are ordinary declarations of this kind. | The standard export reader refuses unsafe declarations. |
+| Source | `loeb check` reads files and Lake projects with imports, definitions, inductive types, type classes, notation, macros and tactics. The kernel checks the resulting proof terms. Compiled Lean tactics can use the Blood VM or an optional locally built worker. The output names each axiom beyond Lean's three and counts imported proofs that were not checked again. `--deep` rechecks them. | [Compatibility is incomplete](https://github.com/junhoyeo/loeb/issues/27). Unsupported features return `not supported yet` and exit status 3. |
 | Mathlib v4.35.0 | All 1,139 public theorems of 12 modules: `lean4export` wrote each theorem with everything it depends on (182,212 declarations), and the kernel accepted every file. See [the Mathlib benchmark](#mathlib-benchmark). | The 12 modules are basic logic, functions, `Nat`, `Bool` and `List`. They are not all of Mathlib. |
 | Kernel agreement | The same verdict as the kernel of Lean 4.35.0 on 3,754 mutated exports of Lean core, on 133 inductive declarations with their recursors, and on the proofs, mutants and universe levels of the `.proof` format. See [the differential test](#differential-test). | Mutants that only Löb refuses because of its stricter rules are counted apart. |
 
@@ -175,18 +173,22 @@ Or download an archive for your platform from the
 `SHA256SUMS.txt`. For example, on Apple Silicon:
 
 ```sh
-tar xzf loeb-0.3.0-macos-arm64.tar.gz
-cd loeb-0.3.0-macos-arm64
+tar xzf loeb-0.4.0-macos-arm64.tar.gz
+cd loeb-0.4.0-macos-arm64
 ./loeb check examples/Tactic.lean
 ./loeb audit examples/via.ndjson --decl AuditDemo.via
 ```
 
-Use `./loeb` from the extracted directory or put the binary on your `PATH`.
-Release archives ship `runtime/compiled/{FileRuntime,TacticAdapter}.olean` for
-the pure-Blood VM (they omit `loeb-worker` because it dynamically links a
-machine-specific Lean 4.35.0 toolchain path). When building from source with
-Lean 4.35.0 installed through `elan`, run `sh runtime/live/bundle.sh` to build
-the local OS-sandboxed `runtime/compiled/loeb-worker`.
+Use `./loeb` from the extracted directory, or add that directory to `PATH`.
+Keep `runtime/compiled/{FileRuntime,TacticAdapter}.olean` with the binary.
+The archives run compiled tactics in the Blood VM. They omit `loeb-worker`
+because it links to a machine-specific Lean installation. To build this
+optional worker from source, install Lean 4.35.0 through `elan` and run
+`sh runtime/live/bundle.sh` in the repository root.
+
+The macOS binary is signed ad hoc. The release build does not use an Apple
+Developer ID certificate or submit binaries for notarization.
+
 The `check` and `import` commands print `checked: FILE` and exit with 0 when
 the kernel accepts every declaration. Rejection exits with 1.
 
@@ -194,13 +196,13 @@ the kernel accepts every declaration. Rejection exits with 1.
 
 | Command | What it verifies | Needs |
 | --- | --- | --- |
-| `make test` | Blood type checker and linter, the test suite on the VM and native engines, the demo, the source examples and the committed proof fixtures | Blood |
+| `make test` | Blood type checker and linter, the test suite on the VM and native engines, the demo, the source examples and the committed proof fixtures | Blood, Lean 4.35.0 through `elan`, Python 3 |
 | `make verify-audit` | Export real Lean examples, check the fixtures, exercise the audit CLI and test a corrupted proof. | Lean 4.35.0 through `elan`, Python 3 |
 | `make verify-export` | Lean writes the [export fixtures](reference/export) and the [pinned digests](kernel/pins_table.blood) again byte for byte. Lean's kernel and Löb give the same verdict on hand-written exports, on 133 inductive declarations (with equal recursors), on 1,500 comparisons of universe levels, and on 33 theorems about literals and quotients with three wrong variants. | Lean 4.35.0 and 4.37.1 through `elan`, Python 3, network for the first build of `lean4export` |
 | `make verify-elab` | What `loeb check` says about axioms, `sorry`, unchecked imports, names that a file shares with an import and modules with parts of two builds, a project that is not built, and Lean's compiled tactics inside files. | Lean 4.35.0 through `elan`, Python 3 |
 | `make verify` | `make test`, `make verify-audit`, `make verify-export` and `make verify-elab`. Lean accepts the same source examples. Lean regenerates the fixtures byte for byte. The type of each primitive equals the type Lean reports. The verdicts on 160 recorded proofs and 3,200 questions about universe levels equal those of Lean's kernel. | The same |
 | `make verify-mathlib MATHLIB=DIR` | Lean regenerates the three [Mathlib fixtures](reference/Mathlib.md) from a built checkout. | A built Mathlib v4.35.0 checkout |
-| `make hostile` | 350 deep, huge and malformed `lean4export` files end with an answer: no crash, no more than 60 s and no more than 2 GB. A kernel that ran out of its budget at any step answers afterwards like a new one ([budgets.blood](bench/hostile/budgets.blood)). | Python 3 |
+| `make hostile` | 350 export cases and 24 elaborator cases must finish within resource limits without crashing. The [budget sweep](bench/hostile/budgets.blood) also checks that a kernel that ran out of fuel can be reused. | Blood, Python 3 |
 | `make benchmark-export MATHLIB=DIR` | The [Mathlib benchmark](#mathlib-benchmark) on `lean4export` files, and the same for 189 declarations of Lean core | A built Mathlib v4.35.0 checkout |
 | `make differential-export MATHLIB=DIR` | The [differential test](#differential-test) on mutated `lean4export` files | A built Mathlib v4.35.0 checkout |
 | `make benchmark MATHLIB=DIR` | The older benchmark of the `.proof` format: 181 theorems | A built Mathlib v4.35.0 checkout |
@@ -286,13 +288,14 @@ proof can report an accepted replay. Semantic findings have a separate path.
 `loeb check FILE.lean` elaborates a Lean 4 file and gives every declaration
 to the kernel. It reads the imports of the file as the `.olean` files that
 Lean 4.35.0 compiled, so it needs that toolchain through `elan`, and for a
-project its built packages. `loeb check DIR` checks the files of a folder or
-of a Lake project with a `lakefile.toml`. `--search DIR` adds a folder of
-compiled modules.
+project its built packages. `loeb check DIR` checks a folder or a Lake project.
+Löb reads `lakefile.toml` and can extract static package and library settings
+from `lakefile.lean` without running it. Use `-D NAME=VALUE` for options that
+need to be supplied manually. `--search DIR` adds a folder of compiled modules.
 
 ```sh
 loeb check examples/Tactic.lean
-loeb check examples/project
+loeb check examples/project -j 1
 ```
 
 It prints `checked: FILE` and exits with 0 only when every command of the
@@ -303,37 +306,21 @@ the pure-Blood VM instead of the optional native Lean tactic worker. A file
 that needs a feature Löb does not have yet ends with `not supported yet` and
 exit status 3.
 
-Release 0.3.0 builds on 0.2.0's `.olean` imports and `--deep` replay
-(earlier release 0.1.1 only checked single theorems in a small language without
-imports):
+Highlights of version 0.4.0:
 
-- **14 native Blood tactics:** `norm_num`, `omega`, `ring`, `linarith`,
-  `nlinarith`, `positivity`, `bound`, `field_simp` (now with `at` locations),
-  `push_neg` / `push Not`, `by_contra!`, `push_cast`, `norm_cast`,
-  `exact_mod_cast`, and `set`. Version 0.3.0 also adds canonical
-  polynomial-monomial expansion and nested `by` argument synthesis in
-  `linarith`/`nlinarith`, certified decimal scientific literals (`OfScientific`)
-  in `norm_num`/`ring`/`linarith`/`nlinarith`, disjunction and negation
-  flattening in `omega`, and expanded `positivity` (`Nat.cast`, `Int.cast`,
-  `Real.log`, `Real.rpow`, `Nat.floor`, and lower-bound hypotheses). All
-  **108 of 108** tests in the Mathlib native-tactic smoke suite pass natively
-  with kernel check and 0 VM startups (`LOEB_NATIVE_MATHLIB_TEST=1`).
-- **OS-sandboxed native Lean tactic worker:** when `runtime/compiled/loeb-worker`
-  is built locally via `sh runtime/live/bundle.sh`, compiled tactics outside the
-  native set run in an OS-sandboxed Lean 4.35.0 child process (`sandbox-exec`
-  without fork, writes, or network on macOS; `bwrap --ro-bind / / --unshare-net`
-  on Linux) over a DAG-shared binary IPC wire. Every returned proof term is
-  independently checked by Löb's Blood kernel. Pass `--pure` or set
-  `LOEB_WORKER=0` to use the pure-Blood VM instead.
-- **Faster `loeb check` without `--deep`:** non-`module` files now trust
-  imported safe `.Theorem`/`.Opaque` bodies by type (matching `module` mode),
-  and `axiom_report` uses a zero-decode `.olean` pointer-graph dependency
-  scanner on clean theorems (falling back to full reverse-edge traversal
-  whenever any non-standard axiom or `sorryAx` is reachable). `--deep` still
-  verifies every imported proof body.
+- **Multi-file checks.** With `-j 1`, files in the same project share imported
+  modules in memory. Löb can pass newly checked modules to later files without
+  rebuilding the project first. See [project mode](elab/project_mode.md).
+- **Tactics and elaboration.** Löb now handles more uses of `omega`, `simp`
+  and `norm_cast`, and can run `ring_nf`, `gcongr` and `convert` natively
+  in supported proofs. It also handles `dsimp%` and more type class searches.
+- **Safety and resource limits.** The [kernel](kernel/fuel.blood) accounts for
+  storage and work as well as steps. The elaborator limits its arena growth.
+  Löb can check supported `unsafe` and `partial` declarations while keeping
+  their implementations out of safe proofs. See [Limits](#limits).
 
-Progress is measured against Lean 4.35.0 by the name, type and value of every
-declaration that Lean creates for a file:
+These measurements predate 0.4.0. They compare the name, type and value of
+every declaration that Lean 4.35.0 creates for a file:
 
 | Sample | Matched | Complete files | Wrong types |
 | --- | --- | --- | --- |
@@ -364,13 +351,9 @@ What is not there yet:
   that Lean refuses. The kernel checks every declaration in both cases.
 - In a small fraction of files, Löb can still produce another declaration type
   than Lean does.
-- Other tactics written in Lean run either in the optional OS-sandboxed native
-  Lean tactic worker (`loeb-worker`, macOS `sandbox-exec` / Linux `bwrap`) or
-  from their compiled code in the pure-Blood VM (`--pure` / `LOEB_WORKER=0`),
-  which takes longer than in Lean. Every returned proof term is independently
-  checked by Löb's Blood kernel. Still, do not check projects you do not trust.
-- Unsafe and partial declarations are elaborated, but the kernel does not
-  check them.
+- Some tactics run compiled Lean code in the Blood VM or an optional local
+  worker. The kernel checks returned proof terms, but this does not make it
+  safe to check projects you do not trust.
 
 Lean checks every `.lean` file in [examples](examples) as part of `make verify`.
 
@@ -564,8 +547,11 @@ Other limits:
   a term higher than 20,000 and a numeral with more than 65,536 digits. The
   type checker nests at most 10,000 calls. Arithmetic on literals pays for
   the size of its numbers, so `2 ^ 1000000` is not computed. Lean has none
-  of these limits. `make hostile` runs 350 hostile files against them.
-- Memory grows with the file, to several times its size.
+  of these limits. `make hostile` exercises both the reader and the elaborator.
+- The kernel also budgets 1,250,000,000 bytes of storage per admission or
+  query. By default, the elaborator limits estimated arena growth to 1,024 MiB
+  per file and 1,536 MiB total. These are not limits on total process memory.
+  Memory still grows with the input.
 - `loeb check` and `loeb-elab` check an object of an imported `.olean` file
   when they read it: its bounds, tag, size, text and backward pointers, but
   not that a pointer leads to the start of an object. Damage in a part that is
@@ -575,14 +561,11 @@ Other limits:
   `.ir` and `.ir.sig` files. Tactics run from it, so damaged code can make a
   valid proof fail. It cannot make a wrong proof pass: the kernel checks the
   finished terms, whatever produced them.
-- `loeb check` does not support `partial` and `unsafe` declarations in a file:
-  it ends with `not supported yet` and exit status 3. The `NAME._unsafe_rec`
-  copy that the elaborator makes of a recursive definition is only for the
-  compiler and does not go to the kernel. An imported `unsafe` declaration, or
-  the implementation of an imported `partial` one, is never checked or
-  counted, also with `--deep`. A safe declaration that uses one is an error,
-  as in Lean. The opaque constant of an imported `partial` function is an
-  import like any other: counted, and checked with `--deep`.
+- Unlike `loeb import`, `loeb check` can admit supported `unsafe` and
+  `partial` definitions, including mutual blocks. Safe proofs cannot use
+  their unsafe or partial implementations. The opaque interface of a
+  `partial` function remains available. The compiler-only `._unsafe_rec`
+  copy does not go to the kernel.
 - For `loeb check`, a name inside an imported module means what that module
   could see. When several modules below it declare that name and they are not
   the same theorem, the file ends with `not supported yet` and exit status 3.
@@ -612,10 +595,9 @@ Other limits:
   reverse-edge traversal if any non-standard axiom or `sorryAx` is reachable).
   `loeb check --deep` rechecks every imported proof body.
 - When built locally via `sh runtime/live/bundle.sh`, `runtime/compiled/loeb-worker`
-  runs non-native compiled Lean tactics in an OS-sandboxed Lean 4.35.0 child
-  process: macOS uses `/usr/bin/sandbox-exec` (write-denied, network-denied,
-  no `process-fork`, literal-only `process-exec` of the worker binary); Linux
-  uses `/usr/bin/bwrap --ro-bind / / --unshare-net` when installed. Pass
+  runs compiled tactics in a separate Lean 4.35.0 process. It uses
+  `/usr/bin/sandbox-exec` on macOS or `/usr/bin/bwrap` on Linux when available.
+  Without the platform helper, the worker runs without that sandbox. Pass
   `--pure` or set `LOEB_WORKER=0` to force the pure-Blood VM. Prebuilt release
   tarballs omit `loeb-worker` because it dynamically links a machine-specific
   Lean 4.35.0 `leanshared` rpath.
