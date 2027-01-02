@@ -3,37 +3,393 @@ namespace loeb.elab
 /// Attributes that later elaboration never reads: hints for the compiler, documentation and
 /// warnings. Strict checking accepts them after the checks that Lean's handler makes.
 priv fn command_inert_attr(n: str) -> bool {
-    match n { "inline" | "noinline" | "always_inline" | "specialize" | "suggest_for" | "deprecated" => true, _ => command_cross_ref_attr(n) || command_printer_attr(n) }
+    match n {
+        "inline" | "noinline" | "always_inline" | "specialize" | "suggest_for" | "deprecated" |
+        "extern" | "builtin_init" | "init" | "builtin_doc" | "builtin_command_elab" | "command_elab" |
+        "grind" | "grind!" | "grind?" | "grind!?" |
+        "compactness" | "compactness!" | "compactness?" | "compactness!?" |
+        "closedness" | "closedness!" | "closedness?" | "closedness!?" |
+        "norm_cast" | "gcongr" | "fun_prop" | "aesop" | "refl" | "trans" | "symm" | "mono" | "notation_class" |
+        "tagged_return" | "cbv_eval" | "nolint" => true,
+        _ => command_cross_ref_attr(n) || command_printer_attr(n),
+    }
+}
+
+priv fn command_is_grind_attr(n: str) -> bool {
+    match n {
+        "grind" | "grind!" | "grind?" | "grind!?" |
+        "compactness" | "compactness!" | "compactness?" | "compactness!?" |
+        "closedness" | "closedness!" | "closedness?" | "closedness!?" => true,
+        _ => false,
+    }
+}
+
+priv fn command_check_attr_is_meta(mut s: State, name: u64, attr: str, raw: u64) fails { ElabError } {
+    if !s.scope.module_mode { return }
+    let pos = s.stx[raw].start
+    if !scope_is_meta_decl(mut s, name)? {
+        fail .Message { text: "Cannot add attribute `[$attr]`: Declaration `${s.names.show(name)}` must be marked as `meta`", pos }
+    }
+    let kind = s.stx_arg(s.stx_arg(raw, 0), 0)
+    let is_local = command_present(s, kind) && term_kind(s, s.stx_arg(kind, 0)) == "Lean.Parser.Term.local"
+    if !is_local && command_project(s.names, name) == s.name("_private") && !scope_private_in_public(mut s) {
+        fail .Message { text: "Cannot add attribute `[$attr]`: Declaration `${s.names.show(name)}` must be public", pos }
+    }
+}
+
+priv fn command_check_printer_module(mut s: State, name: u64, attr: str, raw: u64) fails { ElabError } {
+    command_check_attr_is_meta(mut s, name, attr, raw)?
+    let mode = s.scope.module_mode
+    s.scope.module_mode = false
+    defer s.scope.module_mode = mode
+    command_check_printer(mut s, name, attr, raw)?
+}
+
+priv fn command_check_extern(mut s: State, name: u64, raw: u64) fails { ElabError } {
+    let pos = s.stx[raw].start
+    if module_has(s, name) {
+        fail .Message { text: "Cannot add attribute `[extern]` to declaration `${s.names.show(name)}` because it is in an imported module", pos }
+    }
+    let a = s.stx_arg(raw, 1)
+    let kind = term_kind(s, a)
+    if kind == "Lean.Parser.Attr.simple" {
+        if command_present(s, s.stx_arg(a, 1)) { fail .Unsupported("syntax of attribute extern") }
+        return
+    }
+    if kind != "Lean.Parser.Attr.extern" { fail .Unsupported("syntax of attribute extern") }
+    let entries = command_args(s, s.stx_arg(a, 1))
+    for entry in entries {
+        if term_kind(s, entry) != "Lean.Parser.Attr.externEntry" { fail command_fail(s, entry, "invalid extern entry") }
+        let lit = s.stx_arg(entry, 2)
+        if term_kind(s, lit) != "str" { fail command_fail(s, lit, "string literal expected") }
+    }
+}
+
+priv fn command_check_init_attr(mut s: State, name: u64, attr: str, raw: u64) fails { ElabError } {
+    let pos = s.stx[raw].start
+    if module_has(s, name) {
+        fail .Message { text: "Cannot add attribute `[$attr]` to declaration `${s.names.show(name)}` because it is in an imported module", pos }
+    }
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("attribute $attr on an unavailable declaration") }
+    let a = s.stx_arg(raw, 1)
+    let arg = s.stx_arg(s.stx_arg(a, 1), 0)
+    let decl_ty = s.env.consts[id].ty
+    if arg == 0 {
+        let head = s.terms.head(decl_ty)
+        let args = s.terms.args(decl_ty)
+        let ok = s.terms.at(head) is .Const { name: hn, .. } && hn == s.name("IO") && args.len() == 1 &&
+            s.terms.at(args[0]) is .Const { name: un, .. } && un == s.name("Unit")
+        if !ok { fail .Message { text: "initialization function must have type `IO Unit`", pos } }
+        return
+    }
+    let init_fn = command_resolve_unique(mut s, arg)?
+    let .Some(init_id) = find_const(mut s, init_fn)? else { fail .Message { text: "unknown initialization function", pos } }
+    let init_ty = s.env.consts[init_id].ty
+    let head = s.terms.head(init_ty)
+    let args = s.terms.args(init_ty)
+    if !(s.terms.at(head) is .Const { name: hn, .. } && hn == s.name("IO") && args.len() == 1) {
+        fail .Message { text: "initialization function `${s.names.show(init_fn)}` must have type of the form `IO <type>`", pos }
+    }
+    let mark = save(mut s)?
+    defer meta_rollback(mut s, mark)
+    if !is_def_eq(mut s, decl_ty, args[0], .SemiReducible)? {
+        fail .Message { text: "initialization function `${s.names.show(init_fn)}` type mismatch", pos }
+    }
+}
+
+priv fn command_check_command_elab(mut s: State, name: u64, attr: str, raw: u64) fails { ElabError } {
+    let pos = s.stx[raw].start
+    let kind_opt = s.stx_arg(s.stx_arg(raw, 0), 0)
+    if attr == "builtin_command_elab" {
+        if command_present(s, kind_opt) { fail .Message { text: "attribute `[$attr]` must be global", pos } }
+        if module_has(s, name) { fail .Message { text: "Cannot add attribute `[$attr]` to imported declaration `${s.names.show(name)}`", pos } }
+    } else {
+        command_check_attr_is_meta(mut s, name, attr, raw)?
+    }
+    let a = s.stx_arg(raw, 1)
+    let arg = s.stx_arg(a, 1)
+    if arg != 0 && !(s.stx[arg].node is .Ident { .. }) { arg = s.stx_arg(arg, 0) }
+    if arg == 0 || !(s.stx[arg].node is .Ident { .. }) { fail command_fail(s, raw, "Unexpected attribute argument: Expected identifier") }
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("attribute $attr on an unavailable declaration") }
+    let expected_name = s.name("Lean.Elab.Command.CommandElab")
+    if s.terms.at(s.env.consts[id].ty) is .Const { name: ty, .. } && ty == expected_name { return }
+    fail .Message { text: "unexpected type at `${s.names.show(name)}`, `Lean.Elab.Command.CommandElab` expected", pos }
+}
+
+priv fn command_check_refl(mut s: State, name: u64, raw: u64) fails { ElabError } {
+    let pos = s.stx[raw].start
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("attribute refl on an unavailable declaration") }
+    let ctx = s.ctx
+    let mark = save(mut s)?
+    defer { meta_rollback(mut s, mark); s.ctx = ctx }
+    let target = whnf(mut s, s.env.consts[id].ty, .Reducible)?
+    while s.terms.at(target) is .Pi { name: bn, info, ty: dom, body } {
+        let x = s.push_local(LocalDecl { name: bn, info, ty: dom })
+        target = whnf(mut s, s.terms.instantiate(body, [x]), .Reducible)?
+    }
+    let .App { fun: inner, arg: rhs } = s.terms.at(target) else {
+        fail .Message { text: "`[refl]` attribute only applies to lemmas of the form `x ∼ x`", pos }
+    }
+    let .App { fun: rel, arg: lhs } = s.terms.at(inner) else {
+        fail .Message { text: "`[refl]` attribute only applies to lemmas of the form `x ∼ x`", pos }
+    }
+    if s.terms.at(s.terms.head(rel)) is .Const { name: rn, .. } && rn == s.name("Eq") {
+        fail .Message { text: "`[refl]` attribute may not be used on `Eq.refl`", pos }
+    }
+    if !is_def_eq(mut s, lhs, rhs, .SemiReducible)? {
+        fail .Message { text: "`[refl]` attribute only applies to lemmas of the form `x ∼ x`", pos }
+    }
+}
+
+priv fn command_check_grind(mut s: State, name: u64, attr: str, raw: u64) fails { ElabError } {
+    let pos = s.stx[raw].start
+    if (attr.starts_with("compactness") || attr.starts_with("closedness")) && !s.modules.loaded.contains(s.name("Mathlib.Tactic.GrindAttrs")) {
+        fail .Unsupported("unregistered grind attribute $attr")
+    }
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("attribute $attr on an unavailable declaration") }
+    let a = s.stx_arg(raw, 1)
+    let mod_node = s.stx_arg(s.stx_arg(s.stx_arg(a, 1), 0), 0)
+    let mod_kind = term_kind(s, mod_node)
+    let mod_atom = command_atom(s, s.stx_arg(mod_node, 0))
+    if mod_kind == "Lean.Parser.Attr.grindUsr" || mod_atom == "usr" {
+        fail .Message { text: "the modifier `usr` is only relevant in parameters for `grind only`", pos }
+    }
+    let is_default_grind = attr == "grind" || attr == "grind!" || attr == "grind?" || attr == "grind!?"
+    let is_grind_only = mod_kind == "Lean.Parser.Attr.grindSymbol" || mod_kind == "Lean.Parser.Attr.grindNorm" ||
+        mod_kind == "Lean.Parser.Attr.grindUnfold" || mod_kind == "Lean.Parser.Attr.grindHomo" || mod_kind == "Lean.Parser.Attr.grindHomoPred" ||
+        mod_atom == "symbol" || mod_atom == "norm" || mod_atom == "unfold" || mod_atom == "hom" || mod_atom == "hom_pred"
+    if !is_default_grind && is_grind_only {
+        fail .Message { text: "modifier `$mod_atom` must be set using the default `[grind]` attribute", pos }
+    }
+    let is_inductive = s.env.consts[id].kind is .Inductive { .. }
+    let is_def = s.env.consts[id].kind is .Definition { .. }
+    let is_thm_or_axiom = s.env.consts[id].kind is .Theorem(_) | .Axiom
+    let info_ty = s.env.consts[id].ty
+    if mod_kind == "Lean.Parser.Attr.grindCases" || mod_kind == "Lean.Parser.Attr.grindCasesEager" || mod_atom == "cases" {
+        if !is_inductive {
+            let ctx = s.ctx
+            let mark = save(mut s)?
+            defer { meta_rollback(mut s, mark); s.ctx = ctx }
+            let ok = if s.env.consts[id].kind is .Definition { value, .. } {
+                let b = value
+                while s.terms.at(b) is .Lam { name: bn, info: bi, ty: d, body } {
+                    let x = s.push_local(LocalDecl { name: bn, info: bi, ty: d })
+                    b = s.terms.instantiate(body, [x])
+                }
+                s.terms.at(s.terms.head(b)) is .Const { name: hn, .. } && find_const(mut s, hn)? is .Some(hid) && s.env.consts[hid].kind is .Inductive { .. }
+            } else { false }
+            if !ok { fail .Message { text: "invalid `[grind cases]`, `${s.names.show(name)}` is not an inductive datatype or an alias for one", pos } }
+        }
+        return
+    }
+    if mod_kind == "Lean.Parser.Attr.grindUnfold" || mod_atom == "unfold" {
+        if !is_def {
+            fail .Message { text: "cannot mark declaration `${s.names.show(name)}` to be unfolded by `grind`", pos }
+        }
+        return
+    }
+    let is_eq_mod = mod_kind == "Lean.Parser.Attr.grindEq" || mod_kind == "Lean.Parser.Attr.grindEqRhs" ||
+        mod_kind == "Lean.Parser.Attr.grindEqBoth" || mod_kind == "Lean.Parser.Attr.grindEqBwd" ||
+        mod_atom == "=" || mod_atom == "=_" || mod_atom == "_=_" || mod_atom == "←="
+    if is_eq_mod {
+        if is_def { return }
+        let ctx = s.ctx
+        let mark = save(mut s)?
+        defer { meta_rollback(mut s, mark); s.ctx = ctx }
+        if term_type_level(mut s, info_ty)? != 0 {
+            fail .Message { text: "`[grind =]` attribute can only be applied to equational theorems or function definitions", pos }
+        }
+        let body = whnf(mut s, info_ty, .SemiReducible)?
+        while s.terms.at(body) is .Pi { name: bn, info: bi, ty: d, body: b } {
+            let x = s.push_local(LocalDecl { name: bn, info: bi, ty: d })
+            body = whnf(mut s, s.terms.instantiate(b, [x]), .SemiReducible)?
+        }
+        let head = s.terms.head(body)
+        let ok = s.terms.at(head) is .Const { name: hn, .. } && (hn == s.name("Eq") || hn == s.name("Iff") || hn == s.name("HEq"))
+        if !ok { fail .Message { text: "invalid E-matching equality theorem, conclusion must be an equality", pos } }
+        return
+    }
+    if mod_kind == "Lean.Parser.Attr.grindHomo" || mod_kind == "Lean.Parser.Attr.grindHomoPred" || mod_atom == "hom" || mod_atom == "hom_pred" {
+        if term_type_level(mut s, info_ty)? != 0 {
+            fail .Message { text: "invalid `[grind $mod_atom]` theorem: expected a proposition", pos }
+        }
+        return
+    }
+    // Bare `[grind]` on a theorem with zero binders and an atomic conclusion has no usable E-matching pattern.
+    if mod_kind == "" && is_thm_or_axiom && term_type_level(mut s, info_ty)? == 0 {
+        if !(s.terms.at(info_ty) is .Pi { .. }) && s.terms.args(info_ty).is_empty() {
+            fail .Message { text: "invalid `grind` theorem, failed to find a usable pattern", pos }
+        }
+    }
+}
+
+priv fn command_check_gcongr(mut s: State, name: u64, raw: u64) fails { ElabError } {
+    let pos = s.stx[raw].start
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("attribute gcongr on an unavailable declaration") }
+    let ty = s.env.consts[id].ty
+    if term_type_level(mut s, ty)? != 0 {
+        fail .Message { text: "invalid `gcongr` lemma: expected a proposition", pos }
+    }
+    let ctx = s.ctx
+    let mark = save(mut s)?
+    defer { meta_rollback(mut s, mark); s.ctx = ctx }
+    let body = whnf(mut s, ty, .Reducible)?
+    while s.terms.at(body) is .Pi { name: bn, info: bi, ty: d, body: b } {
+        let x = s.push_local(LocalDecl { name: bn, info: bi, ty: d })
+        body = whnf(mut s, s.terms.instantiate(b, [x]), .Reducible)?
+    }
+    let head = s.terms.head(body)
+    if s.terms.at(head) is .FVar { .. } { return }
+    let args = s.terms.args(body)
+    if s.terms.at(head) is .Const { name: hn, .. } {
+        let hs = s.names.show(hn)
+        if hs == "Monotone" || hs == "Antitone" || hs == "StrictMono" || hs == "StrictAnti" ||
+           hs == "MonotoneOn" || hs == "AntitoneOn" || hs == "StrictMonoOn" || hs == "StrictAntiOn" { return }
+    }
+    if args.len() < 2 {
+        fail .Message { text: "invalid `gcongr` lemma: conclusion must be a binary relation", pos }
+    }
+}
+
+priv fn command_check_fun_prop(mut s: State, name: u64, raw: u64) fails { ElabError } {
+    let pos = s.stx[raw].start
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("attribute fun_prop on an unavailable declaration") }
+    let ty = s.env.consts[id].ty
+    let ctx = s.ctx
+    let mark = save(mut s)?
+    defer { meta_rollback(mut s, mark); s.ctx = ctx }
+    let body = whnf(mut s, ty, .Reducible)?
+    let has_fn_arg = false
+    while s.terms.at(body) is .Pi { name: bn, info: bi, ty: d, body: b } {
+        let wd = whnf(mut s, d, .SemiReducible)?
+        if s.terms.at(wd) is .Pi { .. } { has_fn_arg = true }
+        let x = s.push_local(LocalDecl { name: bn, info: bi, ty: d })
+        body = whnf(mut s, s.terms.instantiate(b, [x]), .Reducible)?
+    }
+    if s.terms.at(body) is .Sort { level: 0 } {
+        if !has_fn_arg {
+            fail .Message { text: "invalid fun_prop declaration, can't find argument of type `α → β`", pos }
+        }
+        return
+    }
+    if term_type_level(mut s, ty)? != 0 {
+        fail .Message { text: "Not a valid `fun_prop` theorem!", pos }
+    }
+    if s.terms.args(body).is_empty() && !(s.terms.at(body) is .Const { .. }) {
+        fail .Message { text: "Not a valid `fun_prop` theorem!", pos }
+    }
+}
+
+priv fn command_check_aesop(mut s: State, name: u64, raw: u64) fails { ElabError } {
+    let pos = s.stx[raw].start
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("attribute aesop on an unavailable declaration") }
+    let a = s.stx_arg(raw, 1)
+    if command_args(s, a).len() < 2 { fail command_fail(s, raw, "invalid aesop attribute syntax") }
+    // Check if the rule expression explicitly asks for `constructors` or `cases` on a non-inductive.
+    let todo: Vec<u64> = [s.stx_arg(a, 1)]
+    while !todo.is_empty() {
+        let node = todo.pop() ?? break
+        match s.stx[node].node {
+            .Atom { text } => {
+                if (text == "constructors" || text == "cases") && !(s.env.consts[id].kind is .Inductive { .. }) {
+                    fail .Message { text: "aesop: `$text` builder requires an inductive type, got `${s.names.show(name)}`", pos }
+                }
+            },
+            .Node { args, .. } => todo.append_copy(args),
+            _ => (),
+        }
+    }
+}
+
+priv fn command_check_rel_attr(mut s: State, name: u64, attr: str, raw: u64) fails { ElabError } {
+    let pos = s.stx[raw].start
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("attribute $attr on an unavailable declaration") }
+    let ty = s.env.consts[id].ty
+    if term_type_level(mut s, ty)? != 0 {
+        fail .Message { text: "invalid `[$attr]` lemma: expected a proposition", pos }
+    }
+    let ctx = s.ctx
+    let mark = save(mut s)?
+    defer { meta_rollback(mut s, mark); s.ctx = ctx }
+    let body = whnf(mut s, ty, .Reducible)?
+    let binders = 0u64
+    while s.terms.at(body) is .Pi { name: bn, info: bi, ty: d, body: b } {
+        binders += 1
+        let x = s.push_local(LocalDecl { name: bn, info: bi, ty: d })
+        body = whnf(mut s, s.terms.instantiate(b, [x]), .Reducible)?
+    }
+    if attr == "trans" {
+        if s.terms.args(body).len() < 2 || binders < 2 {
+            fail .Message { text: "`[trans]` attribute only applies to transitivity lemmas", pos }
+        }
+    } else if attr == "symm" {
+        if s.terms.args(body).len() < 2 || binders < 1 {
+            fail .Message { text: "`[symm]` attribute only applies to symmetry lemmas", pos }
+        }
+    }
+}
+
+priv fn command_check_cbv_eval(mut s: State, name: u64, raw: u64) fails { ElabError } {
+    let pos = s.stx[raw].start
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("attribute cbv_eval on an unavailable declaration") }
+    let ty = s.env.consts[id].ty
+    if term_type_level(mut s, ty)? != 0 {
+        fail .Message { text: "`${s.names.show(name)}` is not a theorem and thus cannot be marked with `cbv_eval` attribute", pos }
+    }
 }
 
 priv fn command_check_inert(mut s: State, name: u64, attr: str, raw: u64) fails { ElabError } {
-    if command_printer_attr(attr) { return command_check_printer(mut s,name,attr,raw)? }
-    let a = s.stx_arg(raw,1)
+    if command_printer_attr(attr) {
+        if s.scope.module_mode { return command_check_printer_module(mut s, name, attr, raw)? }
+        return command_check_printer(mut s, name, attr, raw)?
+    }
+    if attr == "extern" { return command_check_extern(mut s, name, raw)? }
+    if attr == "builtin_init" || attr == "init" { return command_check_init_attr(mut s, name, attr, raw)? }
+    if attr == "builtin_command_elab" || attr == "command_elab" { return command_check_command_elab(mut s, name, attr, raw)? }
+    if attr == "refl" { return command_check_refl(mut s, name, raw)? }
+    if attr == "trans" || attr == "symm" || attr == "mono" { return command_check_rel_attr(mut s, name, attr, raw)? }
+    if attr == "cbv_eval" { return command_check_cbv_eval(mut s, name, raw)? }
+    if command_is_grind_attr(attr) { return command_check_grind(mut s, name, attr, raw)? }
+    if attr == "gcongr" { return command_check_gcongr(mut s, name, raw)? }
+    if attr == "fun_prop" { return command_check_fun_prop(mut s, name, raw)? }
+    if attr == "aesop" { return command_check_aesop(mut s, name, raw)? }
+    if attr == "norm_cast" || attr == "notation_class" { return }
+    let a = s.stx_arg(raw, 1)
     let pos = s.stx[raw].start
-    let .Some(id) = find_const(mut s,name)? else { fail .Unsupported("attribute $attr on an unavailable declaration") }
-    if module_has(s,name) {
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("attribute $attr on an unavailable declaration") }
+    if module_has(s, name) {
         // `suggest_for` accepts an imported declaration.
         if attr != "suggest_for" { fail .Message { text: "cannot add attribute $attr: the declaration is in an imported module", pos } }
     }
     match attr {
+        "nolint" => {
+            let args = command_args(s, s.stx_arg(a, 1))
+            if args.is_empty() { fail command_fail(s, raw, "nolint attribute requires at least one linter name") }
+            for arg in args {
+                if !(s.stx[arg].node is .Ident { .. }) { fail command_fail(s, arg, "nolint expects linter identifiers") }
+            }
+        },
+        "builtin_doc" | "tagged_return" => {
+            if command_args(s, a).len() > 1 && command_present(s, s.stx_arg(a, 1)) { fail .Unsupported("syntax of attribute $attr") }
+        },
         "inline" | "noinline" | "always_inline" => {
-            if term_kind(s,a) != "Lean.Parser.Attr.simple" || command_present(s,s.stx_arg(a,1)) { fail .Unsupported("syntax of attribute $attr") }
-            if !(s.env.consts[id].kind is .Definition {..} | .Opaque(_)) {
+            if term_kind(s, a) != "Lean.Parser.Attr.simple" || command_present(s, s.stx_arg(a, 1)) { fail .Unsupported("syntax of attribute $attr") }
+            if !(s.env.consts[id].kind is .Definition { .. } | .Opaque(_)) {
                 fail .Message { text: "cannot add attribute $attr: `${s.names.show(name)}` is not a definition", pos }
             }
         },
-        "specialize" => { if command_args(s,a).len() > 1 && command_present(s,s.stx_arg(a,1)) { fail .Unsupported("arguments of attribute specialize") } },
+        "specialize" => { if command_args(s, a).len() > 1 && command_present(s, s.stx_arg(a, 1)) { fail .Unsupported("arguments of attribute specialize") } },
         "suggest_for" => {
-            let simple = term_kind(s,a) == "Lean.Parser.Attr.simple"
-            if (!simple && command_atom(s,s.stx_arg(a,0)) != "suggest_for") || !command_present(s,s.stx_arg(a,1)) { fail .Unsupported("syntax of attribute suggest_for") }
-            if command_project(s.names,name) == s.name("_private") { fail .Message { text: "cannot make suggestions for private names", pos } }
+            let simple = term_kind(s, a) == "Lean.Parser.Attr.simple"
+            if (!simple && command_atom(s, s.stx_arg(a, 0)) != "suggest_for") || !command_present(s, s.stx_arg(a, 1)) { fail .Unsupported("syntax of attribute suggest_for") }
+            if command_project(s.names, name) == s.name("_private") { fail .Message { text: "cannot make suggestions for private names", pos } }
         },
         "deprecated" => {
-            if command_atom(s,s.stx_arg(a,0)) != "deprecated" { fail .Unsupported("syntax of attribute deprecated") }
-            let new = s.stx_arg(s.stx_arg(a,1),0)
-            if new != 0 && command_resolve_unique(mut s,new)? == name { fail .Message { text: "a declaration cannot be deprecated in favor of itself", pos } }
+            if command_atom(s, s.stx_arg(a, 0)) != "deprecated" { fail .Unsupported("syntax of attribute deprecated") }
+            let new = s.stx_arg(s.stx_arg(a, 1), 0)
+            if new != 0 && command_resolve_unique(mut s, new)? == name { fail .Message { text: "a declaration cannot be deprecated in favor of itself", pos } }
         },
-        _ if command_cross_ref_attr(attr) => { if s.stx_arg(a,1) == 0 { fail .Unsupported("syntax of attribute $attr") } },
+        _ if command_cross_ref_attr(attr) => { if s.stx_arg(a, 1) == 0 { fail .Unsupported("syntax of attribute $attr") } },
         _ => fail .Unsupported("validation of attribute $attr"),
     }
 }
