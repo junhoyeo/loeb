@@ -13,7 +13,7 @@
 
 Löb is a Lean 4 proof checker, native tactic engine, and semantic theorem auditor written from scratch in [Blood](https://blood-lang.org) — supporting **Lean 4.35.0 (`.olean` v2) and Lean 4.37.1 (`.olean` v4)**. Goal: **100% compatibility with Lean 4**, with the same kernel verdicts at a fraction of the time and memory.
 
-![Löb vs Lean 4 benchmarks](.github/assets/benchmarks.png)
+[![Löb vs Lean 4 benchmarks](.github/assets/benchmarks.png)](https://loeb.sh)
 
 ### Install in one line
 
@@ -42,7 +42,7 @@ Löb runs **18 arithmetic and algebraic tactics natively in Blood** — includin
 
 Across 1,600 kernel-checked theorems (200 per tactic), native Blood tactics finish in **41.95 s vs Lean's 62.35 s CPU (1.49× faster)** with **−12.3% average peak RAM**:
 
-![Native Blood tactics benchmark](.github/assets/tactics.png)
+[![Native Blood tactics benchmark](.github/assets/tactics.png)](https://loeb.sh/#speed)
 
 ---
 
@@ -52,7 +52,7 @@ A valid Lean proof does not prove that a theorem says what it looks like. A loca
 
 **`loeb audit` catches it** — along with hidden axioms and definition drift (`--against`) — locally from a standard `lean4export` file, without running the author's Lean project:
 
-![Lean accepts 7 = 0, Löb flags it](.github/assets/audit-7-equals-0.png)
+[![Lean accepts 7 = 0, Löb flags it](.github/assets/audit-7-equals-0.png)](https://loeb.sh/#audit)
 
 Try it directly on the repo fixture ([Samples.lean](reference/audit/Samples.lean)):
 
