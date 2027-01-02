@@ -1,0 +1,426 @@
+namespace loeb.elab
+
+/// `conv` rewrites the left side of a conv goal instead of the target.
+priv struct TacticOccs { include: bool = false, indices: Vec<u64> = [], count: u64 = 0, conv: bool = false, mode: Reducibility = .Reducible }
+
+priv fn tactic_occs(s: State, config: u64) -> TacticOccs fails { ElabError } {
+    let occ = TacticOccs {}
+    for item in command_args(s,s.stx_arg(config,0)) { tactic_rewrite_option(s,s.stx_arg(item,0),mut occ)? }
+    occ
+}
+
+/// One `(option := value)` of Rewrite.Config.
+priv fn tactic_rewrite_option(s: State, kv: u64, mut occ: TacticOccs) fails { ElabError } {
+    let key = s.stx_arg(kv, 1)
+    let app = s.stx_arg(kv, 3)
+    if s.stx[key].node is .Ident { raw, .. } && raw == "transparency" && term_kind(s,app) == "Lean.Parser.Term.dotIdent" {
+        let .Ident { raw: mode, .. } = s.stx[s.stx_arg(app,1)].node else { fail .Unsupported("rewrite transparency") }
+        occ.mode = match mode {
+            "default" => .SemiReducible,
+            "reducible" => .Reducible,
+            _ => fail .Unsupported("rewrite transparency $mode"),
+        }
+        return
+    }
+    if !(s.stx[key].node is .Ident { raw, .. } && raw == "occs") { fail .Unsupported("rewrite configuration") }
+    // A list stands for `.pos` by a coercion.
+    let list = app
+    occ.include = true
+    if term_kind(s, app) == "Lean.Parser.Term.app" {
+        let dot = s.stx_arg(app, 0)
+        if term_kind(s, dot) != "Lean.Parser.Term.dotIdent" || tactic_arity(s, s.stx_arg(app, 1)) != 1 { fail .Unsupported("rewrite configuration") }
+        let .Ident { raw, .. } = s.stx[s.stx_arg(dot, 1)].node else { fail .Unsupported("rewrite occurrences") }
+        if raw != "pos" && raw != "neg" { fail .Unsupported("rewrite occurrences") }
+        occ.include = raw == "pos"
+        list = s.stx_arg(s.stx_arg(app, 1), 0)
+    }
+    if term_kind(s, list) != "term[_]" { fail .Unsupported("rewrite configuration") }
+    let args = s.stx_arg(list, 1)
+    let i = 0u64
+    while i < tactic_arity(s, args) {
+        let n = s.stx_arg(args, i)
+        let a = s.stx_arg(n, 0)
+        if term_kind(s, n) != "num" { fail .Unsupported("rewrite occurrence expression") }
+        let .Atom { text } = s.stx[a].node else { fail .Unsupported("rewrite occurrence numeral") }
+        let index = std.num.parse_u64(text) ?? (fail .Unsupported("rewrite occurrence numeral"))
+        occ.indices.push(index)
+        i += 2
+    }
+}
+
+priv fn tactic_kabstract(mut s: State, t: u64, pat: u64, depth: u64, mut occ: TacticOccs) -> u64 fails { ElabError } {
+    s.tick()?
+    if s.terms.facts_of(t).loose == 0 && meta_key(mut s.terms, t) == meta_key(mut s.terms, pat) {
+        let pt = save(mut s)?
+        if is_def_eq(mut s, t, pat, occ.mode)? {
+            occ.count += 1
+            if occ.indices.contains(occ.count) == occ.include { return s.terms.mk(.BVar { index: depth }) }
+            restore(mut s, pt)?
+        }
+    }
+    match s.terms.at(t) {
+        .App { fun, arg } => {
+            let f = tactic_kabstract(mut s, fun, pat, depth, mut occ)?
+            let a = tactic_kabstract(mut s, arg, pat, depth, mut occ)?
+            s.terms.mk(.App { fun: f, arg: a })
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            let d = tactic_kabstract(mut s, ty, pat, depth, mut occ)?
+            let b = tactic_kabstract(mut s, body, pat, depth + 1, mut occ)?
+            if s.terms.at(t) is .Lam { s.terms.mk(.Lam { name, info, ty: d, body: b }) }
+            else { s.terms.mk(.Pi { name, info, ty: d, body: b }) }
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let d = tactic_kabstract(mut s, ty, pat, depth, mut occ)?
+            let v = tactic_kabstract(mut s, value, pat, depth, mut occ)?
+            let b = tactic_kabstract(mut s, body, pat, depth + 1, mut occ)?
+            s.terms.mk(.Let { name, ty: d, value: v, body: b, nondep })
+        },
+        .Proj { strukt, index, value } => {
+            let v = tactic_kabstract(mut s, value, pat, depth, mut occ)?
+            s.terms.mk(.Proj { strukt, index, value: v })
+        },
+        _ => t,
+    }
+}
+
+// Lean's Meta.check at transparency all. Only the parts that contain a variable
+// can change under abstraction, so closed subterms are not checked again.
+priv fn tactic_check(mut s: State, e: u64, mut seen: Set<u64>, stx: u64) fails { ElabError } {
+    if !s.terms.facts_of(e).fvar || !seen.insert(e) { return }
+    match s.terms.at(e) {
+        .App { fun, arg } => {
+            tactic_check(mut s, fun, mut seen, stx)?
+            tactic_check(mut s, arg, mut seen, stx)?
+            let ty = whnf(mut s, infer_type(mut s, fun)?, .Irreducible)?
+            let .Pi { ty: domain, .. } = s.terms.at(ty) else { fail tactic_err(s, stx, "ill-typed rewrite motive") }
+            if !is_def_eq(mut s, domain, infer_type(mut s, arg)?, .Irreducible)? {
+                fail tactic_err(s, stx, "ill-typed rewrite motive")
+            }
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            let _ = term_type_level(mut s, ty)?
+            tactic_check(mut s, ty, mut seen, stx)?
+            let old = s.ctx
+            defer s.ctx = old
+            let fv = s.push_local(LocalDecl { name, info, ty })
+            let b = s.terms.instantiate(body, [fv])
+            if s.terms.at(e) is .Pi { let _ = term_type_level(mut s, b)? }
+            tactic_check(mut s, b, mut seen, stx)?
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let _ = term_type_level(mut s, ty)?
+            tactic_check(mut s, ty, mut seen, stx)?
+            if !is_def_eq(mut s, ty, infer_type(mut s, value)?, .Irreducible)? {
+                fail tactic_err(s, stx, "ill-typed rewrite motive")
+            }
+            tactic_check(mut s, value, mut seen, stx)?
+            let old = s.ctx
+            defer s.ctx = old
+            let fv = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(value), nondep })
+            tactic_check(mut s, s.terms.instantiate(body, [fv]), mut seen, stx)?
+        },
+        .Proj { value, .. } => {
+            tactic_check(mut s, value, mut seen, stx)?
+            let ty = infer_type(mut s, value)?
+            if term_type_level(mut s, ty)? == 0 && term_type_level(mut s, infer_type(mut s, e)?)? != 0 {
+                fail tactic_err(s, stx, "ill-typed rewrite motive")
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn tactic_constant_app(mut s: State, name: str, us: Vec<u64>, args: Vec<u64>) -> u64 fails { ElabError } {
+    let c = term_builtin(mut s, name, us)?
+    s.terms.apps(c, args)
+}
+
+// foldRWRulesSeq: a global definition stands for its equation theorems, and the
+// first one that rewrites wins. Anything else is an ordinary term.
+priv fn tactic_rewrite_rule(mut s: State, g: u64, rule: u64, config: TacticOccs, local: Option<u64>, mut frame: TacticFrame) -> Vec<u64> fails { ElabError } {
+    let stx = s.stx_arg(rule, 1)
+    let id = if term_kind(s,stx) == "Lean.Parser.Term.explicit" { s.stx_arg(stx,1) } else { stx }
+    let owner = tactic_equation_owner(mut s,id)?
+    if owner == 0 { return tactic_rewrite_term(mut s,g,rule,stx,config,local,mut frame)? }
+    let n = 1u64
+    while tactic_equation_at(mut s,owner,n)? is .Some(eqn) {
+        let term = tactic_const_ident(mut s,eqn,id)
+        let point = save(mut s)?
+        let previous = frame.clone()
+        let terms = s.terms_elab.clone()
+        let step = try tactic_rewrite_term(mut s,g,rule,term,config,local,mut frame)
+        match move step {
+            .Ok(gs) => return gs,
+            .Err(e) => {
+                if !(e is .Message { .. }) { fail move e }
+                restore(mut s,point)?
+                s.terms_elab = move terms
+                frame = move previous
+            },
+        }
+        n += 1
+    }
+    fail tactic_err(s,stx,"no matching definition equation")
+}
+
+priv fn tactic_equation_owner(mut s: State, id: u64) -> u64 fails { ElabError } {
+    let .Ident { name, .. } = s.stx[id].node else { return 0 }
+    let owner = s.terms_elab.preresolved.get_cloned(id) ?? 0
+    if owner == 0 {
+        if term_local(mut s,name).is_some() { return 0 }
+        let found = resolve_global(mut s,name)?
+        if found.len() != 1 || found[0].1 != 0 { return 0 }
+        owner = found[0].0
+    }
+    let .Some(ci) = find_const(mut s,owner)? else { return 0 }
+    if !(s.env.consts[ci].kind is .Definition { .. }) || s.modules.extensions.matchers.contains(owner) ||
+        s.matching.rec_info.contains(owner) || term_type_level(mut s,s.env.consts[ci].ty)? == 0 { return 0 }
+    owner
+}
+
+// Lean's mkCIdentFrom.
+priv fn tactic_const_ident(mut s: State, name: u64, ref: u64) -> u64 {
+    let raw = s.names.show(name)
+    s.stx.push(SyntaxNode {node: .Ident {name,raw: move raw,scopes: []},start: s.stx[ref].start,end: s.stx[ref].end})
+    let id = s.stx.len()-1
+    parser_record_resolutions(mut s,id,[.Decl {name,fields: []}])
+    id
+}
+
+priv fn tactic_rewrite_term(mut s: State, g: u64, rule: u64, stx: u64, config: TacticOccs, local: Option<u64>, mut frame: TacticFrame) -> Vec<u64> fails { ElabError } {
+    let first = s.mvars.len()
+    let pending = s.terms_elab.pending.len()
+    let named = s.terms_elab.named_holes.len()
+    defer s.terms_elab.pending.truncate(pending)
+    defer s.terms_elab.named_holes.truncate(named)
+    let h = tactic_elab_apply_arg(mut s,stx,pending,false)?
+    let goals = tactic_rewrite_using(mut s,g,rule,config,local,mut frame,h)?
+    // Matching may determine implicit arguments and unblock synthetic obligations.
+    term_synthesize(mut s,pending)?
+    if !meta_process_postponed(mut s,true)? { fail .Unsupported("unsolved rewrite universe constraints") }
+    let result: Vec<u64> = [goals[0]]
+    for i in 1..goals.len() {
+        let id = tactic_id(s,goals[i])?
+        if id < first || s.mvars[id].value.is_some() { continue }
+        if term_type_level(mut s,instantiate_mvars(mut s,s.mvars[id].ty)?)? == 0 { s.mvars[id].kind = .SyntheticOpaque }
+        result.push(goals[i])
+    }
+    result
+}
+
+// matchEq? retries at the weak head normal form when the head is not Eq itself.
+priv fn tactic_match_eq(mut s: State, ty: u64) -> Option<(u64,u64,u64)> fails { ElabError } {
+    let eq = s.name("Eq")
+    for e in [ty, whnf(mut s,ty,.SemiReducible)?] {
+        let args = s.terms.args(e)
+        if s.terms.at(s.terms.head(e)) is .Const { name, .. } && name == eq && args.len() == 3 {
+            return .Some((args[0],args[1],args[2]))
+        }
+    }
+    .None
+}
+
+priv fn tactic_rewrite_using(mut s: State,g: u64,rule: u64,config: TacticOccs,local: Option<u64>,mut frame: TacticFrame,term: u64) -> Vec<u64> fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let ty = instantiate_mvars(mut s, infer_type(mut s, term)?)?
+    let params: Vec<u64> = []
+    let instances: Vec<u64> = []
+    while true {
+        if !(s.terms.at(ty) is .Pi { .. }) {
+            let w = whnf(mut s, ty, .SemiReducible)?
+            if !(s.terms.at(w) is .Pi { .. }) { break }
+            ty = w
+        }
+        let .Pi { name, info, ty: dom, body } = s.terms.at(ty) else { break }
+        let m = mk_mvar(mut s, dom, if info is .InstImplicit { MVarKind.Synthetic } else { MVarKind.Natural }, name)?
+        params.push(m)
+        if info is .InstImplicit { instances.push(m) }
+        ty = s.terms.instantiate(body, [m])
+    }
+    let h = s.terms.apps(term, params)
+    if s.terms.at(s.terms.head(ty)) is .Const { name, .. } && name == s.name("Iff") && s.terms.args(ty).len() == 2 {
+        let args = s.terms.args(ty)
+        h = tactic_constant_app(mut s, "propext", [], [args[0], args[1], h])?
+        let one = s.terms.level(.Succ { of: 0 })
+        ty = tactic_constant_app(mut s, "Eq", [one], [s.terms.mk(.Sort { level: 0 }), args[0], args[1]])?
+    }
+    let .Some((alpha, lhs, rhs)) = tactic_match_eq(mut s, ty)? else {
+        fail tactic_err(s, rule, "expected an equality or iff proof or definition name")
+    }
+    if tactic_arity(s, s.stx_arg(rule, 0)) != 0 {
+        if !(s.terms.at(s.terms.head(h)) is .Const { name: rc, .. } && rc == s.name("Eq.refl")) {
+            h = tactic_constant_app(mut s, "Eq.symm", [term_type_level(mut s, alpha)?], [alpha, lhs, rhs, h])?
+        }
+        let tmp = lhs
+        lhs = rhs
+        rhs = tmp
+    }
+    if s.terms.at(s.terms.head(lhs)) is .MVar { .. } { fail tactic_err(s, rule, "rewrite pattern is a metavariable") }
+    let original = if local is .Some(fid) { s.fvars[fid].ty } else if config.conv { conv_sides(mut s,g,rule)?.0 } else { d.ty }
+    let target = instantiate_mvars(mut s, original)?
+    let occs = config.clone()
+    let abst = if !config.include && config.indices.is_empty() {
+        kabstract(mut s, target, lhs, config.mode)?
+    } else { tactic_kabstract(mut s, target, lhs, 0, mut occs)? }
+    if s.terms.facts_of(abst).loose == 0 { fail tactic_err(s, rule, "rewrite pattern not found") }
+    let beta = infer_type(mut s, target)?
+    let motive_name = s.name("_a")
+    {
+        let old = s.ctx
+        defer s.ctx = old
+        let fv = s.push_local(LocalDecl { name: motive_name, info: .Default, ty: alpha })
+        let open = s.terms.instantiate(abst, [fv])
+        let seen: Set<u64> = Set.new()
+        tactic_check(mut s, open, mut seen, rule)?
+        if !is_def_eq(mut s, infer_type(mut s, open)?, beta, .SemiReducible)? { fail tactic_err(s, rule, "dependent rewrite motive") }
+    }
+    let u = term_type_level(mut s, alpha)?
+    let v = term_type_level(mut s, beta)?
+    let motive = s.terms.mk(.Lam { name: motive_name, info: .Default, ty: alpha, body: abst })
+    let pr = tactic_constant_app(mut s, "congrArg", [u, v], [alpha, beta, lhs, rhs, motive, h])?
+    let new_ty = instantiate_mvars(mut s, s.terms.instantiate(abst, [rhs]))?
+    if meta_has_binder_hint(mut s, rhs) { new_ty = meta_resolve_binder_hint(mut s, new_ty)? }
+    let skip = s.scope.options.get_cloned(s.name("tactic.skipAssignedInstances")) != .Some("false")
+    tactic_synth_arguments(mut s,move instances,skip,rule)?
+    let side = [m for m in params if s.mvars[tactic_id(s,m)?].value.is_none()]
+    for m in side {
+        let id = tactic_id(s,m)?
+        if params.len() == 1 { s.mvars[id].user = d.user }
+        else if d.user != 0 { s.mvars[id].user = tactic_append_tag(mut s.names,d.user,s.mvars[id].user) }
+    }
+    for id in tactic_open_holes(s,instantiate_mvars(mut s,term)?) {
+        let m = s.terms.mk(.MVar {id})
+        if !side.contains(m) { side.push(m) }
+    }
+    if config.conv {
+        let gs: Vec<u64> = [conv_update_lhs(mut s,g,new_ty,pr,rule)?]
+        gs.append_move(move side)
+        return gs
+    }
+    let level = term_type_level(mut s, target)?
+    if local is .Some(fid) {
+        let x = s.terms.mk(.FVar { id: fid })
+        let cast = tactic_eq_mp(mut s,pr,x)?
+        let sub = tactic_replace_local(mut s,mut frame,g,fid,new_ty,cast,false,rule)?
+        let gs: Vec<u64> = [sub]
+        gs.append_move(move side)
+        return gs
+    }
+    let eq = tactic_constant_app(mut s, "Eq", [v], [beta, target, new_ty])?
+    let hint = tactic_constant_app(mut s, "id", [0], [eq, pr])?
+    let sub = mk_mvar(mut s, new_ty, .SyntheticOpaque, d.user)?
+    let proof = tactic_constant_app(mut s, "Eq.mpr", [level], [target, new_ty, hint, sub])?
+    tactic_assign(mut s, g, proof, rule)?
+    let gs: Vec<u64> = [sub]
+    gs.append_move(move side)
+    gs
+}
+
+priv fn tactic_rw_location(mut s: State, mut f: TacticFrame, rule: u64, local: Option<u64>, cfg: TacticOccs, stx: u64) fails { ElabError } {
+    let g = tactic_main(s,f,stx)?
+    s.ctx = s.mvars[tactic_id(s,g)?].ctx
+    let goals = tactic_rewrite_rule(mut s,g,rule,cfg,local,mut f)?
+    tactic_replace(mut f,move goals)
+}
+
+priv fn tactic_rw_attempt(mut s: State, mut f: TacticFrame, rule: u64, local: Option<u64>, cfg: TacticOccs, stx: u64) -> bool fails { ElabError } {
+    let point = save(mut s)?
+    let frame = f.clone()
+    let terms = s.terms_elab.clone()
+    try { tactic_rw_location(mut s,mut f,rule,local,cfg,stx)?; true }
+    catch {
+        ElabError.Message { .. } => { restore(mut s,point)?; f = move frame; s.terms_elab = move terms; false },
+        _ => ?,
+    }
+}
+
+priv fn tactic_rewrite(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let loc = s.stx_arg(s.stx_arg(stx,3),0)
+    let kind = term_kind(s,s.stx_arg(loc,1))
+    let locs = s.stx_arg(s.stx_arg(loc,1),0)
+    let old = s.ctx
+    defer s.ctx = old
+    let cfg = tactic_occs(s,s.stx_arg(stx,1))?
+    let rules = s.stx_arg(s.stx_arg(stx,2),1)
+    let i = 0u64
+    while i < tactic_arity(s,rules) {
+        let rule = s.stx_arg(rules,i)
+        if kind == "Lean.Parser.Tactic.locationWildcard" {
+            let worked = tactic_rw_attempt(mut s,mut f,rule,.None,cfg,stx)?
+            let ids = s.locals(s.mvars[tactic_id(s,tactic_main(s,f,stx)?)?].ctx)
+            ids.reverse()
+            for id in ids {
+                if s.fvars[id].hidden { continue }
+                if tactic_rw_attempt(mut s,mut f,rule,.Some(id),cfg,stx)? { worked = true }
+            }
+            if !worked { fail tactic_err(s,stx,"rewrite found no occurrence") }
+        } else {
+            let target = loc == 0
+            for j in 0..tactic_arity(s,locs) {
+                let ref = s.stx_arg(locs,j)
+                if term_kind(s,ref) == "Lean.Parser.Tactic.locationType" { target = true; continue }
+                s.ctx = s.mvars[tactic_id(s,tactic_main(s,f,stx)?)?].ctx
+                let t = term_head(mut s,ref)?
+                let .FVar { id } = s.terms.at(t) else { fail tactic_err(s,ref,"local hypothesis expected") }
+                tactic_rw_location(mut s,mut f,rule,.Some(id),cfg,stx)?
+            }
+            if target { tactic_rw_location(mut s,mut f,rule,.None,cfg,stx)? }
+        }
+        i += 2
+    }
+}
+
+priv fn tactic_rwa(mut s: State, mut f: TacticFrame, stx: u64, at_hyp: bool) fails { ElabError } {
+    let g = tactic_main(s,f,stx)?
+    let tail = f.goals.slice(1,f.goals.len())
+    f.goals = [g]
+    let cx = s.ctx
+    defer s.ctx = cx
+    s.ctx = s.mvars[tactic_id(s,g)?].ctx
+    let local: Option<u64> = .None
+    if at_hyp {
+        let ref = s.stx_arg(stx,3)
+        let val = term_head(mut s,ref)?
+        let .FVar {id} = s.terms.at(val) else { fail tactic_err(s,ref,"local hypothesis expected") }
+        local = .Some(id)
+    }
+    let rules = s.stx_arg(s.stx_arg(stx,1),1)
+    let i = 0u64
+    while i < tactic_arity(s,rules) {
+        let old = if local is .Some(_) { s.fvars.len() } else { 0u64 }
+        tactic_rw_location(mut s,mut f,s.stx_arg(rules,i),local,TacticOccs {},stx)?
+        if local.is_some() {
+            let ctx = s.mvars[tactic_id(s,f.goals[0])?].ctx
+            // The replacement comes before the hypotheses that depend on it and are introduced again.
+            let ids = [id for id in s.locals(ctx) if id >= old]
+            if ids.is_empty() { fail .Unsupported("rwa rewritten local identity") }
+            local = .Some(ids[0])
+        }
+        i += 2
+    }
+    let rewritten = std.mem.take(mut f.goals)
+    let next: Vec<u64> = []
+    for j in 0..rewritten.len() {
+        f.goals = [rewritten[j]]
+        let d = s.mvars[tactic_id(s,rewritten[j])?]
+        s.ctx = d.ctx
+        let rfl = s.stx_node(s.name("Lean.Parser.Tactic.tacticRfl"),[],0,0)
+        let mode = f.transparency
+        f.transparency = .Reducible
+        let cheap = tactic_attempt(mut s,mut f,rfl)?
+        f.transparency = mode
+        if cheap { continue }
+        if j == 0 && local is .Some(id) {
+            tactic_assign(mut s,rewritten[j],s.terms.mk(.FVar {id}),stx)?
+        } else {
+            let a = s.stx_node(s.name("Lean.Parser.Tactic.assumption"),[],0,0)
+            if !tactic_attempt(mut s,mut f,a)? {
+                if j == 0 { fail tactic_err(s,stx,"assumption failed") }
+                next.push(rewritten[j])
+            }
+        }
+    }
+    next.append_move(move tail)
+    f.goals = move next
+}

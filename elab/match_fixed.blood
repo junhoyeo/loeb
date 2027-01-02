@@ -1,0 +1,142 @@
+namespace loeb.elab
+
+/// FixedParams.Info. `graph[f][i]` is empty when parameter i of f varies. Otherwise entry g is the
+/// parameter of caller g that f receives there, or std.u64.MAX without a call from g so far.
+priv struct MatchFixed { graph: Vec<Vec<Vec<u64>>>, deps: Vec<Vec<Vec<u64>>> }
+
+priv fn match_mentions(ts: Terms, t: u64, fs: Vec<u64>, mut memo: Map<u64, bool>) -> bool {
+    if !ts.facts_of(t).fvar { return false }
+    if memo.get_cloned(t) is .Some(v) { return v }
+    let v = match ts.at(t) {
+        .FVar { .. } => fs.contains(t),
+        .App { fun, arg } => match_mentions(ts, fun, fs, mut memo) || match_mentions(ts, arg, fs, mut memo),
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } => match_mentions(ts, ty, fs, mut memo) || match_mentions(ts, body, fs, mut memo),
+        .Let { ty, value, body, .. } => match_mentions(ts, ty, fs, mut memo) || match_mentions(ts, value, fs, mut memo) || match_mentions(ts, body, fs, mut memo),
+        .Proj { value, .. } => match_mentions(ts, value, fs, mut memo),
+        _ => false,
+    }
+    memo.insert(t, v)
+    v
+}
+
+priv fn match_fixed_vary(mut g: MatchFixed, f: u64, i: u64) {
+    if g.graph[f][i].is_empty() { return }
+    g.graph[f][i] = []
+    for c in 0..g.graph.len() {
+        for p in 0..g.graph[c].len() {
+            if !g.graph[c][p].is_empty() && g.graph[c][p][f] == i { match_fixed_vary(mut g, c, p) }
+        }
+    }
+    for d in g.deps[f][i].clone() { match_fixed_vary(mut g, f, d) }
+}
+
+priv fn match_fixed_edge(mut g: MatchFixed, callee: u64, arg: u64, caller: u64, param: u64) {
+    if g.graph[callee][arg].is_empty() { return }
+    if g.graph[caller][param].is_empty() { match_fixed_vary(mut g, callee, arg); return }
+    let old = g.graph[callee][arg][caller]
+    if old == param { return }
+    if old != std.u64.MAX { match_fixed_vary(mut g, callee, arg); return }
+    g.graph[callee][arg][caller] = param
+    let up = g.graph[caller][param].clone()
+    for o in 0..up.len() { if up[o] != std.u64.MAX { match_fixed_edge(mut g, callee, arg, o, up[o]) } }
+    for o in 0..g.graph.len() {
+        for a in 0..g.graph[o].len() {
+            if !g.graph[o][a].is_empty() && g.graph[o][a][callee] == arg { match_fixed_edge(mut g, o, a, caller, param) }
+        }
+    }
+}
+
+/// isDefEq at reducible transparency without proof irrelevance.
+priv fn match_fixed_same(mut s: State, param: u64, arg: u64) -> bool fails { ElabError } {
+    if param == arg { return true }
+    let a = command_zeta_delta(mut s, arg)?
+    if a == param { return true }
+    if meta_is_proof(mut s, param)? { return false }
+    is_def_eq(mut s, param, a, .Reducible)?
+}
+
+priv fn match_fixed_visit(mut s: State, t: u64, fs: Vec<u64>, xs: Vec<u64>, caller: u64, mut g: MatchFixed,
+        mut seen: Set<u64>, mut memo: Map<u64, bool>) fails { ElabError } {
+    if !match_mentions(s.terms, t, fs, mut memo) || !seen.insert(t) { return }
+    let head = s.terms.head(t)
+    let args = s.terms.args(t)
+    if fs.find_index({ f => f == head }) is .Some(callee) {
+        for i in 0..g.graph[callee].len() {
+            if g.graph[callee][i].is_empty() { continue }
+            if i >= args.len() { match_fixed_vary(mut g, callee, i); continue }
+            let known = g.graph[callee][i][caller]
+            if known != std.u64.MAX {
+                if !match_fixed_same(mut s, xs[known], args[i])? { match_fixed_vary(mut g, callee, i) }
+                continue
+            }
+            let any = false
+            for p in 0..xs.len() {
+                if g.graph[caller][p].is_empty() || !match_fixed_same(mut s, xs[p], args[i])? { continue }
+                match_fixed_edge(mut g, callee, i, caller, p)
+                any = true
+            }
+            if !any { match_fixed_vary(mut g, callee, i) }
+        }
+    }
+    match s.terms.at(t) {
+        .App { .. } => {
+            if !fs.contains(head) { match_fixed_visit(mut s, head, fs, xs, caller, mut g, mut seen, mut memo)? }
+            for a in args { match_fixed_visit(mut s, a, fs, xs, caller, mut g, mut seen, mut memo)? }
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            match_fixed_visit(mut s, ty, fs, xs, caller, mut g, mut seen, mut memo)?
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let x = s.push_local(LocalDecl { name, info, ty })
+            match_fixed_visit(mut s, s.terms.instantiate(body, [x]), fs, xs, caller, mut g, mut seen, mut memo)?
+        },
+        .Let { name, ty, value, body, nondep } => {
+            match_fixed_visit(mut s, ty, fs, xs, caller, mut g, mut seen, mut memo)?
+            match_fixed_visit(mut s, value, fs, xs, caller, mut g, mut seen, mut memo)?
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let x = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(value), nondep })
+            match_fixed_visit(mut s, s.terms.instantiate(body, [x]), fs, xs, caller, mut g, mut seen, mut memo)?
+        },
+        .Proj { value, .. } => match_fixed_visit(mut s, value, fs, xs, caller, mut g, mut seen, mut memo)?,
+        _ => {},
+    }
+}
+
+/// getFixedParamsInfo.
+priv fn match_fixed_params(mut s: State, fs: Vec<u64>, values: Vec<u64>) -> MatchFixed fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let xss: Vec<Vec<u64>> = []
+    let bodies: Vec<u64> = []
+    let deps: Vec<Vec<Vec<u64>>> = []
+    let graph: Vec<Vec<Vec<u64>>> = []
+    for k in 0..values.len() {
+        let xs: Vec<u64> = []
+        let t = values[k]
+        while s.terms.at(t) is .Lam { .. } {
+            let (x, b) = match_open_lambda(mut s, t)?
+            xs.push(x)
+            t = b
+        }
+        let rev: Vec<Vec<u64>> = []
+        let row: Vec<Vec<u64>> = []
+        for i in 0..xs.len() {
+            let after: Vec<u64> = []
+            for j in i + 1..xs.len() { if meta_depends_on(mut s, infer_type(mut s, xs[j])?, [xs[i]])? { after.push(j) } }
+            rev.push(move after)
+            row.push([if g == k { i } else { std.u64.MAX } for g in 0..values.len()])
+        }
+        xss.push(move xs)
+        bodies.push(t)
+        deps.push(move rev)
+        graph.push(move row)
+    }
+    let g = MatchFixed { graph: move graph, deps: move deps }
+    let memo: Map<u64, bool> = Map.new()
+    for k in 0..values.len() {
+        let seen: Set<u64> = Set.new()
+        match_fixed_visit(mut s, bodies[k], fs, xss[k], k, mut g, mut seen, mut memo)?
+    }
+    g
+}

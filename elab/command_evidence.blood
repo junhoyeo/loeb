@@ -1,0 +1,138 @@
+namespace loeb.elab
+
+/// One child-first expression/level DAG per declaration, as in bench/elab/DumpEnv.lean.
+priv struct CommandArena { terms: Map<u64, u64> = Map.new(), levels: Map<u64, u64> = Map.new(), rows: Vec<str> = [] }
+
+priv fn command_name_json(ns: Names, n: u64) -> str {
+    let limbs: Vec<str> = []
+    for k in command_limbs(ns, n) {
+        match ns.node(k) {
+            .Num { value, .. } => limbs.push("$value"),
+            .Str { text, .. } => limbs.push(std.json.encode(ns.texts.keys_view()[text])),
+            .Anonymous => (),
+        }
+    }
+    "[${std.text.join(limbs, ",")}]"
+}
+
+priv fn command_level_json(mut a: CommandArena, s: State, id: u64) -> u64 fails { ElabError } {
+    if a.levels.get_cloned(id) is .Some(i) { return i }
+    let row = match s.terms.level_at(id) {
+        .Zero => "[\"zero\"]",
+        .Param(n) => "[\"param\",${command_name_json(s.names, n)}]",
+        .Succ(u) => "[\"succ\",${command_level_json(mut a, s, u)?}]",
+        .Max { a: x, b: y } | .IMax { a: x, b: y } => {
+            let tag = if s.terms.level_at(id) is .Max { .. } { "max" } else { "imax" }
+            let l = command_level_json(mut a, s, x)?
+            let r = command_level_json(mut a, s, y)?
+            "[\"$tag\",$l,$r]"
+        },
+        .MVar(_) => fail .Unsupported("unassigned universe in evidence"),
+    }
+    let i = a.rows.len()
+    a.rows.push(move row)
+    a.levels.insert(id, i)
+    i
+}
+
+priv fn command_term_json(mut a: CommandArena, s: State, t: u64) -> u64 fails { ElabError } {
+    if a.terms.get_cloned(t) is .Some(i) { return i }
+    let row = match s.terms.at(t) {
+        .Sort(u) => "[\"sort\",${command_level_json(mut a, s, u)?}]",
+        .BVar(i) => "[\"bvar\",$i]",
+        .App { fun, arg } => {
+            let f = command_term_json(mut a, s, fun)?
+            let x = command_term_json(mut a, s, arg)?
+            "[\"app\",$f,$x]"
+        },
+        .Const { name, levels } => {
+            let us: Vec<u64> = []
+            for l in s.terms.list_at(levels) { us.push(command_level_json(mut a, s, l)?) }
+            "[\"const\",${command_name_json(s.names, name)},${std.json.encode(us)}]"
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            let tag = if s.terms.at(t) is .Pi { .. } { "pi" } else { "lam" }
+            let bi = match info { .Default => "default", .Implicit => "implicit", .StrictImplicit => "strictImplicit", .InstImplicit => "instImplicit" }
+            let d = command_term_json(mut a, s, ty)?
+            let b = command_term_json(mut a, s, body)?
+            "[\"$tag\",${command_name_json(s.names, name)},\"$bi\",$d,$b]"
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let d = command_term_json(mut a, s, ty)?
+            let v = command_term_json(mut a, s, value)?
+            let b = command_term_json(mut a, s, body)?
+            "[\"let\",${command_name_json(s.names, name)},$d,$v,$b,$nondep]"
+        },
+        .FVar(_) | .MVar(_) => fail .Unsupported("open term in declaration evidence"),
+        .NatLit(id) => "[\"nat\",${s.terms.nats.keys_view()[id]}]",
+        .StrLit(id) => "[\"str\",${std.json.encode(s.terms.strs.keys_view()[id])}]",
+        .Proj { strukt, index, value } => "[\"proj\",${command_name_json(s.names, strukt)},$index,${command_term_json(mut a, s, value)?}]",
+    }
+    let i = a.rows.len()
+    a.rows.push(move row)
+    a.terms.insert(t, i)
+    i
+}
+
+priv fn command_name_list(s: State, xs: Vec<u64>) -> str {
+    let names = [command_name_json(s.names, n) for n in xs]
+    "[${std.text.join(names, ",")}]"
+}
+
+priv fn command_reflexive(s: State, all: Vec<u64>) -> bool fails { ElabError } {
+    for n in all {
+        let .Some(id) = s.env.by_name.get_cloned(n) else { fail .Unsupported("missing inductive evidence") }
+        let .Inductive { ctors, .. } = s.env.consts[id].kind else { fail .Unsupported("missing inductive evidence") }
+        for c in ctors {
+            let .Some(cid) = s.env.by_name.get_cloned(c) else { fail .Unsupported("missing constructor evidence") }
+            let t = s.env.consts[cid].ty
+            while s.terms.at(t) is .Pi { ty, body, .. } {
+                if s.terms.at(ty) is .Pi { .. } {
+                    let use = CommandUses {}
+                    command_uses(s.terms, mut use, ty)?
+                    for name in all { if use.consts.contains(name) { return true } }
+                }
+                t = body
+            }
+        }
+    }
+    false
+}
+
+priv fn command_evidence(s: State, c: ConstInfo) -> str fails { ElabError } {
+    let a = CommandArena {}
+    let ty = command_term_json(mut a, s, c.ty)?
+    let unsafe_decl = c.safety == .Unsafe
+    let safety = match c.safety { .Safe => "safe", .Unsafe => "unsafe", .Partial => "partial" }
+    let (meta, value) = match c.kind {
+        .Axiom => ("[\"axiom\",$unsafe_decl]", "null"),
+        .Definition { value, height, abbreviation } => {
+            let h = if c.opaque_hint || s.terms_elab.auto_decls.contains(c.name) { "\"opaque\"" } else if abbreviation { "\"abbrev\"" } else { "$height" }
+            ("[\"def\",\"Lean.DefinitionSafety.$safety\",$h]", "${command_term_json(mut a, s, value)?}")
+        },
+        .Theorem(value) => ("[\"theorem\"]", "${command_term_json(mut a, s, value)?}"),
+        .Opaque(value) => ("[\"opaque\",$unsafe_decl]", "${command_term_json(mut a, s, value)?}"),
+        .Inductive { nparams, nindices, all, ctors, nested, recursive } => {
+            if nested != (c.num_nested != 0) { fail .Unsupported("inconsistent nested inductive count") }
+            let reflexive = command_reflexive(s, all)?
+            ("[\"induct\",${command_name_list(s, all)},${command_name_list(s, ctors)},$nparams,$nindices,${c.num_nested},$recursive,$unsafe_decl,$reflexive]", "null")
+        },
+        .Constructor { induct, index, nparams, nfields } => ("[\"ctor\",${command_name_json(s.names, induct)},$index,$nparams,$nfields,$unsafe_decl]", "null"),
+        .Recursor { all, nparams, nindices, nmotives, nminors, rules, k } => {
+            let rs: Vec<str> = []
+            for rule in rules {
+                let rhs = command_term_json(mut a, s, rule.rhs)?
+                rs.push("[${command_name_json(s.names, rule.ctor)},${rule.nfields},$rhs]")
+            }
+            ("[\"rec\",${command_name_list(s, all)},$nparams,$nindices,$nmotives,$nminors,$k,$unsafe_decl,[${std.text.join(rs, ",")}]]", "null")
+        },
+        .Quot => {
+            let k = match s.names.show(c.name) { "Quot" => "type", "Quot.mk" => "ctor", "Quot.lift" => "lift", "Quot.ind" => "ind", _ => fail .Unsupported("quotient kind") }
+            ("[\"quot\",\"$k\"]", "null")
+        },
+    }
+    let name = std.json.encode(s.names.show(c.name))
+    let id = command_name_json(s.names, c.name)
+    let params = [command_name_json(s.names, p) for p in c.params]
+    "{\"name\":$name,\"id\":$id,\"params\":[${std.text.join(params, ",")}],\"type\":$ty,\"value\":$value,\"meta\":$meta,\"nodes\":[${std.text.join(a.rows, ",")}]}"
+}

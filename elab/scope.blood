@@ -1,0 +1,468 @@
+namespace loeb.elab
+
+pub enum CommandOpen { Simple { ns: u64, hiding: Vec<u64> }, Explicit { alias: u64, target: u64 } }
+
+/// A universe that a `variable` command adds: a name that it binds, or a generated one as of `Type*`.
+/// It goes to the end of the names, or directly before the first one of `before`, as of `Category*`.
+@derive(Eq,std.Show)
+pub struct ScopeLevel { name: u64, before: Vec<u64> = [], generated: bool = true }
+
+priv struct CommandFrame {
+    annotations: u64, header: u64, ns: u64, ctx: u64, universes: u64, stars: Vec<ScopeLevel>, opens: u64, scoped: u64, simp_erased: u64, variable_scopes: u64,
+    included: Vec<u64>, omitted: Vec<u64>, options: Map<u64, str>,
+    noncomputable: bool, public_scope: bool, expose: bool, meta_scope: bool, suppress_compilation: bool,
+    var_uids: u64, var_steps: u64,
+}
+
+pub struct ScopeState {
+    curr_namespace: u64 = 0, main_module: u64 = 0, module_mode: bool = false,
+    annotation_trail: Vec<(u64,BinderInfo)> = [],
+    /// The unique names of the section variables, and the macro scopes that all their binders take.
+    var_uids: Vec<(u64,u64)> = [], var_steps: u64 = 0,
+    strict_check: bool = false, noncomputable_names: Set<u64> = Set.new(),
+    /// The imported replacements of `@[csimp]`, which the compiler makes before it looks for code.
+    code_replacements: Map<u64,u64> = Map.new(),
+    /// The universes that the section variables add, in the order in which Lean makes them.
+    star_levels: Vec<ScopeLevel> = [],
+    /// The macro scopes that runTermElabM takes: Lean elaborates the binders of `variable` in every command.
+    variable_scopes: u64 = 0,
+    universes: Vec<u64> = [], opens: Vec<CommandOpen> = [], scoped: Vec<u64> = [],
+    included: Vec<u64> = [], omitted: Vec<u64> = [], options: Map<u64, str> = Map.new(),
+    noncomputable: bool = false, public_scope: bool = false, expose: bool = false, meta_scope: bool = false, suppress_compilation: bool = false,
+    meta_decls: Set<u64> = Set.new(), meta_ext_loaded: u64 = 0,
+    registered_options: Map<str, str> = Map.new(), options_loaded: u64 = 0,
+    error_explanations: Set<u64> = Set.new(), error_explanations_loaded: u64 = 0,
+    deprecated_module: bool = false,
+    spellings: Vec<(u64,u64,Vec<u64>)> = [],
+    proof_keys: Map<u64,u64> = Map.new(), proof_owner: u64 = 0, export_unnamed: bool = false, proof_index: u64 = 1,
+    attr_aux: Option<(u64,u64)> = .None, proof_cache: Map<(u64,bool),u64> = Map.new(),
+    generators: Vec<CommandGeneratorCall> = [], generator_scopes: Vec<CommandGeneratorScope> = [], standalone_attr: bool = false,
+    pending_instance: u64 = 0,
+    /// An earlier command of the file failed or is incomplete, so an instance can be missing.
+    gaps: bool = false,
+    /// An earlier command of the file is not supported yet.
+    unsupported: bool = false,
+    failed_source: Set<u64> = Set.new(),
+    /// Unnamed instances that failed before their name was known: the namespace, and what the name has in it.
+    failed_instances: Vec<(u64,Vec<str>)> = [],
+    local_helpers: Vec<u64> = [], no_code: bool = false, top_command: u64 = 0,
+    /// The commands of a macro call, each with the number of constants before it.
+    parts: Vec<(u64,u64)> = [], init_target: u64 = 0, init_opaque: bool = false, letrecs: Vec<Vec<LetRecView>> = [], joint: Vec<LetRecView> = [], partial_def: bool = false, unsafe_def: bool = false, proofs_uncached: bool = false,
+    unexposed: Set<u64> = Set.new(),
+    inherited_docs: Map<u64,u64> = Map.new(),
+    missing_generated: Vec<CommandMissing> = [],
+    incomplete_aux: Option<str> = .None,
+    frames: Vec<CommandFrame> = [],
+    /// `attribute [-simp]`
+    simp_erased: Vec<u64> = [],
+}
+
+/// mkPrivateName: a name that is private already becomes one of this module.
+priv fn command_private_name(mut s: State, name: u64) -> u64 {
+    let h = s.name("_private")
+    let m = s.names.append(h, s.scope.main_module)
+    let prefix = s.names.num(m, 0)
+    if module_private_prefix(s.names, name, h) is .Some(old) { s.names.append(prefix, module_user_name(mut s.names, name, old)) } else { s.names.append(prefix, name) }
+}
+
+/// Lean.Elab.checkNotAlreadyDeclared, for the name with its visibility. The file sees the names of its
+/// imports, private or not. A name that it does not see is free, whatever an import declares.
+priv fn command_check_new(mut s: State, name: u64, stx: u64) fails { ElabError } {
+    let prefix = command_private_name(mut s, 0)
+    let public_name = if s.scope.main_module == 0 { Option<u64>.None } else { command_replace_prefix(mut s.names, name, prefix, 0) }
+    let shown = s.names.show(public_name ?? name)
+    if find_const(mut s, name)?.is_some() {
+        fail command_fail(s, stx, "${if public_name.is_some() { "private declaration " } else { "" }}`$shown` has already been declared")
+    }
+    if command_reserved(mut s, public_name ?? name)? { fail command_fail(s, stx, "`$shown` is a reserved name") }
+    if public_name is .Some(n) {
+        if find_const(mut s, n)?.is_some() { fail command_fail(s, stx, "a non-private declaration `$shown` has already been declared") }
+    } else if s.scope.main_module != 0 && find_const(mut s, command_private_name(mut s, name))?.is_some() {
+        fail command_fail(s, stx, "a private declaration `$shown` has already been declared")
+    }
+}
+
+priv fn command_lookup(mut s: State, name: u64) -> Option<u64> fails { ElabError } {
+    if find_const(mut s, name)?.is_some() { return .Some(name) }
+    command_lookup_private(mut s, name)?
+}
+
+/// Lean's Environment.isExporting: the statement of a public declaration, and a body that other
+/// modules see, use only what these modules see. A tactic block for a proof is outside of it.
+priv fn scope_exports(s: State) -> bool {
+    (s.scope.proof_owner != 0 || s.scope.export_unnamed) && !s.tactics.compiled.in_proof
+}
+
+/// The other modules see a definition with a hidden body as a constant without a value.
+priv fn scope_hides_body(s: State, name: u64) -> bool {
+    scope_exports(s) && (s.scope.unexposed.contains(name) || s.modules.hidden_bodies.contains(name))
+}
+
+/// Whether a constant that elaboration has found is missing in the exported scope: it is private
+/// (isInaccessiblePrivateName), or its module is not imported publicly.
+priv fn scope_hides_name(mut s: State, name: u64) -> bool fails { ElabError } {
+    if !scope_exports(s) { return false }
+    if command_project(s.names,name) == s.name("_private") { return !scope_exported_private(mut s,name) }
+    s.scope.module_mode && !module_exports(mut s,name)?
+}
+
+/// Under `backward.privateInPublic` a statement sees the private constants that were declared under
+/// it, and every inductive type with its constructors and recursor, which the kernel adds.
+priv fn scope_exported_private(mut s: State, name: u64) -> bool {
+    if !scope_private_in_public(mut s) { return false }
+    if module_has(s,name) || s.env.exported_private.contains(name) { return true }
+    s.env.by_name.get_cloned(name) is .Some(id) && s.env.consts[id].kind is .Inductive { .. } | .Constructor { .. } | .Recursor { .. }
+}
+
+priv fn scope_private_in_public(mut s: State) -> bool {
+    s.scope.options.get_cloned(s.name("backward.privateInPublic")) == .Some("true")
+}
+
+/// Whether an unknown name has one meaning outside of the exported scope.
+priv fn scope_only_private(mut s: State, name: u64) -> bool fails { ElabError } {
+    let inside = s.tactics.compiled.in_proof
+    defer s.tactics.compiled.in_proof = inside
+    s.tactics.compiled.in_proof = true
+    resolve_global(mut s,name)?.len() == 1
+}
+
+/// The lookup of a name in source text, unlike `command_lookup`, which asks if a name is free.
+priv fn command_resolve_name(mut s: State, name: u64) -> Option<u64> fails { ElabError } {
+    if find_const(mut s, name)?.is_some() && !scope_hides_name(mut s,name)? { return .Some(name) }
+    if command_resolve_private(mut s, name)? is .Some(p) { return .Some(p) }
+    let .Some(made) = match_reserved(mut s, name)? else { return .None }
+    if scope_hides_name(mut s,made)? { .None } else { .Some(made) }
+}
+
+priv fn command_resolve_private(mut s: State, name: u64) -> Option<u64> fails { ElabError } {
+    if scope_exports(s) && !scope_private_in_public(mut s) { return .None }
+    let .Some(found) = command_lookup_private(mut s, name)? else { return .None }
+    if scope_hides_name(mut s,found)? { .None } else { .Some(found) }
+}
+
+// resolvePrivateName: the current module, then the modules of an `import all`.
+priv fn command_lookup_private(mut s: State, name: u64) -> Option<u64> fails { ElabError } {
+    if s.scope.main_module != 0 {
+        let p = command_private_name(mut s, name)
+        if find_const(mut s, p)?.is_some() { return .Some(p) }
+    }
+    for i in 0..s.modules.open_modules.len() {
+        let hidden = s.names.append(s.name("_private"), s.modules.open_modules[i])
+        let p = s.names.append(s.names.num(hidden, 0), name)
+        if find_const(mut s, p)?.is_some() { return .Some(p) }
+    }
+    .None
+}
+
+priv fn command_aliases(mut s: State, name: u64, skip: bool, mut out: Vec<u64>) fails { ElabError } {
+    if s.env.aliases.get_cloned(name) is .Some(xs) {
+        for x in xs {
+            if (!skip || !s.env.protected.contains(x)) && !scope_hides_name(mut s, x)? { out.push(x) }
+        }
+    }
+}
+
+priv fn command_qualified(mut s: State, ns: u64, name: u64, mut out: Vec<u64>) fails { ElabError } {
+    let n = s.names.append(ns, name)
+    let atomic = s.names.parent(name) == 0
+    if !atomic || !s.env.protected.contains(n) {
+        if command_resolve_name(mut s, n)? is .Some(x) { out.push(x) }
+    }
+    command_aliases(mut s, n, atomic, mut out)?
+}
+
+priv fn command_replace_prefix(mut ns: Names, n: u64, old: u64, new_name: u64) -> Option<u64> {
+    if n == old { return .Some(new_name) }
+    if n == 0 { return .None }
+    let .Some(p) = command_replace_prefix(mut ns, ns.parent(n), old, new_name) else { return .None }
+    match ns.node(n) {
+        .Str { .. } => .Some(ns.str(p, ns.last(n))),
+        .Num { value, .. } => .Some(ns.num(p, value)),
+        .Anonymous => .None,
+    }
+}
+
+priv fn command_resolve_id(mut s: State, id: u64) -> Vec<u64> fails { ElabError } {
+    let out: Vec<u64> = []
+    let ns = s.scope.curr_namespace
+    while ns != 0 {
+        command_qualified(mut s, ns, id, mut out)?
+        if !out.is_empty() { return out }
+        // Lean finds this declaration here. A name further out would have another meaning.
+        let inner = s.names.append(ns, id)
+        if command_failed_at(mut s, inner) is .Some(n) && !(s.names.parent(id) == 0 && s.env.protected.contains(inner)) {
+            fail .Unsupported("depends on failed ${s.names.show(n)}")
+        }
+        ns = s.names.parent(ns)
+    }
+    let atomic = s.names.parent(id) == 0
+    if !atomic {
+        let root = s.name("_root_")
+        let exact = command_replace_prefix(mut s.names, id, root, 0) ?? id
+        if command_resolve_name(mut s, exact)? is .Some(n) { return [n] }
+    }
+    command_aliases(mut s, id, atomic, mut out)?
+    // Lean folds newest first and prepends each group; the resulting order is oldest first.
+    for i in 0..s.scope.opens.len() {
+        match s.scope.opens[i] {
+            .Simple { ns, hiding } => if !hiding.contains(id) {
+                let count = out.len()
+                command_qualified(mut s, ns, id, mut out)?
+                let inner = s.names.append(ns, id)
+                // Lean has one candidate more here, which can win or make the name ambiguous.
+                if out.len() == count && !(atomic && s.env.protected.contains(inner)) && command_failed_at(mut s, inner) is .Some(n) {
+                    fail .Unsupported("depends on failed ${s.names.show(n)}")
+                }
+            },
+            .Explicit { alias, target } => {
+                if alias == id {
+                    if !scope_hides_name(mut s, target)? { out.push(target) }
+                }
+                else if command_replace_prefix(mut s.names, id, alias, target) is .Some(n) && find_const(mut s, n)?.is_some() && !scope_hides_name(mut s,n)? { out.push(n) }
+            },
+        }
+    }
+    if command_resolve_private(mut s, id)? is .Some(p) { out.push(p) }
+    if find_const(mut s, id)?.is_some() && !scope_hides_name(mut s,id)? { out.push(id) }
+    out
+}
+
+/// Lean's ResolveName.resolveGlobalName: return the first projection split with any candidates.
+pub fn resolve_global(mut s: State, name: u64) -> Vec<(u64, u64)> fails { ElabError } {
+    let fields: u64 = 0
+    // The macro scopes belong to the whole name, also while its last limbs become fields.
+    let n = term_erase_scopes(s.names, name)
+    let scopes = command_replace_prefix(mut s.names, name, n, 0) ?? 0
+    while s.names.node(n) is .Str { parent, .. } {
+        let id = s.names.append(n, scopes)
+        let candidates = command_resolve_id(mut s, id)?
+        if !candidates.is_empty() {
+            let seen: Set<u64> = Set.new()
+            let out: Vec<(u64, u64)> = []
+            for candidate in candidates { if seen.insert(candidate) { out.push((candidate, fields)) } }
+            return out
+        }
+        if command_failed_resolve(mut s,id) is .Some(missing) { fail .Unsupported("depends on failed ${s.names.show(missing)}") }
+        let limb = s.names.str(0, s.names.last(n))
+        fields = s.names.append(limb, fields)
+        n = parent
+    }
+    []
+}
+
+priv fn command_push_scope(mut s: State, header: u64, ns: bool) {
+    s.scope.frames.push(CommandFrame {
+        annotations: s.scope.annotation_trail.len(), header, ns: s.scope.curr_namespace, ctx: s.ctx, universes: s.scope.universes.len(), stars: s.scope.star_levels.clone(),
+        opens: s.scope.opens.len(), scoped: s.scope.scoped.len(), simp_erased: s.scope.simp_erased.len(), variable_scopes: s.scope.variable_scopes, included: s.scope.included.clone(),
+        omitted: s.scope.omitted.clone(), options: s.scope.options.clone(), noncomputable: s.scope.noncomputable,
+        public_scope: s.scope.public_scope, expose: s.scope.expose, meta_scope: s.scope.meta_scope, suppress_compilation: s.scope.suppress_compilation,
+        var_uids: s.scope.var_uids.len(), var_steps: s.scope.var_steps,
+    })
+    if ns {
+        s.scope.curr_namespace = s.names.append(s.scope.curr_namespace, header)
+        let _ = s.env.namespaces.insert(s.scope.curr_namespace)
+        s.scope.scoped.push(s.scope.curr_namespace)
+    }
+}
+
+priv fn command_end_scope(mut s: State, header: u64, pos: u64) fails { ElabError } {
+    let limbs = command_limbs(s.names, header)
+    let n = std.num.max(1, limbs.len())
+    let size = s.scope.frames.len()
+    if n > size { fail .Message { text: "invalid 'end': insufficient open scopes", pos } }
+    for i in 0..n {
+        let h = if header == 0 { 0 } else { s.names.str(0, s.names.last(limbs[i])) }
+        if s.scope.frames[size - n + i].header != h { fail .Message { text: "invalid 'end': scope name mismatch", pos } }
+    }
+    for _ in 0..n {
+        let frame = s.scope.frames.pop() ?? fail ElabError.Message { text: "missing scope", pos }
+        s.scope.curr_namespace = frame.ns
+        term_restore_annotations(mut s,frame.annotations)
+        s.ctx = frame.ctx
+        s.scope.star_levels = frame.stars
+        s.scope.universes.truncate(frame.universes)
+        s.scope.opens.truncate(frame.opens)
+        s.scope.scoped.truncate(frame.scoped)
+        s.scope.simp_erased.truncate(frame.simp_erased)
+        s.scope.variable_scopes = frame.variable_scopes
+        s.scope.included = frame.included
+        s.scope.omitted = frame.omitted
+        s.scope.options = frame.options
+        s.scope.noncomputable = frame.noncomputable
+        s.scope.public_scope = frame.public_scope
+        s.scope.expose = frame.expose
+        s.scope.meta_scope = frame.meta_scope
+        s.scope.suppress_compilation = frame.suppress_compilation
+        s.scope.var_uids.truncate(frame.var_uids)
+        s.scope.var_steps = frame.var_steps
+    }
+    end_local_instances(mut s)
+}
+
+/// Load `Lean.Compiler.MetaAttr.metaExt` tags from newly imported module images.
+priv fn scope_sync_meta_ext(mut s: State) fails { ElabError } {
+    while s.scope.meta_ext_loaded < s.modules.images.len() {
+        let k = s.scope.meta_ext_loaded
+        let img = std.mem.replace(mut s.modules.images[k], ModuleImage {})
+        defer s.modules.images[k] = move img
+        for (ext, list) in module_extension_table(mut img, mut s.names)? {
+            let ext_name = s.names.show(ext)
+            if ext_name != "_private.Lean.Compiler.MetaAttr.0.Lean.metaExt" && ext_name != "Lean.metaExt" { continue }
+            let entries = module_array(img, list)?
+            for j in 0..module_count(img, entries) {
+                let p = module_item(img, entries, j)?
+                let _ = s.scope.meta_decls.insert(module_name(mut img, mut s.names, p)?)
+            }
+        }
+        s.scope.meta_ext_loaded += 1
+    }
+}
+
+/// Whether `name` is marked `meta` in the current or an imported module.
+priv fn scope_is_meta_decl(mut s: State, name: u64) -> bool fails { ElabError } {
+    scope_sync_meta_ext(mut s)?
+    s.scope.meta_decls.contains(name)
+}
+
+/// Collect constants referenced in executable (non-proof, non-type) positions of `term`.
+priv fn scope_exec_consts(mut s: State, term: u64, mut seen: Set<u64>, mut out: Set<u64>) fails { ElabError } {
+    if !seen.insert(term) { return }
+    s.tick()?
+    if command_is_proof(mut s, term)? || command_type_former(mut s, term)? { return }
+    match s.terms.at(term) {
+        .Const { name, .. } => { let _ = out.insert(name) },
+        .Lam { name, info, ty, body } => {
+            let old = s.ctx
+            defer s.ctx = old
+            let x = s.push_local(LocalDecl { name, info, ty })
+            scope_exec_consts(mut s, s.terms.instantiate(body, [x]), mut seen, mut out)?
+        },
+        .Let { name, ty, value, body, .. } => {
+            scope_exec_consts(mut s, value, mut seen, mut out)?
+            let old = s.ctx
+            defer s.ctx = old
+            let x = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(value) })
+            scope_exec_consts(mut s, s.terms.instantiate(body, [x]), mut seen, mut out)?
+        },
+        .App { .. } => {
+            let head = s.terms.head(term)
+            let args = s.terms.args(term)
+            scope_exec_consts(mut s, head, mut seen, mut out)?
+            for a in args { scope_exec_consts(mut s, a, mut seen, mut out)? }
+        },
+        .Proj { value, .. } => scope_exec_consts(mut s, value, mut seen, mut out)?,
+        _ => (),
+    }
+}
+
+/// Lean's `Compiler.LCNF.checkMeta`: in `module` mode, check phase isolation between `meta` and
+/// non-`meta` executable definitions.
+priv fn scope_check_meta_phase(mut s: State, id: u64, is_meta: bool, is_private: bool, noncomputable: bool) fails { ElabError } {
+    if !s.scope.module_mode || noncomputable { return }
+    let c = s.env.consts[id]
+    let n = c.name
+    if n == 0 { return }
+    let value = match c.kind { .Definition { value, .. } | .Opaque(value) => value, _ => return }
+    if command_is_proof(mut s, value)? || command_type_former(mut s, value)? { return }
+    scope_sync_meta_ext(mut s)?
+    let seen: Set<u64> = Set.new()
+    let used: Set<u64> = Set.new()
+    scope_exec_consts(mut s, value, mut seen, mut used)?
+    let owner = s.names.show(n)
+    let priv_owner = if s.scope.main_module != 0 { command_private_name(mut s, n) } else { 0u64 }
+    for dep in used.items_view() {
+        if dep == n { continue }
+        // Local `where`/`let rec` helpers and auxiliary defs nested under `n` share `n`'s phase.
+        if command_replace_prefix(mut s.names, dep, n, 0).is_some() || (priv_owner != 0 && command_replace_prefix(mut s.names, dep, priv_owner, 0).is_some()) { continue }
+        let .Some(dep_id) = find_const(mut s, dep)? else { continue }
+        let dep_c = s.env.consts[dep_id]
+        let dep_exec = match dep_c.kind { .Definition { value: dv, .. } | .Opaque(dv) => !command_is_proof(mut s, dv)? && !command_type_former(mut s, dv)?, _ => false }
+        if !dep_exec { continue }
+        let dep_meta = s.scope.meta_decls.contains(dep)
+        if !is_meta && dep_meta {
+            fail .Message { text: "Invalid definition `$owner`, may not access declaration `${s.names.show(dep)}` marked as `meta`", pos: 0 }
+        }
+        let dep_last = s.names.last(dep)
+        let dep_ind_aux = dep_last == "brecOn" || dep_last == "casesOn" || dep_last == "recOn" || dep_last == "noConfusion" || dep_last == "noConfusionType" || dep_last == "ctorIdx" || dep_last == "below" || dep_last == "binductionOn" || dep_last.starts_with("match_")
+        if is_meta && !dep_meta && !module_has(s, dep) && !s.env.projections.contains(dep) && !dep_ind_aux {
+            fail .Message { text: "Invalid `meta` definition `$owner`, `${s.names.show(dep)}` not marked `meta`", pos: 0 }
+        }
+        if is_meta && !is_private && module_has(s, dep) && !module_exports(mut s, dep)? {
+            fail .Message { text: "Invalid public `meta` definition `$owner`, `${s.names.show(dep)}` is not accessible here", pos: 0 }
+        }
+    }
+}
+
+/// Lazily scan imported modules for registered linter sets and `Lean.Option` declarations.
+priv fn scope_sync_options(mut s: State) fails { ElabError } {
+    let linter_sets = s.name("Lean.Linter.linterSetsExt")
+    let reg_init = s.name("Lean.regularInitAttr")
+    let builtin_init = s.name("Lean.builtinInitAttr")
+    let lean_opt = s.name("Lean.Option")
+    while s.scope.options_loaded < s.modules.images.len() {
+        let k = s.scope.options_loaded
+        let img = std.mem.replace(mut s.modules.images[k], ModuleImage {})
+        let init_decls: Vec<u64> = []
+        let set_names: Vec<u64> = []
+        let err = try {
+            for (ext, list) in module_extension_table(mut img, mut s.names)? {
+                if ext == linter_sets {
+                    let entries = module_array(img, list)?
+                    for j in 0..module_count(img, entries) {
+                        let pair = module_obj(img, module_item(img, entries, j)?)?
+                        set_names.push(module_named(mut img, mut s.names, pair, 0)?)
+                    }
+                } else if ext == reg_init || ext == builtin_init {
+                    let entries = module_array(img, list)?
+                    for j in 0..module_count(img, entries) {
+                        let pair = module_obj(img, module_item(img, entries, j)?)?
+                        init_decls.push(module_named(mut img, mut s.names, pair, 0)?)
+                    }
+                }
+            }
+        }
+        s.modules.images[k] = move img
+        err?
+        for sn in set_names { s.scope.registered_options.insert(s.names.show(sn), "Bool") }
+        for dn in init_decls {
+            if find_const(mut s, dn)? is .Some(id) {
+                let ty = s.env.consts[id].ty
+                let head = s.terms.head(ty)
+                let args = s.terms.args(ty)
+                if s.terms.at(head) is .Const { name: hn, .. } && hn == lean_opt && args.len() == 1 {
+                    if s.terms.at(args[0]) is .Const { name: tn, .. } {
+                        let tname = s.names.show(tn)
+                        if tname == "Bool" || tname == "Nat" || tname == "String" {
+                            let shown = s.names.show(dn)
+                            s.scope.registered_options.insert(shown.clone(), tname.clone())
+                            // Also record suffix starting at `linter.` when declared inside a namespace.
+                            if (try shown.find(".linter.")) is .Ok(idx) {
+                                s.scope.registered_options.insert(shown[idx+1..shown.len()].clone(), tname)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s.scope.options_loaded += 1
+    }
+}
+
+/// Lazily scan imported modules for registered error explanations (`Lean.errorExplanationExt`).
+priv fn scope_sync_error_explanations(mut s: State) fails { ElabError } {
+    let ext_key = s.name("Lean.errorExplanationExt")
+    while s.scope.error_explanations_loaded < s.modules.images.len() {
+        let k = s.scope.error_explanations_loaded
+        let img = std.mem.replace(mut s.modules.images[k], ModuleImage {})
+        defer s.modules.images[k] = move img
+        for (ext, list) in module_extension_table(mut img, mut s.names)? {
+            if ext != ext_key { continue }
+            let entries = module_array(img, list)?
+            for j in 0..module_count(img, entries) {
+                let pair = module_obj(img, module_item(img, entries, j)?)?
+                let _ = s.scope.error_explanations.insert(module_named(mut img, mut s.names, pair, 0)?)
+            }
+        }
+        s.scope.error_explanations_loaded += 1
+    }
+}

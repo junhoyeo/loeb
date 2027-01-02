@@ -1,0 +1,186 @@
+namespace loeb.elab
+
+priv fn tactic_cases_motive(mut s: State, motive_ty: u64, targets: Vec<u64>, goal_ty: u64) -> (u64,Vec<u64>) fails { ElabError } {
+    let saved = s.ctx
+    defer s.ctx = saved
+    let xs: Vec<u64> = []
+    let t = motive_ty
+    for _ in targets {
+        let w = whnf(mut s,t,.SemiReducible)?
+        let .Pi { name,info,ty,body } = s.terms.at(w) else { fail .Unsupported("cases motive telescope") }
+        let x = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s,s.names.last(name)),info,ty })
+        xs.push(x)
+        t = s.terms.instantiate(body,[x])
+    }
+    let eqs: Vec<u64> = []
+    let refls: Vec<u64> = []
+    for i in 0..targets.len() {
+        let x = targets[i]
+        let y = xs[i]
+        let a = infer_type(mut s,x)?
+        let b = infer_type(mut s,y)?
+        let u = term_type_level(mut s,a)?
+        let same = is_def_eq(mut s,a,b,.SemiReducible)?
+        let h = if same { tactic_constant_app(mut s,"Eq",[u],[a,x,y])? }
+            else { tactic_constant_app(mut s,"HEq",[u],[a,x,b,y])? }
+        let refl = tactic_constant_app(mut s,if same { "Eq.refl" } else { "HEq.refl" },[u],[a,x])?
+        eqs.push(s.push_local(LocalDecl { name: s.name("h"),info: .Default,ty: h }))
+        refls.push(refl)
+    }
+    (mk_lambda(mut s,xs,mk_pi(mut s,eqs,goal_ty)?)?,refls)
+}
+
+/// Cases.unifyEqs?: introduces and solves `n` equations. None means that the goal is closed.
+priv fn tactic_cases_unify(mut s: State, mut f: TacticFrame, goal: u64, n: u64, stx: u64) -> Option<u64> fails { ElabError } {
+    let g = goal
+    let old = s.ctx
+    defer s.ctx = old
+    let left = n
+    while left > 0 {
+        s.tick()?
+        left -= 1
+        let d = s.mvars[tactic_id(s,g)?]
+        s.ctx = d.ctx
+        let w = whnf(mut s,d.ty,.SemiReducible)?
+        let .Pi { name,info,ty,body } = s.terms.at(w) else { fail .Unsupported("missing generated cases equality") }
+        let x = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s,s.names.last(name)),info,ty })
+        let target = s.terms.instantiate(body,[x])
+        let sub = mk_mvar(mut s,target,.SyntheticOpaque,d.user)?
+        f.binders.push(TacticBinder { goal: g,body: sub,locals: [x] })
+        let .Some((next,more)) = tactic_unify_eq(mut s,mut f,sub,x,stx)? else { return .None }
+        g = next
+        left += more
+    }
+    .Some(g)
+}
+
+/// unifyEq?: the goal without the equation `start`, and the number of equations that it has in front.
+priv fn tactic_unify_eq(mut s: State, mut f: TacticFrame, goal: u64, start: u64, stx: u64) -> Option<(u64,u64)> fails { ElabError } {
+    let g = goal
+    let h = start
+    loop {
+        s.tick()?
+        s.ctx = s.mvars[tactic_id(s,g)?].ctx
+        let .FVar { id } = s.terms.at(h) else { fail .Unsupported("cases equality binder") }
+        let ty = instantiate_mvars(mut s,s.fvars[id].ty)?
+        if tactic_app_of(mut s,ty,"HEq",4) is .Some(a) {
+            if !is_def_eq(mut s,a[0],a[2],.SemiReducible)? { fail .Unsupported("cases heterogeneous index transport") }
+            let u = term_type_level(mut s,a[0])?
+            let converted = tactic_constant_app(mut s,"eq_of_heq",[u],[a[0],a[1],a[3],h])?
+            let eq = tactic_constant_app(mut s,"Eq",[u],[a[0],a[1],a[3]])?
+            g = tactic_replace_local(mut s,mut f,g,id,eq,converted,true,stx)?
+            h = tactic_last_local(mut s,g)?
+            continue
+        }
+        let .Some(a) = tactic_eq_args(mut s,ty)? else { fail .Unsupported("cases unification relation") }
+        let lhs = a[1]
+        let rhs = a[2]
+        if lhs != rhs && (s.terms.at(lhs) is .FVar || s.terms.at(rhs) is .FVar) {
+            let preferred = if s.terms.at(lhs) is .FVar { id: li } && s.terms.at(rhs) is .FVar { id: ri } { Option.Some(li < ri) }
+                else { Option.None<bool> }
+            return .Some((tactic_subst_core(mut s,mut f,g,h,stx,preferred)?,0))
+        }
+        if is_def_eq(mut s,lhs,rhs,.SemiReducible)? { return .Some((tactic_clear_equation(mut s,g,h,stx)?,0)) }
+        let ln = whnf(mut s,lhs,.SemiReducible)?
+        let rn = whnf(mut s,rhs,.SemiReducible)?
+        let target = s.mvars[tactic_id(s,g)?].ty
+        let (lc,rc) = (tactic_ctor_name(mut s,ln)?,tactic_ctor_name(mut s,rn)?)
+        if lc != 0 && rc != 0 && lc != rc {
+            let direct = tactic_ctor_name(mut s,lhs)? != 0 && tactic_ctor_name(mut s,rhs)? != 0
+            tactic_assign(mut s,g,match_disjoint(mut s,a[0],if direct { lhs } else { ln },if direct { rhs } else { rn },h,target,!direct)?,stx)?
+            return .None
+        }
+        if tactic_nat_offset(mut s,g,h,a,stx)? is .Some(next) { return .Some((tactic_try_clear(mut s,next,h,stx)?,1)) }
+        if lc != 0 && rc != 0 {
+            let .Some((next,count)) = tactic_injection_goal(mut s,g,h,a,stx)? else { return .None }
+            return .Some((tactic_try_clear(mut s,next,h,stx)?,count))
+        }
+        if ln == lhs && rn == rhs { fail tactic_err(s,stx,"dependent elimination failed: failed to solve an equation") }
+        let eq = tactic_constant_app(mut s,"Eq",[term_type_level(mut s,a[0])?],[a[0],ln,rn])?
+        g = tactic_replace_local(mut s,mut f,g,id,eq,h,true,stx)?
+        h = tactic_last_local(mut s,g)?
+    }
+}
+
+priv fn tactic_last_local(mut s: State, g: u64) -> u64 fails { ElabError } {
+    s.terms.mk(.FVar { id: s.contexts[s.mvars[tactic_id(s,g)?].ctx].fvar })
+}
+
+/// isConstructorApp?: the constructor of an application or of a Nat literal, or 0.
+priv fn tactic_ctor_name(mut s: State, e: u64) -> u64 fails { ElabError } {
+    if match_nat_digits(mut s,e).is_some() || s.terms.at(e) is .NatLit { .. } { return match_index_ctor(mut s,e)? }
+    let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return 0 }
+    let .Some(id) = find_const(mut s,name)? else { return 0 }
+    if s.env.consts[id].kind is .Constructor { nparams,nfields, .. } && s.terms.args(e).len() == nparams+nfields { name } else { 0 }
+}
+
+/// injectionOffset?: `a + k = b + k` becomes `a = b`.
+priv fn tactic_nat_offset(mut s: State, g: u64, h: u64, eq: Vec<u64>, stx: u64) -> Option<u64> fails { ElabError } {
+    if find_const(mut s,s.name("Nat.Internal.elimOffset"))?.is_none() || !tactic_is_const(mut s,whnf(mut s,eq[0],.Reducible)?,"Nat") { return .None }
+    let .Some((a,n)) = match_nat_view(mut s,eq[1])? else { return .None }
+    let .Some((b,m)) = match_nat_view(mut s,eq[2])? else { return .None }
+    let k = std.num.min(n,m)
+    if k == 0 { return .None }
+    let x = match_nat_add(mut s,a,n-k)?
+    let y = match_nat_add(mut s,b,m-k)?
+    let d = s.mvars[tactic_id(s,g)?]
+    let premise = match_eq(mut s,eq[0],x,.Some(y))?
+    let next = mk_mvar(mut s,s.terms.mk(.Pi { name: term_fresh_binder_name(mut s,"a"),info: .Default,ty: premise,body: d.ty }),.SyntheticOpaque,d.user)?
+    let proof = tactic_constant_app(mut s,"Nat.Internal.elimOffset",[term_type_level(mut s,d.ty)?],[d.ty,x,y,match_nat_lit(mut s,"$k"),h,next])?
+    tactic_assign(mut s,g,proof,stx)?
+    .Some(next)
+}
+
+/// injectionCore for a proof `h` of the equation `eq`, without the clearing: the goal with the
+/// equations of the fields in front and their number, or nothing when the constructors differ.
+priv fn tactic_injection_goal(mut s: State, g: u64, h: u64, eq: Vec<u64>, stx: u64) -> Option<(u64,u64)> fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let (a,b) = (match_ctor_app(mut s,eq[1])?,match_ctor_app(mut s,eq[2])?)
+    let (.Some(ca),.Some(cb)) = (a,b) else { fail tactic_err(s,stx,"equality of constructor applications expected") }
+    if ca.0 != cb.0 {
+        tactic_assign(mut s,g,match_no_confusion(mut s,eq,h,ca,cb,d.ty)?,stx)?
+        return .None
+    }
+    let ctx = s.ctx
+    let c = derive_ctor(mut s,ca.0)?
+    let count = 0u64
+    // The equations follow the type of the constructor, in which a field of a type `α` is no proof.
+    for x in c.xs.slice(c.nparams,c.nparams+c.nfields) { if !meta_is_proof(mut s,x)? { count += 1 } }
+    s.ctx = ctx
+    let app = if c.nfields != 0 { match_no_confusion(mut s,eq,h,ca,cb,d.ty)? } else {
+        let p = s.push_local(LocalDecl { name: s.name("P"),info: .Default,ty: d.ty })
+        mk_lambda(mut s,[p],p)?
+    }
+    s.ctx = ctx
+    let .Pi { ty: next_ty, .. } = s.terms.at(whnf(mut s,infer_type(mut s,app)?,.SemiReducible)?) else { fail .Unsupported("injection continuation") }
+    let head = s.terms.head(next_ty)
+    if s.terms.at(head) is .Lam { next_ty = meta_beta_apps(mut s.terms,head,s.terms.args(next_ty)) }
+    let next = mk_mvar(mut s,next_ty,.SyntheticOpaque,d.user)?
+    tactic_assign(mut s,g,s.terms.mk(.App { fun: app,arg: next }),stx)?
+    .Some((next,count))
+}
+
+/// MVarId.tryClear for one hypothesis.
+priv fn tactic_try_clear(mut s: State, g: u64, h: u64, stx: u64) -> u64 fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    if tactic_depends(mut s,d.ty,[h])? { return g }
+    for v in s.locals(d.ctx) { if s.terms.mk(.FVar { id: v }) != h && tactic_local_depends(mut s,v,[h])? { return g } }
+    tactic_clear_equation(mut s,g,h,stx)?
+}
+
+priv fn tactic_clear_equation(mut s: State, g: u64, h: u64, stx: u64) -> u64 fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    if tactic_depends(mut s,d.ty,[h])? { fail .Unsupported("dependent reflexive cases equality") }
+    let .FVar { id } = s.terms.at(h) else { fail .Unsupported("cases equality") }
+    let ctx = 0u64
+    for v in s.locals(d.ctx) {
+        if v == id { continue }
+        if tactic_local_depends(mut s,v,[h])? { fail .Unsupported("dependent reflexive cases hypothesis") }
+        s.contexts.push(Context { parent: ctx,fvar: v }); ctx = s.contexts.len()-1
+    }
+    s.ctx = ctx
+    let next = mk_mvar(mut s,d.ty,.SyntheticOpaque,d.user)?
+    s.ctx = d.ctx
+    tactic_assign(mut s,g,next,stx)?
+    next
+}

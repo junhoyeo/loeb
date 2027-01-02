@@ -1,0 +1,175 @@
+namespace loeb.elab
+
+priv fn tactic_ac_weight(t: Term) -> u64 {
+    match t {
+        .BVar { .. } => 0, .FVar { .. } => 1, .MVar { .. } => 2, .Sort { .. } => 3, .Const { .. } => 4,
+        .NatLit { .. } | .StrLit { .. } => 5, .Proj { .. } => 7, .App { .. } => 8,
+        .Lam { .. } => 9, .Pi { .. } => 10, .Let { .. } => 11,
+    }
+}
+
+priv fn tactic_ac_children(mut s: State, e: u64) -> Vec<u64> fails { ElabError } {
+    match s.terms.at(e) {
+        .Proj { value, .. } => [value],
+        .Pi { ty,body, .. } | .Lam { ty,body, .. } => [ty,body],
+        .Let { value,body, .. } => [value,body],
+        .App { .. } => {
+            let head = s.terms.head(e)
+            let args = s.terms.args(e)
+            if s.terms.facts_of(head).loose != 0 { return args }
+            let ty = infer_type(mut s,head)?
+            let out: Vec<u64> = []
+            for i in 0..args.len() {
+                if !(s.terms.at(ty) is .Pi) { ty = whnf(mut s,ty,.SemiReducible)? }
+                let .Pi { info,ty: ty_of,body, .. } = s.terms.at(ty) else { out.append_copy(args.slice(i,args.len())); break }
+                // ParamInfo.isInstance: a binder that is not explicit and has a class as its type.
+                if info == .Default || class_of(mut s,ty_of)?.is_none() { out.push(args[i]) }
+                ty = s.terms.instantiate(body,[args[i]])
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+/// DiscrTree.reduce with the configuration of ACLt: reducible definitions unfold, but `iota` and
+/// `proj` are off, so a structure projection stays a projection of its argument.
+priv fn tactic_ac_reduce(mut s: State, e: u64) -> u64 fails { ElabError } {
+    let t = e
+    while s.terms.facts_of(t).loose == 0 {
+        s.tick()?
+        t = tactic_ac_core(mut s,t)
+        if tactic_ac_unfold(mut s,t,.Reducible)? is .Some(v) { t = v; continue }
+        let next = instance_eta(s.terms,t)
+        if next == t { break }
+        t = next
+    }
+    t
+}
+
+/// whnfCore without `iota` and `proj`.
+priv fn tactic_ac_core(mut s: State, e: u64) -> u64 {
+    let zeta = s.meta.zeta_delta
+    defer s.meta.zeta_delta = zeta
+    s.meta.zeta_delta = false
+    let t = e
+    loop {
+        let args = s.terms.args(t)
+        let head = match s.terms.at(s.terms.head(t)) {
+            .MVar { id } => { let .Some(v) = s.mvars[id].value else { return t }; v },
+            .FVar { id } => {
+                if !meta_unfold_local(s,id) { return t }
+                let .Some(v) = s.fvars[id].value else { return t }
+                v
+            },
+            .Let { value, body, .. } => s.terms.instantiate(body,[value]),
+            .Lam { .. } => { if args.is_empty() { return t }; s.terms.head(t) },
+            _ => return t,
+        }
+        t = meta_beta_apps(mut s.terms,head,args)
+    }
+}
+
+/// unfoldDefinition?. A class projection unfolds together with the instance that it projects.
+priv fn tactic_ac_unfold(mut s: State, e: u64, mode: Reducibility) -> Option<u64> fails { ElabError } {
+    let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return .None }
+    let args = s.terms.args(e)
+    if s.env.projections.get_cloned(name) is .Some(p) && p.from_class && args.len() > p.nparams {
+        let status = s.env.reducibility.get_cloned(name) ?? Reducibility.SemiReducible
+        let instances = mode != .Reducible
+        if (instances && status != .Reducible && status != .Irreducible) || (!instances && status == .Reducible) {
+            if tactic_ac_field(mut s,args[p.nparams],p.index)? is .Some(v) {
+                return .Some(meta_beta_apps(mut s.terms,v,args.slice(p.nparams+1,args.len())))
+            }
+            if instances { return .None }
+        }
+    }
+    let .Some(c) = meta_delta_candidate(mut s,e,mode)? else { return .None }
+    let next = meta_delta_step(mut s,e,c,mode)?
+    if next == e { .None } else { .Some(next) }
+}
+
+/// project? at the transparency of instances.
+priv fn tactic_ac_field(mut s: State, value: u64, index: u64) -> Option<u64> fails { ElabError } {
+    let t = tactic_ac_core(mut s,value)
+    while tactic_ac_unfold(mut s,t,.Instances)? is .Some(v) { s.tick()?; t = tactic_ac_core(mut s,v) }
+    let .Const { name, .. } = s.terms.at(s.terms.head(t)) else { return .None }
+    let .Some(id) = find_const(mut s,name)? else { return .None }
+    let .Constructor { nparams, .. } = s.env.consts[id].kind else { return .None }
+    s.terms.args(t).get_cloned(nparams+index)
+}
+
+priv fn tactic_ac_lt(mut s: State, a: u64, b: u64, mut memo: Map<(u64,u64),bool>) -> bool fails { ElabError } {
+    if a == b { return false }
+    if memo.get_cloned((a,b)) is .Some(r) { return r }
+    s.tick()?
+    let x = tactic_ac_reduce(mut s,a)?
+    let y = tactic_ac_reduce(mut s,b)?
+    let lhs = s.terms.at(x)
+    let rhs = s.terms.at(y)
+    let bs = tactic_ac_children(mut s,y)?
+    for child in bs {
+        if !tactic_ac_lt(mut s,child,x,mut memo)? { memo.insert((a,b),true); return true }
+    }
+    let wx = tactic_ac_weight(lhs)
+    let wy = tactic_ac_weight(rhs)
+    if wx > wy { return false }
+    let as = tactic_ac_children(mut s,x)?
+    for child in as { if !tactic_ac_lt(mut s,child,y,mut memo)? { return false } }
+    let r = if wx != wy { wx < wy } else {
+        match (lhs,rhs) {
+            (.BVar(i),.BVar(j)) => i < j,
+            (.FVar(i),.FVar(j)) => {
+                let found = false
+                for id in s.locals(s.ctx) { if id == i { found = true; break }; if id == j { break } }
+                found
+            },
+            (.Const { name: i, .. },.Const { name: j, .. }) => meta_name_order(s.names,i,j) is .Less,
+            (.Sort(i),.Sort(j)) => meta_level_order(s.names,s.terms,i,j) is .Less,
+            (.StrLit(i),.StrLit(j)) => s.terms.strs.keys_view()[i] < s.terms.strs.keys_view()[j],
+            (.NatLit(i),.NatLit(j)) => {
+                let p = s.terms.nats.keys_view()[i]
+                let q = s.terms.nats.keys_view()[j]
+                if p.len() == q.len() { p < q } else { p.len() < q.len() }
+            },
+            (.NatLit(_),.StrLit(_)) => true,
+            (.StrLit(_),.NatLit(_)) => false,
+            (.MVar(_),.MVar(_)) => fail .Unsupported("ordered simp open metavariables"),
+            _ => {
+                if lhs is .App {
+                    let f = s.terms.head(x)
+                    let g = s.terms.head(y)
+                    if tactic_ac_lt(mut s,f,g,mut memo)? { return true }
+                    if tactic_ac_lt(mut s,g,f,mut memo)? { return false }
+                    let n = s.terms.args(x).len()
+                    let m = s.terms.args(y).len()
+                    if n != m { return n < m }
+                }
+                if lhs is .Proj { index: i, .. } && rhs is .Proj { index: j, .. } && i != j { return i < j }
+                if as.len() != bs.len() { fail .Unsupported("ordered simp differing function metadata") }
+                let result = false
+                for i in 0..as.len() {
+                    if tactic_ac_lt(mut s,as[i],bs[i],mut memo)? { result = true; break }
+                    if tactic_ac_lt(mut s,bs[i],as[i],mut memo)? { break }
+                }
+                result
+            },
+        }
+    }
+    memo.insert((a,b),r)
+    r
+}
+
+priv fn tactic_perm_pattern(s: State, a: u64, b: u64, first: u64, mut lr: Map<u64,u64>, mut rl: Map<u64,u64>) -> bool {
+    match (s.terms.at(a),s.terms.at(b)) {
+        (.App { fun: f,arg: x },.App { fun: g,arg: y }) => tactic_perm_pattern(s,f,g,first,mut lr,mut rl) && tactic_perm_pattern(s,x,y,first,mut lr,mut rl),
+        (.MVar(i),.MVar(j)) if i >= first && j >= first => {
+            if lr.get_cloned(i) is .Some(v) { return v == j }
+            if rl.contains(j) || s.mvars[i].ty != s.mvars[j].ty { return false }
+            lr.insert(i,j)
+            rl.insert(j,i)
+            true
+        },
+        _ => a == b,
+    }
+}

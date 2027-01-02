@@ -1,0 +1,215 @@
+namespace loeb.elab
+
+/// Lean.Elab.Deriving.FromToJson. Both classes read the fields of a structure through the
+/// projections and the constructors of an inductive type through a tag.
+priv fn derive_to_json(mut s: State, target: u64) -> Vec<u64> fails { ElabError } {
+    let ctx = derive_context(mut s, "Lean.ToJson", "toJson", target, true)?
+    let defs: Vec<u64> = []
+    for i in 0..ctx.types.len() {
+        let t = ctx.types[i]
+        let h = derive_header(mut s, "Lean.ToJson", 1, t)?
+        derive_json_header(mut s, h)?
+        let body = if s.env.structures.contains(t.name) { derive_to_json_struct(mut s, h, t)? } else { derive_to_json_induct(mut s, ctx, h, t)? }
+        if ctx.use_partial { body = derive_local_instances(mut s, ctx, "Lean.ToJson", h.arg_names, body)? }
+        let mods = derive_modifiers(mut s, [], ctx.use_partial)
+        defs.push(derive_definition(mut s, mods, ctx.aux_names[i], h.binders.clone(), derive_global(mut s, "Lean.Json"), body))
+    }
+    let cmds: Vec<u64> = [derive_mutual(mut s, move defs)]
+    cmds.append_move(derive_instance_cmds(mut s, ctx, "Lean.ToJson", [target], true)?)
+    cmds
+}
+
+/// `getStructureFieldsFlattened` without the subobject fields.
+priv fn derive_flat_fields(s: State, name: u64, mut out: Vec<u64>) {
+    if s.env.structures.get_view(name) is .Some(si) {
+        for f in si.fields {
+            if si.subobjects.get_cloned(f) is .Some(parent) { derive_flat_fields(s, parent, mut out) } else { out.push(f) }
+        }
+    }
+}
+
+/// `mkJsonField`: the key, and whether the name ends in a question mark.
+priv fn derive_json_key(s: State, field: u64) -> (str, bool) fails { ElabError } {
+    if s.names.parent(field) != 0 || !(s.names.node(field) is .Str { .. }) { fail .Message { text: "invalid json field name", pos: 0 } }
+    let text = s.names.last(field)
+    let end = text.len()
+    while end != 0 && text.byte(end - 1) == 63 { end -= 1 }
+    (text[0..end].clone(), end != text.len())
+}
+
+priv fn derive_to_json_struct(mut s: State, h: DeriveHeader, t: DeriveType) -> u64 fails { ElabError } {
+    let fields: Vec<u64> = []
+    derive_flat_fields(s, t.name, mut fields)
+    let items: Vec<u64> = []
+    for f in fields {
+        let (key, optional) = derive_json_key(s, f)?
+        let target = derive_ident(mut s, h.target_names[0])
+        if optional { items.push(derive_call(mut s, "Lean.Json.opt", [derive_str(mut s, key), derive_proj(mut s, target, f)])) }
+        else {
+            let value = derive_call(mut s, "Lean.ToJson.toJson", [derive_proj(mut s, derive_paren(mut s, target), f)])
+            items.push(derive_list(mut s, [derive_pair(mut s, derive_str(mut s, key), value)]))
+        }
+    }
+    derive_call(mut s, "Lean.Json.mkObj", [derive_paren(mut s, derive_call(mut s, "List.flatten", [derive_list(mut s, items)]))])
+}
+
+/// The constructor's own name, as a JSON tag.
+priv fn derive_ctor_tag(mut s: State, ctor: u64) -> u64 { derive_str(mut s, s.names.last(derive_erase_scopes(s.names, ctor))) }
+
+/// The names of the fields when no field is anonymous.
+priv fn derive_field_names(s: State, c: DeriveCtor) -> Option<Vec<u64>> fails { ElabError } {
+    let names: Vec<u64> = []
+    for i in 0..c.nfields {
+        let n = derive_local(s, c.xs[c.nparams + i])?.name
+        if derive_has_scopes(s.names, n) { return .None }
+        names.push(n)
+    }
+    .Some(names)
+}
+
+priv fn derive_to_json_induct(mut s: State, ctx: DeriveContext, h: DeriveHeader, t: DeriveType) -> u64 fails { ElabError } {
+    let discrs = derive_discrs(mut s, h, t)
+    let alts: Vec<u64> = []
+    let outer = s.ctx
+    defer s.ctx = outer
+    for ctor in t.ctors {
+        s.ctx = outer
+        let c = derive_ctor(mut s, ctor)?
+        let args = derive_holes(mut s, t.nparams)
+        let values: Vec<u64> = []
+        for i in 0..c.nfields {
+            let a = derive_fresh(mut s, "a")
+            args.push(derive_ident(mut s, a))
+            let rec = derive_is_app_of(s, derive_local(s, c.xs[c.nparams + i])?.ty, t.name)
+            let f = if rec { derive_ident(mut s, ctx.aux_names[0]) } else { derive_global(mut s, "Lean.ToJson.toJson") }
+            values.push(derive_app(mut s, f, [derive_ident(mut s, a)]))
+        }
+        let pats = derive_holes(mut s, t.nindices)
+        pats.push(derive_ctor_pattern(mut s, ctor, move args))
+        let tag = derive_ctor_tag(mut s, ctor)
+        let rhs = if values.is_empty() { derive_call(mut s, "Lean.ToJson.toJson", [tag]) } else {
+            let payload = if derive_field_names(s, c)? is .Some(names) {
+                let pairs: Vec<u64> = []
+                for i in 0..names.len() { pairs.push(derive_pair(mut s, derive_str(mut s, s.names.last(names[i])), values[i])) }
+                derive_call(mut s, "Lean.Json.mkObj", [derive_list(mut s, pairs)])
+            } else if values.len() == 1 { values[0] } else { derive_call(mut s, "Lean.Json.arr", [derive_array(mut s, values)]) }
+            derive_call(mut s, "Lean.Json.mkObj", [derive_list(mut s, [derive_pair(mut s, tag, payload)])])
+        }
+        alts.push(derive_match_alt(mut s, pats, rhs))
+    }
+    derive_match(mut s, discrs, move alts)
+}
+
+priv fn derive_from_json(mut s: State, target: u64) -> Vec<u64> fails { ElabError } {
+    let ctx = derive_context(mut s, "Lean.FromJson", "fromJson", target, true)?
+    let defs: Vec<u64> = []
+    for i in 0..ctx.types.len() {
+        let t = ctx.types[i]
+        let h = derive_header(mut s, "Lean.FromJson", 0, t)?
+        let json = derive_quoted(mut s, "json")
+        let binders = h.binders.clone()
+        binders.push(derive_explicit_binder(mut s, json, derive_global(mut s, "Lean.Json")))
+        derive_json_header(mut s, DeriveHeader { binders: binders.clone(), arg_names: h.arg_names.clone(), target_names: [], target_type: h.target_type })?
+        let body = if s.env.structures.contains(t.name) { derive_from_json_struct(mut s, t, json)? } else { derive_from_json_induct(mut s, ctx, t, json)? }
+        let partial = ctx.use_partial || t.recursive
+        if partial { body = derive_local_instances(mut s, ctx, "Lean.FromJson", h.arg_names, body)? }
+        let ty = derive_call(mut s, "Except", [derive_global(mut s, "String"), derive_inductive_app(mut s, t, h.arg_names)])
+        defs.push(derive_definition(mut s, derive_modifiers(mut s, [], partial), ctx.aux_names[i], move binders, ty, body))
+    }
+    let cmds: Vec<u64> = [derive_mutual(mut s, move defs)]
+    cmds.append_move(derive_instance_cmds(mut s, ctx, "Lean.FromJson", [target], true)?)
+    cmds
+}
+
+/// `do let x₁ ← e₁; ...; return value`
+priv fn derive_do(mut s: State, steps: Vec<(u64, u64)>, value: u64) -> u64 {
+    let t = derive_call(mut s, "Pure.pure", [value])
+    for i in 0..steps.len() {
+        let (x, e) = steps[steps.len() - 1 - i]
+        t = derive_call(mut s, "Bind.bind", [e, derive_paren(mut s, derive_fun(mut s, [derive_ident(mut s, x)], t))])
+    }
+    t
+}
+
+priv fn derive_from_json_struct(mut s: State, t: DeriveType, json: u64) -> u64 fails { ElabError } {
+    let fields: Vec<u64> = []
+    derive_flat_fields(s, t.name, mut fields)
+    let steps: Vec<(u64, u64)> = []
+    let values: Vec<(u64, u64)> = []
+    for f in fields {
+        let (key, _) = derive_json_key(s, f)?
+        let get = derive_call(mut s, "Lean.Json.getObjValAs?", [derive_ident(mut s, json), derive_hole(mut s), derive_str(mut s, key)])
+        let msg = derive_quoted(mut s, "s")
+        let owner = derive_paren(mut s, derive_call(mut s, "ToString.toString", [derive_quote_name(mut s, t.name)]))
+        let field = derive_paren(mut s, derive_call(mut s, "ToString.toString", [derive_quote_name(mut s, f)]))
+        let text = derive_append(mut s, derive_append(mut s, derive_append(mut s, derive_append(mut s, owner, derive_str(mut s, ".")), field), derive_str(mut s, ": ")), derive_ident(mut s, msg))
+        let map = derive_paren(mut s, derive_fun(mut s, [derive_ident(mut s, msg)], text))
+        steps.push((f, derive_paren(mut s, derive_call(mut s, "Except.mapError", [map, derive_paren(mut s, get)]))))
+        values.push((f, derive_ident(mut s, f)))
+    }
+    derive_do(mut s, steps, derive_struct(mut s, values))
+}
+
+priv fn derive_from_json_induct(mut s: State, ctx: DeriveContext, t: DeriveType, json: u64) -> u64 fails { ElabError } {
+    let outer = s.ctx
+    defer s.ctx = outer
+    // The constructors with fewer fields come first.
+    let rows: Vec<(u64, u64)> = []
+    for ctor in t.ctors {
+        s.ctx = outer
+        let c = derive_ctor(mut s, ctor)?
+        let tag = derive_ctor_tag(mut s, ctor)
+        let jsons = derive_quoted(mut s, "jsons")
+        let steps: Vec<(u64, u64)> = []
+        let args: Vec<u64> = []
+        for i in 0..c.nfields {
+            let a = derive_fresh(mut s, "a")
+            args.push(derive_ident(mut s, a))
+            let rec = derive_is_app_of(s, derive_local(s, c.xs[c.nparams + i])?.ty, t.name)
+            let f = if rec { derive_ident(mut s, ctx.aux_names[0]) } else { derive_global(mut s, "Lean.FromJson.fromJson?") }
+            steps.push((a, derive_paren(mut s, derive_app(mut s, f, [derive_get(mut s, derive_ident(mut s, jsons), derive_num(mut s, i))]))))
+        }
+        let names = if derive_field_names(s, c)? is .Some(ns) {
+            let quoted: Vec<u64> = []
+            for n in ns { quoted.push(derive_quote_name(mut s, n)) }
+            derive_paren(mut s, derive_call(mut s, "Option.some", [derive_array(mut s, quoted)]))
+        } else { derive_global(mut s, "Option.none") }
+        let value = derive_do(mut s, steps, derive_paren(mut s, derive_app(mut s, derive_cident(mut s, ctor), move args)))
+        if c.nfields != 0 {
+            let parse = derive_call(mut s, "Lean.Json.parseCtorFields", [derive_ident(mut s, json), tag, derive_num(mut s, c.nfields), names])
+            let bind = derive_proj(mut s, derive_paren(mut s, parse), s.name("bind"))
+            value = derive_app(mut s, bind, [derive_paren(mut s, derive_fun(mut s, [derive_ident(mut s, jsons)], value))])
+        }
+        rows.push((derive_match_alt(mut s, [tag], value), c.nfields))
+    }
+    if !rows.is_empty() { derive_qsort(mut rows, 0, rows.len() - 1) }
+    let alts: Vec<u64> = []
+    for r in rows { alts.push(r.0) }
+    let no_ctor = derive_call(mut s, "Except.error", [derive_str(mut s, "no inductive constructor matched")])
+    alts.push(derive_match_alt(mut s, [derive_hole(mut s)], no_ctor))
+    let tag = derive_quoted(mut s, "tag")
+    let inner = derive_match(mut s, [derive_match_discr(mut s, 0, derive_ident(mut s, tag))], move alts)
+    let some = derive_match_alt(mut s, [derive_call(mut s, "Option.some", [derive_ident(mut s, tag)])], inner)
+    let no_tag = derive_call(mut s, "Except.error", [derive_str(mut s, "no inductive tag found")])
+    let none = derive_match_alt(mut s, [derive_global(mut s, "Option.none")], no_tag)
+    let get = derive_call(mut s, "Lean.Json.getTag?", [derive_ident(mut s, json)])
+    derive_match(mut s, [derive_match_discr(mut s, 0, get)], [some, none])
+}
+
+/// The handlers elaborate the binders and the type of the target once before the command does. Only
+/// the macro scopes that this takes stay.
+priv fn derive_json_header(mut s: State, h: DeriveHeader) fails { ElabError } {
+    let ctx = s.ctx
+    let point = save(mut s)?
+    let pending = s.terms_elab.pending.len()
+    let levels = s.terms_elab.level_names.clone()
+    let auto = s.terms_elab.auto_bound_levels
+    defer {
+        s.ctx = ctx
+        s.terms_elab.pending.truncate(pending)
+        s.terms_elab.level_names = levels
+        s.terms_elab.auto_bound_levels = auto
+    }
+    let _ = elab_term_header(mut s, h.binders, h.target_type, true)?
+    restore(mut s, point)?
+}

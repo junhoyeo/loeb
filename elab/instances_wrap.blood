@@ -1,0 +1,176 @@
+namespace loeb.elab
+
+// Lean.Meta.wrapInstance: give an instance exactly the expected type, so that the right-hand side
+// of a semireducible type definition does not leak through it.
+
+/// The options of the algorithm, which are on by default: `wrap` itself is "".
+priv fn instance_wraps(mut s: State, part: str) -> bool {
+    s.scope.options.get_cloned(s.name("backward.inferInstanceAs.wrap$part")) != Option.Some("false")
+}
+
+/// `expanded` is true below an eta-expanded instance. Then the result is nothing if no existing
+/// instance was reused, because the expansion had no effect.
+priv fn instance_wrap(mut s: State, inst: u64, target: u64, expanded: bool, expose_aux: bool = true) -> Option<u64> fails { ElabError } {
+    s.tick()?
+    let .Some(class) = class_of(mut s, target)? else { return .Some(inst) }
+    let wrap_instances = instance_wraps(mut s, ".instances")
+    let reuse = instance_wraps(mut s, ".reuseSubInstances")
+    if meta_get_level(mut s, target)? == 0 { return .Some(if wrap_instances { instance_aux(mut s, target, inst, false, expose_aux)? } else { inst }) }
+    let value = whnf(mut s, inst, .Instances)?
+    let head = s.terms.head(value)
+    let ctor: Option<u64> = if s.terms.at(head) is .Const { name, .. } { find_const(mut s, name)? } else { .None }
+    if !(ctor is .Some(id) && s.env.consts[id].kind is .Constructor) {
+        if is_def_eq(mut s, target, infer_type(mut s, inst)?, .Instances)? { return .Some(inst) }
+        if reuse && instance_eta_expand(mut s, inst)? is .Some(e) && instance_wrap(mut s, e, target, true, expose_aux)? is .Some(v) { return .Some(v) }
+        return .Some(if wrap_instances { instance_aux(mut s, target, inst, true, expose_aux)? } else { inst })
+    }
+    let .Some(id) = ctor else { return .None }
+    let .Constructor { nparams, nfields, .. } = s.env.consts[id].kind else { return .None }
+    let args = s.terms.args(value)
+    if args.len() != nparams + nfields { fail .Unsupported("instance constructor arity") }
+    let params: Vec<u64> = []
+    let wrapped = head
+    let ty = infer_type(mut s, head)?
+    for _ in 0..nparams {
+        let .Pi { ty: dom, body, .. } = s.terms.at(ty) else { fail .Unsupported("instance constructor telescope") }
+        let m = mk_mvar(mut s, dom, .Natural, 0)?
+        params.push(m)
+        ty = s.terms.instantiate(body, [m])
+    }
+    let result = ty
+    while s.terms.at(result) is .Pi { body, .. } { result = body }
+    if s.terms.facts_of(result).loose != 0 { fail .Unsupported("instance type that depends on its fields") }
+    if !is_def_eq(mut s, target, result, .Instances)? {
+        fail .Message { text: "the expected type does not unify with the constructor of the instance", pos: 0 }
+    }
+    for p in params { wrapped = s.terms.mk(.App { fun: wrapped, arg: instantiate_mvars(mut s, p)? }) }
+    ty = instantiate_mvars(mut s, ty)?
+    let eta = expanded
+    for j in nparams..args.len() {
+        let .Pi { name, ty: field, body, .. } = s.terms.at(ty) else { fail .Unsupported("instance constructor telescope") }
+        let arg = args[j]
+        let v = if meta_get_level(mut s, field)? == 0 {
+            if is_def_eq(mut s, field, infer_type(mut s, arg)?, .Instances)? { arg } else { instance_aux(mut s, field, arg, false, expose_aux)? }
+        } else if class_of(mut s, field)?.is_some() {
+            let existing: Option<u64> = if reuse { instance_reuse(mut s, field, .None, arg)? } else { .None }
+            if existing is .Some(found) { eta = false; found }
+            else {
+                let sub: Option<u64> = .None
+                if eta && instance_eta_expand(mut s, arg)? is .Some(e) { sub = instance_wrap(mut s, e, field, true, expose_aux)? }
+                if sub is .Some(found) { eta = false; found }
+                else { instance_wrap(mut s, arg, field, false, expose_aux)? ?? (fail .Unsupported("wrapped parent instance")) }
+            }
+        } else {
+            if eta { return .None }
+            let (base, own) = instance_field_origin(s, class, name)?
+            let known: Option<u64> = .None
+            if reuse && base != class && instance_parent_type(mut s, class, base, target)? is .Some(parent) {
+                known = instance_reuse(mut s, parent, .Some(own), arg)?
+            }
+            if known is .Some(found) { found }
+            else if !instance_wraps(mut s, ".data") || is_def_eq(mut s, field, infer_type(mut s, arg)?, .Instances)? { arg }
+            else { instance_aux(mut s, field, arg, true, expose_aux)? }
+        }
+        wrapped = s.terms.mk(.App { fun: wrapped, arg: v })
+        ty = meta_instantiate_beta(mut s.terms, body, [v])
+    }
+    .Some(wrapped)
+}
+
+/// An instance of `ty` that exists already, or its field `proj`, if it is equal to `arg`. Instances
+/// of a diamond that is not definitional are ignored.
+priv fn instance_reuse(mut s: State, ty: u64, proj: Option<u64>, arg: u64) -> Option<u64> fails { ElabError } {
+    let point = save(mut s)?
+    let found: Option<u64> = try {
+        let hit: Option<u64> = .None
+        if synth_instance(mut s, ty)? is .Some(inst) {
+            let v = inst
+            if proj is .Some(f) {
+                let w = whnf(mut s, infer_type(mut s, inst)?, .Instances)?
+                let .Const { levels, .. } = s.terms.at(s.terms.head(w)) else { fail .Message { text: "structure expected", pos: 0 } }
+                let applied = s.terms.apps(s.terms.mk(.Const { name: f, levels }), s.terms.args(w))
+                v = s.terms.mk(.App { fun: applied, arg: inst })
+            }
+            if is_def_eq(mut s, v, arg, .SemiReducible)? { hit = .Some(v) }
+        }
+        hit
+    } catch { ElabError.Postpone | ElabError.Message { .. } => Option.None, _ => ? }
+    if found.is_none() { restore(mut s, point)? }
+    found
+}
+
+/// Lean's getFieldOrigin: the parent class that declares a field, and its projection function.
+priv fn instance_field_origin(s: State, class: u64, field: u64) -> (u64, u64) fails { ElabError } {
+    let .Some(info) = s.env.structures.get_view(class) else { fail .Unsupported("instance of a class that is not a structure") }
+    for parent in info.parents {
+        if induct_field_path(s, parent, field).is_some() { return instance_field_origin(s, parent, field)? }
+    }
+    let .Some(proj) = info.field_projections.get_cloned(field) else { fail .Unsupported("instance field without a projection") }
+    (class, proj)
+}
+
+/// Lean's getParentStructType?.
+priv fn instance_parent_type(mut s: State, class: u64, base: u64, target: u64) -> Option<u64> fails { ElabError } {
+    let .Some(path) = induct_base_path(s, class, base) else { return .None }
+    let ctx = s.ctx
+    defer instance_restore_ctx(mut s, ctx)
+    let x = s.push_local(LocalDecl { name: s.name("self"), info: .Default, ty: target })
+    let e = x
+    for proj in path {
+        let w = whnf(mut s, infer_type(mut s, e)?, .Instances)?
+        let .Const { levels, .. } = s.terms.at(s.terms.head(w)) else { return .None }
+        let f = s.terms.apps(s.terms.mk(.Const { name: proj, levels }), s.terms.args(w))
+        e = s.terms.mk(.App { fun: f, arg: e })
+    }
+    let ty = whnf(mut s, infer_type(mut s, e)?, .Instances)?
+    if s.terms.abstract_over(ty, [x]) != ty { .None } else { .Some(ty) }
+}
+
+/// Lean's etaStructExpand?.
+priv fn instance_eta_expand(mut s: State, e: u64) -> Option<u64> fails { ElabError } {
+    let ty = instantiate_mvars(mut s, whnf(mut s, infer_type(mut s, e)?, .Instances)?)?
+    let .Const { name, levels } = s.terms.at(s.terms.head(ty)) else { return .None }
+    if !s.env.structures.contains(name) || meta_get_level(mut s, ty)? == 0 { return .None }
+    let .Some(id) = find_const(mut s, name)? else { return .None }
+    let .Inductive { nparams, nindices, recursive, ctors, .. } = s.env.consts[id].kind else { return .None }
+    if recursive || nindices != 0 || ctors.len() != 1 { return .None }
+    let c = ctors[0]
+    let .Some(ci) = find_const(mut s, c)? else { return .None }
+    let .Constructor { nfields, .. } = s.env.consts[ci].kind else { return .None }
+    let params = s.terms.args(ty).slice(0, nparams)
+    let r = s.terms.apps(s.terms.mk(.Const { name: c, levels }), params)
+    for j in 0..nfields { r = s.terms.mk(.App { fun: r, arg: meta_proj_fn(mut s, name, levels, params, j, e) }) }
+    .Some(r)
+}
+
+/// mkAuxTheorem, or mkAuxDefinition with the reducibility that wrapInstance gives it. The names
+/// share the index of the declaration body.
+priv fn instance_aux(mut s: State, ty: u64, value: u64, definition: bool, expose_aux: bool = true) -> u64 fails { ElabError } {
+    let owner = s.terms_elab.aux_owner
+    if owner == 0 { fail .Unsupported("auxiliary instance without an enclosing declaration") }
+    let saved = s.scope.proof_owner
+    defer s.scope.proof_owner = saved
+    s.scope.proof_owner = owner
+    if s.matching.private_aux && command_project(s.names, owner) != s.name("_private") { owner = command_private_name(mut s, owner) }
+    if !definition { return command_proof_aux(mut s, owner, ty, value)? }
+    let use = CommandUses { locals_only: true }
+    command_uses(s.terms, mut use, ty)?
+    command_uses(s.terms, mut use, value)?
+    for id in use.fvars.items_view() {
+        if s.fvars[id].value.is_some() && !s.fvars[id].nondep { fail .Unsupported("auxiliary instance with a local let") }
+    }
+    let actual = infer_type(mut s, value)?
+    let (n, index) = command_aux_name(mut s, owner, "_aux")?
+    let hide = !expose_aux && s.scope.module_mode && command_project(s.names, n) != s.name("_private")
+    let e = if hide {
+        let old_proof = s.tactics.compiled.in_proof
+        defer s.tactics.compiled.in_proof = old_proof
+        s.tactics.compiled.in_proof = true
+        command_proof_aux(mut s, owner, ty, value, n, index)?
+    } else {
+        command_proof_aux(mut s, owner, ty, value, n, index)?
+    }
+    if hide { let _ = s.scope.unexposed.insert(n) }
+    if is_def_eq(mut s, ty, actual, .Implicit)? { s.env.reducibility.insert(n, .Implicit) }
+    e
+}

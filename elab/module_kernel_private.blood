@@ -1,0 +1,204 @@
+namespace loeb.elab
+
+/// The kernel can follow a private reference inside an exported declaration.
+struct KernelPrivate {
+    ids:Map<u64,u64> = Map.new(), prepared:Set<u64> = Set.new(),
+    /// Imported `.Theorem`/`.Opaque` ids whose type closure alone was prepared (never skips `--deep`).
+    prepared_trusted:Set<u64> = Set.new(),
+    /// Constants that the public part of their module has as axioms, to the ones with the value,
+    /// for everything that a name which the kernel knows is made of (see `module_prepare_known`).
+    originals:Map<u64,u64> = Map.new(), known:Set<u64> = Set.new(),
+    /// Imports that the source does not see, by module and name, and what a name in a module means
+    /// when it is one of them. `ids` has the first one with each name.
+    copies:Map<(u64,u64),u64> = Map.new(), refs:Map<(u64,u64),u64> = Map.new(),
+    /// The other proofs of a theorem that several modules prove (see `index_proofs`).
+    twins:Set<u64> = Set.new(),
+    /// Constants of this file whose whole closure is loaded: the name to the id. The map is empty
+    /// again when one of them is forgotten, because others can depend on it.
+    prepared_source:Map<u64,u64> = Map.new(),
+}
+
+priv fn module_private_prefix(ns: Names,n: u64,hidden: u64) -> Option<u64> {
+    let p = n
+    while p != 0 {
+        if ns.node(p) is .Num { parent,value } && value == 0 {
+            let root = parent
+            while root != hidden && root != 0 && ns.node(root) is .Str { .. } { root = ns.parent(root) }
+            if root == hidden { return .Some(p) }
+        }
+        p = ns.parent(p)
+    }
+    .None
+}
+
+/// A constant that only the private part of an image has. The environment does not get it.
+priv fn module_private_info(mut s: State,image: u64,n: u64) -> Option<ConstInfo> needs {std.sys.Fs} fails {ElabError} {
+    let file = s.modules.files[image]
+    let img = s.modules.images[image]
+    if module_byte(img,module_root(img)?,0)? != 1 || !module_has_private(file)? { return .None }
+    module_load_private(mut s.modules.images[image],mut s.names,mut s.terms,mut s.parser.runtime.files,file)?
+    let found: Map<u64,(u64,u64)> = Map.new()
+    module_const_locs(mut s.names,mut s.modules.images[image],image,mut found)?
+    let .Some(loc) = found.get_cloned(n) else { return .None }
+    .Some(module_image_constant(mut s,loc,n)?)
+}
+
+priv fn module_const_locs(mut ns: Names,mut img: ModuleImage,image: u64,mut locs: Map<u64,(u64,u64)>) fails {ElabError} {
+    let root = module_root(img)?
+    let names = module_array(img,module_child(img,root,1)?)?
+    let infos = module_array(img,module_child(img,root,2)?)?
+    if module_count(img,names) != module_count(img,infos) { fail module_bad(root.at) }
+    for i in 0..module_count(img,names) {
+        let ptr = module_item(img,names,i)?
+        let name = module_name(mut img,mut ns,ptr)?
+        locs.insert(name,(image,module_item(img,infos,i)?))
+    }
+}
+
+/// Compare the parts of the module that exports `id`, when it has private ones.
+pub fn module_check_parts(mut s: State,id: u64) needs {std.sys.Fs} fails {ElabError} {
+    let .Some((image,_)) = module_imported(s,s.env.consts[id].name) else { return }
+    let file = s.modules.files[image]
+    let img = s.modules.images[image]
+    if module_byte(img,module_root(img)?,0)? == 1 && module_has_private(file)? {
+        module_load_private(mut s.modules.images[image],mut s.names,mut s.terms,mut s.parser.runtime.files,file)?
+    }
+}
+
+/// The declaration with its value, for a constant that the public part of its module has as an axiom.
+priv fn module_original(mut s: State,mut x: ModuleIndex,id: u64) -> u64 fails {ElabError} {
+    let (n,home) = (s.env.consts[id].name,s.env.consts[id].home)
+    // A copy is from the private part. The private view of a module has every value.
+    if !(s.env.consts[id].kind is .Axiom) || home == 0 || s.modules.kernel_private.copies.get_cloned((home,n)) == .Some(id) ||
+        s.modules.import_mode == .Some(true) && !s.modules.private_root_only { return id }
+    if s.modules.kernel_private.originals.get_cloned(id) is .Some(known) { return known }
+    let .Some(c) = index_read(mut s,mut x,home,n)? else { return id }
+    match c.kind {
+        .Axiom => return id,
+        .Definition { .. } | .Theorem { .. } | .Opaque { .. } => (),
+        .Quot | .Inductive { .. } | .Constructor { .. } | .Recursor { .. } => fail module_error("${s.names.show(n)} is exported as an axiom"),
+    }
+    let original = s.env.consts.len()
+    s.env.consts.push(move c)
+    s.modules.kernel_private.originals.insert(id,original)
+    original
+}
+
+/// The names of everything that the kernel needs for `c`.
+priv fn module_needs(mut s: State,c: ConstInfo) -> Set<u64> fails {ElabError} {
+    let names = module_dependencies(s.terms,c)
+    match c.kind {
+        .Inductive {all,ctors,..} => {
+            for n in all { let _ = names.insert(n); let _ = names.insert(s.names.str(n,"rec")) }
+            for n in ctors { let _ = names.insert(n) }
+            // This number is from the file.
+            if c.num_nested > 4096 || all.is_empty() { fail .Unsupported("inductive block of ${s.names.show(c.name)}") }
+            for i in 0..c.num_nested { let _ = names.insert(s.names.str(all[0],"rec_${i+1}")) }
+        },
+        .Quot => for n in ["Eq","Quot","Quot.mk","Quot.lift","Quot.ind"] { let _ = names.insert(s.name(n)) },
+        _ => (),
+    }
+    names
+}
+
+/// What the kernel needs for the literals in `c`, which name nothing, and whether it cannot do without.
+priv fn module_literals(mut s: State,c: ConstInfo) -> Vec<(u64,bool)> fails {ElabError} {
+    let use = CommandUses {}
+    command_uses(s.terms,mut use,c.ty)?
+    if c.kind is .Definition {value,..} | .Theorem(value) | .Opaque(value) { command_uses(s.terms,mut use,value)? }
+    let out: Vec<(u64,bool)> = []
+    if use.nat { out.push((s.name("Nat"),true)) }
+    if use.string {
+        out.push((s.name("String"),true))
+        for n in ["String.ofList","List.nil","List.cons","Char.ofNat"] { out.push((s.name(n),false)) }
+    }
+    out
+}
+
+/// Lean's kernel goes by name for `Nat.land`, `String.ofList` and the like. Löb's also wants
+/// Lean's own declaration, with everything that it is made of, and the public part of a module
+/// has neither proofs nor all definitions. Read those that `roots` need from the private parts.
+priv fn module_prepare_known(mut s: State,mut x: ModuleIndex,move roots: Vec<u64>) fails {ElabError} {
+    while !roots.is_empty() {
+        let i = roots.pop() ?? (fail module_bad(0))
+        if !s.modules.kernel_private.known.insert(i) { continue }
+        let c = s.env.consts[module_original(mut s,mut x,i)?].clone()
+        let names = module_needs(mut s,c)?
+        for dep in module_literals(mut s,c)? { let _ = names.insert(dep.0) }
+        for dep in names.items_view() { roots.append_move(index_proofs(mut s,mut x,c.home,dep)?) }
+    }
+}
+
+/// Read what the names that the kernel knows are made of, after the last import.
+/// `KernelPrivate.known` has it then.
+pub fn prepare_known_names(mut s: State) -> ModuleIndex needs {std.sys.Fs} fails {ElabError} {
+    s.modules.kernel_private.originals.clear()
+    s.modules.kernel_private.known.clear()
+    let ids:Vec<u64> = []
+    for text in loeb.primitive_names() { if find_const(mut s,s.name(text))? is .Some(id) { ids.push(id) } }
+    let x = index_all(mut s)?
+    module_prepare_known(mut s,mut x,move ids)?
+    x
+}
+
+/// `index_refs` for a declaration that the kernel checks in full: then every proof of a theorem that
+/// several modules prove is checked.
+priv fn index_proofs(mut s: State,mut x: ModuleIndex,home: u64,n: u64) -> Vec<u64> fails {ElabError} {
+    let found = index_refs(mut s,mut x,home,n)?
+    for i in 1..found.len() { let _ = s.modules.kernel_private.twins.insert(found[i]) }
+    found
+}
+
+/// Type-only dependencies of `c` (used when admitting imported theorems/opaques by type only).
+priv fn module_type_needs(mut s: State,c: ConstInfo) -> Vec<(u64,bool)> fails {ElabError} {
+    let use = CommandUses {}
+    command_uses(s.terms,mut use,c.ty)?
+    let deps = [(n,true) for n in use.consts.items_view()]
+    if use.nat { deps.push((s.name("Nat"),true)) }
+    if use.string {
+        deps.push((s.name("String"),true))
+        for n in ["String.ofList","List.nil","List.cons","Char.ofNat"] { deps.push((s.name(n),false)) }
+    }
+    deps
+}
+
+/// Preload the kernel-only closure of imported dependencies. Source names never
+/// gain visibility through this path, including private names guessed by a user.
+priv fn module_prepare_admission(mut s: State,mut x: ModuleIndex,id: u64,trust_imports: bool = false) fails {ElabError} {
+    // A module of Lean's library can define a name that the kernel knows.
+    if loeb.primitive_names().contains(s.names.show(s.env.consts[id].name)) { module_prepare_known(mut s,mut x,[id])? }
+    let work:Vec<u64> = [id]
+    let visited:Set<u64> = Set.new()
+    let visited_trusted:Set<u64> = Set.new()
+    while !work.is_empty() {
+        let i = work.pop() ?? (fail module_bad(id))
+        let c = s.env.consts[i]
+        let trusted = trust_imports && bridge_imported(s,i) && !s.modules.kernel_private.known.contains(i) &&
+            (c.kind is .Theorem {..} | .Opaque {..})
+        if s.modules.kernel_private.prepared.contains(i) { continue }
+        if trusted {
+            if s.modules.kernel_private.prepared_trusted.contains(i) || !visited_trusted.insert(i) { continue }
+        } else if !visited.insert(i) { continue }
+        if s.modules.kernel_private.prepared_source.get_cloned(c.name) == .Some(i) { continue }
+        let deps = if trusted { module_type_needs(mut s,c)? } else {
+            let names = module_needs(mut s,c)?
+            let ds = [(n,true) for n in names.items_view()]
+            ds.append_move(module_literals(mut s,c)?)
+            ds
+        }
+        for (dep,needed) in deps {
+            if !s.modules.shared.contains(dep) && bridge_find_dep(mut s,dep,i)? is .Some(cid) { work.push(cid); continue }
+            let found = index_refs(mut s,mut x,s.env.consts[i].home,dep)?
+            if !found.is_empty() { work.push(found[0]) }
+            else if needed { fail .Unsupported("unavailable kernel dependency: ${s.names.show(dep)}") }
+        }
+    }
+    for i in visited.items_view() {
+        let n = s.env.consts[i].name
+        if bridge_imported(s,i) { let _ = s.modules.kernel_private.prepared.insert(i) }
+        else if n != 0 { s.modules.kernel_private.prepared_source.insert(n,i) }
+    }
+    for i in visited_trusted.items_view() {
+        let _ = s.modules.kernel_private.prepared_trusted.insert(i)
+    }
+}

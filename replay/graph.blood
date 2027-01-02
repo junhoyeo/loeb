@@ -1,0 +1,329 @@
+namespace loeb.replay
+
+/// One line of text for an error of the elaborator, as `loeb-elab` reports it.
+pub fn describe(e: loeb.elab.ElabError) -> str {
+    match e {
+        .Unsupported(what) => "unsupported: $what",
+        .Message { text, pos } => "error: $pos: $text",
+        .Kernel { error, name } => "error: kernel rejected $name: $error",
+        .Postpone => "unsupported: postponed elaboration",
+        .Timeout => "unsupported: heartbeat limit",
+        .Depth => "unsupported: maximum recursion depth",
+    }
+}
+
+/// The constants to admit: those of the module and the imports they need, dependencies first.
+pub struct Graph {
+    /// The constants of the module, in the order of the `.olean` file.
+    own: Vec<u64> = [],
+    own_set: Set<u64> = Set.new(),
+    /// Every constant to admit, the module's and the needed imports, each after the ones it uses.
+    order: Vec<u64> = [],
+    order_set: Set<u64> = Set.new(),
+    /// The `unsafe` and `partial` definitions. They can use themselves and each other.
+    unsafe_defs: Vec<u64> = [],
+    /// Those that use each other, at the first of them, where the kernel admits the whole block.
+    /// `DefinitionVal.all` is no help: Lean's kernel does not read it, and in the definitions of
+    /// Mathlib's `compile_inductive` it has the names of the inductive types.
+    blocks: Map<u64, Vec<u64>> = Map.new(),
+    /// Constants that could not be read, and why.
+    unreadable: Map<u64, str> = Map.new(),
+    /// The constants each one uses directly. An inductive type lists those of its constructors.
+    deps: Map<u64, Vec<u64>> = Map.new(),
+    /// Every axiom that the module's constants depend on, in admission order.
+    axioms: Vec<u64> = [],
+    /// The axioms each constant depends on, directly or through what it uses: one bit per
+    /// axiom of `axioms`.
+    axioms_used: Map<u64, Vec<u64>> = Map.new(),
+}
+
+priv struct Frame { name: u64, deps: Vec<u64> = [], next: u64 = 0 }
+
+/// `StrLit` expands to `String.ofList [Char.ofNat n, ...]`: the kernel needs these declarations
+/// before it can compare a string literal, and a `Nat` literal needs `Nat`.
+priv fn literal_uses(mut s: loeb.elab.State, mut names: Set<u64>, nat: bool, string: bool) {
+    if nat { let _ = names.insert(s.name("Nat")) }
+    if string {
+        for n in ["String", "String.ofList", "Char", "Char.ofNat", "List", "List.nil", "List.cons", "Nat"] {
+            let _ = names.insert(s.name(n))
+        }
+    }
+}
+
+/// The constants that the terms mention, and whether they hold a `Nat` or a `String` literal.
+priv fn term_uses(ts: loeb.elab.Terms, roots: Vec<u64>, mut names: Set<u64>) -> (bool, bool) {
+    let seen: Set<u64> = Set.new()
+    let todo: Vec<u64> = roots.clone()
+    let nat = false
+    let string = false
+    while !todo.is_empty() {
+        let t = todo.pop() ?? 0
+        if !seen.insert(t) { continue }
+        match ts.at(t) {
+            .Const { name, .. } => { let _ = names.insert(name) },
+            .App { fun, arg } => { todo.push(fun); todo.push(arg) },
+            .Lam { ty, body, .. } | .Pi { ty, body, .. } => { todo.push(ty); todo.push(body) },
+            .Let { ty, value, body, .. } => { todo.push(ty); todo.push(value); todo.push(body) },
+            .Proj { strukt, value, .. } => { let _ = names.insert(strukt); todo.push(value) },
+            .NatLit { .. } => nat = true,
+            .StrLit { .. } => string = true,
+            .BVar { .. } | .FVar { .. } | .MVar { .. } | .Sort { .. } => (),
+        }
+    }
+    (nat, string)
+}
+
+/// The constants that `c` uses, sorted. The first type of a block lists what all its types and
+/// constructors use, so that the kernel admits the whole block, recursors included, at that type.
+/// The other types and the recursors need only the first type.
+priv fn uses(mut s: loeb.elab.State, c: loeb.elab.ConstInfo) -> Vec<u64> fails { loeb.elab.ElabError } {
+    let names: Set<u64> = Set.new()
+    let roots: Vec<u64> = [c.ty]
+    match c.kind {
+        .Definition { value, .. } | .Theorem { value } | .Opaque { value } => roots.push(value),
+        .Inductive { all, .. } => {
+            if all.is_empty() { return Vec.new<u64>() }
+            if all[0] != c.name {
+                let first: Vec<u64> = [all[0]]
+                return first
+            }
+            for t in all {
+                let .Some(tid) = loeb.elab.find_const(mut s, t)? else { continue }
+                let .Inductive { ctors, .. } = s.env.consts[tid].kind.clone() else { continue }
+                roots.push(s.env.consts[tid].ty)
+                for ctor in ctors {
+                    let .Some(cid) = loeb.elab.find_const(mut s, ctor)? else { continue }
+                    roots.push(s.env.consts[cid].ty)
+                }
+            }
+        },
+        .Constructor { induct, .. } => { let _ = names.insert(induct) },
+        .Recursor { all, .. } => {
+            // The block is admitted at its first type; the recursors of a nested declaration
+            // use each other in their rules.
+            if !all.is_empty() { let _ = names.insert(all[0]) }
+        },
+        .Quot => { let _ = names.insert(s.name("Eq")) },
+        .Axiom => (),
+    }
+    let (nat, string) = term_uses(s.terms, roots, mut names)
+    literal_uses(mut s, mut names, nat, string)
+    // The constructors of the first type mention the other types, and those come after it.
+    if c.kind is .Inductive { all, .. } { for t in all { let _ = names.remove(t) } }
+    let _ = names.remove(c.name)
+    let out = names.items_view().to_vec()
+    out.sort()
+    out
+}
+
+/// Read `name` and what it uses, and so on. A constant that cannot be read is remembered with
+/// its reason.
+priv fn decode(mut g: Graph, mut s: loeb.elab.State, name: u64) {
+    let todo: Vec<u64> = [name]
+    while !todo.is_empty() {
+        let n = todo.pop() ?? name
+        if g.deps.contains(n) || g.unreadable.contains(n) { continue }
+        let found = try { loeb.elab.find_const(mut s, n)? }
+        if found is .Err(e) { g.unreadable.insert(n, describe(e)); continue }
+        let .Ok(.Some(id)) = found else { g.unreadable.insert(n, "not in the module or its imports"); continue }
+        let c = s.env.consts[id].clone()
+        let deps = try { uses(mut s, c)? }
+        if deps is .Err(e) { g.unreadable.insert(n, describe(e)); continue }
+        let .Ok(ds) = deps else { continue }
+        for d in ds { todo.push(d) }
+        g.deps.insert(n, move ds)
+        if c.kind is .Definition { .. } && c.safety != .Safe { g.unsafe_defs.push(n) }
+        // The kernel makes the recursors of the block; bridge.blood reads their stored types.
+        // The kernel adds the quotient group at once; bridge.blood reads each of its four.
+        if c.kind is .Quot {
+            for q in ["Quot", "Quot.mk", "Quot.lift", "Quot.ind"] {
+                let q = s.name(q)
+                if loeb.elab.module_has(s,q) { todo.push(q) }
+            }
+        }
+        if c.kind is .Inductive { all, nested, .. } && all[0] == n {
+            for t in all {
+                let rec = s.names.str(t, "rec")
+                if s.env.by_name.contains(t) || loeb.elab.module_has(s,t) { todo.push(rec) }
+            }
+            if nested {
+                for i in 1..64 {
+                    let rec = s.names.str(n, "rec_$i")
+                    if loeb.elab.module_has(s,rec) { todo.push(rec) } else { break }
+                }
+            }
+        }
+    }
+}
+
+/// Find the blocks: the strongly connected components of the unsafe and partial definitions, with
+/// Tarjan's algorithm. The first member then lists what all members use, and the others list it.
+priv fn find_blocks(mut g: Graph) {
+    let nodes: Set<u64> = Set.new()
+    for n in g.unsafe_defs { let _ = nodes.insert(n) }
+    let index: Map<u64, u64> = Map.new()
+    let low: Map<u64, u64> = Map.new()
+    let open: Vec<u64> = []
+    let is_open: Set<u64> = Set.new()
+    let found: Vec<Vec<u64>> = []
+    for root in g.unsafe_defs {
+        if index.contains(root) { continue }
+        let stack: Vec<Frame> = [Frame { name: root }]
+        while !stack.is_empty() {
+            let last = stack.len()-1
+            let n = stack[last].name
+            if !index.contains(n) {
+                stack[last].deps = [d for d in g.deps.get_cloned(n) ?? [] if nodes.contains(d)]
+                low.insert(n, index.len())
+                index.insert(n, index.len())
+                open.push(n)
+                let _ = is_open.insert(n)
+            }
+            let next = stack[last].next
+            if next < stack[last].deps.len() {
+                let d = stack[last].deps[next]
+                // A dependency that is visited here comes back to this place with its own result.
+                if !index.contains(d) { stack.push(Frame { name: d }); continue }
+                if is_open.contains(d) { low.insert(n, std.num.min(low.get_cloned(n) ?? 0, low.get_cloned(d) ?? 0)) }
+                stack[last].next += 1
+                continue
+            }
+            stack.truncate(last)
+            if low.get_cloned(n) != index.get_cloned(n) { continue }
+            let block: Vec<u64> = []
+            loop {
+                let m = open.pop() ?? n
+                let _ = is_open.remove(m)
+                block.push(m)
+                if m == n { break }
+            }
+            block.sort()
+            found.push(move block)
+        }
+    }
+    for block in found {
+        let used: Set<u64> = Set.new()
+        for m in block { for d in g.deps.get_cloned(m) ?? [] { if !block.contains(d) { let _ = used.insert(d) } } }
+        let deps = used.items_view().to_vec()
+        deps.sort()
+        g.deps.insert(block[0], move deps)
+        for m in block[1..].to_vec() { g.deps.insert(m, [block[0]]) }
+        g.blocks.insert(block[0], block.clone())
+    }
+}
+
+/// Put `name` into the order after everything it uses. A cycle marks its member unreadable.
+priv fn place(mut g: Graph, mut mark: Map<u64,u8>, name: u64) {
+    if g.unreadable.contains(name) || mark.contains(name) { return }
+    let stack: Vec<Frame> = [Frame { name, deps: g.deps.get_cloned(name) ?? Vec.new<u64>() }]
+    mark.insert(name, 1)
+    while !stack.is_empty() {
+        let last = stack.len()-1
+        let next = stack[last].next
+        let count = stack[last].deps.len()
+        if next < count {
+            stack[last].next += 1
+            let d = stack[last].deps[next]
+            if g.unreadable.contains(d) { continue }
+            let m = mark.get_view(d) ?? 0
+            if m == 0 {
+                mark.insert(d, 1)
+                stack.push(Frame { name: d, deps: g.deps.get_cloned(d) ?? Vec.new<u64>() })
+            } else if m == 1 { g.unreadable.insert(d, "cyclic declaration dependency") }
+            continue
+        }
+        let n = stack[last].name
+        stack.truncate(last)
+        mark.insert(n, 2)
+        if !g.unreadable.contains(n) { g.order.push(n); let _ = g.order_set.insert(n) }
+    }
+}
+
+/// The axioms that each constant of the order depends on. In the public view of the imports an
+/// imported theorem is an axiom without its proof, like a real axiom; only the axioms of the
+/// module itself count there, and `sorryAx`, which Lean's `Declaration.hasSorry` also knows by name.
+priv fn axiom_sets(mut g: Graph, s: loeb.elab.State, sorry: u64, trust_import_axioms: bool) {
+    let root = s.modules.images.len()-1
+    for n in g.order {
+        let .Some(id) = s.env.by_name.get_cloned(n) else { continue }
+        if !(s.env.consts[id].kind is .Axiom) || g.axioms.contains(n) { continue }
+        if trust_import_axioms || n == sorry || (loeb.elab.module_imported(s,n) ?? (0, 0)).0 == root { g.axioms.push(n) }
+    }
+    let words = g.axioms.len()/64 + 1
+    for n in g.order {
+        let bits = Vec.filled(words, 0u64)
+        if (g.axioms.find_index { a => a == n }) is .Some(i) { bits[i/64] = bits[i/64] | (1u64 << (i%64)) }
+        if g.deps.get_view(n) is .Some(ds) {
+            for d in ds {
+                if g.axioms_used.get_view(d) is .Some(db) { for w in 0..words { bits[w] = bits[w] | db[w] } }
+            }
+        }
+        g.axioms_used.insert(n, move bits)
+    }
+}
+
+/// Read the module's constants and the imports they need, and order them for admission. With
+/// `trust_import_axioms` the imports are in their private view, where a theorem keeps its proof.
+pub fn Graph.build(mut s: loeb.elab.State, target: u64, trust_import_axioms: bool) -> Graph fails { loeb.elab.ElabError } {
+    let g = Graph {}
+    for n in loeb.elab.module_constant_names(mut s,target)? { g.own.push(n); let _ = g.own_set.insert(n) }
+    let own = g.own.clone()
+    for n in own { decode(mut g, mut s, n) }
+    find_blocks(mut g)
+    let mark: Map<u64,u8> = Map.new()
+    for n in own { place(mut g, mut mark, n) }
+    let sorry = s.name("sorryAx")
+    axiom_sets(mut g, s, sorry, trust_import_axioms)
+    g
+}
+
+/// Record additional axioms reachable through alternate candidate proofs of `user` (and `dep`),
+/// resizing every bitset when new axioms are added.
+pub fn Graph.add_axioms(mut g: Graph, user: u64, dep: u64, extra: Vec<u64>) {
+    if extra.is_empty() { return }
+    for ax in extra { if !g.axioms.contains(ax) { g.axioms.push(ax) } }
+    let words = g.axioms.len()/64 + 1
+    for target in [user, dep] {
+        let bits = g.axioms_used.remove(target) ?? Vec.filled(words, 0u64)
+        if bits.len() < words {
+            bits.reserve(words - bits.len())
+            while bits.len() < words { bits.push(0u64) }
+        }
+        for ax in extra {
+            if (g.axioms.find_index { a => a == ax }) is .Some(i) { bits[i/64] = bits[i/64] | (1u64 << (i%64)) }
+        }
+        g.axioms_used.insert(target, move bits)
+    }
+}
+
+/// Propagate `axioms_used` along `g.order` after `add_axioms`.
+pub fn Graph.propagate_axioms(mut g: Graph) {
+    let words = g.axioms.len()/64 + 1
+    for n in g.order {
+        let bits = g.axioms_used.remove(n) ?? Vec.filled(words, 0u64)
+        if bits.len() < words {
+            bits.reserve(words - bits.len())
+            while bits.len() < words { bits.push(0u64) }
+        }
+        if g.deps.get_view(n) is .Some(ds) {
+            for d in ds {
+                if g.axioms_used.get_view(d) is .Some(db) {
+                    let lim = if db.len() < words { db.len() } else { words }
+                    for w in 0..lim { bits[w] = bits[w] | db[w] }
+                }
+            }
+        }
+        g.axioms_used.insert(n, move bits)
+    }
+}
+
+/// The names of the axioms that `name` depends on.
+pub fn Graph.axioms_of(g: Graph, ns: loeb.elab.Names, name: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.axioms_used.get_view(name) is .Some(bits) {
+        for i in 0..g.axioms.len() {
+            if bits[i/64] & (1u64 << (i%64)) != 0 { out.push(ns.show(g.axioms[i])) }
+        }
+    }
+    out
+}

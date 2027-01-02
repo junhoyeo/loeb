@@ -1,0 +1,323 @@
+namespace loeb.elab
+
+priv struct MatchClosure {
+    seen: Set<u64> = Set.new(),
+    seen_levels: Set<u64> = Set.new(),
+    free: Set<u64> = Set.new(),
+    universe_args: Vec<u64> = [],
+}
+
+priv fn match_collect_level(ts: Terms, u: u64, mut c: MatchClosure) fails { ElabError } {
+    if c.seen_levels.contains(u) { return }
+    c.seen_levels.insert(u)
+    match ts.level_at(u) {
+        .Param { .. } | .MVar { .. } => c.universe_args.push(u),
+        .Succ { of } => match_collect_level(ts, of, mut c)?,
+        .Max { a, b } | .IMax { a, b } => {
+            match_collect_level(ts, a, mut c)?
+            match_collect_level(ts, b, mut c)?
+        },
+        .Zero => {},
+    }
+}
+
+priv fn match_collect(ts: Terms, t: u64, mut c: MatchClosure) fails { ElabError } {
+    let facts = ts.facts_of(t)
+    if facts.mvar { fail .Unsupported("unresolved metavariable in matcher") }
+    if (!facts.fvar && !facts.level_param && !facts.level_mvar) || c.seen.contains(t) { return }
+    c.seen.insert(t)
+    match ts.at(t) {
+        .Sort { level } => match_collect_level(ts, level, mut c)?,
+        .Const { levels, .. } => { for u in ts.list_at(levels) { match_collect_level(ts, u, mut c)? } },
+        .FVar { id } => { let _ = c.free.insert(id) },
+        .App { fun, arg } => { match_collect(ts, fun, mut c)?; match_collect(ts, arg, mut c)? },
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } => { match_collect(ts, ty, mut c)?; match_collect(ts, body, mut c)? },
+        .Let { ty, value, body, .. } => { match_collect(ts, ty, mut c)?; match_collect(ts, value, mut c)?; match_collect(ts, body, mut c)? },
+        .Proj { value, .. } => match_collect(ts, value, mut c)?,
+        _ => {},
+    }
+}
+/// Expr.eqv compares neither the names nor the kinds of binders.
+priv fn match_key(mut ts: Terms, t: u64, mut seen: Map<u64, u64>) -> u64 {
+    if seen.get_cloned(t) is .Some(k) { return k }
+    let k = match ts.at(t) {
+        .Lam { ty, body, .. } => ts.mk(.Lam { name: 0, info: .Default, ty: match_key(mut ts, ty, mut seen), body: match_key(mut ts, body, mut seen) }),
+        .Pi { ty, body, .. } => ts.mk(.Pi { name: 0, info: .Default, ty: match_key(mut ts, ty, mut seen), body: match_key(mut ts, body, mut seen) }),
+        .Let { ty, value, body, nondep, .. } => ts.mk(.Let { name: 0, ty: match_key(mut ts, ty, mut seen), value: match_key(mut ts, value, mut seen), body: match_key(mut ts, body, mut seen), nondep }),
+        .App { fun, arg } => ts.mk(.App { fun: match_key(mut ts, fun, mut seen), arg: match_key(mut ts, arg, mut seen) }),
+        .Proj { strukt, index, value } => ts.mk(.Proj { strukt, index, value: match_key(mut ts, value, mut seen) }),
+        _ => t,
+    }
+    seen.insert(t, k)
+    k
+}
+
+/// The comparisons of Meta.check, for the `let` variables that they unfold. The kernel decides
+/// whether the matcher has a type.
+priv fn match_zeta_visit(mut s: State, t: u64, mut seen: Set<u64>) fails { ElabError } {
+    if !s.terms.facts_of(t).fvar || !seen.insert(t) { return }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    match s.terms.at(t) {
+        .App { fun, arg } => {
+            match_zeta_visit(mut s, fun, mut seen)?
+            match_zeta_visit(mut s, arg, mut seen)?
+            let w = whnf(mut s, infer_type(mut s, fun)?, .Irreducible)?
+            if s.terms.at(w) is .Pi { ty, .. } { let _ = is_def_eq(mut s, ty, infer_type(mut s, arg)?, .Irreducible)? }
+        },
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            match_zeta_visit(mut s, ty, mut seen)?
+            let x = s.push_local(LocalDecl { name, info, ty })
+            match_zeta_visit(mut s, s.terms.instantiate(body, [x]), mut seen)?
+        },
+        .Let { name, ty, value, body, nondep } => {
+            match_zeta_visit(mut s, ty, mut seen)?
+            match_zeta_visit(mut s, value, mut seen)?
+            let _ = is_def_eq(mut s, ty, infer_type(mut s, value)?, .Irreducible)?
+            let x = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(value), nondep })
+            match_zeta_visit(mut s, s.terms.instantiate(body, [x]), mut seen)?
+        },
+        .Proj { value, .. } => match_zeta_visit(mut s, value, mut seen)?,
+        _ => {},
+    }
+}
+
+/// Closure.collectExpr.
+priv fn match_closure_add(mut s: State, t: u64, mut c: MatchClosure, check: bool) fails { ElabError } {
+    if check {
+        let seen: Set<u64> = Set.new()
+        match_zeta_visit(mut s, t, mut seen)?
+    }
+    match_collect(s.terms, t, mut c)?
+}
+
+/// Closure.mkLambda and mkForall: the variables come from the innermost one to the outermost one,
+/// and the dependent `let` variables stay below all others.
+priv fn match_closure_bind(mut s: State, xs: Vec<u64>, types: Vec<u64>, lets: Vec<(u64, u64, u64)>, t: u64, pi: bool) -> u64 {
+    let e = t
+    for (x, ty, value) in lets {
+        let body = s.terms.abstract_over(e, [x])
+        if body == e { continue }
+        if s.terms.at(x) is .FVar { id } { e = s.terms.mk(.Let { name: s.fvars[id].name, ty, value, body, nondep: false }) }
+    }
+    for i in 0..xs.len() {
+        let .FVar { id } = s.terms.at(xs[i]) else { continue }
+        let d = s.fvars[id]
+        let body = s.terms.abstract_over(e, [xs[i]])
+        let info = if d.value.is_some() { BinderInfo.Default } else { d.info }
+        e = if pi { s.terms.mk(.Pi { name: d.name, info, ty: types[i], body }) } else { s.terms.mk(.Lam { name: d.name, info, ty: types[i], body }) }
+    }
+    e
+}
+
+priv fn match_register(mut s: State, reserved: (u64,u64),ctx: u64, ty: u64, value: u64, fresh: u64, actual: u64, discrs: u64, move split: Vec<u64>, move arities: Vec<u64>,move forced: Vec<Vec<u64>>,marked: Vec<(u64, u64)>, overlaps: Map<u64, Vec<u64>>, splitter: bool = false) -> u64 fails { ElabError } {
+    s.ctx = ctx
+    let c = MatchClosure {}
+    // Closure.process with zetaDelta := false: `check` finds the `let` variables that types unfold.
+    let track = match_has_let(s, ctx)
+    let zeta = std.mem.replace(mut s.meta.zeta_used, if track { .Some(Set.new()) } else { .None })
+    defer s.meta.zeta_used = zeta
+    // A remembered comparison would hide what it unfolded.
+    if track { s.meta.verdicts = Map.new(); s.meta.reductions = Map.new() }
+    for (t, at) in marked {
+        s.ctx = at
+        let seen: Set<u64> = Set.new()
+        match_zeta_visit(mut s, t, mut seen)?
+    }
+    s.ctx = ctx
+    match_closure_add(mut s, ty, mut c, track)?
+    match_closure_add(mut s, value, mut c, track)?
+    let capture: Vec<u64> = []
+    let types: Vec<u64> = []
+    let lets: Vec<(u64, u64, u64)> = []
+    let cx = ctx
+    while cx != 0 {
+        let id = s.contexts[cx].fvar
+        cx = s.contexts[cx].parent
+        if !c.free.contains(id) { continue }
+        let d = s.fvars[id]
+        let x = s.terms.mk(.FVar { id })
+        let dom = instantiate_mvars(mut s, d.ty)?
+        let used = if s.meta.zeta_used is .Some(set) { set.contains(id) } else { false }
+        match_closure_add(mut s, dom, mut c, track)?
+        if d.value is .Some(v) && used {
+            let val = instantiate_mvars(mut s, v)?
+            match_closure_add(mut s, val, mut c, track)?
+            for i in 0..types.len() { types[i] = match_replace_vars(mut s, types[i], [x], [val]) }
+            lets.push((x, dom, val))
+        } else {
+            capture.push(x)
+            types.push(dom)
+        }
+    }
+    if capture.len() + lets.len() != c.free.len() { fail .Unsupported("escaped matcher variable") }
+    let type_closed = match_closure_bind(mut s, capture, types, lets, ty, true)
+    let val_closed = match_closure_bind(mut s, capture, types, lets, value, false)
+    capture.reverse()
+    let params: Vec<u64> = []
+    let us: Vec<u64> = []
+    let args: Vec<u64> = []
+    let orig: Vec<u64> = []
+    let visit = MetaVisit {}
+    let position: Option<u64> = .None
+    for u in c.universe_args {
+        let n = s.name("u_${params.len() + 1}")
+        let new_level = s.terms.level(.Param { name: n })
+        let p = s.terms.level_at(u)
+        if p is .Param { name } {
+            orig.push(name)
+            us.push(new_level)
+            if name == fresh { position = .Some(params.len()) }
+        } else { visit.levels.insert(u, new_level) }
+        params.push(n)
+        args.push(if p is .Param { name } && name == fresh { actual } else { u })
+    }
+    let decl_type = meta_visit(mut s, s.terms.instantiate_params(type_closed, orig, us), mut visit)?
+    let decl_val = meta_visit(mut s, s.terms.instantiate_params(val_closed, orig, us), mut visit)?
+    if splitter {
+        let _ = s.add_const(ConstInfo { name: reserved.0, params: move params, ty: decl_type, safety: command_inferred_safety(mut s, decl_type, decl_val)?, kind: .Definition { value: decl_val, height: 0, abbreviation: true } })
+        return s.terms.apps(match_const(mut s, reserved.0, s.terms.list(move args)), capture)
+    }
+    let keys: Map<u64, u64> = Map.new()
+    let key = match_key(mut s.terms, decl_val, mut keys)
+    if s.matching.annotated != 0 { key = s.terms.apps(match_const(mut s, s.name("_patWithRef"), 0), [key, s.matching.annotated]) }
+    let (_, private_decl) = match_aux_owner(mut s)?
+    let private_key = s.scope.module_mode && private_decl
+    let compile = (s.scope.options.get_cloned(s.name("bootstrap.genMatcherCode")) ?? "true") == "true"
+    let cached = s.matching.by_value.get_cloned((key, compile, private_key))
+    if cached.is_none() && private_key { cached = s.matching.by_value.get_cloned((key, compile, false)) }
+    // A failed command can roll back its declarations without discarding the expression arena.
+    if cached is .Some(old_id) && find_const(mut s, s.env.consts[old_id].name)? != cached { cached = .None }
+    if cached.is_none() {
+        let lost = s.matching.lost.get_cloned((key, compile, private_key))
+        if lost.is_none() && private_key { lost = s.matching.lost.get_cloned((key, compile, false)) }
+        if lost is .Some(n) { fail .Unsupported("matcher of a failed declaration: ${s.names.show(n)}") }
+    }
+    let name = if cached is .Some(old) {
+        s.env.consts[old].name
+    } else {
+        let (n,index) = reserved
+        let decl = s.add_const(ConstInfo { name: n, params: move params, ty: decl_type, safety: command_inferred_safety(mut s, decl_type, decl_val)?, kind: .Definition { value: decl_val, height: 0, abbreviation: true } })
+        match_aux_added(mut s,n,index,decl,compile)
+        if !private_decl { s.env.reducibility.insert(n, .Instances) }
+        s.matching.rec_info.insert(n, MatchRecInfo { captures: capture.len(), discrs, forced: move forced, split: move split, alt_arity: move arities, uelim: position, overlaps: overlaps.clone() })
+        s.matching.by_value.insert((key, compile, private_key), decl)
+        n
+    }
+    s.terms.apps(match_const(mut s, name, s.terms.list(move args)), capture)
+}
+
+priv fn match_aux_owner(mut s: State) -> (u64, bool) fails { ElabError } {
+    let owner = s.matching.decl_name
+    if owner == 0 { fail .Unsupported("enclosing declaration name for matcher") }
+    let root = owner
+    while s.names.parent(root) != 0 { root = s.names.parent(root) }
+    let owner_private = root == s.name("_private")
+    if s.scope.module_mode && s.matching.private_aux && !owner_private {
+        owner = command_private_name(mut s, owner)
+    }
+    let private_decl = owner_private || (s.scope.module_mode && s.matching.private_aux)
+    (owner, private_decl)
+}
+
+priv fn match_aux_name(mut s: State, owner: u64, kind: str) -> (u64,u64) fails { ElabError } {
+    let base = kind.clone()
+    let j = s.matching.parent_indices.len()
+    while j > 0 { j -= 1; base.push("_${s.matching.parent_indices[j]}") }
+    let key=match_aux_key(mut s)
+    let i=1u64
+    if s.matching.aux_progress.get_cloned(key) is .Some((next,anchor,id)) && (anchor==0 || s.env.by_name.get_cloned(anchor)==.Some(id)) {
+        i=next
+    }
+    let public_owner=command_replace_prefix(mut s.names,owner,command_private_name(mut s,0),0) ?? owner
+    while true {
+        let suffix="${base}_$i"
+        let visible=s.names.join(public_owner,suffix)
+        if (command_lookup(mut s,visible)?).is_none() {
+            return (s.names.join(owner,suffix),i)
+        }
+        i+=1
+    }
+    fail .Timeout
+}
+
+priv fn match_aux_key(mut s: State) -> (u64,u64) {
+    let path=if s.matching.header { s.names.str(0,"header") } else { 0u64 }
+    for i in s.matching.parent_indices { path=s.names.num(path,i) }
+    (s.matching.decl_name,path)
+}
+
+/// The declaration name generator after `n` forks that leave no name.
+priv fn match_aux_skip(mut s: State, n: u64) {
+    if (s.scope.options.get_cloned(s.name("Elab.async")) ?? "true") != "true" { return }
+    let key = match_aux_key(mut s)
+    let next = 1u64
+    if s.matching.aux_progress.get_cloned(key) is .Some((v, anchor, id)) && (anchor == 0 || s.env.by_name.get_cloned(anchor) == .Some(id)) { next = v }
+    s.env.undo.push(.Index { key, old: s.matching.aux_progress.get_cloned(key) })
+    s.matching.aux_progress.insert(key, (next + n, 0, 0))
+}
+
+/// addDecl and compileDecl each fork a child name generator when async is enabled.
+priv fn match_aux_added(mut s: State,n: u64,i: u64,id: u64,compile: bool) {
+    let key=match_aux_key(mut s)
+    let next=i
+    if s.matching.aux_progress.get_cloned(key) is .Some((v,anchor,old)) && (anchor==0 || s.env.by_name.get_cloned(anchor)==.Some(old)) {
+        next=std.num.max(i,v)
+    }
+    if (s.scope.options.get_cloned(s.name("Elab.async")) ?? "true")=="true" {
+        next+=if compile { 2 } else { 1 }
+    }
+    s.env.undo.push(.Index { key, old: s.matching.aux_progress.get_cloned(key) })
+    s.matching.aux_progress.insert(key,(next,n,id))
+}
+
+/// realizeConst forks the name generator once for each constant that is new on the branch.
+priv fn match_aux_realized(mut s: State, name: u64) { match_aux_fork(mut s,name,name) }
+
+/// The state of a branch that waits while realizeConst makes a constant on a branch of its own.
+priv struct MatchBranch { decl: u64, parents: Vec<u64>, header: bool, realized: Set<u64>, log: Option<Vec<(u64,u64)>> }
+
+priv fn match_branch_enter(mut s: State, name: u64) -> MatchBranch {
+    MatchBranch {
+        decl: std.mem.replace(mut s.matching.decl_name,name), parents: std.mem.take(mut s.matching.parent_indices),
+        header: std.mem.replace(mut s.matching.header,false), realized: std.mem.replace(mut s.matching.realized,Set.new()),
+        log: std.mem.replace(mut s.matching.fork_log,.None),
+    }
+}
+
+priv fn match_branch_leave(mut s: State, name: u64, move b: MatchBranch) {
+    let made = std.mem.replace(mut s.matching.realized,b.realized.clone())
+    s.matching.carried.insert(name,made.items_view().to_vec())
+    if s.matching.realized.contains(name) { for n in made.items_view() { let _ = s.matching.realized.insert(n) } }
+    s.matching.decl_name = b.decl
+    s.matching.parent_indices = b.parents.clone()
+    s.matching.header = b.header
+    s.matching.fork_log = b.log.clone()
+}
+
+/// getEquationsFor realizes the splitter of a matcher together with its equations.
+priv fn match_aux_splitter(mut s: State, matcher: u64) fails { ElabError } {
+    // An imported matcher anchors the count only after it is loaded.
+    if find_const(mut s,matcher)?.is_none() { return }
+    match_aux_fork(mut s,s.names.str(match_equation_base(mut s,matcher),"splitter"),matcher)
+}
+
+// `anchor` is a constant that exists, so that a rollback also drops the count.
+priv fn match_aux_fork(mut s: State, name: u64, anchor: u64) {
+    if module_has(s,name) { return }
+    let .Some(id) = s.env.by_name.get_cloned(anchor) else { return }
+    if s.matching.fork_log is .Some(known) {
+        let log = known.clone()
+        log.push((name,anchor))
+        s.matching.fork_log = .Some(move log)
+    }
+    if !s.matching.realized.insert(name) { return }
+    for n in s.matching.carried.get_cloned(name) ?? [] { let _ = s.matching.realized.insert(n) }
+    // What an attribute realizes is on the main branch, and so on every later one.
+    if s.matching.decl_name == 0 { return }
+    let key = match_aux_key(mut s)
+    let next = 1u64
+    if s.matching.aux_progress.get_cloned(key) is .Some((v,known,old)) && (known == 0 || s.env.by_name.get_cloned(known) == .Some(old)) { next = v }
+    s.env.undo.push(.Index { key, old: s.matching.aux_progress.get_cloned(key) })
+    s.matching.aux_progress.insert(key,(next+1,anchor,id))
+}

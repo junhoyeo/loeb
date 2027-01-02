@@ -1,0 +1,175 @@
+namespace loeb.elab
+
+/// Lean declares a projection to a proof of an unsafe structure as an unsafe opaque constant, which
+/// its kernel checks as a safe declaration and refuses.
+priv fn induct_unsafe_proof(s: State, name: u64) -> ElabError {
+    .Message { text: "invalid declaration ${s.names.show(name)}, it uses the unsafe declaration ${s.names.show(s.names.parent(name))}", pos: 0 }
+}
+
+priv fn induct_add(mut s: State, move info: ConstInfo) fails { ElabError } {
+    if (find_const(mut s, info.name)?).is_some() {
+        fail .Message { text: "declaration already exists: ${s.names.show(info.name)}", pos: 0 }
+    }
+    // Lean's environment panics over a public and a private declaration of one file with the same user
+    // name, and loses the second one. What follows from that is not modeled.
+    let user = command_user_name(mut s, info.name)
+    let twin = if user == info.name { command_private_name(mut s, user) } else { user }
+    if find_const(mut s, twin)?.is_some() && !module_has(s, twin) {
+        fail .Unsupported("duplicate normalized declaration name ${s.names.show(info.name)} vs. ${s.names.show(twin)}")
+    }
+    let f = s.terms.facts_of(info.ty)
+    if f.mvar || f.fvar || f.loose != 0 || f.level_mvar { fail .Unsupported("unclosed inductive declaration") }
+    let val: Option<u64> = match info.kind {
+        .Definition { value,.. } | .Theorem(value) | .Opaque(value) => .Some(value),
+        _ => .None,
+    }
+    if val is .Some(v) {
+        let facts = s.terms.facts_of(v)
+        if facts.mvar || facts.fvar || facts.loose != 0 || facts.level_mvar {
+            fail .Unsupported("unclosed generated value: ${s.names.show(info.name)}")
+        }
+    }
+    if s.inductives.is_unsafe && info.safety == .Safe {
+        // mkDefinitionValInferringUnsafe and mkThmOrUnsafeDef
+        let found = val is .None || command_has_unsafe(mut s, info.ty, val ?? 0)?
+        if found {
+            info.safety = .Unsafe
+            if info.kind is .Theorem(value) { info.kind = .Definition { value, height: 0, abbreviation: false }; info.opaque_hint = true }
+        }
+    }
+    let _ = s.add_const(move info)
+}
+
+priv fn induct_aux_def(mut s: State, name: u64, univs: Vec<u64>, ty: u64, value: u64) fails { ElabError } {
+    induct_add(mut s, ConstInfo { name, params: univs.clone(), ty,
+        kind: .Definition { value, height: 0, abbreviation: true } })?
+    s.env.reducibility.insert(name, .Reducible)
+}
+
+priv fn induct_mark_aux_recursor(mut s: State, name: u64) {
+    command_attribute_add(mut s,s.name("Lean.auxRecExt"),name)
+}
+
+priv fn induct_pi_end(ts: Terms, t: u64) -> u64 {
+    let r = t
+    while ts.at(r) is .Pi { body, .. } { r = body }
+    r
+}
+
+priv fn induct_unit_fn(mut s: State, ty: u64, unit: u64, lambda: bool) -> u64 {
+    if s.terms.at(ty) is .Pi { name, ty: dom, body, .. } {
+        let e = induct_unit_fn(mut s, body, unit, lambda)
+        if lambda { return s.terms.mk(.Lam { name, info: .Default, ty: dom, body: e }) }
+        return s.terms.mk(.Pi { name, info: .Default, ty: dom, body: e })
+    }
+    unit
+}
+
+/// Lean's mk_cases_on (cases_on.cpp), mkCasesOnViaProjs? and mkRecOn.
+priv fn induct_aux_rec(mut s: State, rec: ConstInfo, ind: ConstInfo, has_unit: bool) fails { ElabError } {
+    induct_aux_rec_mode(mut s, rec, ind, has_unit, false)?
+}
+
+priv fn induct_aux_rec_mode(mut s: State, rec: ConstInfo, ind: ConstInfo, has_unit: bool, cases_only: bool, rec_only: bool = false) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let .Recursor { all, nparams, nindices, nmotives, nminors, .. } = rec.kind else { fail .Unsupported("expected recursor") }
+    let .Inductive { recursive, ctors, .. } = ind.kind else { fail .Unsupported("expected inductive") }
+    let xs: Vec<u64> = []
+    let result = induct_open(mut s, rec.ty, mut xs, std.u64.MAX)
+    let start = nparams + nmotives
+    let major = xs[start + nminors + nindices]
+    let rec_us = induct_levels(mut s.terms, rec.params)
+    let r = s.terms.mk(.Const { name: rec.name, levels: rec_us })
+    let large = rec.params.len() > ind.params.len()
+    let prop = s.terms.at(induct_pi_end(s.terms, ind.ty)) is .Sort(0)
+    let projs = has_unit && large && prop && !recursive && ctors.len() == 1 && nindices == 0 && nmotives == 1
+    let cases = s.names.str(ind.name, "casesOn")
+    let rec_on = s.names.str(ind.name, "recOn")
+    let tail = xs.slice(start + nminors, xs.len())
+    if rec_only && projs {
+        let .Some(id) = find_const(mut s,cases)? else { fail .Unsupported("recOn requires projection casesOn") }
+        let ty = s.env.consts[id].ty
+        let alias = s.terms.mk(.Const { name:cases,levels:rec_us })
+        induct_aux_def(mut s,rec_on,rec.params,ty,alias)?
+        let _ = s.env.protected.insert(rec_on)
+        return
+    }
+    if has_unit && !rec_only {
+        let args = xs.slice(0, nparams)
+        let binders = args.clone()
+        let motives = xs.slice(nparams, start)
+        let main: u64 = 0
+        let elim = if large { s.terms.list_at(rec_us)[0] } else { 0 }
+        let unit_us = s.terms.list([elim])
+        let unit_name = s.name("PUnit")
+        let unit = s.terms.mk(.Const { name: unit_name, levels: unit_us })
+        let star_name = s.name("PUnit.unit")
+        let star = s.terms.mk(.Const { name: star_name, levels: unit_us })
+        for i in 0..nmotives {
+            let m = motives[i]
+            if i < all.len() && all[i] == ind.name {
+                main = m
+                args.push(m)
+                binders.push(m)
+            } else {
+                let m_ty = induct_decl(s, m)?.ty
+                args.push(induct_unit_fn(mut s, m_ty, unit, true))
+            }
+        }
+        binders.append_copy(tail)
+        let body = r
+        for i in 0..nminors {
+            let minor = xs[start + i]
+            let d = induct_decl(s, minor)?
+            let fields: Vec<u64> = []
+            let all_args: Vec<u64> = []
+            let ty = d.ty
+            while s.terms.at(ty) is .Pi { name, info, ty: dom, body: next } {
+                let m = s.terms.head(induct_pi_end(s.terms, dom))
+                let x = induct_local(mut s, name, dom, info)
+                if motives.contains(m) && m != main {
+                    let dt = induct_unit_fn(mut s, dom, unit, false)
+                    all_args.push(induct_local(mut s, name, dt, info))
+                } else { all_args.push(x) }
+                if !motives.contains(m) { fields.push(x) }
+                ty = s.terms.instantiate(next, [x])
+            }
+            if s.terms.head(ty) == main {
+                let reduced = mk_pi(mut s, fields, ty)?
+                let branch = induct_local(mut s, d.name, reduced, d.info)
+                binders.push(branch)
+                let b = s.terms.apps(branch, fields)
+                args.push(mk_lambda(mut s, all_args, b)?)
+                if projs {
+                    let ps: Vec<u64> = []
+                    for i in 0..fields.len() { ps.push(s.terms.mk(.Proj { strukt: ind.name, index: i, value: major })) }
+                    body = s.terms.apps(branch, ps)
+                }
+            } else { args.push(mk_lambda(mut s, all_args, star)?) }
+        }
+        args.append_copy(tail)
+        if !projs { body = s.terms.apps(r, args) }
+        let ty = mk_pi(mut s, binders, result)?
+        let value = mk_lambda(mut s, binders, body)?
+        induct_aux_def(mut s, cases, rec.params, ty, value)?
+        induct_mark_aux_recursor(mut s,cases)
+        if cases_only { return }
+        if projs {
+            let alias = s.terms.mk(.Const { name: cases, levels: rec_us })
+            induct_aux_def(mut s, rec_on, rec.params, ty, alias)?
+            induct_mark_aux_recursor(mut s,rec_on)
+            let _ = s.env.protected.insert(rec_on)
+            return
+        }
+    }
+    let reordered = xs.slice(0, start)
+    reordered.append_copy(tail)
+    reordered.append_copy(xs.slice(start, start + nminors))
+    let ty = mk_pi(mut s, reordered, result)?
+    let body = s.terms.apps(r, xs)
+    let value = mk_lambda(mut s, reordered, body)?
+    induct_aux_def(mut s, rec_on, rec.params, ty, value)?
+    induct_mark_aux_recursor(mut s,rec_on)
+    let _ = s.env.protected.insert(rec_on)
+}

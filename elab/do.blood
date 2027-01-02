@@ -1,0 +1,350 @@
+namespace loeb.elab
+
+// Lean.Elab.Do: the elaborator of `do` blocks that Lean 4.35.0 uses by default. Lean passes
+// continuations as closures; here they are values, and an elaborator that Lean hands to the term
+// elaborator with `elabToSyntax` is a syntax node with an entry in `DoState.embeds`.
+
+/// Lean's `MonadInfo`: `m : Type u → Type v`.
+@derive(Copy)
+pub struct DoMonad { m: u64, u: u64, v: u64 }
+
+/// A variable of `let mut`: its identifier and its name.
+@derive(Copy)
+pub struct DoVar { ident: u64, name: u64 }
+
+/// Lean's `DoElemCont`. `shared` is its `duplicable`, `k` is an index in `DoState.conts`. The
+/// continuation finds its result in the local context under the name `result`.
+@derive(Copy)
+pub struct DoCont { result: u64, ty: u64, shared: bool, k: u64 }
+
+pub enum DoK {
+    /// `DoElemCont.mkPure`.
+    Pure,
+    /// The remaining elements of a sequence.
+    Seq { rest: Vec<u64>, next: DoCont },
+    /// `elabWithReassignments` around `continueWithUnit next`.
+    Vars { vars: Vec<u64>, mutable: bool, next: DoCont },
+    Elem { elem: u64, next: DoCont },
+    /// `withLCtxKeepingMutVarDefs` around the continuation `k`.
+    Keep { ctx: u64, vars: Vec<DoVar>, k: u64 },
+    /// The jump to a join point.
+    Jump { jp: u64, vars: Vec<DoVar> },
+    /// The end of a loop body.
+    Step { id: u64 },
+    /// `ControlStack.mkPure` of a stack.
+    Lifted { stack: u64 },
+    /// `ControlStack.restoreCont` of the layer `at` of a stack.
+    Unpack { stack: u64, at: u64, next: DoCont },
+    /// `match_expr` on the variable that its instantiated discriminant is bound to.
+    MatchExpr { elem: u64, next: DoCont },
+}
+
+/// What `return`, `break` and `continue` do.
+@derive(Copy)
+pub enum DoExit { Missing, Forbidden, Pure, Loop { id: u64 }, Stack { id: u64, base: u64 } }
+
+@derive(Copy, Eq)
+pub enum DoJump { Return, Break, Continue }
+
+/// The reader context of Lean's `DoElabM`. `ty` is the result type of the block, `ret` the type
+/// of the value of `return`.
+pub struct DoCtx {
+    monad: DoMonad, vars: Vec<DoVar>, ty: u64, ret: u64,
+    on_return: DoExit = .Pure, on_break: DoExit = .Missing, on_continue: DoExit = .Missing,
+}
+
+/// The elements whose branches share the continuation.
+@derive(Copy)
+pub enum DoFork { If, Match, TermMatch, MatchExpr { discr: u64 } }
+
+pub enum DoAct {
+    Seq { seq: u64, dec: DoCont },
+    /// The alternative of a dependent `match`, whose type is the expected type.
+    Refined { seq: u64, dec: DoCont },
+    Elem { elem: u64, dec: DoCont },
+    Vars { vars: Vec<u64>, mutable: bool, dec: DoCont },
+    Fork { run: DoFork, elem: u64, dec: DoCont },
+    /// `wait_if_type_mvar%`: the term `stx`, when the type of `e` is known.
+    Wait { e: u64, stx: u64 },
+}
+
+pub struct DoState {
+    conts: Vec<DoK> = [],
+    embeds: Vec<(DoCtx, DoAct)> = [],
+    loops: Vec<DoLoop> = [],
+    stacks: Vec<Vec<DoLayer>> = [],
+}
+
+priv fn do_cont(mut s: State, result: u64, ty: u64, shared: bool, move k: DoK) -> DoCont {
+    s.dos.conts.push(move k)
+    DoCont { result, ty, shared, k: s.dos.conts.len() - 1 }
+}
+
+/// `DoElemCont.mkUnit`: the continuation of an element whose result is `PUnit`.
+priv fn do_cont_unit(mut s: State, mi: DoMonad, move k: DoK) -> DoCont {
+    let result = term_fresh_binder_name(mut s, "__r")
+    let ty = do_punit(mut s, mi)
+    do_cont(mut s, result, ty, false, move k)
+}
+
+/// The syntax of a term that runs `act`.
+priv fn do_embed(mut s: State, ctx: DoCtx, move act: DoAct, at: u64) -> u64 {
+    let index = s.dos.embeds.len()
+    s.dos.embeds.push((ctx.clone(), move act))
+    let lit = parser_mnode(mut s, "num", [parser_matom(mut s, "$index", at)])
+    s.stx_node(s.name("Lean.Parser.Term.elabToSyntax"), [parser_matom(mut s, "elabToSyntax%", at), lit], s.stx[at].start, s.stx[at].end)
+}
+
+/// `elabFixedTermElab`.
+priv fn do_fixed(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let .Atom { text } = s.stx[s.stx_arg(s.stx_arg(stx, 1), 0)].node else { fail .Unsupported("embedded elaborator") }
+    let index = std.num.parse_u64(text) ?? (fail .Unsupported("embedded elaborator"))
+    let (ctx, act) = s.dos.embeds[index].clone()
+    let old = s.ctx
+    defer s.ctx = old
+    match act {
+        .Seq { seq, dec } => do_seq(mut s, ctx, seq, dec)?,
+        .Refined { seq, dec } => {
+            let .Some(ty) = expected else { return do_seq(mut s, ctx, seq, dec)? }
+            do_refined(mut s, ctx, seq, dec, ty)?
+        },
+        .Elem { elem, dec } => do_dispatch(mut s, ctx, elem, dec)?,
+        .Vars { vars, mutable, dec } => do_with_vars(mut s, ctx, vars, mutable, dec)?,
+        .Fork { run, elem, dec } => do_fork_run(mut s, ctx, run, elem, dec)?,
+        .Wait { e, stx: next } => {
+            term_postpone_mvar(mut s, infer_type(mut s, e)?)?
+            elab_term(mut s, next, expected)?
+        },
+    }
+}
+
+/// Run the continuation. Its result is in the local context.
+priv fn do_run(mut s: State, ctx: DoCtx, c: DoCont) -> u64 fails { ElabError } {
+    let k = s.dos.conts[c.k].clone()
+    match k {
+        .Pure => {
+            let x = do_local(mut s, c.result)?
+            do_pure(mut s, ctx.monad, infer_type(mut s, x)?, x)?
+        },
+        .Seq { rest, next } => do_elems(mut s, ctx, rest, next)?,
+        .Vars { vars, mutable, next } => do_with_vars(mut s, ctx, vars, mutable, next)?,
+        .Elem { elem, next } => do_element(mut s, ctx, elem, next)?,
+        .Keep { ctx: outer, vars, k: inner } => do_keep(mut s, ctx, outer, vars, DoCont { k: inner, ..c })?,
+        .Jump { jp, vars } => {
+            let args: Vec<u64> = [do_local(mut s, c.result)?]
+            for v in vars { args.push(do_local(mut s, v.name)?) }
+            s.terms.apps(do_local(mut s, jp)?, args)
+        },
+        .Step { id } => do_loop_exit(mut s, ctx, id, .Continue, .None)?,
+        .Lifted { stack } => do_stack_pure(mut s, ctx, stack, c.result)?,
+        .Unpack { stack, at, next } => do_unpack(mut s, ctx, stack, at, c, next)?,
+        .MatchExpr { elem, next } => do_match_expr_bound(mut s, ctx, elem, c.result, next)?,
+    }
+}
+
+/// `withLCtxKeepingMutVarDefs`: go back to the context `outer`, but keep the new definitions of
+/// the mutable variables and of the result.
+priv fn do_keep(mut s: State, ctx: DoCtx, outer: u64, vars: Vec<DoVar>, c: DoCont) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let ids = s.locals(old)
+    let tail = ids.slice(s.locals(outer).len(), ids.len())
+    let names: Set<u64> = Set.new()
+    for v in vars { names.insert(v.name) }
+    names.insert(c.result)
+    let kept: Vec<u64> = []
+    let i = tail.len()
+    while i > 0 { i -= 1; if names.remove(s.fvars[tail[i]].name) { kept.push(tail[i]) } }
+    kept.reverse()
+    let needed: Vec<u64> = []
+    for id in tail {
+        let x = s.terms.mk(.FVar { id })
+        for k in kept { if s.terms.abstract_over(s.fvars[k].ty, [x]) != s.fvars[k].ty { needed.push(id); break } }
+    }
+    for k in kept { if !needed.contains(k) { needed.push(k) } }
+    if needed != tail {
+        s.ctx = outer
+        for id in needed {
+            s.contexts.push(Context { parent: s.ctx, fvar: id })
+            s.ctx = s.contexts.len() - 1
+        }
+    }
+    let opened = [id for id in needed if s.fvars[id].value.is_some() && !s.fvars[id].nondep]
+    for id in opened { s.fvars[id].nondep = true }
+    let inner = DoCtx { vars: vars.clone(), ..ctx.clone() }
+    let res = try do_run(mut s, inner, c)
+    for id in opened { s.fvars[id].nondep = false }
+    match res { .Ok(e) => e, .Err(e) => fail e }
+}
+
+// ------------------------------------------------------------ sequences and elements
+
+/// The elements of a `doSeq` (Lean's `getDoElems`).
+priv fn do_seq_elems(s: State, seq: u64) -> Vec<u64> {
+    let kind = term_kind(s, seq)
+    let items = if kind == "Lean.Parser.Term.doSeqBracketed" { s.stx_arg(seq, 1) }
+        else if kind == "Lean.Parser.Term.doSeqIndent" { s.stx_arg(seq, 0) } else { return [] }
+    [s.stx_arg(item, 0) for item in term_children(s, items)]
+}
+
+/// `elabDoElems1`.
+priv fn do_elems(mut s: State, ctx: DoCtx, elems: Vec<u64>, dec: DoCont) -> u64 fails { ElabError } {
+    if elems.is_empty() { fail .Message { text: "Empty array of `do` elements passed to `elabDoElems1`.", pos: 0 } }
+    if elems.len() == 1 { return do_element(mut s, ctx, elems[0], dec)? }
+    let next = do_cont_unit(mut s, ctx.monad, .Seq { rest: elems.slice(1, elems.len()), next: dec })
+    do_element(mut s, ctx, elems[0], next)?
+}
+
+/// `elabDoSeq`.
+priv fn do_seq(mut s: State, ctx: DoCtx, seq: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let old = s.ctx
+    let point = match_point(mut s)?
+    let res = try do_elems(mut s, ctx, do_seq_elems(s, seq), dec)
+    s.ctx = old
+    match res {
+        .Ok(e) => e,
+        .Err(.Postpone) => do_postpone(mut s, ctx, point, .Seq { seq, dec }, seq)?,
+        .Err(e) => fail e,
+    }
+}
+
+/// `Term.postponeElabTerm` of an embedded elaborator, after the state is restored.
+priv fn do_postpone(mut s: State, ctx: DoCtx, point: MatchPoint, move act: DoAct, at: u64) -> u64 fails { ElabError } {
+    match_rewind(mut s, point)?
+    if !s.terms_elab.may_postpone { fail .Message { text: "unknown type: ${term_kind(s, at)}", pos: s.stx[at].start } }
+    let stx = do_embed(mut s, ctx, move act, at)
+    term_pending(mut s, do_m(mut s.terms, ctx.monad, ctx.ty), .Postponed { stx })?
+}
+
+/// `elabDoElem`: macros, nested actions, then the elaborator of the syntax kind.
+priv fn do_element(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    s.tick()?
+    let old = s.ctx
+    defer s.ctx = old
+    if do_expand(mut s, elem)? is .Some(next) { return do_element(mut s, ctx, next, dec)? }
+    let (lifts, rest) = do_lift(mut s, elem)?
+    if !lifts.is_empty() {
+        let elems = lifts.clone()
+        elems.push(rest)
+        return do_elems(mut s, ctx, elems, dec)?
+    }
+    let point = match_point(mut s)?
+    let res = try do_dispatch(mut s, ctx, elem, dec)
+    s.ctx = old
+    match res {
+        .Ok(e) => e,
+        .Err(.Postpone) => do_postpone(mut s, ctx, point, .Elem { elem, dec }, elem)?,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn do_expand(mut s: State, elem: u64) -> Option<u64> fails { ElabError } {
+    if expand_macro(mut s, elem)? is .Some(next) { return .Some(next) }
+    do_loop_macro(mut s, elem)
+}
+
+/// The elaborators with the attribute `builtin_doElem_elab`.
+priv fn do_dispatch(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let kind = term_kind(s, elem)
+    match kind {
+        "Lean.Parser.Term.doExpr" => do_expr(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doNested" => do_seq(mut s, ctx, s.stx_arg(elem, 1), dec)?,
+        "Lean.Parser.Term.InternalSyntax.doSkip" => {
+            do_check_unit(mut s, ctx.monad, dec, elem)?
+            do_unit(mut s, ctx, dec)?
+        },
+        "Lean.Parser.Term.doReturn" => do_return(mut s, ctx, elem)?,
+        "Lean.Parser.Term.doBreak" => do_exit(mut s, ctx, ctx.on_break, .Break, .None, elem)?,
+        "Lean.Parser.Term.doContinue" => do_exit(mut s, ctx, ctx.on_continue, .Continue, .None, elem)?,
+        "Lean.Parser.Term.doLet" => do_let(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doHave" => do_have(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doLetRec" => do_let_rec(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doLetElse" => do_let_else(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doLetArrow" => do_let_arrow(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doReassign" => do_reassign(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doReassignArrow" => do_reassign_arrow(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doIf" => do_if(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doUnless" => do_unless(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doMatch" => do_match(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doMatchExpr" => do_match_expr(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doFor" => do_for(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doRepeat" => do_repeat(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doTry" => do_try(mut s, ctx, elem, dec)?,
+        "Lean.Parser.Term.doDbgTrace" | "Lean.Parser.Term.doAssert" | "Lean.Parser.Term.doDebugAssert" =>
+            do_debug(mut s, ctx, elem, dec)?,
+        _ => fail .Unsupported(kind.clone()),
+    }
+}
+
+/// `elabDoExpr`.
+priv fn do_expr(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let stx = s.stx_arg(elem, 0)
+    if do_forwards(s, stx) { fail .Unsupported("Lean.Parser.Term.doForward") }
+    let e = term_checked(mut s, stx, .Some(do_m(mut s.terms, ctx.monad, dec.ty)))?
+    do_bind_unless_pure(mut s, ctx, dec, e)?
+}
+
+/// Whether the last argument of an application is `do← body`, possibly under `fun` binders.
+priv fn do_forwards(s: State, stx: u64) -> bool {
+    let t = stx
+    while term_kind(s, t) == "Lean.Parser.Term.paren" { t = s.stx_arg(t, 1) }
+    if term_kind(s, t) != "Lean.Parser.Term.app" { return false }
+    let args = term_children(s, s.stx_arg(t, 1))
+    if args.is_empty() { return false }
+    let last = args[args.len() - 1]
+    loop {
+        let kind = term_kind(s, last)
+        if kind == "Lean.Parser.Term.paren" { last = s.stx_arg(last, 1) }
+        else if kind == "Lean.Parser.Term.fun" { last = s.stx_arg(s.stx_arg(last, 1), 3) }
+        else { return kind == "Lean.Parser.Term.doForward" }
+    }
+}
+
+/// `elabDoReturn`. The elements after it are dead code, which Lean elaborates for warnings only.
+priv fn do_return(mut s: State, ctx: DoCtx, elem: u64) -> u64 fails { ElabError } {
+    let stx = s.stx_arg(s.stx_arg(elem, 1), 0)
+    let e = if stx == 0 { ensure_has_type(mut s, ctx.ret, do_punit_unit(mut s, ctx.monad), elem)? }
+        else { term_checked(mut s, stx, .Some(ctx.ret))? }
+    do_exit(mut s, ctx, ctx.on_return, .Return, .Some(e), elem)?
+}
+
+priv fn do_exit(mut s: State, ctx: DoCtx, exit: DoExit, jump: DoJump, value: Option<u64>, at: u64) -> u64 fails { ElabError } {
+    match exit {
+        .Missing => {
+            let word = if jump == .Break { "break" } else { "continue" }
+            fail .Message { text: "`$word` must be nested inside a loop", pos: s.stx[at].start }
+        },
+        .Forbidden => fail .Message { text: "This `do` block does not support `break`, `continue` or `return`.", pos: s.stx[at].start },
+        .Pure => {
+            let e = value ?? (fail .Unsupported("jump without a value"))
+            do_pure(mut s, ctx.monad, infer_type(mut s, e)?, e)?
+        },
+        .Loop { id } => do_loop_exit(mut s, ctx, id, jump, value)?,
+        .Stack { id, base } => do_stack_exit(mut s, ctx, id, base, jump, value)?,
+    }
+}
+
+// ------------------------------------------------------------ entry
+
+/// `elabDo`, with the term macros of `Do/Switch.lean`.
+pub fn elab_do(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let seq = match term_kind(s, stx) {
+        "Lean.Parser.Term.termFor" => do_wrap(mut s, stx, "Lean.Parser.Term.doFor"),
+        "Lean.Parser.Term.termTry" => do_wrap(mut s, stx, "Lean.Parser.Term.doTry"),
+        "Lean.Parser.Term.termUnless" => do_wrap(mut s, stx, "Lean.Parser.Term.doUnless"),
+        "Lean.Parser.Term.termReturn" => do_wrap(mut s, stx, "Lean.Parser.Term.doReturn"),
+        _ => s.stx_arg(stx, 1),
+    }
+    if (s.scope.options.get_cloned(s.name("backward.do.legacy")) ?? "false") == "true" { fail .Unsupported("backward.do.legacy") }
+    let old = s.ctx
+    defer s.ctx = old
+    term_postpone_expected(mut s, expected)?
+    let (monad, ty) = do_monad(mut s, expected, stx)?
+    let ctx = DoCtx { monad, vars: [], ty, ret: ty }
+    let dec = do_cont(mut s, term_fresh_binder_name(mut s, "r"), ty, true, .Pure)
+    do_seq(mut s, ctx, seq, dec)?
+}
+
+priv fn do_wrap(mut s: State, stx: u64, kind: str) -> u64 {
+    parser_do_seq(mut s, [s.stx_node(s.name(kind), term_children(s, stx), s.stx[stx].start, s.stx[stx].end)])
+}

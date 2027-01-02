@@ -1,0 +1,347 @@
+namespace loeb.elab
+
+// Lean's tactics hide long proofs in auxiliary theorems of the enclosing declaration. All
+// auxiliaries of a declaration share one name generator, so the index travels both ways.
+
+/// The index lives with the one of the matchers. The first constant of the environment is the
+/// anchor: Lean does not restore the generator when a tactic backtracks.
+priv fn compiled_aux_index(mut s:State) -> u64 {
+    if s.matching.aux_progress.get_cloned(match_aux_key(mut s)) is .Some((next,anchor,id)) && (anchor == 0 || s.env.by_name.get_cloned(anchor) == .Some(id)) { next } else { 1 }
+}
+
+priv fn compiled_new_const(s:State,name:u64) -> Option<u64> {
+    let .Some(id) = s.env.by_name.get_cloned(name) else { return .None }
+    if id >= s.tactics.compiled.first && id < s.env.consts.len() && !module_has(s,name) { .Some(id) } else { .None }
+}
+
+/// The new constants that a closed goal needs, also through each other.
+priv fn compiled_needed(s:State,target:u64) -> Set<u64> fails {ElabError} {
+    let found:Set<u64> = Set.new()
+    let todo:Vec<u64> = [target]
+    while !todo.is_empty() {
+        let use = CommandUses {}
+        command_uses(s.terms,mut use,todo.pop() ?? break)?
+        for n in use.consts.items_view() {
+            let .Some(id) = compiled_new_const(s,n) else { continue }
+            if !found.insert(id) { continue }
+            todo.push(s.env.consts[id].ty)
+            if s.env.consts[id].kind is .Theorem {value} | .Definition {value,..} | .Opaque {value} { todo.push(value) }
+        }
+    }
+    found
+}
+
+/// What Lean needs to make a matcher again: the numbers of parameters and discriminants, the
+/// position of the elimination universe plus one, the number of alternatives, and for each of them
+/// twice the number of its fields, or one for the artificial `Unit` argument. None for a matcher
+/// with equations.
+priv fn compiled_matcher(s:State,id:u64) -> Option<Vec<u64>> {
+    let c = s.env.consts[id]
+    if s.modules.extensions.matchers.get_view(c.name) is .Some(m) { return compiled_matcher_data(m) }
+    let .Some(info) = s.matching.rec_info.get_view(c.name) else { return .None }
+    let out:Vec<u64> = [info.captures,info.discrs,if info.uelim is .Some(p) {p+1} else {0u64},info.alt_arity.len()]
+    let t = c.ty
+    for _ in 0..(info.captures+1+info.discrs) {
+        let .Pi {body,..} = s.terms.at(t) else { return .None }
+        t = body
+    }
+    for arity in info.alt_arity {
+        let .Pi {ty:alt,body:rest,..} = s.terms.at(t) else { return .None }
+        t = rest
+        let count = 0u64
+        let thunk = false
+        while s.terms.at(alt) is .Pi {ty,body,..} {
+            if s.terms.at(s.terms.head(ty)) is .Const {name,..} {
+                let n = s.names.show(name)
+                if n == "Eq" || n == "HEq" { return .None }
+                // A field of type Unit occurs in the pattern.
+                thunk = arity == 1 && n == "Unit" && !compiled_has_var(s,body,0)
+            }
+            count += 1
+            alt = body
+        }
+        if count != arity || arity == 0 { return .None }
+        out.push(if thunk {1u64} else {2*arity})
+    }
+    .Some(move out)
+}
+
+priv fn compiled_matcher_data(m:ModuleMatcher) -> Option<Vec<u64>> {
+    if m.discr_names.any({ n => n.is_some() }) || m.alternatives.any({ a => a.1 != 0 }) { return .None }
+    let out:Vec<u64> = [m.params,m.discrs,if m.elim_pos is .Some(p) {p+1} else {0u64},m.alternatives.len()]
+    for a in m.alternatives { out.push(if a.2 {1u64} else {2*a.0}) }
+    .Some(move out)
+}
+
+/// The inverse for the answer of a tactic, where the pairs of overlapping alternatives follow.
+priv fn compiled_read_matcher(data:Vec<u64>) -> Option<ModuleMatcher> {
+    if data.len() < 4 || data[3] > data.len()-4 || (data.len()-data[3]) % 2 != 0 { return .None }
+    let count = data[3]
+    let overlaps:Map<u64,Vec<u64>> = Map.new()
+    let i = 4+count
+    while i < data.len() {
+        if data[i] >= count || data[i+1] >= count { return .None }
+        let list = overlaps.remove(data[i]) ?? []
+        list.push(data[i+1])
+        overlaps.insert(data[i],move list)
+        i += 2
+    }
+    let elim_pos:Option<u64> = if data[2] == 0 { .None } else { .Some(data[2]-1) }
+    let discr_names:Vec<Option<u64>> = []
+    for _ in 0..data[1] { discr_names.push(.None) }
+    .Some(ModuleMatcher { overlaps:move overlaps,params:data[0],discrs:data[1],elim_pos,
+        alternatives:[(if n == 1 {0u64} else {n/2},0u64,n == 1) for n in data.slice(4,4+count)],discr_names:move discr_names })
+}
+
+/// The constructors, by position, for which the eliminator of a sparse `match` has a branch.
+priv fn compiled_sparse(s:State,id:u64) -> Option<Vec<u64>> {
+    for key in s.matching.sparse.keys_view() {
+        if s.matching.sparse.get_cloned(key) != .Some(id) { continue }
+        let .Some(fam) = s.env.by_name.get_cloned(key.0) else { return .None }
+        if fam >= s.env.consts.len() { return .None }
+        let .Inductive {ctors,..} = s.env.consts[fam].kind else { return .None }
+        return .Some([ctors.find_index { c => c == n } ?? (return .None) for n in key.1])
+    }
+    .None
+}
+
+priv fn compiled_has_var(s:State,t:u64,depth:u64) -> bool {
+    if s.terms.facts_of(t).loose <= depth { return false }
+    match s.terms.at(t) {
+        .BVar {index} => index == depth,
+        .App {fun,arg} => compiled_has_var(s,fun,depth) || compiled_has_var(s,arg,depth),
+        .Lam {ty,body,..} | .Pi {ty,body,..} => compiled_has_var(s,ty,depth) || compiled_has_var(s,body,depth+1),
+        .Let {ty,value,body,..} => compiled_has_var(s,ty,depth) || compiled_has_var(s,value,depth) || compiled_has_var(s,body,depth+1),
+        .Proj {value,..} => compiled_has_var(s,value,depth),
+        _ => false,
+    }
+}
+
+/// The theorems and splitters that this command made and that Lean can check without any other new
+/// constant, and the safe definitions/matchers/opaques that the goal needs.
+priv fn compiled_aux_theorems(mut s:State,target:u64) -> Vec<(u64,bool)> fails {ElabError} {
+    let sent:Vec<(u64,bool)> = []
+    let needed = compiled_needed(s,target)?
+    let named = s.matching.decl_name != 0
+    if named {
+        for pair in s.tactics.compiled.again {
+            if pair.0 < s.env.consts.len() && s.env.consts[pair.0].safety == .Safe { sent.push((pair.0,false)) }
+        }
+        // Our own tactics have put these on the branch of this command, and Lean counts each of them once.
+        let realized = s.matching.realized.items_view()
+        let start = if s.tactics.compiled.realized <= realized.len() { s.tactics.compiled.realized } else { 0u64 }
+        for i in start..realized.len() {
+            let n = realized[i]
+            let .Some(id) = s.env.by_name.get_cloned(n) else { continue }
+            if id < s.tactics.compiled.first && id < s.env.consts.len() && s.env.consts[id].safety == .Safe && !module_has(s,n) && !sent.contains((id,false)) {
+                sent.push((id,false))
+            }
+        }
+    }
+    if s.tactics.compiled.first < s.env.consts.len() {
+        for id in s.tactics.compiled.first..s.env.consts.len() {
+            let c = s.env.consts[id]
+            if compiled_new_const(s,c.name) != .Some(id) { continue }
+            if c.safety != .Safe { continue }
+            let value = match c.kind {
+                .Theorem(v) => {
+                    if !named && !needed.contains(id) { continue }
+                    v
+                },
+                .Definition { value: v, .. } => {
+                    if (!named || !s.tactics.compiled.made.contains((id,false))) && !needed.contains(id) { continue }
+                    v
+                },
+                .Opaque(v) => {
+                    if !needed.contains(id) { continue }
+                    v
+                },
+                _ => continue,
+            }
+            if !compiled_only_uses(s,[c.ty,value],sent)? { continue }
+            let reuse = named && (s.scope.proof_cache.values_view().any { n => n == c.name } || s.tactics.compiled.made.contains((id,true)))
+            sent.push((id,reuse))
+        }
+    }
+    sent
+}
+
+priv fn compiled_only_uses(s:State,ts:Vec<u64>,sent:Vec<(u64,bool)>) -> bool fails {ElabError} {
+    let use = CommandUses {}
+    for t in ts { command_uses(s.terms,mut use,t)? }
+    for n in use.consts.items_view() {
+        if compiled_new_const(s,n) is .Some(id) && !sent.contains((id,true)) && !sent.contains((id,false)) { return false }
+    }
+    true
+}
+
+priv fn compiled_known_goal(mut s:State,target:u64,sent:Vec<(u64,bool)>) fails {ElabError} {
+    if !compiled_only_uses(s,[target],sent)? { fail .Unsupported("compiled goal uses a definition of its own command") }
+}
+
+/// A constant for Lean or from Lean, by value: an attempt at recursion that waits for Lean takes its
+/// constants back before the request is sent. `cached` and `data` are those of the adapter.
+priv struct CompiledAux { info:ConstInfo, value:u64, cached:u64, data:Vec<u64> }
+
+priv fn compiled_aux_copy(s:State,pair:(u64,bool)) -> CompiledAux fails {ElabError} {
+    if pair.0 >= s.env.consts.len() { fail .Unsupported("compiled auxiliary constant out of bounds") }
+    let info = s.env.consts[pair.0].clone()
+    if info.safety != .Safe { fail .Unsupported("unsafe compiled auxiliary constant") }
+    let kind = 2u64
+    let data:Vec<u64> = []
+    if compiled_matcher(s,pair.0) is .Some(found) { kind = 3; data = move found }
+    else if compiled_sparse(s,pair.0) is .Some(ctors) { kind = 4; data = move ctors }
+    let (value,cached) = match info.kind {
+        .Theorem(v) => {
+            if s.tactics.rule_lemmas.contains(info.name) { data.push(1) }
+            (v,if pair.1 {1u64} else {0u64})
+        },
+        .Definition { value: v, height, abbreviation } => {
+            if kind == 2 && !abbreviation {
+                if info.opaque_hint { data.push(2) } else { data.push(1); data.push(height) }
+            }
+            (v,kind)
+        },
+        .Opaque(v) => {
+            data.push(3)
+            (v,2u64)
+        },
+        _ => fail .Unsupported("kind of a compiled auxiliary"),
+    }
+    CompiledAux { info:move info,value,cached,data:move data }
+}
+
+priv fn compiled_aux_vm(mut vm:loeb.rt.Vm,s:State,aux:Vec<CompiledAux>) -> loeb.rt.Value fails {loeb.rt.RtError} {
+    let rows:Vec<loeb.rt.Value> = []
+    for a in aux {
+        let data:Vec<loeb.rt.Value> = [loeb.rt.Value.Tagged(n) for n in a.data]
+        rows.push(vm.ctor(0,[vm.lean_name(s.names,a.info.name)?,dispatch_list_names(mut vm,s,a.info.params)?,
+            loeb.rt.expr_to_vm(mut vm,s,a.info.ty)?,loeb.rt.expr_to_vm(mut vm,s,a.value)?,.Tagged(a.cached),vm.alloc(.Array {items:move data})],0)?)
+    }
+    vm.alloc(.Array {items:move rows})
+}
+
+priv fn compiled_read_aux(mut s:State,vm:loeb.rt.Vm,rows:loeb.rt.Value) -> Vec<CompiledAux> fails {ElabError} {
+    let out:Vec<CompiledAux> = []
+    if rows == loeb.rt.Value.Tagged(0) { return out }
+    try {
+        let items = vm.items(rows)?
+        for row in items {
+            let params:Vec<u64> = []
+            let us = vm.field(row,1)?
+            while us != loeb.rt.Value.Tagged(0) {
+                params.push(loeb.rt.name_from_vm(vm,mut s.names,vm.field(us,0)?)?)
+                us = vm.field(us,1)?
+            }
+            let name = loeb.rt.name_from_vm(vm,mut s.names,vm.field(row,0)?)?
+            let ty = loeb.rt.expr_from_vm_for_kernel(vm,mut s,vm.field(row,2)?)?
+            let value = loeb.rt.expr_from_vm_for_kernel(vm,mut s,vm.field(row,3)?)?
+            let .Tagged(cached) = vm.field(row,4)? else { fail loeb.rt.RtError.Panic }
+            let data:Vec<u64> = []
+            for v in vm.items(vm.field(row,5)?)? { let .Tagged(n) = v else { fail loeb.rt.RtError.Panic }; data.push(n) }
+            let body = if cached >= 2 { ConstKind.Definition { value,height:0,abbreviation:true } } else { ConstKind.Theorem(value) }
+            out.push(CompiledAux {info:ConstInfo {name,params:move params,ty,kind:move body},value,cached,data:move data})
+        }
+    } catch { _ => fail .Unsupported("invalid compiled auxiliary theorem") }
+    out
+}
+
+/// False for a constant that Lean makes on demand and that the native side has made already.
+priv fn compiled_add_aux(mut s:State,info:ConstInfo) -> bool fails {ElabError} {
+    if find_const(mut s,info.name)? is .Some(id) {
+        // As `==` on Lean's terms: the names of binders can differ, and the kernel checks the answer with ours.
+        if s.env.consts[id].params != info.params || !tactic_eqv(mut s,s.env.consts[id].ty,info.ty) { fail .Unsupported("compiled auxiliary differs from the native one: ${s.names.show(info.name)}") }
+        return false
+    }
+    induct_add(mut s,info.clone())?
+    true
+}
+
+/// Add the theorems of the answer to the environment, as Lean did when it ran the tactic.
+priv fn compiled_publish_aux(mut s:State,cursor:u64,index:u64) fails {ElabError} {
+    let aux = s.tactics.compiled.decoded[cursor].aux.clone()
+    let before = s.env.consts.len()
+    for a in aux {
+        let name = a.info.name
+        let ty = a.info.ty
+        let reuse = a.cached == 1
+        let rule = reuse && !a.data.is_empty()
+        // Lean's index counts a constant that it made on demand, so the native side must not count it again.
+        let _ = s.matching.realized.insert(name)
+        if !compiled_add_aux(mut s,a.info)? {
+            if find_const(mut s,name)? is .Some(id) && id < s.tactics.compiled.first && !(s.tactics.compiled.again.any { p => p.0 == id }) {
+                s.tactics.compiled.again.push((id,before))
+            }
+            continue
+        }
+        s.tactics.compiled.made.push((s.env.consts.len()-1,reuse))
+        attr_rule_made(mut s,name,rule)
+        compiled_publish_match(mut s,s.env.consts.len()-1,a)?
+        // The proof of a theorem runs in its own branch, whose cache Lean drops.
+        if reuse && s.matching.parent_indices.is_empty() {
+            s.scope.proof_cache.insert((attr_rule_key(mut s,ty,rule),command_project(s.names,name) == s.name("_private")),name)
+        }
+    }
+    if s.matching.decl_name != 0 && index > 1 {
+        let key = match_aux_key(mut s)
+        s.env.undo.push(.Index { key, old: s.matching.aux_progress.get_cloned(key) })
+        let anchor = if s.env.consts.is_empty() { 0u64 } else { s.env.consts[0].name }
+        s.matching.aux_progress.insert(key,(index,anchor,0))
+    }
+}
+
+/// Register a matcher or its eliminator, so that a later `match` can use it again.
+priv fn compiled_publish_match(mut s:State,id:u64,a:CompiledAux) fails {ElabError} {
+    let .Definition {value,..} = a.info.kind else { return }
+    let hidden = command_project(s.names,a.info.name) == s.name("_private")
+    let private_key = s.scope.module_mode && hidden
+    if a.cached == 3 {
+        let .Some(m) = compiled_read_matcher(a.data) else { fail .Unsupported("invalid compiled matcher") }
+        s.modules.extensions.matchers.insert(a.info.name,move m)
+        if !hidden { s.env.reducibility.insert(a.info.name,.Instances) }
+        let keys:Map<u64,u64> = Map.new()
+        let compile = (s.scope.options.get_cloned(s.name("bootstrap.genMatcherCode")) ?? "true") == "true"
+        s.matching.by_value.insert((match_key(mut s.terms,value,mut keys),compile,private_key),id)
+    }
+    if a.cached == 4 {
+        let body = value
+        while s.terms.at(body) is .Lam {body:b,..} { body = b }
+        let .Const {name,..} = s.terms.at(s.terms.head(body)) else { fail .Unsupported("invalid compiled eliminator") }
+        let fam = s.names.parent(name)
+        let .Some(ind) = find_const(mut s,fam)? else { fail .Unsupported("invalid compiled eliminator") }
+        let .Inductive {ctors,..} = s.env.consts[ind].kind else { fail .Unsupported("invalid compiled eliminator") }
+        if a.data.any({ i => i >= ctors.len() }) { fail .Unsupported("invalid compiled eliminator") }
+        s.env.reducibility.insert(a.info.name,.Reducible)
+        s.matching.sparse.insert((fam,[ctors[i] for i in a.data],private_key),id)
+    }
+}
+
+/// Lean restores the environment when a tactic fails, but not the index of the generator.
+priv fn compiled_drop_aux(mut s:State,from:u64) {
+    s.tactics.compiled.again.retain { p => p.1 < from && p.0 < s.env.consts.len() }
+    for pair in s.tactics.compiled.made {
+        if pair.0 >= from && pair.0 < s.env.consts.len() && s.env.consts[pair.0].name != 0 {
+            command_forget(mut s,pair.0)
+            s.env.consts[pair.0].name = 0
+        }
+    }
+    s.tactics.compiled.made.retain { p => p.0 < from }
+}
+
+/// Check the result together with its decoded theorems. The names are free again afterwards.
+priv fn compiled_check_aux_decoded(mut s:State,mut bridge:Bridge,aux_list:Vec<CompiledAux>,ty:u64,value:u64) fails {ElabError} {
+    let names:Vec<u64> = []
+    let result = try {
+        for a in aux_list {
+            if compiled_add_aux(mut s,a.info)? { names.push(a.info.name) }
+        }
+        compiled_kernel_check(mut s,mut bridge,ty,value)?
+    }
+    for n in names { if s.env.by_name.get_cloned(n) is .Some(id) { command_forget(mut s,id) } }
+    if result is .Err(e) { fail e.clone() }
+}
+
+/// Check the result together with its theorems. The names are free again afterwards.
+priv fn compiled_check_aux(mut s:State,mut bridge:Bridge,vm:loeb.rt.Vm,rows:loeb.rt.Value,ty:u64,value:u64) fails {ElabError} {
+    compiled_check_aux_decoded(mut s,mut bridge,compiled_read_aux(mut s,vm,rows)?,ty,value)?
+}

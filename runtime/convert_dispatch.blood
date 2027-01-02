@@ -1,0 +1,370 @@
+namespace loeb.elab
+
+@derive(Copy,Eq)
+pub enum CompiledKind { Tactic, Term, Macro }
+
+priv struct DispatchContext {
+    ns:u64, quote:u64, opens:Vec<CommandOpen>, scoped:Vec<u64>, options:Map<u64,str>,
+    universes:Vec<u64>, next_scope:u64,
+    /// The enclosing declaration, Lean's name generator for its auxiliaries, and the theorems
+    /// that this command made so far, with the flag that `mkAuxLemma` may reuse the theorem.
+    decl:u64, parents:Vec<u64>, aux_index:u64, exporting:bool, aux:Vec<CompiledAux>,
+    /// Whether the request is inside the tactic `classical`.
+    classical:bool,
+    /// Whether the type of the goal has the annotation of `no_implicit_lambda%`.
+    lifted:bool = false,
+}
+
+priv struct DispatchRequest {
+    kind:CompiledKind, key:str, syntax:u64, closed:RuntimeGoal, scope:DispatchContext,
+    expected:bool, macro_decl:u64,
+}
+
+priv struct DispatchAnswer {
+    key:str, kind:CompiledKind, value:loeb.rt.Value, next_scope:u64, rejection:Option<str> = .None,
+    aux:loeb.rt.Value = .Tagged(0), aux_index:u64 = 1,
+    /// The goals that a tactic left.
+    goals:loeb.rt.Value = .Tagged(0),
+    /// The universe names after the call.
+    levels:loeb.rt.Value = .Tagged(0),
+    /// The first error that Lean's code logged, or empty.
+    logged:str = "",
+    /// True when produced by the OS-sandboxed native Lean worker (payload stored in `worker_raw`).
+    from_worker:bool = false,
+    worker_raw:Vec<u8> = [],
+}
+
+priv struct DispatchDecoded { term:u64 = 0, aux:Vec<CompiledAux> = [], goals:Vec<RuntimeResidual> = [], levels:Vec<u64> = [] }
+
+pub struct CompiledTranscript {
+    enabled:bool = false, token:u64 = 0, cursor:u64 = 0,
+    priv pending:Option<DispatchRequest> = .None,
+    priv answers:Vec<DispatchAnswer> = [],
+    priv decoded:Vec<DispatchDecoded> = [],
+    /// The first constant of the command, and the theorems of compiled tactics after it.
+    priv first:u64 = 0,
+    /// How many names `s.matching.realized` had before the command.
+    priv realized:u64 = 0,
+    priv made:Vec<(u64,bool)> = [],
+    /// Constants of earlier commands that a compiled tactic of this one made again on its branch,
+    /// with the number of constants before its answer.
+    priv again:Vec<(u64,u64)> = [],
+    /// Inside the tactic block of a proof, where Lean makes private theorems.
+    in_proof:bool = false,
+    /// Inside the body of a `theorem` or `example`, where native tactics cannot shift `_proof_N`.
+    in_theorem_body:bool = false,
+}
+
+priv const COMPILED_SUSPEND: str = "compiled dispatch: service requested"
+
+pub fn compiled_begin_command(mut s:State,token:u64) fails {ElabError} {
+    if s.tactics.compiled.enabled || !s.tactics.compiled.answers.is_empty() {fail .Unsupported("compiled command already active")}
+    compiled_end_command(mut s)?
+    s.tactics.compiled.enabled = true
+    s.tactics.compiled.token = token
+    s.tactics.compiled.first = s.env.consts.len()
+    s.tactics.compiled.realized = s.matching.realized.len()
+}
+
+priv fn compiled_check_token(s:State,token:u64) fails {ElabError} {
+    if !s.tactics.compiled.enabled || s.tactics.compiled.token!=token {fail .Unsupported("expired compiled command token")}
+}
+
+pub fn compiled_begin_attempt(mut s:State,token:u64) fails {ElabError} {
+    compiled_check_token(s,token)?
+    s.tactics.compiled.cursor = 0
+    s.tactics.compiled.pending = .None
+    s.tactics.compiled.decoded.clear()
+    s.tactics.compiled.made.clear()
+    s.tactics.compiled.again.clear()
+}
+
+pub fn compiled_needs_service(s:State,err:ElabError) -> bool {
+    s.tactics.compiled.enabled && s.tactics.compiled.pending.is_some() && err is .Unsupported {what} && what==COMPILED_SUSPEND
+}
+
+pub fn compiled_finish_attempt(s:State,token:u64) fails {ElabError} {
+    compiled_check_token(s,token)?
+    if s.tactics.compiled.pending.is_some() || s.tactics.compiled.cursor!=s.tactics.compiled.answers.len() {
+        fail .Unsupported("unconsumed compiled command transcript")
+    }
+    // The goal can be closed all the same. In Lean the error alone makes the command fail.
+    if !s.meta.logged.is_empty() { fail .Message {text:s.meta.logged[0].0.clone(),pos:s.meta.logged[0].1} }
+}
+
+pub fn compiled_release_transcript(mut s:State,mut vm:loeb.rt.Vm) fails {loeb.rt.RtError} {
+    let transcript = std.mem.replace(mut s.tactics.compiled,CompiledTranscript {})
+    for answer in transcript.answers {vm.dec(answer.value,1)?; vm.dec(answer.aux,1)?; vm.dec(answer.goals,1)?; vm.dec(answer.levels,1)?}
+}
+
+pub fn compiled_end_command(mut s:State) fails {ElabError} {
+    if !s.tactics.compiled.answers.is_empty() {fail .Unsupported("release owned compiled answers first")}
+    s.tactics.compiled = CompiledTranscript {}
+}
+
+priv fn dispatch_snapshot(mut s:State,target:u64) -> DispatchContext fails {ElabError} {
+    // `classical` gives the instance priority 10; the scoped instance of Lean has another one.
+    let choice = s.name("Classical.propDecidable")
+    let classical = (s.env.instances.any { i => i.name == choice && i.priority == 10 })
+    let decl = s.matching.decl_name
+    let sent:Vec<(u64,bool)> = compiled_aux_theorems(mut s,target)?
+    compiled_known_goal(mut s,target,sent)?
+    let aux:Vec<CompiledAux> = []
+    for pair in sent { aux.push(compiled_aux_copy(s,pair)?) }
+    DispatchContext {decl,parents:s.matching.parent_indices.clone(),aux_index:compiled_aux_index(mut s),
+        exporting:s.scope.proof_owner != 0 && !s.tactics.compiled.in_proof,aux:move aux,
+        ns:s.scope.curr_namespace, quote:s.parser.registry.quot_context ?? s.scope.main_module,
+        opens:s.scope.opens.clone(),scoped:s.scope.scoped.clone(),options:s.scope.options.clone(),
+        universes:s.terms_elab.level_names.clone(),next_scope:s.terms_elab.next_macro_scope,classical}
+}
+
+// Lossless, length-delimited syntax including identifier resolution and original
+// positions. The command token binds the source text and persistent environment.
+priv fn dispatch_syntax_key(s:State,stx:u64,mut out:Vec<str>,depth:u64) fails {ElabError} {
+    if depth>512 {fail .Unsupported("deep compiled syntax")}
+    if s.terms_elab.references.contains(stx) {fail .Unsupported("native elaborator reference in compiled syntax")}
+    let n = s.stx[stx]
+    out.push("${n.start}:${n.end}")
+    match n.node {
+        .Node {kind,args} => {
+            out.push("node:${args.len()}:${command_name_json(s.names,kind)}")
+            for id in args {dispatch_syntax_key(s,id,mut out,depth+1)?}
+        },
+        .Missing => out.push("missing"),
+        .Atom(text) => {out.push("atom");out.push(text.clone())},
+        .Ident {name,raw,scopes} => {
+            out.push("ident");out.push(command_name_json(s.names,name));out.push(raw.clone());out.push(std.json.encode(scopes))
+            let rs = parser_ident_resolutions(s,stx)
+            out.push("resolutions:${rs.len()}")
+            for r in rs {
+                match r {
+                    .Namespace(n) => out.push("ns:${command_name_json(s.names,n)}"),
+                    .Decl {name:n,fields} => {out.push("decl:${command_name_json(s.names,n)}");out.push(std.json.encode(fields))},
+                }
+            }
+        },
+    }
+}
+
+priv fn dispatch_request(mut s:State,kind:CompiledKind,stx:u64,g:RuntimeGoal,expected:bool,decl:u64) -> DispatchRequest fails {ElabError} {
+    let scope = dispatch_snapshot(mut s,g.target)?
+    if kind == .Tactic && s.terms.at(g.mvar) is .MVar {id} { scope.lifted = s.tactics.lifted_goals.contains(id) }
+    scope.universes.append_copy(g.params)
+    let key:Vec<str> = []
+    key.push(match kind {.Tactic=>"tactic",.Term=>"term",.Macro=>"macro"})
+    key.push(command_name_json(s.names,decl))
+    dispatch_syntax_key(s,stx,mut key,0)?
+    key.push(command_name_json(s.names,scope.decl));key.push("aux:${scope.aux_index}:${scope.exporting}:${scope.classical}:${scope.lifted}")
+    for a in scope.aux {key.push(command_name_json(s.names,a.info.name))}
+    let a = CommandArena {}
+    let _ = command_term_json(mut a,s,g.target)?
+    key.push(std.json.encode(a.rows));key.push(std.json.encode(g.hidden));key.push(std.json.encode(expected))
+    key.push(command_name_json(s.names,scope.ns));key.push(command_name_json(s.names,scope.quote))
+    key.push("${scope.next_scope}");key.push(command_name_list(s,scope.universes));key.push(command_name_list(s,scope.scoped))
+    for o in scope.opens {
+        match o {
+            .Simple {ns,hiding} => {key.push("open:${command_name_json(s.names,ns)}");key.push(command_name_list(s,hiding))},
+            .Explicit {alias,target} => {key.push("alias:${command_name_json(s.names,alias)}");key.push(command_name_json(s.names,target))},
+        }
+    }
+    for i in 0..scope.options.len() {
+        key.push("opt:${command_name_json(s.names,scope.options.keys_view()[i])}");key.push(scope.options.values_view()[i].clone())
+    }
+    DispatchRequest {kind,key:std.json.encode(key),syntax:stx,closed:g.clone(),scope:move scope,expected,macro_decl:decl}
+}
+
+priv fn dispatch_next(mut s:State,move req:DispatchRequest) -> (u64,u64,Vec<RuntimeResidual>) fails {ElabError} {
+    let cursor = s.tactics.compiled.cursor
+    if cursor < s.tactics.compiled.answers.len() {
+        let a = s.tactics.compiled.answers[cursor]
+        if a.kind!=req.kind || a.key!=req.key || cursor>=s.tactics.compiled.decoded.len() {
+            fail .Unsupported("compiled command replay key mismatch")
+        }
+        s.tactics.compiled.cursor+=1
+        if a.rejection is .Some(text) {fail .Message {text:text.clone(),pos:s.stx[req.syntax].start}}
+        let next = a.next_scope
+        let index = a.aux_index
+        if a.kind != .Macro {
+            // The names that stand for the driver's metavariables stay inside the request.
+            let levels = [n for n in s.tactics.compiled.decoded[cursor].levels if !req.closed.params.contains(n)]
+            let i = levels.len()
+            while i > 0 {
+                i -= 1
+                if !s.terms_elab.level_names.contains(levels[i]) { term_add_star(mut s,levels[i],if i+1 < levels.len() { [levels[i+1]] } else { [] }) }
+            }
+            s.terms_elab.level_names = move levels
+        }
+        if a.logged != "" {
+            s.meta.trail.push(.Logged)
+            s.meta.logged.push((a.logged.clone(),s.stx[req.syntax].start))
+        }
+        let goals = s.tactics.compiled.decoded[cursor].goals.clone()
+        let term = s.tactics.compiled.decoded[cursor].term
+        if a.kind != .Macro {compiled_publish_aux(mut s,cursor,index)?}
+        return (term,next,move goals)
+    }
+    s.tactics.compiled.pending = .Some(move req)
+    fail .Unsupported(COMPILED_SUSPEND)
+}
+
+pub fn compiled_prepare_replay(mut s:State,vm:loeb.rt.Vm,token:u64) fails {ElabError} {
+    compiled_check_token(s,token)?
+    if s.tactics.compiled.cursor!=0 {fail .Unsupported("compiled replay already started")}
+    s.tactics.compiled.decoded.clear()
+    for i in 0..s.tactics.compiled.answers.len() {
+        let kind = s.tactics.compiled.answers[i].kind
+        if s.tactics.compiled.answers[i].rejection.is_some() {s.tactics.compiled.decoded.push(DispatchDecoded {}); continue}
+        if s.tactics.compiled.answers[i].from_worker {
+            let raw = s.tactics.compiled.answers[i].worker_raw.clone()
+            let r = WireRead { data: move raw }
+            let wa = if kind == .Macro { wr_macro_answer(mut r, mut s)? } else { wr_answer(mut r, mut s)? }
+            s.tactics.compiled.decoded.push(DispatchDecoded { term: wa.term, aux: move wa.aux, goals: move wa.goals, levels: move wa.levels })
+            continue
+        }
+        let value = s.tactics.compiled.answers[i].value
+        let out = if kind==.Macro {
+            let known:Map<u64,u64> = Map.new()
+            if value==loeb.rt.Value.Tagged(0) {0u64} else {
+                try {rt_macro_output(mut s,vm,vm.field(value,0)?,known,0)?} catch { _ => fail .Unsupported("invalid saved macro syntax") }
+            }
+        } else {
+            loeb.rt.expr_from_vm_for_kernel(vm,mut s,value) ?? (fail .Unsupported("invalid saved compiled expression"))
+        }
+        let aux = compiled_read_aux(mut s,vm,s.tactics.compiled.answers[i].aux)?
+        let goals = runtime_residuals(mut s,vm,s.tactics.compiled.answers[i].goals)?
+        let levels:Vec<u64> = []
+        if kind != .Macro {
+            try {for n in vm.items(s.tactics.compiled.answers[i].levels)? {levels.push(loeb.rt.name_from_vm(vm,mut s.names,n)?)}}
+            catch { _ => fail .Unsupported("invalid saved universe names") }
+        }
+        s.tactics.compiled.decoded.push(DispatchDecoded {term:out,aux:move aux,goals:move goals,levels:move levels})
+    }
+}
+
+pub fn compiled_service_request(mut s:State,mut vm:loeb.rt.Vm,env:loeb.rt.Value,mut bridge:Bridge,token:u64)
+    needs {std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId} fails {ElabError} {
+    compiled_check_token(s,token)?
+    let .Some(req) = std.mem.take(mut s.tactics.compiled.pending) else {fail .Unsupported("no compiled request")}
+    if s.tactics.compiled.cursor!=s.tactics.compiled.answers.len() {fail .Unsupported("invalid compiled replay cursor")}
+    vm.refused = .None
+    let r = try dispatch_vm_answer(mut s,mut vm,env,req)
+    let (value,ty,next,aux,aux_index,goals,levels,logged) = match move r {
+        .Ok(payload) => payload,
+        .Err(e) => {
+            if e is .Lean {value:err} {
+                let tag = vm.tag(err) ?? std.u64.MAX
+                let msg = try { rt_macro_text(vm,vm.field(err,0)?)? }
+                if (try vm.dec(err,1)).is_err() {
+                    if vm.refused.is_none() { vm.heap_fault = true }
+                    fail .Unsupported("invalid compiled exception ownership")
+                }
+                if vm.refused is .Some(why) {fail .Unsupported(why.clone())}
+                if msg is .Ok(text) {
+                    if tag==4 {fail .Unsupported(text.clone())}
+                    if tag==18 {
+                        s.tactics.compiled.answers.push(DispatchAnswer {key:req.key.clone(),kind:req.kind,value:.Tagged(0),next_scope:0,rejection:.Some(text.clone())})
+                        return
+                    }
+                }
+                vm.heap_fault = true
+                fail .Unsupported("unrepresentable compiled exception")
+            }
+            if vm.refused.is_none() && !(e is .Timeout) { vm.heap_fault = true }
+            fail compiled_tactic_error(vm,e)
+        },
+    }
+    let checked = try {
+        if req.kind != .Macro {
+            let result = loeb.rt.expr_from_vm_for_kernel(vm,mut s,value) ?? (fail ElabError.Unsupported("invalid compiled result"))
+            let inferred = loeb.rt.expr_from_vm_for_kernel(vm,mut s,ty) ?? (fail ElabError.Unsupported("invalid compiled result type"))
+            let count = runtime_residuals(mut s,vm,goals)?.len()
+            if count!=0 && (req.kind!=.Tactic || count>1024) {fail ElabError.Unsupported("invalid residual goal count")}
+            let check_ty=if count!=0 {inferred} else if req.expected && req.kind==.Tactic && req.closed.levels.is_empty() {req.closed.target} else {inferred}
+            compiled_check_aux(mut s,mut bridge,vm,aux,check_ty,result)?
+        } else if next <= req.scope.next_scope {fail ElabError.Unsupported("invalid macro scope counter")}
+    }
+    if (try vm.dec(ty,1)).is_err() {
+        if vm.refused.is_none() { vm.heap_fault = true }
+        fail .Unsupported("invalid compiled type ownership")
+    }
+    if checked is .Err(e) {
+        if (try vm.dec(levels,1)).is_err() { if vm.refused.is_none() { vm.heap_fault = true }; fail .Unsupported("invalid compiled universe ownership") }
+        if (try vm.dec(goals,1)).is_err() { if vm.refused.is_none() { vm.heap_fault = true }; fail .Unsupported("invalid compiled goal ownership") }
+        if (try vm.dec(aux,1)).is_err() { if vm.refused.is_none() { vm.heap_fault = true }; fail .Unsupported("invalid compiled auxiliary ownership") }
+        if (try vm.dec(value,1)).is_err() { if vm.refused.is_none() { vm.heap_fault = true }; fail .Unsupported("invalid compiled result ownership") }
+        if vm.refused.is_none() && e is .Unsupported { what } && what.starts_with("invalid ") { vm.heap_fault = true }
+        fail e.clone()
+    }
+    s.tactics.compiled.answers.push(DispatchAnswer {key:req.key.clone(),kind:req.kind,value,next_scope:next,aux,aux_index,goals,levels,logged:move logged})
+}
+
+pub fn compiled_service_worker_request(mut s:State,mut w:NativeWorker,mut bridge:Bridge,token:u64)
+    needs {std.sys.Process,std.os.Libc} fails {ElabError} {
+    compiled_check_token(s,token)?
+    let .Some(req) = std.mem.take(mut s.tactics.compiled.pending) else {fail .Unsupported("no compiled request")}
+    if s.tactics.compiled.cursor!=s.tactics.compiled.answers.len() {fail .Unsupported("invalid compiled replay cursor")}
+    let buf = WireWrite {}
+    if req.kind == .Macro {
+        ww_u8(mut buf, WORKER_OP_RUN_MACRO)
+        ww_scope(mut buf, s, req.scope)?
+        ww_name(mut buf, s.names, req.macro_decl)
+        ww_syntax(mut buf, s, req.syntax, 0)?
+    } else {
+        ww_u8(mut buf, WORKER_OP_RUN_REGISTERED)
+        ww_expr(mut buf, s, req.closed.target)?
+        ww_u32(mut buf, req.closed.hidden.len().to_u32())
+        for h in req.closed.hidden { ww_u8(mut buf, if h { 1 } else { 0 }) }
+        ww_scope(mut buf, s, req.scope)?
+        ww_syntax(mut buf, s, req.syntax, 0)?
+        ww_u8(mut buf, if req.kind == .Term { 1 } else { 0 })
+        ww_u8(mut buf, if req.expected { 1 } else { 0 })
+    }
+    let reply = worker_rpc(mut w, buf.buf)?
+    let r = WireRead { data: reply.clone() }
+    let status = wr_u8(mut r)?
+    if status == 1 {
+        let tag = wr_u8(mut r)?
+        let msg = wr_str(mut r)?
+        if tag == 18 {
+            s.tactics.compiled.answers.push(DispatchAnswer {key:req.key.clone(),kind:req.kind,value:.Tagged(0),next_scope:0,rejection:.Some(move msg),from_worker:true})
+            return
+        }
+        fail .Unsupported(move msg)
+    }
+    if status != 0 { fail .Unsupported("native worker: invalid reply status") }
+    let raw = reply.slice(1, reply.len())
+    let wa = if req.kind == .Macro { wr_macro_answer(mut r, mut s)? } else { wr_answer(mut r, mut s)? }
+    if req.kind != .Macro {
+        if !wa.goals.is_empty() && req.kind != .Tactic { fail .Unsupported("invalid residual goal count") }
+        let check_ty = if !wa.goals.is_empty() { wa.ty } else if req.expected && req.kind == .Tactic && req.closed.levels.is_empty() { req.closed.target } else { wa.ty }
+        compiled_check_aux_decoded(mut s, mut bridge, wa.aux, check_ty, wa.term)?
+    } else if wa.next_scope <= req.scope.next_scope {
+        fail .Unsupported("invalid macro scope counter")
+    }
+    s.tactics.compiled.answers.push(DispatchAnswer {
+        key:req.key.clone(),kind:req.kind,value:.Tagged(0),next_scope:wa.next_scope,
+        aux_index:wa.aux_index,logged:move wa.logged,from_worker:true,worker_raw:move raw,
+    })
+}
+
+pub fn run_lean_term(mut s:State,stx:u64,expected:Option<u64>) -> u64 fails {ElabError} {
+    let ty = expected ?? s.terms.mk(.Sort {level:0})
+    let hole = mk_mvar(mut s,ty,.SyntheticOpaque,0)?
+    let g = close_runtime_goal(mut s,hole)?
+    let req = dispatch_request(mut s,.Term,stx,g,expected.is_some(),0)?
+    let (closed,_,_) = dispatch_next(mut s,move req)?
+    let value = open_runtime_result(mut s,g,closed)?
+    if !unify_runtime_levels(mut s,g,closed)? {
+        fail .Unsupported("compiled term changes the type of its context")
+    }
+    value
+}
+
+pub fn run_command_macro(mut s:State,decl:u64,stx:u64) -> Option<u64> fails {ElabError} {
+    let g = RuntimeGoal {mvar:0,ctx:0,target:s.terms.mk(.Sort {level:0}),hidden:[],args:[]}
+    let req = dispatch_request(mut s,.Macro,stx,g,false,decl)?
+    let (out,next,_) = dispatch_next(mut s,move req)?
+    if out==0 {return .None}
+    s.parser.registry.scope = next-1
+    .Some(out)
+}

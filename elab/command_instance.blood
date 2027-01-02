@@ -1,0 +1,190 @@
+namespace loeb.elab
+
+priv fn command_is_proof(mut s: State, t: u64) -> bool fails { ElabError } {
+    let ty = infer_type(mut s, t)?
+    let sort = whnf(mut s, infer_type(mut s, ty)?, .SemiReducible)?
+    s.terms.at(sort) is .Sort(0)
+}
+
+priv fn command_type_former(mut s: State, t: u64) -> bool fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let ty = infer_type(mut s, t)?
+    loop {
+        ty = whnf(mut s, ty, .SemiReducible)?
+        if s.terms.at(ty) is .Pi { name, info, ty: d, body } {
+            let x = s.push_local(LocalDecl { name, info, ty: d })
+            ty = s.terms.instantiate(body, [x])
+        } else { return s.terms.at(ty) is .Sort(_) }
+    }
+    false
+}
+
+/// Lean.Elab.Command.NameGen.winnowExpr discards proofs and universe arguments.
+priv fn command_winnow(mut s: State, t: u64) -> u64 fails { ElabError } {
+    s.tick()?
+    let blank = s.terms.mk(.BVar(0))
+    if command_is_proof(mut s, t)? { return blank }
+    match s.terms.at(t) {
+        .Const { name, .. } => s.terms.mk(.Const { name, levels: 0 }),
+        .App { .. } => {
+            let head = s.terms.head(t)
+            let args = s.terms.args(t)
+            if s.terms.at(head) is .Const { name,.. } && s.env.projections.get_cloned(name) is .Some(p) && args.len() == p.nparams+1 {
+                let field = s.names.str(0,s.names.last(name))
+                if s.env.structures.get_view(p.strukt) is .Some(info) && info.subobjects.contains(field) {
+                    return command_winnow(mut s,args[p.nparams])?
+                }
+            }
+            let f = command_winnow(mut s, head)?
+            let ty = infer_type(mut s, head)?
+            for arg in args {
+                ty = whnf(mut s, ty, .Irreducible)?
+                let .Pi { info, body, .. } = s.terms.at(ty) else { fail .Unsupported("instance name argument telescope") }
+                if (info == .Default || (!(s.terms.at(arg) is .Sort(_)) && command_type_former(mut s, arg)?)) && !command_is_proof(mut s, arg)? {
+                    let x = command_winnow(mut s, arg)?
+                    f = s.terms.mk(.App { fun: f, arg: x })
+                }
+                ty = s.terms.instantiate(body, [arg])
+            }
+            f
+        },
+        .Pi { name, info, ty, body } => {
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let d = if s.terms.facts_of(body).loose != 0 { blank } else { command_winnow(mut s, ty)? }
+            let x = s.push_local(LocalDecl { name, info, ty })
+            let b = command_winnow(mut s, s.terms.instantiate(body, [x]))?
+            s.terms.mk(.Pi { name, info, ty: d, body: b })
+        },
+        .Lam {name,ty,info,body} => {
+            let reduced = instance_eta(s.terms,t)
+            if reduced != t { return command_winnow(mut s,reduced)? }
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let x = s.push_local(LocalDecl {name,ty,info})
+            command_winnow(mut s,s.terms.instantiate(body,[x]))?
+        },
+        .Let { value, body, .. } => command_winnow(mut s, s.terms.instantiate(body, [value]))?,
+        // Expr.isType is true for every `Type u`.
+        .Sort(u) => {
+            let level = if u == 0 { 0 } else if s.terms.level_at(u) is .Succ(_) { s.terms.level(.Succ(0)) } else { s.terms.level(.Param(s.name("u"))) }
+            s.terms.mk(.Sort(level))
+        },
+        _ => blank,
+    }
+}
+
+priv struct CommandNameGen { seen: Set<u64> = Set.new(), local: bool = false, scoped: bool = false }
+
+priv fn command_project(ns: Names, name: u64) -> u64 {
+    let root = name
+    while ns.parent(root) != 0 { root = ns.parent(root) }
+    root
+}
+
+priv fn command_local_project(s: State, n: u64) -> bool {
+    let .Some(loc) = module_imported(s,n) else { return true }
+    // module_visit appends its image and inserts its module name in the same order.
+    let module_name = s.modules.loaded.items_view()[loc.0]
+    command_project(s.names,module_name) == command_project(s.names,s.scope.main_module)
+}
+
+/// String.capitalize, which changes only ASCII letters.
+priv fn command_capitalize(text: str) -> str { command_first_letter(text,97,65) }
+
+/// The text with its first byte moved from the 26 letters at `from` to those at `to`.
+priv fn command_first_letter(text: str, from: u8, to: u8) -> str {
+    if text.is_empty() { return "" }
+    let b = text.byte(0)
+    if b >= 128 || b < from || b >= from+26 { return text.clone() }
+    let out = ""
+    out.push_byte((b-from+to) & 127)
+    out.push(text[1..text.len()])
+    out
+}
+
+/// The constants that the header of an unnamed instance writes, as they appear in its name. Variables,
+/// proofs, quoted names and the namespace itself leave no trace in the name, so they are left out.
+priv fn command_instance_parts(mut s: State, stx: u64, mut out: Vec<str>) fails { ElabError } {
+    if s.stx[stx].node is .Ident { name,.. } {
+        let found = resolve_global(mut s,name)?
+        if found.len() != 1 || found[0].1 != 0 { return }
+        let n = found[0].0
+        let .Some(id) = find_const(mut s,n)? else { return }
+        let ns = s.scope.curr_namespace
+        while ns != 0 { if ns == n { return }; ns = s.names.parent(ns) }
+        if !(s.env.consts[id].kind is .Theorem(_)) { out.push(command_capitalize(s.names.last(term_erase_scopes(s.names,n)))) }
+        return
+    }
+    let kind = term_kind(s,stx)
+    if kind == "Lean.Parser.Term.quotedName" || kind == "Lean.Parser.Term.doubleQuotedName" { return }
+    for c in command_args(s,stx) { command_instance_parts(mut s,c,mut out)? }
+}
+
+priv fn command_base(mut s: State, mut g: CommandNameGen, t: u64, omit: bool) -> str fails { ElabError } {
+    if !g.seen.insert(t) { return "" }
+    match s.terms.at(t) {
+        .Const { name, .. } => {
+            if command_local_project(s,name) { g.local = true }
+            if s.names.has_scopes(name) { g.scoped = true }
+            let text = s.names.last(term_erase_scopes(s.names,name))
+            command_capitalize(text)
+        },
+        .App { fun, arg } => {
+            let x = command_base(mut s, mut g, fun, false)?
+            x.push(command_base(mut s, mut g, arg, false)?)
+            x
+        },
+        .Pi { ty, body, .. } => {
+            let d = command_base(mut s, mut g, ty, false)?
+            if omit && d.is_empty() { return command_base(mut s, mut g, body, true)? }
+            "Forall$d${command_base(mut s, mut g, body, false)?}"
+        },
+        .Sort(u) => if u == 0 { "Prop" } else if s.terms.level_at(u) is .Succ(_) { "Type" } else { "Sort" },
+        _ => "",
+    }
+}
+
+priv fn command_instance_name(mut s: State, ty: u64) -> u64 fails { ElabError } {
+    let t = command_winnow(mut s, instantiate_mvars(mut s, ty)?)?
+    let g = CommandNameGen {}
+    let ns = s.scope.curr_namespace
+    while ns != 0 {
+        if find_const(mut s, ns)?.is_some() {
+            let _ = g.seen.insert(s.terms.mk(.Const { name: ns, levels: 0 }))
+            if command_local_project(s,ns) { g.local = true }
+        }
+        ns = s.names.parent(ns)
+    }
+    let domains: Vec<u64> = []
+    while s.terms.at(t) is .Pi { ty: d, body, .. } { domains.push(d); t = body }
+    let base = "inst${command_base(mut s, mut g, t, false)?}"
+    let suffixes: Vec<str> = []
+    domains.reverse()
+    for d in domains {
+        let part = command_base(mut s, mut g, d, true)?
+        if !part.is_empty() { suffixes.push("Of$part") }
+    }
+    suffixes.reverse()
+    base.push(std.text.join(suffixes, ""))
+    if !g.local {
+        let project = s.names.last(command_project(s.names,s.scope.main_module))
+        if !project.is_empty() {
+            base.push("_")
+            base.push(command_first_letter(project,65,97))
+        }
+    }
+    if g.scoped { return s.names.append(s.scope.curr_namespace, term_fresh_binder_name(mut s,base)) }
+    for failed in s.scope.failed_instances {
+        // Lean gives this name to the first instance and a number to the next one.
+        if failed.0 == s.scope.curr_namespace && failed.1.all({ part => base.contains(part) }) { fail .Unsupported("name of an instance after a failed one: $base") }
+    }
+    let n = s.names.str(s.scope.curr_namespace, base)
+    let i = 0u64
+    while command_lookup(mut s,n)?.is_some() || command_failed_at(mut s,n).is_some() {
+        i += 1
+        n = s.names.str(s.scope.curr_namespace, "${base}_$i")
+    }
+    n
+}

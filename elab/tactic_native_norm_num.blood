@@ -1,0 +1,829 @@
+namespace loeb.elab
+
+// Native Blood implementation of Mathlib's `norm_num` / `norm_num1` tactic.
+//
+// Evaluates polymorphic numeric expressions (`Nat`, `Int`, `Rat`, `Real`, `NNReal`, `ℂ`, `Fin`,
+// `ZMod`, and any `Semiring`/`Ring`/`DivisionRing`/`LinearOrderedField`) directly in compiled
+// Blood using `BigInt`/`NativeRat` and emits Mathlib's own `Mathlib.Meta.NormNum.*` kernel
+// proof terms (`IsNat`, `IsInt`, `IsRat`). Any unsupported expression or extension fails with
+// `ElabError.Unsupported` so `native_arith_tactic` rolls back and falls through to the VM.
+
+priv const NN_MAX_EXP: u64 = 4096
+
+priv enum NormVal {
+    Nat { n: std.bigint.BigInt, raw: u64, proof: u64 },
+    Int { z: std.bigint.BigInt, raw: u64, proof: u64 },
+    Rat { q: NativeRat, raw_n: u64, raw_d: u64, proof: u64 },
+}
+
+priv fn nn_to_int(mut s: State, mut cache: Map<u64, u64>, ty: u64, v: NormVal, stx: u64) -> (std.bigint.BigInt, u64, u64) fails { ElabError } {
+    match v {
+        .Nat { n, raw, proof } => {
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsNat.to_isInt", [("α", ty)], [proof], stx)?
+            let iraw = tactic_constant_app(mut s, "Int.ofNat", [], [raw])?
+            (n.clone(), iraw, pr)
+        },
+        .Int { z, raw, proof } => (z.clone(), raw, proof),
+        .Rat { .. } => fail .Unsupported("native norm_num: rat is not int"),
+    }
+}
+
+priv fn nn_to_rat(mut s: State, mut cache: Map<u64, u64>, ty: u64, v: NormVal, stx: u64) -> (NativeRat, u64, u64, u64) fails { ElabError } {
+    match v {
+        .Nat { .. } | .Int { .. } => {
+            let (z, iraw, ipr) = nn_to_int(mut s, mut cache, ty, v, stx)?
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsInt.to_isRat", [("α", ty)], [ipr], stx)?
+            (nrat_int(z), iraw, native_raw_nat(mut s, nbi_one()), pr)
+        },
+        .Rat { q, raw_n, raw_d, proof } => (NativeRat { num: q.num.clone(), den: q.den.clone() }, raw_n, raw_d, proof),
+    }
+}
+
+priv fn nn_norm_int(mut s: State, mut cache: Map<u64, u64>, ty: u64, z: std.bigint.BigInt, raw: u64, proof: u64, stx: u64) -> NormVal {
+    if !nbi_is_neg(z) {
+        if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsInt.to_isNat", [("α", ty)], [proof], stx)) is .Ok(npr) {
+            return .Nat { n: z.clone(), raw: native_raw_nat(mut s, z), proof: npr }
+        }
+    }
+    .Int { z: z.clone(), raw, proof }
+}
+
+priv fn nn_norm_rat(mut s: State, mut cache: Map<u64, u64>, ty: u64, q: NativeRat, raw_n: u64, raw_d: u64, proof: u64, stx: u64) -> NormVal {
+    if q.den == nbi_one() {
+        if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsRat.to_isInt", [("α", ty)], [proof], stx)) is .Ok(ipr) {
+            return nn_norm_int(mut s, mut cache, ty, q.num, raw_n, ipr, stx)
+        }
+    }
+    .Rat { q: NativeRat { num: q.num.clone(), den: q.den.clone() }, raw_n, raw_d, proof }
+}
+
+/// Evaluate a numeric expression `e : ty` to a certified `IsNat`/`IsInt`/`IsRat` value.
+priv fn nn_eval(mut s: State, mut cache: Map<u64, u64>, e0: u64, stx: u64) -> NormVal fails { ElabError } {
+    s.tick()?
+    let e = instantiate_mvars(mut s, e0)?
+    // Follow local let-bindings (`x := v`).
+    if s.terms.at(e) is .FVar { id } {
+        if s.fvars[id].value is .Some(val) {
+            let inner = nn_eval(mut s, mut cache, val, stx)?
+            return inner
+        }
+        fail .Unsupported("native norm_num: free variable")
+    }
+    // Raw Nat literal.
+    if s.terms.at(e) is .NatLit { id } {
+        let n = std.bigint.BigInt.parse(s.terms.nats.keys_view()[id]) ?? (fail .Unsupported("native norm_num: nat lit"))
+        let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsNat.raw_refl", [], [e], stx)?
+        return .Nat { n, raw: e, proof: pr }
+    }
+    let head = s.terms.head(e)
+    let .Const { name, .. } = s.terms.at(head) else { fail .Unsupported("native norm_num: non-const head") }
+    let fname = s.names.show(name)
+    let a = s.terms.args(e)
+    let k = a.len()
+    let ty = infer_type(mut s, e)?
+
+    // Constants and literals.
+    if fname == "Nat.zero" && k == 0 {
+        let raw = native_raw_nat(mut s, nbi_zero())
+        let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsNat.raw_refl", [], [raw], stx)?
+        return .Nat { n: nbi_zero(), raw, proof: pr }
+    }
+    if fname == "Zero.zero" && k == 2 {
+        let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_zero", [], [ty], stx)?
+        return .Nat { n: nbi_zero(), raw: native_raw_nat(mut s, nbi_zero()), proof: pr }
+    }
+    if fname == "One.one" && k == 2 {
+        let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_one", [], [ty], stx)?
+        return .Nat { n: nbi_one(), raw: native_raw_nat(mut s, nbi_one()), proof: pr }
+    }
+    if fname == "OfNat.ofNat" && k == 3 {
+        let .NatLit { id } = s.terms.at(a[1]) else { fail .Unsupported("native norm_num: non-lit OfNat") }
+        let n = std.bigint.BigInt.parse(s.terms.nats.keys_view()[id]) ?? (fail .Unsupported("native norm_num: ofNat"))
+        if tactic_is_const(mut s, ty, "Nat") {
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsNat.raw_refl", [], [a[1]], stx)?
+            return .Nat { n, raw: a[1], proof: pr }
+        }
+        if n.is_zero() {
+            if tactic_app_of(mut s, a[2], "Zero.toOfNat0", 2).is_some() {
+                if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_zero", [], [ty], stx)) is .Ok(zpr) {
+                    return .Nat { n, raw: a[1], proof: zpr }
+                }
+            }
+            let h = native_mk_app_cached(mut s, mut cache, "Nat.cast_zero", [("R", ty)], [], stx)?
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_ofNat", [("a", e), ("n", a[1])], [ty, h], stx)?
+            return .Nat { n, raw: a[1], proof: pr }
+        }
+        if n == nbi_one() {
+            if tactic_app_of(mut s, a[2], "One.toOfNat1", 2).is_some() {
+                if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_one", [], [ty], stx)) is .Ok(opr) {
+                    return .Nat { n, raw: a[1], proof: opr }
+                }
+            }
+            let h = native_mk_app_cached(mut s, mut cache, "Nat.cast_one", [("R", ty)], [], stx)?
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_ofNat", [("a", e), ("n", a[1])], [ty, h], stx)?
+            return .Nat { n, raw: a[1], proof: pr }
+        }
+        // For non-Nat numerals >= 2 (e.g. `ℝ`, `ℚ`, `ℤ`), try `Nat.cast_ofNat` FIRST to avoid an
+        // expensive failed `rfl` `is_def_eq` unfolding `Real.instAddMonoidWithOne`.
+        if (try native_mk_app_cached(mut s, mut cache, "Nat.cast_ofNat", [("R", ty), ("n", a[1])], [], stx)) is .Ok(h) {
+            if (try native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_ofNat", [("a", e), ("n", a[1])], [ty, h], stx)) is .Ok(pr) {
+                return .Nat { n, raw: a[1], proof: pr }
+            }
+        }
+        let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_ofNat", [("a", e), ("n", a[1])], [ty, 0], stx)?
+        return .Nat { n, raw: a[1], proof: pr }
+    }
+    if fname == "Nat.succ" && k == 1 {
+        let .Nat { n, proof, .. } = nn_eval(mut s, mut cache, a[0], stx)? else { fail .Unsupported("native norm_num: succ") }
+        let c = n.add(nbi_one())
+        let raw = native_raw_nat(mut s, c)
+        let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_natSucc", [("c", raw)], [proof, 0], stx)?
+        return .Nat { n: move c, raw, proof: pr }
+    }
+    if fname == "Int.ofNat" && k == 1 {
+        let .Nat { n, raw, proof } = nn_eval(mut s, mut cache, a[0], stx)? else { fail .Unsupported("native norm_num: Int.ofNat") }
+        let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_intOfNat", [], [proof], stx)?
+        return .Nat { n, raw, proof: pr }
+    }
+    if fname == "Int.negOfNat" && k == 1 {
+        let .Nat { n, raw, proof } = nn_eval(mut s, mut cache, a[0], stx)? else { fail .Unsupported("native norm_num: Int.negOfNat") }
+        let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_negOfNat", [], [a[0], raw, proof], stx)?
+        let z = nbi_neg(n)
+        let zraw = tactic_constant_app(mut s, "Int.negOfNat", [], [raw])?
+        return nn_norm_int(mut s, mut cache, ty, z, zraw, pr, stx)
+    }
+    if fname == "Int.negSucc" && k == 1 {
+        let .Nat { n, .. } = nn_eval(mut s, mut cache, a[0], stx)? else { fail .Unsupported("native norm_num: Int.negSucc") }
+        let mag = n.add(nbi_one())
+        let z = nbi_neg(mag)
+        let zraw = native_raw_int(mut s, z)?
+        let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsInt.raw_refl", [], [zraw], stx)?
+        return .Int { z, raw: zraw, proof: pr }
+    }
+
+    // Casts: Nat.cast, Int.cast, Rat.cast.
+    if fname == "Nat.cast" && k == 3 {
+        let .Nat { n, raw, proof } = nn_eval(mut s, mut cache, a[2], stx)? else { fail .Unsupported("native norm_num: Nat.cast") }
+        let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_natCast", [("R", ty)], [a[2], raw, proof], stx)?
+        return .Nat { n, raw, proof: pr }
+    }
+    if fname == "Int.cast" && k == 3 {
+        let inner = nn_eval(mut s, mut cache, a[2], stx)?
+        match inner {
+            .Nat { n, raw, proof } => {
+                let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_intCast", [("R", ty)], [a[2], raw, proof], stx)?
+                return .Nat { n, raw, proof: pr }
+            },
+            .Int { z, raw, proof } => {
+                let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isintCast", [("R", ty)], [a[2], raw, proof], stx)?
+                return nn_norm_int(mut s, mut cache, ty, z, raw, pr, stx)
+            },
+            _ => fail .Unsupported("native norm_num: Int.cast"),
+        }
+    }
+    if fname == "Rat.cast" && k == 3 {
+        let inner = nn_eval(mut s, mut cache, a[2], stx)?
+        match inner {
+            .Nat { n, raw, proof } => {
+                let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_ratCast", [("R", ty)], [proof], stx)?
+                return .Nat { n, raw, proof: pr }
+            },
+            .Int { z, raw, proof } => {
+                let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_ratCast", [("R", ty)], [proof], stx)?
+                return nn_norm_int(mut s, mut cache, ty, z, raw, pr, stx)
+            },
+            .Rat { q, raw_n, raw_d, proof } => {
+                let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_ratCast", [("R", ty)], [proof], stx)?
+                return nn_norm_rat(mut s, mut cache, ty, q, raw_n, raw_d, pr, stx)
+            },
+        }
+    }
+
+    // Scientific literals (`0.5`, `3.14`, `1e3`).
+    if fname == "OfScientific.ofScientific" && k == 5 {
+        let .Nat { n: m, proof: pm, .. } = nn_eval(mut s, mut cache, a[2], stx)? else { fail .Unsupported("native norm_num: sci m") }
+        let .Nat { n: exp, proof: pe, .. } = nn_eval(mut s, mut cache, a[4], stx)? else { fail .Unsupported("native norm_num: sci e") }
+        if exp > nbi_u64(NN_MAX_EXP) { fail .Unsupported("native norm_num: sci exponent too large") }
+        let ev = exp.to_u64_wrapping().to_u32()
+        if tactic_is_const(mut s, a[3], "Bool.false") {
+            let ten_e = nbi_u64(10).pow(ev)
+            let res = m.mul(ten_e)
+            let raw = native_raw_nat(mut s, res)
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_ofScientific_of_false", [("α", ty), ("n", raw)], [pm, pe, 0], stx)?
+            return .Nat { n: move res, raw, proof: pr }
+        }
+        if tactic_is_const(mut s, a[3], "Bool.true") {
+            let ten_e = nbi_u64(10).pow(ev)
+            let q = nrat_mk(m, ten_e) ?? (fail .Unsupported("native norm_num: sci rat"))
+            let g = nbi_gcd(m, ten_e)
+            let nc = m.div(g) ?? m.clone()
+            let dc = ten_e.div(g) ?? ten_e.clone()
+            let raw_m = native_raw_nat(mut s, m)
+            let raw_10e = native_raw_nat(mut s, ten_e)
+            let raw_nc = native_raw_nat(mut s, nc)
+            let raw_dc = native_raw_nat(mut s, dc)
+            let raw_g = native_raw_nat(mut s, g)
+            let raw_1 = native_raw_nat(mut s, nbi_one())
+            let raw_10 = native_raw_nat(mut s, nbi_u64(10))
+            let nat_ty = meta_const(mut s, "Nat")
+            let ten_ofnat = tactic_constant_app(mut s, "OfNat.ofNat", [0], [nat_ty, raw_10, tactic_constant_app(mut s, "instOfNatNat", [], [raw_10])?])?
+            let ten_e_term = native_mk_app_cached(mut s, mut cache, "HPow.hPow", [("α", nat_ty), ("β", nat_ty), ("γ", nat_ty)], [ten_ofnat, a[4]], stx)?
+            let .Nat { proof: p_ten_pow, .. } = nn_eval(mut s, mut cache, ten_e_term, stx)? else { fail .Unsupported("native norm_num: sci 10^e") }
+            let nnrat_ty = meta_const(mut s, "NNRat")
+            let pm_raw = tactic_constant_app(mut s, "Mathlib.Meta.NormNum.IsNat.raw_refl", [], [raw_m])?
+            let pd_raw = tactic_constant_app(mut s, "Mathlib.Meta.NormNum.IsNat.raw_refl", [], [raw_10e])?
+            let p_m_nat = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_natCast", [("R", nnrat_ty)], [raw_m, raw_m, pm_raw], stx)?
+            let p_m_nn = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsNat.to_isNNRat", [("α", nnrat_ty)], [p_m_nat], stx)?
+            let p_d_nat = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_natCast", [("R", nnrat_ty)], [raw_10e, raw_10e, pd_raw], stx)?
+            let p_d_nn = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsNat.to_isNNRat", [("α", nnrat_ty)], [p_d_nat], stx)?
+            let pred_10e = native_raw_nat(mut s, ten_e.sub(nbi_one()))
+            let p_inv = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNNRat_inv_pos", [("α", nnrat_ty), ("n", pred_10e)], [p_d_nn], stx)?
+            let hmul_nn = native_mk_app_cached(mut s, mut cache, "HMul.hMul", [("α", nnrat_ty), ("β", nnrat_ty), ("γ", nnrat_ty)], [], stx)?
+            let eq_num = native_eq_refl(mut s, tactic_constant_app(mut s, "Nat.mul", [], [raw_m, raw_1])?)?
+            let eq_den = native_eq_refl(mut s, tactic_constant_app(mut s, "Nat.mul", [], [raw_1, raw_10e])?)?
+            let p_mul = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNNRat_mul", [("α", nnrat_ty), ("f", hmul_nn), ("nc", raw_nc), ("dc", raw_dc), ("k", raw_g)], [native_eq_refl(mut s, hmul_nn)?, p_m_nn, p_inv, eq_num, eq_den], stx)?
+            let p_div = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNNRat_div", [("α", nnrat_ty)], [p_mul], stx)?
+            let p_dn = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNNRat_divNat", [], [pm, p_ten_pow, p_div], stx)?
+            let p_cast = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNNRat_nnratCast", [("R", ty)], [p_dn], stx)?
+            let p_sci = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNNRat_ofScientific_of_true", [("α", ty), ("m", a[2]), ("e", a[4])], [p_cast], stx)?
+            let p_rat = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsNNRat.to_isRat", [("α", ty)], [p_sci], stx)?
+            let iraw_n = tactic_constant_app(mut s, "Int.ofNat", [], [raw_nc])?
+            return nn_norm_rat(mut s, mut cache, ty, q, iraw_n, raw_dc, p_rat, stx)
+        }
+        fail .Unsupported("native norm_num: scientific decimal")
+    }
+
+    // Negation: `-a`.
+    if (fname == "Neg.neg" && k == 3) || (fname == "Int.neg" && k == 1) {
+        let arg = a[k - 1]
+        let f_term = if k == 3 { s.terms.apps(head, a.slice(0, 2)) } else { head }
+        let v = nn_eval(mut s, mut cache, arg, stx)?
+        match v {
+            .Nat { .. } | .Int { .. } => {
+                let (z, _, pr) = nn_to_int(mut s, mut cache, ty, v, stx)?
+                let nz = nbi_neg(z)
+                let raw = native_raw_int(mut s, nz)?
+                let out = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_neg", [("α", ty), ("f", f_term), ("b", raw)], [0, pr, 0], stx)?
+                return nn_norm_int(mut s, mut cache, ty, nz, raw, out, stx)
+            },
+            .Rat { q, raw_d, proof, .. } => {
+                let nq = nrat_neg(q)
+                let rn = native_raw_int(mut s, nq.num)?
+                let out = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_neg", [("α", ty), ("f", f_term), ("n'", rn)], [0, proof, 0], stx)?
+                return nn_norm_rat(mut s, mut cache, ty, nq, rn, raw_d, out, stx)
+            },
+        }
+    }
+
+    // Multiplicative inverse: `a⁻¹`.
+    if fname == "Inv.inv" && k == 3 {
+        let v = nn_eval(mut s, mut cache, a[2], stx)?
+        return nn_eval_inv(mut s, mut cache, ty, v, stx)?
+    }
+
+    // Absolute value: `Int.natAbs`, `abs`.
+    if fname == "Int.natAbs" && k == 1 {
+        let v = nn_eval(mut s, mut cache, a[0], stx)?
+        match v {
+            .Nat { n, raw, proof } => {
+                let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_natAbs_pos", [], [proof], stx)?
+                return .Nat { n, raw, proof: pr }
+            },
+            .Int { z, proof, .. } => {
+                let n = nbi_abs(z)
+                let raw = native_raw_nat(mut s, n)
+                let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_natAbs_neg", [], [proof], stx)?
+                return .Nat { n, raw, proof: pr }
+            },
+            _ => fail .Unsupported("native norm_num: natAbs"),
+        }
+    }
+
+    // Addition: `a + b`.
+    if (fname == "HAdd.hAdd" && k == 6) || (fname == "Add.add" && k == 4) || (fname == "Nat.add" && k == 2) || (fname == "Int.add" && k == 2) {
+        let f_term = s.terms.apps(head, a.slice(0, k - 2))
+        let va = nn_eval(mut s, mut cache, a[k - 2], stx)?
+        let vb = nn_eval(mut s, mut cache, a[k - 1], stx)?
+        return nn_eval_add(mut s, mut cache, ty, f_term, va, vb, stx)?
+    }
+
+    // Subtraction: `a - b`.
+    if (fname == "HSub.hSub" && k == 6) || (fname == "Sub.sub" && k == 4) || (fname == "Nat.sub" && k == 2) || (fname == "Int.sub" && k == 2) {
+        let va = nn_eval(mut s, mut cache, a[k - 2], stx)?
+        let vb = nn_eval(mut s, mut cache, a[k - 1], stx)?
+        if tactic_is_const(mut s, ty, "Nat") {
+            let (.Nat { n: na, proof: pa, .. }, .Nat { n: nb, proof: pb, .. }) = (va, vb) else { fail .Unsupported("native norm_num: nat sub") }
+            let c = if na < nb { nbi_zero() } else { na.sub(nb) }
+            let raw = native_raw_nat(mut s, c)
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_natSub", [("c", raw)], [pa, pb, 0], stx)?
+            return .Nat { n: move c, raw, proof: pr }
+        }
+        let f_term = s.terms.apps(head, a.slice(0, k - 2))
+        return nn_eval_sub(mut s, mut cache, ty, f_term, va, vb, stx)?
+    }
+
+    // Multiplication: `a * b`.
+    if (fname == "HMul.hMul" && k == 6) || (fname == "Mul.mul" && k == 4) || (fname == "Nat.mul" && k == 2) || (fname == "Int.mul" && k == 2) {
+        let f_term = s.terms.apps(head, a.slice(0, k - 2))
+        let va = nn_eval(mut s, mut cache, a[k - 2], stx)?
+        let vb = nn_eval(mut s, mut cache, a[k - 1], stx)?
+        return nn_eval_mul(mut s, mut cache, ty, f_term, va, vb, stx)?
+    }
+
+    // Division: `a / b`.
+    if (fname == "HDiv.hDiv" && k == 6) || (fname == "Div.div" && k == 4) || (fname == "Nat.div" && k == 2) {
+        let lhs = a[k - 2]
+        let rhs = a[k - 1]
+        let va = nn_eval(mut s, mut cache, lhs, stx)?
+        let vb = nn_eval(mut s, mut cache, rhs, stx)?
+        if tactic_is_const(mut s, ty, "Nat") {
+            let (.Nat { n: na, proof: pa, .. }, .Nat { n: nb, proof: pb, .. }) = (va, vb) else { fail .Unsupported("native norm_num: nat div") }
+            let c = if nb.is_zero() { nbi_zero() } else { na.div(nb) ?? nbi_zero() }
+            let raw = native_raw_nat(mut s, c)
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_natDiv", [("c", raw)], [pa, pb, 0], stx)?
+            return .Nat { n: move c, raw, proof: pr }
+        }
+        // DivisionRing: evaluate `a * b⁻¹` and apply `isRat_div`.
+        let inv_b = nn_eval_inv(mut s, mut cache, ty, vb, stx)?
+        let u = native_type_u(mut s, ty)?
+        let hm_ty = tactic_constant_app(mut s, "HMul", [u, u, u], [ty, ty, ty])?
+        let .Some(hm_inst) = native_synth_cached(mut s, mut cache, hm_ty)? else { fail .Unsupported("native norm_num: div HMul") }
+        let mul_f = tactic_constant_app(mut s, "HMul.hMul", [u, u, u], [ty, ty, ty, hm_inst])?
+        let prod = nn_eval_mul(mut s, mut cache, ty, mul_f, va, inv_b, stx)?
+        let (q, rn, rd, pr_prod) = nn_to_rat(mut s, mut cache, ty, prod, stx)?
+        let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_div", [("α", ty), ("a", lhs), ("b", rhs)], [pr_prod], stx)?
+        return nn_norm_rat(mut s, mut cache, ty, q, rn, rd, pr, stx)
+    }
+
+    // Modulo: `a % b` on `Nat`.
+    if ((fname == "HMod.hMod" && k == 6) || (fname == "Mod.mod" && k == 4) || (fname == "Nat.mod" && k == 2)) && tactic_is_const(mut s, ty, "Nat") {
+        let va = nn_eval(mut s, mut cache, a[k - 2], stx)?
+        let vb = nn_eval(mut s, mut cache, a[k - 1], stx)?
+        let (.Nat { n: na, proof: pa, .. }, .Nat { n: nb, proof: pb, .. }) = (va, vb) else { fail .Unsupported("native norm_num: nat mod") }
+        let c = if nb.is_zero() { na.clone() } else { na.rem(nb) ?? na.clone() }
+        let raw = native_raw_nat(mut s, c)
+        let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_natMod", [("c", raw)], [pa, pb, 0], stx)?
+        return .Nat { n: move c, raw, proof: pr }
+    }
+
+    // Power: `a ^ b` (`b : Nat` or `b : Int`).
+    if (fname == "HPow.hPow" && k == 6) || (fname == "Pow.pow" && k == 5) || (fname == "Nat.pow" && k == 2) || (fname == "Int.pow" && k == 2) {
+        let base_e = a[k - 2]
+        let exp_e = a[k - 1]
+        let exp_ty = infer_type(mut s, exp_e)?
+        if tactic_is_const(mut s, exp_ty, "Nat") {
+            let f_term = s.terms.apps(head, a.slice(0, k - 2))
+            let va = nn_eval(mut s, mut cache, base_e, stx)?
+            let .Nat { n: b, proof: pb, .. } = nn_eval(mut s, mut cache, exp_e, stx)? else { fail .Unsupported("native norm_num: pow exp") }
+            if b > nbi_u64(NN_MAX_EXP) { fail .Unsupported("native norm_num: exponent too large") }
+            let bv = b.to_u64_wrapping().to_u32()
+            return nn_eval_pow(mut s, mut cache, ty, f_term, va, bv, pb, stx)?
+        }
+        if tactic_is_const(mut s, exp_ty, "Int") {
+            let va = nn_eval(mut s, mut cache, base_e, stx)?
+            let vb = nn_eval(mut s, mut cache, exp_e, stx)?
+            let u = native_type_u(mut s, ty)?
+            let nat_ty = meta_const(mut s, "Nat")
+            let hp_ty = tactic_constant_app(mut s, "HPow", [u, 0, u], [ty, nat_ty, ty])?
+            let .Some(hp_inst) = native_synth_cached(mut s, mut cache, hp_ty)? else { fail .Unsupported("native norm_num: zpow HPow") }
+            let pow_f = tactic_constant_app(mut s, "HPow.hPow", [u, 0, u], [ty, nat_ty, ty, hp_inst])?
+            match vb {
+                .Nat { n: b, raw: braw, proof: pb } => {
+                    if b > nbi_u64(NN_MAX_EXP) { fail .Unsupported("native norm_num: zpow exponent too large") }
+                    let pnb = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsNat.raw_refl", [], [braw], stx)?
+                    let pow_res = nn_eval_pow(mut s, mut cache, ty, pow_f, va, b.to_u64_wrapping().to_u32(), pnb, stx)?
+                    let (q, rn, rd, pr_pow) = nn_to_rat(mut s, mut cache, ty, pow_res, stx)?
+                    let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_zpow_pos", [("α", ty)], [pb, pr_pow], stx)?
+                    return nn_norm_rat(mut s, mut cache, ty, q, rn, rd, pr, stx)
+                },
+                .Int { z: b, proof: pb, .. } if nbi_is_neg(b) => {
+                    let mag = nbi_neg(b)
+                    if mag > nbi_u64(NN_MAX_EXP) { fail .Unsupported("native norm_num: zpow neg exponent too large") }
+                    let braw = native_raw_nat(mut s, mag)
+                    let pnb = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.IsNat.raw_refl", [], [braw], stx)?
+                    let pow_res = nn_eval_pow(mut s, mut cache, ty, pow_f, va, mag.to_u64_wrapping().to_u32(), pnb, stx)?
+                    let inv_res = nn_eval_inv(mut s, mut cache, ty, pow_res, stx)?
+                    let (q, rn, rd, pr_inv) = nn_to_rat(mut s, mut cache, ty, inv_res, stx)?
+                    let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_zpow_neg", [("α", ty)], [pb, pr_inv], stx)?
+                    return nn_norm_rat(mut s, mut cache, ty, q, rn, rd, pr, stx)
+                },
+                _ => fail .Unsupported("native norm_num: zpow"),
+            }
+        }
+    }
+
+    // Unfold transparent non-recursive `abbrev`s / reducible definitions if present.
+    let reduced = whnf(mut s, e, .Reducible)?
+    if reduced != e { return nn_eval(mut s, mut cache, reduced, stx)? }
+
+    fail .Unsupported("native norm_num: expr $fname")
+}
+
+priv fn nn_eval_inv(mut s: State, mut cache: Map<u64, u64>, ty: u64, v: NormVal, stx: u64) -> NormVal fails { ElabError } {
+    match v {
+        .Nat { n, proof, .. } if n.is_zero() => {
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_inv_zero", [("α", ty)], [proof], stx)?
+            .Nat { n: nbi_zero(), raw: native_raw_nat(mut s, nbi_zero()), proof: pr }
+        },
+        .Nat { n, proof, .. } if n == nbi_one() => {
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_inv_one", [("α", ty)], [proof], stx)?
+            .Nat { n: nbi_one(), raw: native_raw_nat(mut s, nbi_one()), proof: pr }
+        },
+        .Int { z, proof, .. } if z == nbi_neg(nbi_one()) => {
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_inv_neg_one", [("α", ty)], [proof], stx)?
+            .Int { z: z.clone(), raw: native_raw_int(mut s, z)?, proof: pr }
+        },
+        _ => {
+            let (q, _, _, pr_rat) = nn_to_rat(mut s, mut cache, ty, v, stx)?
+            if q.num.is_zero() { fail .Unsupported("native norm_num: inv zero rat") }
+            let inv_q = nrat_inv(q) ?? (fail .Unsupported("native norm_num: inv 0"))
+            let mag = nbi_abs(q.num)
+            let pred = native_raw_nat(mut s, mag.sub(nbi_one()))
+            let lemma = if nbi_is_pos(q.num) { "Mathlib.Meta.NormNum.isRat_inv_pos" } else { "Mathlib.Meta.NormNum.isRat_inv_neg" }
+            let pr = native_mk_app_cached(mut s, mut cache, lemma, [("α", ty), ("n", pred)], [pr_rat], stx)?
+            let rn = native_raw_int(mut s, inv_q.num)?
+            let rd = native_raw_nat(mut s, inv_q.den)
+            nn_norm_rat(mut s, mut cache, ty, inv_q, rn, rd, pr, stx)
+        },
+    }
+}
+
+priv fn nn_eval_add(mut s: State, mut cache: Map<u64, u64>, ty: u64, f_term: u64, va: NormVal, vb: NormVal, stx: u64) -> NormVal fails { ElabError } {
+    match (va, vb) {
+        (.Nat { n: a, proof: pa, .. }, .Nat { n: b, proof: pb, .. }) => {
+            let c = a.add(b)
+            let raw = native_raw_nat(mut s, c)
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_add", [("α", ty), ("f", f_term), ("c", raw)], [0, pa, pb, 0], stx)?
+            .Nat { n: move c, raw, proof: pr }
+        },
+        (.Rat { .. }, _) | (_, .Rat { .. }) => {
+            let (qa, _, _, pa) = nn_to_rat(mut s, mut cache, ty, va, stx)?
+            let (qb, _, _, pb) = nn_to_rat(mut s, mut cache, ty, vb, stx)?
+            let raw_num = qa.num.mul(qb.den).add(qb.num.mul(qa.den))
+            let raw_den = qa.den.mul(qb.den)
+            let k = nbi_gcd(raw_num, raw_den)
+            let nc = if k.is_zero() { nbi_zero() } else { raw_num.div(k) ?? raw_num.clone() }
+            let dc = if k.is_zero() { nbi_one() } else { raw_den.div(k) ?? raw_den.clone() }
+            let k_val = if k.is_zero() { raw_den.clone() } else { k.clone() }
+            let rn = native_raw_int(mut s, nc)?
+            let rd = native_raw_nat(mut s, dc)
+            let rk = native_raw_nat(mut s, k_val)
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_add",
+                [("α", ty), ("f", f_term), ("nc", rn), ("dc", rd), ("k", rk)], [0, pa, pb, 0, 0], stx)?
+            nn_norm_rat(mut s, mut cache, ty, NativeRat { num: move nc, den: move dc }, rn, rd, pr, stx)
+        },
+        _ => {
+            let (za, _, pa) = nn_to_int(mut s, mut cache, ty, va, stx)?
+            let (zb, _, pb) = nn_to_int(mut s, mut cache, ty, vb, stx)?
+            let c = za.add(zb)
+            let raw = native_raw_int(mut s, c)?
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_add", [("α", ty), ("f", f_term), ("c", raw)], [0, pa, pb, 0], stx)?
+            nn_norm_int(mut s, mut cache, ty, c, raw, pr, stx)
+        },
+    }
+}
+
+priv fn nn_eval_sub(mut s: State, mut cache: Map<u64, u64>, ty: u64, f_term: u64, va: NormVal, vb: NormVal, stx: u64) -> NormVal fails { ElabError } {
+    match (va, vb) {
+        (.Rat { .. }, _) | (_, .Rat { .. }) => {
+            let (qa, _, _, pa) = nn_to_rat(mut s, mut cache, ty, va, stx)?
+            let (qb, _, _, pb) = nn_to_rat(mut s, mut cache, ty, vb, stx)?
+            let raw_num = qa.num.mul(qb.den).sub(qb.num.mul(qa.den))
+            let raw_den = qa.den.mul(qb.den)
+            let k = nbi_gcd(raw_num, raw_den)
+            let nc = if k.is_zero() { nbi_zero() } else { raw_num.div(k) ?? raw_num.clone() }
+            let dc = if k.is_zero() { nbi_one() } else { raw_den.div(k) ?? raw_den.clone() }
+            let k_val = if k.is_zero() { raw_den.clone() } else { k.clone() }
+            let rn = native_raw_int(mut s, nc)?
+            let rd = native_raw_nat(mut s, dc)
+            let rk = native_raw_nat(mut s, k_val)
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_sub",
+                [("α", ty), ("f", f_term), ("nc", rn), ("dc", rd), ("k", rk)], [0, pa, pb, 0, 0], stx)?
+            nn_norm_rat(mut s, mut cache, ty, NativeRat { num: move nc, den: move dc }, rn, rd, pr, stx)
+        },
+        _ => {
+            let (za, _, pa) = nn_to_int(mut s, mut cache, ty, va, stx)?
+            let (zb, _, pb) = nn_to_int(mut s, mut cache, ty, vb, stx)?
+            let c = za.sub(zb)
+            let raw = native_raw_int(mut s, c)?
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_sub", [("α", ty), ("f", f_term), ("c", raw)], [0, pa, pb, 0], stx)?
+            nn_norm_int(mut s, mut cache, ty, c, raw, pr, stx)
+        },
+    }
+}
+
+priv fn nn_eval_mul(mut s: State, mut cache: Map<u64, u64>, ty: u64, f_term: u64, va: NormVal, vb: NormVal, stx: u64) -> NormVal fails { ElabError } {
+    match (va, vb) {
+        (.Nat { n: a, proof: pa, .. }, .Nat { n: b, proof: pb, .. }) => {
+            let c = a.mul(b)
+            let raw = native_raw_nat(mut s, c)
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_mul", [("α", ty), ("f", f_term), ("c", raw)], [0, pa, pb, 0], stx)?
+            .Nat { n: move c, raw, proof: pr }
+        },
+        (.Rat { .. }, _) | (_, .Rat { .. }) => {
+            let (qa, _, _, pa) = nn_to_rat(mut s, mut cache, ty, va, stx)?
+            let (qb, _, _, pb) = nn_to_rat(mut s, mut cache, ty, vb, stx)?
+            let raw_num = qa.num.mul(qb.num)
+            let raw_den = qa.den.mul(qb.den)
+            let k = nbi_gcd(raw_num, raw_den)
+            let nc = if k.is_zero() { nbi_zero() } else { raw_num.div(k) ?? raw_num.clone() }
+            let dc = if k.is_zero() { nbi_one() } else { raw_den.div(k) ?? raw_den.clone() }
+            let k_val = if k.is_zero() { raw_den.clone() } else { k.clone() }
+            let rn = native_raw_int(mut s, nc)?
+            let rd = native_raw_nat(mut s, dc)
+            let rk = native_raw_nat(mut s, k_val)
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_mul",
+                [("α", ty), ("f", f_term), ("nc", rn), ("dc", rd), ("k", rk)], [0, pa, pb, 0, 0], stx)?
+            nn_norm_rat(mut s, mut cache, ty, NativeRat { num: move nc, den: move dc }, rn, rd, pr, stx)
+        },
+        _ => {
+            let (za, _, pa) = nn_to_int(mut s, mut cache, ty, va, stx)?
+            let (zb, _, pb) = nn_to_int(mut s, mut cache, ty, vb, stx)?
+            let c = za.mul(zb)
+            let raw = native_raw_int(mut s, c)?
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_mul", [("α", ty), ("f", f_term), ("c", raw)], [0, pa, pb, 0], stx)?
+            nn_norm_int(mut s, mut cache, ty, c, raw, pr, stx)
+        },
+    }
+}
+
+priv fn nn_eval_pow(mut s: State, mut cache: Map<u64, u64>, ty: u64, f_term: u64, va: NormVal, bv: u32, pb: u64, stx: u64) -> NormVal fails { ElabError } {
+    match va {
+        .Nat { n: a, proof: pa, .. } => {
+            let c = a.pow(bv)
+            let raw = native_raw_nat(mut s, c)
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_pow", [("α", ty), ("f", f_term), ("c", raw)], [0, pa, pb, 0], stx)?
+            .Nat { n: move c, raw, proof: pr }
+        },
+        .Int { z: a, proof: pa, .. } => {
+            let c = a.pow(bv)
+            let raw = native_raw_int(mut s, c)?
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_pow", [("α", ty), ("f", f_term), ("c", raw)], [0, pa, pb, 0], stx)?
+            nn_norm_int(mut s, mut cache, ty, c, raw, pr, stx)
+        },
+        .Rat { q, proof: pa, .. } => {
+            let cn = q.num.pow(bv)
+            let cd = q.den.pow(bv)
+            let rn = native_raw_int(mut s, cn)?
+            let rd = native_raw_nat(mut s, cd)
+            let pr = native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_pow", [("α", ty), ("f", f_term), ("cn", rn), ("cd", rd)], [0, pa, pb, 0, 0], stx)?
+            nn_norm_rat(mut s, mut cache, ty, NativeRat { num: move cn, den: move cd }, rn, rd, pr, stx)
+        },
+    }
+}
+
+// ------------------------------------------------------------ propositions
+
+priv fn nn_eval_eq(mut s: State, mut cache: Map<u64, u64>, ty: u64, a: u64, b: u64, stx: u64) -> (bool, u64) fails { ElabError } {
+    let va = nn_eval(mut s, mut cache, a, stx)?
+    let vb = nn_eval(mut s, mut cache, b, stx)?
+    match (va, vb) {
+        (.Nat { n: na, proof: pa, .. }, .Nat { n: nb, proof: pb, .. }) => {
+            if na == nb { (true, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_eq_true", [("α", ty)], [pa, pb], stx)?) }
+            else { (false, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_eq_false", [("α", ty)], [pa, pb, 0], stx)?) }
+        },
+        (.Rat { .. }, _) | (_, .Rat { .. }) => {
+            let (qa, _, _, pa) = nn_to_rat(mut s, mut cache, ty, va, stx)?
+            let (qb, _, _, pb) = nn_to_rat(mut s, mut cache, ty, vb, stx)?
+            if nrat_eq(qa, qb) { (true, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_eq_true", [("α", ty)], [pa, pb], stx)?) }
+            else { (false, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_eq_false", [("α", ty)], [pa, pb, 0], stx)?) }
+        },
+        _ => {
+            let (za, _, pa) = nn_to_int(mut s, mut cache, ty, va, stx)?
+            let (zb, _, pb) = nn_to_int(mut s, mut cache, ty, vb, stx)?
+            if za == zb { (true, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_eq_true", [("α", ty)], [pa, pb], stx)?) }
+            else { (false, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_eq_false", [("α", ty)], [pa, pb, 0], stx)?) }
+        },
+    }
+}
+
+priv fn nn_eval_le(mut s: State, mut cache: Map<u64, u64>, ty: u64, a: u64, b: u64, stx: u64) -> (bool, u64) fails { ElabError } {
+    let va = nn_eval(mut s, mut cache, a, stx)?
+    let vb = nn_eval(mut s, mut cache, b, stx)?
+    match (va, vb) {
+        (.Nat { n: na, proof: pa, .. }, .Nat { n: nb, proof: pb, .. }) => {
+            if na <= nb { (true, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_le_true", [("α", ty)], [pa, pb, 0], stx)?) }
+            else { (false, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_le_false", [("α", ty)], [pa, pb, 0], stx)?) }
+        },
+        (.Rat { .. }, _) | (_, .Rat { .. }) => {
+            let (qa, _, _, pa) = nn_to_rat(mut s, mut cache, ty, va, stx)?
+            let (qb, _, _, pb) = nn_to_rat(mut s, mut cache, ty, vb, stx)?
+            if !(nrat_cmp(qa, qb) is .Greater) { (true, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_le_true", [("α", ty)], [pa, pb, 0], stx)?) }
+            else { (false, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_le_false", [("α", ty)], [pa, pb, 0], stx)?) }
+        },
+        _ => {
+            let (za, _, pa) = nn_to_int(mut s, mut cache, ty, va, stx)?
+            let (zb, _, pb) = nn_to_int(mut s, mut cache, ty, vb, stx)?
+            if za <= zb { (true, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_le_true", [("α", ty)], [pa, pb, 0], stx)?) }
+            else { (false, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_le_false", [("α", ty)], [pa, pb, 0], stx)?) }
+        },
+    }
+}
+
+priv fn nn_eval_lt(mut s: State, mut cache: Map<u64, u64>, ty: u64, a: u64, b: u64, stx: u64) -> (bool, u64) fails { ElabError } {
+    let va = nn_eval(mut s, mut cache, a, stx)?
+    let vb = nn_eval(mut s, mut cache, b, stx)?
+    match (va, vb) {
+        (.Nat { n: na, proof: pa, .. }, .Nat { n: nb, proof: pb, .. }) => {
+            if na < nb { (true, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_lt_true", [("α", ty)], [pa, pb, 0], stx)?) }
+            else { (false, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_lt_false", [("α", ty)], [pa, pb, 0], stx)?) }
+        },
+        (.Rat { .. }, _) | (_, .Rat { .. }) => {
+            let (qa, _, _, pa) = nn_to_rat(mut s, mut cache, ty, va, stx)?
+            let (qb, _, _, pb) = nn_to_rat(mut s, mut cache, ty, vb, stx)?
+            if nrat_cmp(qa, qb) is .Less { (true, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_lt_true", [("α", ty)], [pa, pb, 0], stx)?) }
+            else { (false, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isRat_lt_false", [("α", ty)], [pa, pb, 0], stx)?) }
+        },
+        _ => {
+            let (za, _, pa) = nn_to_int(mut s, mut cache, ty, va, stx)?
+            let (zb, _, pb) = nn_to_int(mut s, mut cache, ty, vb, stx)?
+            if za < zb { (true, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_lt_true", [("α", ty)], [pa, pb, 0], stx)?) }
+            else { (false, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_lt_false", [("α", ty)], [pa, pb, 0], stx)?) }
+        },
+    }
+}
+
+priv fn nn_eval_dvd(mut s: State, mut cache: Map<u64, u64>, ty: u64, a: u64, b: u64, stx: u64) -> (bool, u64) fails { ElabError } {
+    if tactic_is_const(mut s, ty, "Nat") {
+        let .Nat { n: na, proof: pa, .. } = nn_eval(mut s, mut cache, a, stx)? else { fail .Unsupported("native norm_num: nat dvd") }
+        let .Nat { n: nb, proof: pb, .. } = nn_eval(mut s, mut cache, b, stx)? else { fail .Unsupported("native norm_num: nat dvd") }
+        let rem = if na.is_zero() { nb.clone() } else { nb.rem(na) ?? nb.clone() }
+        if rem.is_zero() {
+            return (true, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_dvd_true", [], [pa, pb, 0], stx)?)
+        }
+        let pred = native_raw_nat(mut s, rem.sub(nbi_one()))
+        return (false, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isNat_dvd_false", [("c", pred)], [pa, pb, 0], stx)?)
+    }
+    if tactic_is_const(mut s, ty, "Int") {
+        let va = nn_eval(mut s, mut cache, a, stx)?
+        let (za, _, pa) = nn_to_int(mut s, mut cache, ty, va, stx)?
+        let vb = nn_eval(mut s, mut cache, b, stx)?
+        let (zb, _, pb) = nn_to_int(mut s, mut cache, ty, vb, stx)?
+        if za.is_zero() {
+            if zb.is_zero() { return (true, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_dvd_true", [("c", native_raw_int(mut s, nbi_zero())?)], [pa, pb, 0], stx)?) }
+            return (false, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_dvd_false", [], [pa, pb, 0], stx)?)
+        }
+        let rem = zb.rem(za) ?? nbi_one()
+        if rem.is_zero() {
+            let q = zb.div(za) ?? nbi_zero()
+            let rq = native_raw_int(mut s, q)?
+            return (true, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_dvd_true", [("c", rq)], [pa, pb, 0], stx)?)
+        }
+        return (false, native_mk_app_cached(mut s, mut cache, "Mathlib.Meta.NormNum.isInt_dvd_false", [], [pa, pb, 0], stx)?)
+    }
+    fail .Unsupported("native norm_num: dvd type")
+}
+
+/// Evaluate a proposition `p : Prop` to `(true, proof : p)` or `(false, proof : ¬p)`.
+priv fn nn_eval_prop(mut s: State, mut cache: Map<u64, u64>, p0: u64, stx: u64) -> (bool, u64) fails { ElabError } {
+    s.tick()?
+    let p = instantiate_mvars(mut s, p0)?
+    let head = s.terms.head(p)
+    let .Const { name, .. } = s.terms.at(head) else { fail .Unsupported("native norm_num: non-const prop") }
+    let fname = s.names.show(name)
+    let a = s.terms.args(p)
+    let k = a.len()
+
+    if fname == "True" && k == 0 { return (true, meta_const(mut s, "True.intro")) }
+    if fname == "False" && k == 0 {
+        let f_ty = meta_const(mut s, "False")
+        let pr = s.terms.mk(.Lam { name: s.name("h"), info: .Default, ty: f_ty, body: s.terms.mk(.BVar { index: 0 }) })
+        return (false, pr)
+    }
+    if fname == "Not" && k == 1 {
+        let (yes, pr) = nn_eval_prop(mut s, mut cache, a[0], stx)?
+        if !yes { return (true, pr) }
+        return (false, native_mk_app_cached(mut s, mut cache, "not_not_intro", [], [pr], stx)?)
+    }
+    if fname == "Ne" && k == 3 {
+        let (yes, pr) = nn_eval_eq(mut s, mut cache, a[0], a[1], a[2], stx)?
+        if !yes { return (true, pr) }
+        return (false, native_mk_app_cached(mut s, mut cache, "not_not_intro", [], [pr], stx)?)
+    }
+    if fname == "Eq" && k == 3 { return nn_eval_eq(mut s, mut cache, a[0], a[1], a[2], stx)? }
+    if fname == "LE.le" && k == 4 { return nn_eval_le(mut s, mut cache, a[0], a[2], a[3], stx)? }
+    if fname == "GE.ge" && k == 4 { return nn_eval_le(mut s, mut cache, a[0], a[3], a[2], stx)? }
+    if fname == "LT.lt" && k == 4 { return nn_eval_lt(mut s, mut cache, a[0], a[2], a[3], stx)? }
+    if fname == "GT.gt" && k == 4 { return nn_eval_lt(mut s, mut cache, a[0], a[3], a[2], stx)? }
+    if fname == "Dvd.dvd" && k == 4 { return nn_eval_dvd(mut s, mut cache, a[0], a[2], a[3], stx)? }
+    if fname == "And" && k == 2 {
+        let (ya, pa) = nn_eval_prop(mut s, mut cache, a[0], stx)?
+        if !ya {
+            let h = s.terms.mk(.BVar { index: 0 })
+            let fst = tactic_constant_app(mut s, "And.left", [], [a[0], a[1], h])?
+            let body = s.terms.mk(.App { fun: pa, arg: fst })
+            return (false, s.terms.mk(.Lam { name: s.name("h"), info: .Default, ty: p, body }))
+        }
+        let (yb, pb) = nn_eval_prop(mut s, mut cache, a[1], stx)?
+        if !yb {
+            let h = s.terms.mk(.BVar { index: 0 })
+            let snd = tactic_constant_app(mut s, "And.right", [], [a[0], a[1], h])?
+            let body = s.terms.mk(.App { fun: pb, arg: snd })
+            return (false, s.terms.mk(.Lam { name: s.name("h"), info: .Default, ty: p, body }))
+        }
+        return (true, tactic_constant_app(mut s, "And.intro", [], [a[0], a[1], pa, pb])?)
+    }
+    if fname == "Or" && k == 2 {
+        if (try nn_eval_prop(mut s, mut cache, a[0], stx)) is .Ok((true, pa)) {
+            return (true, tactic_constant_app(mut s, "Or.inl", [], [a[0], a[1], pa])?)
+        }
+        if (try nn_eval_prop(mut s, mut cache, a[1], stx)) is .Ok((true, pb)) {
+            return (true, tactic_constant_app(mut s, "Or.inr", [], [a[0], a[1], pb])?)
+        }
+        let (ya, pa) = nn_eval_prop(mut s, mut cache, a[0], stx)?
+        let (yb, pb) = nn_eval_prop(mut s, mut cache, a[1], stx)?
+        if !ya && !yb {
+            let h = s.terms.mk(.BVar { index: 0 })
+            let body = tactic_constant_app(mut s, "Or.elim", [], [a[0], a[1], meta_const(mut s, "False"), h, pa, pb])?
+            return (false, s.terms.mk(.Lam { name: s.name("h"), info: .Default, ty: p, body }))
+        }
+    }
+    if fname == "Iff" && k == 2 {
+        let (ya, pa) = nn_eval_prop(mut s, mut cache, a[0], stx)?
+        let (yb, pb) = nn_eval_prop(mut s, mut cache, a[1], stx)?
+        if ya && yb { return (true, native_mk_app_cached(mut s, mut cache, "iff_of_true", [], [pa, pb], stx)?) }
+        if !ya && !yb { return (true, native_mk_app_cached(mut s, mut cache, "iff_of_false", [], [pa, pb], stx)?) }
+    }
+
+    fail .Unsupported("native norm_num: prop $fname")
+}
+
+/// Entry point for `norm_num` / `norm_num1` on the main goal.
+priv fn native_norm_num_run(mut s: State, mut f: TacticFrame, stx: u64, is_one: bool) fails { ElabError } {
+    if !native_has_const(mut s, "Mathlib.Meta.NormNum.IsNat")? {
+        fail .Unsupported("native norm_num: Mathlib.Meta.NormNum not imported")
+    }
+    let cfg = if is_one { 0u64 } else { s.stx_arg(stx, 1) }
+    let args = if is_one { 0u64 } else { s.stx_arg(stx, 3) }
+    let loc = s.stx_arg(stx, if is_one { 1 } else { 4 })
+    if cfg != 0 && tactic_arity(s, s.stx_arg(cfg, 0)) != 0 {
+        fail .Unsupported("native norm_num: custom config")
+    }
+    let has_loc = loc != 0 && tactic_arity(s, loc) != 0
+    let has_args = args != 0 && tactic_arity(s, args) != 0
+
+    let g = tactic_main(s, f, stx)?
+    let tail = f.goals.slice(1, f.goals.len())
+    let old_ctx = s.ctx
+    defer s.ctx = old_ctx
+    f.goals = [g]
+
+    // If `[args]` were provided, first rewrite/unfold them using native `simp only [args]`.
+    if has_args {
+        let none = parser_mnode(mut s, "null", [])
+        let tok = parser_matom(mut s, "simp", stx)
+        let only = parser_mnode(mut s, "null", [parser_matom(mut s, "only", stx)])
+        let field = parser_mid(mut s, s.name("failIfUnchanged"), "failIfUnchanged", [], stx)
+        let item = parser_mnode(mut s, "Lean.Parser.Tactic.negConfigItem", [parser_matom(mut s, "-", stx), field])
+        let citem = parser_mnode(mut s, "Lean.Parser.Tactic.configItem", [item])
+        let relaxed = parser_mnode(mut s, "Lean.Parser.Tactic.optConfig", [parser_mnode(mut s, "null", [citem])])
+        let simp_args = s.stx_arg(args, 0)
+        let simp_stx = parser_mnode(mut s, "Lean.Parser.Tactic.simp", [tok, relaxed, none, only, simp_args, loc])
+        if (try tactic_eval(mut s, mut f, simp_stx)) is .Err(e) {
+            if !(e is .Message { .. }) { fail e.clone() }
+        }
+        tactic_prune(s, mut f)?
+        if f.goals.is_empty() {
+            f.goals = move tail
+            return
+        }
+    }
+
+    if f.goals.len() != 1 { fail .Unsupported("native norm_num: multiple goals") }
+    let cur = f.goals[0]
+    let d = s.mvars[tactic_id(s, cur)?]
+    s.ctx = d.ctx
+    meta_begin(mut s)
+    defer meta_end(mut s)
+    let cache: Map<u64, u64> = Map.new()
+
+    // If `at h` was given, check if any targeted hypothesis evaluates to False (`False.elim`).
+    if has_loc {
+        let place = s.stx_arg(loc, 0)
+        let (hyps, want_target) = if term_kind(s, s.stx_arg(place, 1)) == "Lean.Parser.Tactic.locationWildcard" {
+            (s.locals(d.ctx), true)
+        } else {
+            tactic_simp_location(mut s, cur, place)?
+        }
+        let target = instantiate_mvars(mut s, d.ty)?
+        for id in hyps {
+            if s.fvars[id].hidden || tactic_is_aux(s, id) { continue }
+            let hty = instantiate_mvars(mut s, s.fvars[id].ty)?
+            if (try nn_eval_prop(mut s, mut cache, hty, stx)) is .Ok((false, not_h)) {
+                let bot = s.terms.mk(.App { fun: not_h, arg: s.terms.mk(.FVar { id }) })
+                let u = term_type_level(mut s, target)?
+                let proof = tactic_constant_app(mut s, "False.elim", [u], [target, bot])?
+                native_close_goal(mut s, mut f, cur, proof, stx)?
+                f.goals.append_move(move tail)
+                return
+            }
+        }
+        if !want_target { fail .Unsupported("native norm_num: non-closing location") }
+    }
+
+    let target = instantiate_mvars(mut s, d.ty)?
+    let (yes, proof) = nn_eval_prop(mut s, mut cache, target, stx)?
+    if !yes { fail .Unsupported("native norm_num: target is false") }
+    native_close_goal(mut s, mut f, cur, proof, stx)?
+    f.goals.append_move(move tail)
+}

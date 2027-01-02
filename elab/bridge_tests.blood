@@ -1,0 +1,205 @@
+namespace loeb.elab
+
+test "bridge admits polymorphic aliases at kernel name ranks" {
+    let s = State.new()
+    let b = Bridge.new(10000)
+    let z = s.name("z")
+    let a = s.name("a")
+    let u = s.terms.level(.Param(z))
+    let v = s.terms.level(.Param(a))
+    let su = s.terms.level(.Succ(u))
+    let sv = s.terms.level(.Succ(v))
+    let ty = s.terms.mk(.Sort(su))
+    let arg = s.terms.mk(.Sort(v))
+    let body = s.terms.mk(.Sort(u))
+    let pi = s.terms.mk(.Pi { name: 0, info: .Default, ty: arg, body: ty })
+    let lam = s.terms.mk(.Lam { name: 0, info: .Default, ty: arg, body })
+    let n = s.name("f")
+    let c = s.add_const(ConstInfo { name: n, params: [z, a], ty: pi, kind: .Definition { value: lam, height: 1, abbreviation: false } })
+    b.admit(s, c)?
+    let list = s.terms.list([v, u])
+    let call = s.terms.mk(.Const { name: n, levels: list })
+    let result = s.terms.mk(.Sort(sv))
+    let swapped = s.terms.mk(.Pi { name: 0, info: .Default, ty: body, body: result })
+    let g = s.add_const(ConstInfo { name: s.name("g"), params: [a, z], ty: swapped, kind: .Opaque(call) })
+    b.admit(s, g)?
+    assert b.admitted.len() == 2
+}
+
+test "bridge rejects non-propositional theorems and admits axioms" {
+    let s = State.new()
+    let b = Bridge.new(10000)
+    let prop = s.terms.mk(.Sort(0))
+    let one = s.terms.level(.Succ(0))
+    let ty = s.terms.mk(.Sort(one))
+    let bad = s.add_const(ConstInfo { name: s.name("bad"), params: [], ty, kind: .Theorem(prop) })
+    assert (try b.admit(s, bad)) is .Err(.Kernel { error: .TypeMismatch, .. })
+    let ax = s.add_const(ConstInfo { name: s.name("ax"), params: [], ty, kind: .Axiom })
+    b.admit(s, ax)?
+    assert b.admitted.len() == 1
+}
+
+test "bridge olean admits what the kernel needs to expand a string literal" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 100000
+        import_module(mut s,[path],s.name("Init.Data.String.PosRaw"))?
+        let _ = prepare_known_names(mut s)?
+        // The proof is `rfl` about the literal "" and mentions `String.ofList` nowhere.
+        let .Some(id) = find_const(mut s,s.name("String.rawEndPos_empty"))? else { fail ElabError.Unsupported("missing theorem") }
+        let b = Bridge.new(1000000)
+        let visiting: Set<u64> = Set.new()
+        command_admit_tree(mut b,mut s,id,mut visiting)?
+        assert b.admitted.contains(id)
+    }
+}
+
+/// `lhs = rhs` for natural numbers, by reflexivity.
+priv fn nat_rfl(mut s: State, text: str, lhs: u64, rhs: u64) -> u64 {
+    let one = s.terms.list([s.terms.level(.Succ(0))])
+    let nat = s.terms.mk(.Const { name: s.name("Nat"), levels: 0 })
+    let ty = s.terms.apps(s.terms.mk(.Const { name: s.name("Eq"), levels: one }), [nat, lhs, rhs])
+    let value = s.terms.apps(s.terms.mk(.Const { name: s.name("Eq.refl"), levels: one }), [nat, rhs])
+    s.add_const(ConstInfo { name: s.name(text), params: [], ty, kind: .Theorem { value } })
+}
+
+test "bridge olean computes with a known name that a module exports without its value" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 100000
+        import_module(mut s,[path],s.name("Init.Data.Nat.Bitwise.Basic"))?
+        let _ = prepare_known_names(mut s)?
+        // The proofs in `Nat.land` need modules that are not visible here.
+        assert find_const(mut s,s.name("Nat.zero_lt_of_ne_zero"))?.is_none()
+        let .Some(land) = find_const(mut s,s.name("Nat.land"))? else { fail ElabError.Unsupported("missing Nat.land") }
+        assert s.env.consts[land].kind is .Axiom
+        let f = s.terms.mk(.Const { name: s.name("Nat.land"), levels: 0 })
+        let n = [s.terms.nat(text) for text in ["12", "10", "8"]]
+        let b = Bridge.new(1000000)
+        let visiting: Set<u64> = Set.new()
+        let right = nat_rfl(mut s,"right",s.terms.apps(f,[n[0],n[1]]),n[2])
+        command_admit_tree(mut b,mut s,right,mut visiting)?
+        let wrong = nat_rfl(mut s,"wrong",s.terms.apps(f,[n[0],n[1]]),n[1])
+        assert (try command_admit_tree(mut b,mut s,wrong,mut visiting)) is .Err(.Kernel { error: .TypeMismatch, .. })
+        // The kernel has checked the value of `Nat.land`, but as in Lean it does not unfold.
+        let .Some(id) = b.admitted.get_cloned(land) else { fail ElabError.Unsupported("Nat.land was not admitted") }
+        let open = b.kernel.constant(id,[])?
+        assert b.kernel.whnf(open)? == open
+    }
+}
+
+test "bridge refuses an inductive block or quotient with members from another module" {
+    let s = State.new()
+    let b = Bridge.new(10000)
+    let m1 = s.name("ModA")
+    let m2 = s.name("ModB")
+    let prop = s.terms.mk(.Sort(0))
+    let t_name = s.name("T")
+    let c_name = s.name("T.mk")
+    let r_name = s.name("T.rec")
+    let t_term = s.terms.mk(.Const { name: t_name, levels: 0 })
+    let tid = s.add_import(ConstInfo {
+        name: t_name, home: m1, params: [], ty: prop,
+        kind: .Inductive { nparams: 0, nindices: 0, all: [t_name], ctors: [c_name], nested: false, recursive: false },
+    })
+    let cid = s.add_import(ConstInfo { name: c_name, home: m2, params: [], ty: t_term, kind: .Constructor { induct: t_name, index: 0, nparams: 0, nfields: 0 } })
+    let _ = s.add_import(ConstInfo { name: r_name, home: m1, params: [], ty: prop, kind: .Recursor { all: [t_name], nparams: 0, nindices: 0, nmotives: 1, nminors: 1, rules: [], k: false } })
+    s.modules.listed = true
+    s.modules.below.add(m1, [])?
+    s.modules.below.add(m2, [])?
+    s.modules.kernel_private.refs.insert((m1, t_name), tid)
+    s.modules.kernel_private.refs.insert((m1, c_name), cid)
+    s.modules.kernel_private.refs.insert((m2, t_name), tid)
+    let visiting: Set<u64> = Set.new()
+    let res = try command_admit_tree(mut b, mut s, tid, mut visiting)
+    assert res is .Err(.Unsupported(w)) && w.contains("another module")
+    let res_ctor = try command_admit_tree(mut b, mut s, cid, mut visiting)
+    assert res_ctor is .Err(.Unsupported(w)) && w.contains("another module")
+    let qs = ["Quot", "Quot.mk", "Quot.lift", "Quot.ind"]
+    let qids: Vec<u64> = []
+    for i in 0..4 {
+        let qn = s.name(qs[i])
+        let h = if i == 1 { m2 } else { m1 }
+        let qid = s.add_import(ConstInfo { name: qn, home: h, params: [], ty: prop, kind: .Quot })
+        qids.push(qid)
+        s.modules.kernel_private.refs.insert((m1, qn), qid)
+    }
+    let eq_id = s.add_import(ConstInfo { name: s.name("Eq"), home: m1, params: [], ty: prop, kind: .Axiom })
+    s.modules.kernel_private.refs.insert((m1, s.name("Eq")), eq_id)
+    let res_quot = try command_admit_tree(mut b, mut s, qids[0], mut visiting)
+    assert res_quot is .Err(.Unsupported(w)) && w.contains("another module")
+}
+
+test "bridge trust_imports admits imported theorems by type only and counts them in AxiomReport" {
+    let s = State.new()
+    let prop = s.terms.mk(.Sort(0))
+    let one = s.terms.level(.Succ(0))
+    let ty1 = s.terms.mk(.Sort(one))
+    let m1 = s.name("ModTrust")
+    // Imported theorem with an ill-typed body (`Type 0` instead of a proof of `P`).
+    let p_id = s.add_import(ConstInfo { name: s.name("P"), home: m1, params: [], ty: prop, kind: .Axiom })
+    let p_tm = s.terms.mk(.Const { name: s.name("P"), levels: 0 })
+    let bad_thm = s.add_import(ConstInfo { name: s.name("bad_thm"), home: m1, params: [], ty: p_tm, kind: .Theorem(ty1) })
+    let bad_def = s.add_import(ConstInfo { name: s.name("bad_def"), home: m1, params: [], ty: prop, kind: .Definition { value: ty1, height: 1, abbreviation: false } })
+    let src_bad_thm = s.add_const(ConstInfo { name: s.name("src_bad_thm"), params: [], ty: p_tm, kind: .Theorem(ty1) })
+    s.modules.listed = true
+    s.modules.below.add(m1, [])?
+    // With trust_imports = false (--deep), bad_thm is rejected by the kernel.
+    let b_deep = Bridge.new(10000)
+    let visiting: Set<u64> = Set.new()
+    assert (try command_admit_tree(mut b_deep, mut s, bad_thm, mut visiting)) is .Err(.Kernel { error: .TypeMismatch, .. })
+    // With trust_imports = true, bad_thm is admitted by type only and marked trusted.
+    let b_fast = Bridge.new(10000)
+    b_fast.trust_imports = true
+    command_admit_tree(mut b_fast, mut s, bad_thm, mut visiting)?
+    assert b_fast.admitted.contains(bad_thm) && b_fast.trusted.contains(bad_thm)
+    // Definitions and source theorems are NEVER trusted even when trust_imports = true.
+    assert (try command_admit_tree(mut b_fast, mut s, bad_def, mut visiting)) is .Err(.Kernel { error: .TypeMismatch, .. })
+    assert (try command_admit_tree(mut b_fast, mut s, src_bad_thm, mut visiting)) is .Err(.Kernel { error: .TypeMismatch, .. })
+    // axiom_count still counts trusted theorems as unchecked imports.
+    let report = AxiomReport {}
+    let originals: Map<u64, u64> = Map.new()
+    axiom_count(s, b_fast, originals, .Some(bad_thm), s.env.consts[bad_thm], mut report)?
+    assert report.theorems == 1
+    let _ = p_id
+}
+
+test "fast axiom_report matches axiom_report_full on clean and axiom-using theorems" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        let s = State.new()
+        s.fuel = 100000
+        s.scope.main_module = s.name("AxTest")
+        import_module(mut s, [path], s.name("Init.Prelude"))?
+        let index = prepare_known_names(mut s)?
+        let _ = find_const(mut s, s.name("True"))?
+        let _ = find_const(mut s, s.name("True.intro"))?
+        let b = Bridge.new(1000000)
+        let true_c = s.terms.mk(.Const { name: s.name("True"), levels: 0 })
+        let intro_c = s.terms.mk(.Const { name: s.name("True.intro"), levels: 0 })
+        let clean = s.add_const(ConstInfo { name: s.name("clean_t"), params: [], ty: true_c, kind: .Theorem(intro_c) })
+        module_prepare_admission(mut s, mut index, clean, true)?
+        let visiting: Set<u64> = Set.new()
+        command_admit_tree(mut b, mut s, clean, mut visiting)?
+        let r_fast = axiom_report(mut s, mut index, b, [clean])?
+        let r_full = axiom_report_full(mut s, mut index, b, [clean])?
+        assert r_fast.axioms == r_full.axioms && r_fast.axioms.is_empty()
+        assert r_fast.theorems == r_full.theorems && r_fast.definitions == r_full.definitions
+        assert r_fast.opaques == r_full.opaques && r_fast.inductives == r_full.inductives && r_fast.quotients == r_full.quotients
+        let custom_ax = s.add_const(ConstInfo { name: s.name("my_ax"), params: [], ty: true_c, kind: .Axiom })
+        let ax_tm = s.terms.mk(.Const { name: s.name("my_ax"), levels: 0 })
+        let uses_ax = s.add_const(ConstInfo { name: s.name("uses_ax"), params: [], ty: true_c, kind: .Theorem(ax_tm) })
+        command_admit_tree(mut b, mut s, custom_ax, mut visiting)?
+        command_admit_tree(mut b, mut s, uses_ax, mut visiting)?
+        let a_fast = axiom_report(mut s, mut index, b, [uses_ax])?
+        let a_full = axiom_report_full(mut s, mut index, b, [uses_ax])?
+        assert a_fast.axioms == a_full.axioms && a_fast.axioms.len() == 1
+        assert a_fast.axioms[0].0 == "my_ax" && a_fast.axioms[0].1 == ["uses_ax"]
+        assert a_fast.theorems == a_full.theorems && a_fast.definitions == a_full.definitions
+    }
+}

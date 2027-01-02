@@ -1,0 +1,122 @@
+namespace loeb.elab
+
+// The options that `lake build` gives to `lean` for a module, from a `lakefile.toml`. Lean lets
+// `leanOptions` win over the arguments, those of the library over those of the package, and in each
+// list the last one. A `lakefile.lean` is a program that Löb does not run: there the user gives `-D`.
+
+/// `unknown` names what Löb does not follow. A module with it cannot be checked.
+pub struct LakeOptions { set: Vec<(str,str)> = [], unknown: Option<str> = .None }
+
+/// The arguments and options of one table of a configuration.
+priv struct LakeSettings { args: Vec<str> = [], options: Vec<(str,str)> = [], debug: bool = false }
+
+priv fn lake_settings(t: toml.Value, file: str) -> LakeSettings fails { CheckProjectError } {
+    let s = LakeSettings { args: lake_texts(t,"weakLeanArgs",file)? ?? [],debug: lake_text(t,"buildType","release",file)?.eq_ignore_ascii_case("debug") }
+    s.args.append_move(lake_texts(t,"moreLeanArgs",file)? ?? [])
+    match t.get("leanOptions") {
+        .None => {},
+        .Some(.Table { entries }) => for e in entries { lake_option_entry(mut s.options,e.key,e.value,file)? },
+        .Some(.Array { items }) => for x in items {
+            let (name,value) = match x {
+                .Array { items: pair } if pair.len() == 2 => (pair[0].clone(),pair[1].clone()),
+                .Table { .. } => (x.get("name") ?? (fail lake_error("leanOptions in $file")),x.get("value") ?? (fail lake_error("leanOptions in $file"))),
+                _ => fail lake_error("leanOptions in $file"),
+            }
+            let .Str { v } = name else { fail lake_error("leanOptions in $file") }
+            s.options.push((v.clone(),lake_option_value(value,file)?))
+        },
+        .Some(_) => fail lake_error("leanOptions in $file"),
+    }
+    s
+}
+
+/// A dotted key is a table in a table.
+priv fn lake_option_entry(mut out: Vec<(str,str)>, name: str, v: toml.Value, file: str) fails { CheckProjectError } {
+    if v is .Table { entries } { for e in entries { lake_option_entry(mut out,"$name.${e.key}",e.value,file)? }; return }
+    out.push((name.clone(),lake_option_value(v,file)?))
+}
+
+priv fn lake_option_value(v: toml.Value, file: str) -> str fails { CheckProjectError } {
+    match v {
+        .Str { v: text } => text.clone(),
+        .Bool { v: b } => if b { "true" } else { "false" },
+        .Int { v: n } if n >= 0 => "$n",
+        _ => fail lake_error("value of an option in $file"),
+    }
+}
+
+priv fn lake_options(package: LakeSettings, lib: LakeSettings) -> LakeOptions {
+    let all: Vec<(str,str)> = []
+    let o = LakeOptions {}
+    if package.debug || lib.debug { o.unknown = .Some("buildType debug") }
+    for list in [package.args.clone(),lib.args.clone()] {
+        let i = 0u64
+        while i < list.len() {
+            let text = list[i].clone()
+            i += 1
+            if text == "-D" && i < list.len() { text = "-D${list[i]}"; i += 1 }
+            let at = text.find("=") ?? 0
+            if !text.starts_with("-D") || at < 3 { if o.unknown.is_none() { o.unknown = .Some("argument $text of lean") }; continue }
+            all.push((text[2..at].clone(),text[at+1..text.len()].clone()))
+        }
+    }
+    all.append_cloned(package.options)
+    all.append_cloned(lib.options)
+    for (raw,value) in all {
+        // `weak` only says that a missing option is no error.
+        let name = if raw.starts_with("weak.") { raw[5..raw.len()].clone() } else { raw.clone() }
+        // Options that only affect messages, diagnostics, or tooling never change what Lean accepts.
+        if lake_option_ignored(name,value) { continue }
+        if check_option("$name=$value").is_none() { if o.unknown.is_none() { o.unknown = .Some("option $name=$value") }; continue }
+        options_put(mut o.set,name,value)
+    }
+    o
+}
+
+/// Options in Lake configurations that never change which declarations Lean accepts.
+priv fn lake_option_ignored(name: str, value: str) -> bool {
+    if name.starts_with("linter.") || name.starts_with("pp.") || name.starts_with("trace.")
+        || name.starts_with("format.") || name.starts_with("server.")
+        || name == "profiler" || name.starts_with("profiler.")
+        || name == "diagnostics" || name.starts_with("diagnostics.") { return true }
+    if name == "backward.privateInPublic.warn" || name == "compiler.ignoreBorrowAnnotation" {
+        return value == "true" || value == "false"
+    }
+    // `warningAsError = false` is Lean's default; `warningAsError = true` changes acceptance and must not be ignored.
+    if name == "warningAsError" { return value == "false" }
+    // `experimental.module` is a no-op in Lean 4.35.0 where the module system is always available.
+    if name == "experimental.module" { return value == "true" || value == "false" }
+    false
+}
+
+priv fn options_put(mut set: Vec<(str,str)>, name: str, value: str) {
+    set.retain { x => x.0 != name }
+    set.push((name.clone(),value.clone()))
+}
+
+/// The options for a module: those of Lake, then those that the user gives.
+priv fn options_for(m: LakeModule, given: Vec<(str,str)>) -> Vec<(str,str)> {
+    let set = m.options.set.clone()
+    for o in given { options_put(mut set,o.0,o.1) }
+    set
+}
+
+/// One line for each set of options in use, so that the run can be repeated.
+priv fn options_notes(job: ProjectsJob, p: ProjectsPlan) -> Vec<str> {
+    let counts: Map<str,u64> = Map.new()
+    let hidden: Vec<str> = []
+    for x in p.steps {
+        if !x.check { continue }
+        let set = std.text.join([" -D ${o.0}=${o.1}" for o in options_for(x.module,job.options)],"")
+        let n = counts.get_cloned_str(set) ?? 0
+        counts.insert(move set,n+1)
+        if job.workspace is .Some(w) && w.packages[x.module.package].program && job.options.is_empty() {
+            let name = w.packages[x.module.package].dir
+            if !hidden.contains(name) { hidden.push(name.clone()) }
+        }
+    }
+    let out: Vec<str> = []
+    for set in counts.keys_view() { if !set.is_empty() { out.push("loeb: options$set for ${counts.get_cloned_str(set) ?? 0} of the files") } }
+    for name in hidden { out.push("loeb: the options in $name/lakefile.lean are not read, -D NAME=VALUE gives them") }
+    out
+}

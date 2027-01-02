@@ -1,0 +1,126 @@
+namespace loeb.elab
+
+/// mkSimpContext for `simp`, `dsimp` and `simp_all`.
+priv fn tactic_simp_context(mut s: State, stx: u64, kind: str) -> TacticSimpSet fails { ElabError } {
+    tactic_simp_index(mut s)?
+    let set = TacticSimpSet { env: tactic_arity(s,s.stx_arg(stx,3)) == 0,defeq: kind == "dsimp" }
+    set.config.contextual = kind == "simpAll"
+    let discharger = s.stx_arg(stx,2)
+    if kind != "simp" && tactic_arity(s,discharger) != 0 { fail tactic_err(s,stx,"unexpected simp discharger") }
+    set.discharger = s.stx_arg(s.stx_arg(discharger,0),3)
+    if s.scope.options.get_cloned(s.name("backward.dsimp.instances")) == .Some("true") { set.config.instances = true }
+    tactic_simp_config(mut s,s.stx_arg(stx,1),mut set)?
+    tactic_simp_rules(mut s,s.stx_arg(stx,4),mut set,kind == "simpAll")?
+    set
+}
+
+priv fn tactic_simp(mut s: State, mut f: TacticFrame, g: u64, stx: u64) fails { ElabError } {
+    let set = tactic_simp_context(mut s,stx,if term_kind(s,stx) == "Lean.Parser.Tactic.dsimp" { "dsimp" } else { "simp" })?
+    let loc = s.stx_arg(s.stx_arg(stx,5),0)
+    let (ids,target) = if loc == 0 { (Vec.new<u64>(),true) } else { tactic_simp_location(mut s,g,loc)? }
+    let r = tactic_simp_goal(mut s,mut f,g,ids,target,mut set,stx)?
+    if r is .Some((sub,_)) {
+        if sub == g && set.config.unchanged { fail tactic_err(s,stx,"simp made no progress") }
+        tactic_replace(mut f,[sub])
+    } else { tactic_replace(mut f,[]) }
+}
+
+/// simpTarget and dsimpGoal on the target: nothing when the goal is closed.
+priv fn tactic_simp_target(mut s: State, g: u64, mut set: TacticSimpSet, stx: u64) -> Option<u64> fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    let target = instantiate_mvars(mut s,d.ty)?
+    let r = tactic_simp_run(mut s,target,mut set)?
+    if tactic_is_const(mut s,r.expr,"True") {
+        let proof = if r.proof is .Some(h) { tactic_of_eq_true(mut s,h)? } else { term_builtin(mut s,"True.intro",[])? }
+        tactic_assign_unchecked(mut s,g,proof)?
+        return .None
+    }
+    if set.defeq && tactic_app_of(mut s,r.expr,"Eq",3) is .Some(a) && is_def_eq(mut s,a[1],a[2],.Reducible)? {
+        tactic_assign_unchecked(mut s,g,tactic_mk_refl(mut s,a[1])?)?
+        return .None
+    }
+    .Some(tactic_simp_retarget(mut s,g,target,r,stx)?)
+}
+
+/// applySimpResultToTarget
+priv fn tactic_simp_retarget(mut s: State, g: u64, target: u64, r: TacticSimpStep, stx: u64) -> u64 fails { ElabError } {
+    let .Some(h) = r.proof else { return tactic_retarget(mut s,g,r.expr,stx)? }
+    let sub = mk_mvar(mut s,r.expr,.SyntheticOpaque,s.mvars[tactic_id(s,g)?].user)?
+    let hint = tactic_hint(mut s,h,match_eq(mut s,infer_type(mut s,target)?,target,.Some(r.expr))?)?
+    tactic_assign_unchecked(mut s,g,tactic_constant_app(mut s,"Eq.mpr",[term_type_level(mut s,target)?],[target,r.expr,hint,sub])?)?
+    sub
+}
+
+/// replaceTargetDefEq
+priv fn tactic_retarget(mut s: State, g: u64, ty: u64, stx: u64) -> u64 fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let target = instantiate_mvars(mut s,d.ty)?
+    if ty == target { return g }
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    let sub = mk_mvar(mut s,ty,.SyntheticOpaque,d.user)?
+    tactic_assign_unchecked(mut s,g,tactic_hint(mut s,sub,target)?)?
+    sub
+}
+
+/// evalSimpaCore
+priv fn tactic_simpa(mut s: State, mut f: TacticFrame, g: u64, d: MVarDecl, stx: u64) fails { ElabError } {
+    let rest = s.stx_arg(stx,3)
+    if tactic_arity(s,s.stx_arg(stx,1)) != 0 { fail .Unsupported("simpa?") }
+    let args = s.stx_arg(s.stx_arg(rest,3),0)
+    let call = s.stx_node(s.name("Lean.Parser.Tactic.simp"),[0,s.stx_arg(rest,0),s.stx_arg(rest,1),s.stx_arg(rest,2),args,0],s.stx[stx].start,s.stx[stx].end)
+    let set = tactic_simp_context(mut s,call,"simp")?
+    set.config.auto_unfold = set.config.auto_unfold || tactic_arity(s,s.stx_arg(stx,2)) != 0
+    let .Some(goal) = tactic_simp_target(mut s,g,mut set,stx)? else { return tactic_replace(mut f,[]) }
+    tactic_replace(mut f,[goal])
+    let target = s.mvars[tactic_id(s,goal)?].ty
+    // `using! e`: the last comparison may unfold definitions.
+    let bang = term_kind(s,stx) == "Lean.Parser.Tactic.simpaUsingBang"
+    let using = if bang { s.stx_arg(rest,5) } else { s.stx_arg(s.stx_arg(rest,4),1) }
+    let e = 0u64
+    let first = s.mvars.len()
+    if using != 0 {
+        let pending = s.terms_elab.pending.len()
+        let named = s.terms_elab.named_holes.len()
+        defer s.terms_elab.pending.truncate(pending)
+        defer s.terms_elab.named_holes.truncate(named)
+        e = tactic_elab(mut s,using,.None)?
+        term_synthesis_loop(mut s,pending,true,false)?
+        e = instantiate_mvars(mut s,e)?
+        let ty = instantiate_mvars(mut s,infer_type(mut s,e)?)?
+        let .Some(v) = tactic_simp_proof(mut s,goal,e,ty,mut set,stx,false)? else { return tactic_replace(mut f,[]) }
+        tactic_simpa_close(mut s,goal,target,v,if bang { f.transparency } else { .Reducible },stx)?
+        term_synthesize(mut s,pending)?
+        for id in tactic_open_holes(s,instantiate_mvars(mut s,e)?) { if id >= first { fail tactic_err(s,stx,"unassigned term hole") } }
+        return tactic_replace(mut f,[])
+    }
+    if term_local(mut s,s.name("this")) is .Some(h) && s.terms.at(h) is .FVar { id } {
+        let .Some((sub,_)) = tactic_simp_goal(mut s,mut f,goal,[id],false,mut set,stx)? else { return tactic_replace(mut f,[]) }
+        tactic_replace(mut f,[sub])
+    }
+    tactic_on_goal(mut s,mut f,stx,"assumption")?
+}
+
+// The simplified term is elaborated as an identifier, which inserts implicit arguments.
+priv fn tactic_simpa_close(mut s: State, goal: u64, target: u64, value: (u64,u64), mode: Reducibility, stx: u64) fails { ElabError } {
+    let (v,ty) = value
+    let old = s.ctx
+    defer s.ctx = old
+    let h = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s,"h"),info: .Default,ty })
+    let pending = s.terms_elab.pending.len()
+    let app = term_apply(mut s,h,[],.Some(target),false)?
+    term_synthesize(mut s,pending)?
+    let actual = infer_type(mut s,app)?
+    let opaque = s.meta.assign_opaque
+    s.meta.assign_opaque = true
+    let same = try is_def_eq(mut s,target,actual,mode)
+    s.meta.assign_opaque = opaque
+    if !same? { fail tactic_err(s,stx,"type mismatch after simplification") }
+    let proof = s.terms.instantiate(s.terms.abstract_over(instantiate_mvars(mut s,app)?,[h]),[v])
+    s.ctx = old
+    tactic_assign_unchecked(mut s,goal,proof)?
+}

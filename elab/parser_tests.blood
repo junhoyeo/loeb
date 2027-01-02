@@ -1,0 +1,313 @@
+namespace loeb.elab
+
+test "parser header distinguishes an import from a public section" {
+    let s = State.new()
+    let src = "module\nprelude -- text\npublic import A.«B.C»\n/- /- nested -/ -/ meta import all D\npublic section"
+    let (imports, at) = parse_header(mut s, src)?
+    let a = s.name("A")
+    let quoted = s.names.str(a, "B.C")
+    assert imports == [quoted, s.name("D")]
+    assert src[at..src.len()] == "public section"
+    let (implicit, pos) = parse_header(mut s, "moduleX")?
+    assert implicit == [s.name("Init")] && pos == 0
+    assert (try parse_header(mut s, "public import A")) is .Err(_)
+    assert (try parse_header(mut s, "module\npublic import all A")) is .Err(_)
+}
+
+test "parser tokens use the longest symbol or complete identifier" {
+    let s = State.new()
+    parser_add_token(mut s, "⊗")
+    parser_add_token(mut s, "⊗=")
+    let src = "⊗=α₁.β' 0x_ff 1.5e-2 r#\"a\"b\"# 'λ' /--"
+    let at = 0u64
+    let tags: Vec<ParserLex> = [.Atom, .Ident, .Num, .Scientific, .Str, .Char, .Atom]
+    for tag in tags {
+        let tk = parser_token(mut s, src, at)?
+        assert tk.tag == tag
+        at = parser_space(src, tk.end)?
+    }
+    assert at == src.len()
+    assert (try parser_token(mut s, "0b_2", 0)) is .Err(_)
+    assert (try parser_token(mut s, "«unfinished", 0)) is .Err(_)
+    assert (try parser_space("/- incomplete", 0)) is .Err(_)
+}
+
+test "parser matches Lean trees for application across a line break and a command boundary" {
+    let s = State.new()
+    let src = "#check f (f\n  «x.y»)\nuniverse u"
+    let .Some((root, at)) = parse_command(mut s, src, 0)? else { assert false
+        return }
+    assert at == 23
+    let dump = ""
+    parser_dump_tree(s, root, mut dump)
+    assert dump == "atom 0 6 #check\nident 7 8 f f\natom 9 10 (\nident 10 10 [anonymous] \\e\nnode 10 10 hygieneInfo 1\nnode 9 10 Lean.Parser.Term.hygienicLParen 2\nident 10 11 f f\nident 14 21 x.y «x.y»\nnode 14 21 null 1\nnode 10 21 Lean.Parser.Term.app 2\natom 21 22 )\nnode 9 22 Lean.Parser.Term.paren 3\nnode 9 22 null 1\nnode 7 22 Lean.Parser.Term.app 2\nnode 0 22 Lean.Parser.Command.check 2\n"
+    let .Some((_, end)) = parse_command(mut s, src, at)? else { assert false
+        return }
+    assert (parse_command(mut s, src, end)?).is_none()
+}
+
+test "parser adds mixfix syntax and expands a quotation without capturing its argument" {
+    let s = State.new()
+    let src = "infixl:60 \" ⊙ \" => op\nmacro \"fresh!\" n:term : term => `(fun x => $$n)\n#check fresh! x ⊙ y ⊙ z"
+    let at = 0u64
+    for _ in 0..2 {
+        let .Some((cmd, end)) = parse_command(mut s, src, at)? else { fail ElabError.Unsupported("syntax command") }
+        elab_syntax_command(mut s, cmd)?
+        at = end
+    }
+    let .Some((cmd, end)) = parse_command(mut s, src, at)? else { fail ElabError.Unsupported("check") }
+    assert end == src.len()
+    let term = s.stx_arg(cmd, 1)
+    let .Some(expansion) = expand_macro(mut s, term)? else { fail ElabError.Unsupported("macro") }
+    let body = s.stx_arg(expansion, 1)
+    let binder = s.stx_arg(s.stx_arg(body, 0), 0)
+    let arg = s.stx_arg(body, 3)
+    assert s.stx[binder].node is .Ident { scopes, .. } && scopes.len() == 1
+    let op = s.name("term_⊙_")
+    assert s.stx_kind(arg) == op && s.stx_kind(s.stx_arg(arg, 0)) == op
+    let original = s.stx_arg(s.stx_arg(arg, 0), 0)
+    assert s.stx[original].node is .Ident { scopes, .. } && scopes.is_empty()
+}
+
+test "parser installs a trailing descriptor with separate left and right precedences" {
+    let s = State.new()
+    let cat = s.name("term")
+    let kind = s.name("testOp")
+    let seq = s.name("andthen")
+    s.modules.extensions.descriptors = [.Symbol { text: " ⊙ " }, .Category { name: cat, prec: 58 },
+        .Binary { name: seq, left: 0, right: 1 }, .Trailing { kind, prec: 57, lhs: 57, body: 2 }]
+    parser_add_token(mut s, "⊙")
+    parser_add_descr(mut s, cat, 3, 1000)?
+    let .Some((cmd, end)) = parse_command(mut s, "#check x ⊙ y ⊙ z", 0)? else { fail ElabError.Unsupported("check") }
+    assert end == 20
+    let t = s.stx_arg(cmd, 1)
+    assert s.stx_kind(t) == kind && s.stx_kind(s.stx_arg(t, 0)) == kind
+}
+
+test "parser activates a scoped operator only inside its namespace or open command" {
+    let s = State.new()
+    let src = "namespace Foo\nscoped infixl:67 (name := join) \" ⊛ \" => combine\nend Foo\nopen Foo in #check a ⊛ b"
+    let at = 0u64
+    for _ in 0..3 {
+        let .Some((cmd, next)) = parse_command(mut s, src, at)? else { fail ElabError.Unsupported("scope command") }
+        elab_command(mut s, cmd)?
+        at = next
+    }
+    let .Some((cmd, end)) = parse_command(mut s, src, at)? else { fail ElabError.Unsupported("open in") }
+    assert end == src.len()
+    let t = s.stx_arg(s.stx_arg(cmd, 2), 1)
+    assert s.stx_kind(t) == s.name("Foo.join")
+    assert (try parse_command(mut s, "#check a ⊛ b", 0)) is .Err(_)
+}
+
+test "parser matches and expands separated quotation splices" {
+    let s = State.new()
+    let src = "syntax \"pack!\" sepBy(term, \",\") : term\nmacro_rules | `(pack! $$xs,*) => `(pair $$xs*)\n#check pack! x, y"
+    let at = 0u64
+    for _ in 0..2 {
+        let .Some((cmd, next)) = parse_command(mut s, src, at)? else { fail ElabError.Unsupported("syntax command") }
+        elab_syntax_command(mut s, cmd)?
+        at = next
+    }
+    let .Some((cmd, _)) = parse_command(mut s, src, at)? else { fail ElabError.Unsupported("check") }
+    let call = s.stx_arg(cmd, 1)
+    let .Some(app) = expand_macro(mut s, call)? else { fail ElabError.Unsupported("macro match") }
+    let result = parser_args(s, s.stx_arg(app, 1))
+    let inputs = parser_args(s, s.stx_arg(call, 1))
+    assert result == [inputs[0], inputs[2]]
+    assert s.stx[s.stx_arg(app, 0)].node is .Ident { scopes, .. } && scopes.len() == 1
+}
+
+test "parser skips an executable imported parser without disabling unrelated commands" {
+    let s = State.new()
+    let name = s.name("someCommand")
+    let cat = s.name("command")
+    let ty = s.terms.mk(.Const { name: s.name("Lean.Parser.Parser"), levels: 0 })
+    let _ = s.add_const(ConstInfo { name, params: [], ty, kind: .Axiom })
+    s.modules.extensions.parsers = [(0,.Token { text: "unavailable!" }), (0,.Parser { category: cat,decl: name,priority: 1000 })]
+    let .Some((_, end)) = parse_command(mut s, "universe u", 0)? else { fail ElabError.Unsupported("command") }
+    assert end == 10 && s.parser.registry.skipped.contains(name)
+    assert (try parse_command(mut s,"unavailable!",0)) is .Err(.Unsupported(_))
+}
+
+test "parser recovery requires an authoritative boundary and preserves the failure" {
+    let s = State.new()
+    let src = "unavailable! x\n/- gap -/\nuniverse u"
+    let a = s.stx_node(s.name("customCommand"),[],0,14)
+    let b = s.stx_node(s.name("Lean.Parser.Command.universe"),[],25,35)
+    let idx = parser_reference_boundaries(mut s,src,0,[a,b])?
+    assert parser_recover_boundary(idx,0) == .Some(25)
+    assert parser_recover_boundary(idx,1).is_none()
+    assert (try parse_command(mut s,src,0)) is .Err(.Unsupported(_))
+    assert (try parser_reference_boundaries(mut s,src,0,[a])) is .Err(.Unsupported(_))
+}
+
+test "parser macro scopes distinguish independent contexts and keep numeric limbs" {
+    let s = State.new()
+    let a = s.name("First")
+    let b = s.name("Second")
+    let x = s.name("x")
+    let n = parser_scoped_name(mut s.names,a,x,2)
+    let same = parser_scoped_name(mut s.names,a,n,3)
+    let next = parser_scoped_name(mut s.names,b,same,4)
+    assert s.names.show(next) == "x._@.First.2.3.Second._hyg.4"
+    assert s.names.show(parser_scoped_name(mut s.names,b,next,5)) == "x._@.First.2.3.Second._hyg.4.5"
+    parser_set_quot_context(mut s,a,17)
+    let .Some((cmd,_)) = parse_command(mut s,"#check (·)",0)? else { fail ElabError.Unsupported("check") }
+    let .Some(fun) = expand_macro(mut s,s.stx_arg(cmd,1))? else { fail ElabError.Unsupported("cdot") }
+    let binder = s.stx_arg(s.stx_arg(s.stx_arg(fun,1),0),0)
+    let body = s.stx_arg(s.stx_arg(fun,1),3)
+    assert binder == body
+    assert s.stx[binder].node is .Ident {name,..} && s.names.show(name) == "x._@.First._hyg.18"
+}
+
+test "parser optional quotation splice matches and emits zero or one group" {
+    let s = State.new()
+    let src = "syntax \"maybe!\" optional(\"with\" term) : term\nsyntax \"other!\" optional(\"with\" term) : term\nmacro_rules | `(maybe! $$[with $$x]?) => `(other! $$[with $$x]?)\n#check maybe! with a\n#check maybe!"
+    let at = 0u64
+    for _ in 0..3 {
+        let .Some((cmd,next)) = parse_command(mut s,src,at)? else { fail ElabError.Unsupported("syntax command") }
+        elab_syntax_command(mut s,cmd)?; at = next
+    }
+    for expected in [2u64,0u64] {
+        let .Some((cmd,next)) = parse_command(mut s,src,at)? else { fail ElabError.Unsupported("check") }
+        let .Some(term) = expand_macro(mut s,s.stx_arg(cmd,1))? else { fail ElabError.Unsupported("match") }
+        assert s.stx_kind(term) == s.name("termOther!With_")
+        assert parser_args(s,s.stx_arg(term,1)).len() == expected
+        at = next
+    }
+}
+
+test "parser quotation hints agree with Lean and nested contexts restore the counter" {
+    let s = State.new()
+    s.scope.main_module = s.name("Test")
+    let cmd = parser_command_hint("theorem A.B : True := True.intro")
+    assert cmd == 466282931853275633
+    let hint = parser_declaration_hint(s,s.name("A.B"))
+    assert hint == 12609103677502373038
+    let outer = parser_enter_quot_context(mut s,cmd)
+    let checkpoint = s.parser.registry.quot_context
+    let inner = parser_enter_quot_context(mut s,cmd)
+    assert s.parser.registry.quot_context != checkpoint
+    parser_leave_quot_context(mut s,inner)
+    assert s.parser.registry.quot_context == checkpoint
+    parser_leave_quot_context(mut s,outer)
+    assert s.parser.registry.quot_context.is_none()
+}
+
+test "parser native lemma retains the declaration ranges and original signature" {
+    let s = State.new()
+    let source = "theorem exampleId (x : Nat) : Nat := x"
+    let .Some((original,_)) = parse_command(mut s,source,0)? else { fail ElabError.Unsupported("theorem") }
+    let root = parser_args(s,original); let body = parser_args(s,root[1])
+    let keyword = body[0]
+    body[0] = parser_matom(mut s,"lemma",keyword)
+    let sig = body[2]; let group = parser_mnode(mut s,"group",move body)
+    let k = s.name("lemma"); let stx = parser_node(mut s,k,[root[0],group])
+    s.parser.registry.transformers.insert(k,[(0,s.name("expandLemma"))])
+    let .Some(expanded) = expand_macro(mut s,stx)? else { fail ElabError.Unsupported("lemma macro") }
+    let result = s.stx_arg(expanded,1)
+    assert s.stx_kind(result) == s.name("Lean.Parser.Command.theorem") && s.stx_arg(result,2) == sig
+    let tk = s.stx_arg(result,0)
+    assert s.stx[tk].start == s.stx[keyword].start && s.stx[tk].end == s.stx[keyword].end
+}
+
+test "parser records only unique global targets and keeps hygienic occurrence names" {
+    let s = State.new()
+    parser_set_quot_context(mut s,s.name("Use"),7)
+    let target = s.name("Lib.f")
+    let node = parser_macro_const(mut s,target,"f")
+    assert s.stx[node].node is .Ident {name,..} && name != target
+    assert s.terms_elab.preresolved.get_cloned(node) == .Some(target)
+    let projected = parser_macro_ident(mut s,s.name("x.val"),"x.val",0)
+    parser_record_resolutions(mut s,projected,[.Decl {name:target,fields:["val"]},.Namespace(target)])
+    assert !s.terms_elab.preresolved.contains(projected)
+    let choices = parser_ident_resolutions(s,projected)
+    assert choices.len() == 2 && choices[0] is .Decl {name,fields} && name == target && fields == ["val"]
+}
+
+test "parser do macros expand parallel loops and binding conditions as Lean does" {
+    let s = State.new()
+    parser_set_quot_context(mut s,s.name("Do"),2)
+    let src = "#check do for x in xs, y in ys do f x y\n#check do if let some a ← p then f a"
+    let .Some((loop_cmd,at)) = parse_command(mut s,src,0)? else { fail ElabError.Unsupported("loop") }
+    let .Some((if_cmd,_)) = parse_command(mut s,src,at)? else { fail ElabError.Unsupported("condition") }
+    let steps: Vec<u64> = []
+    for cmd in [loop_cmd,if_cmd] {
+        let items = s.stx_arg(s.stx_arg(s.stx_arg(cmd,1),1),0)
+        let .Some(step) = expand_macro(mut s,s.stx_arg(s.stx_arg(items,0),0))? else { fail ElabError.Unsupported("do macro") }
+        steps.push(step)
+    }
+    assert s.stx_kind(steps[0]) == s.name("Lean.Parser.Term.doNested")
+    let seq = s.stx_arg(s.stx_arg(steps[0],1),0)
+    let bind = s.stx_arg(s.stx_arg(seq,0),0)
+    let state = s.stx_arg(s.stx_arg(s.stx_arg(s.stx_arg(bind,3),0),0),0)
+    assert s.stx[state].node is .Ident {name,..} && s.names.show(name) == "__s._@.Do._hyg.3"
+    let body = s.stx_arg(s.stx_arg(s.stx_arg(s.stx_arg(s.stx_arg(seq,1),0),5),0),0)
+    assert s.stx_kind(s.stx_arg(body,0)) == s.name("Lean.Parser.Term.doMatch")
+    assert s.stx_kind(steps[1]) == s.name("Lean.Parser.Term.doMatch")
+    let discr = s.stx_arg(s.stx_arg(s.stx_arg(steps[1],4),0),1)
+    assert s.stx_kind(discr) == s.name("Lean.Parser.Term.nestedAction")
+}
+
+test "parser docstrings follow Verso blocks and keep a malformed comment as one atom" {
+    let s = State.new()
+    s.scope.options.insert(s.name("doc.verso"),"true")
+    let src = "/-- *a _b_* `` `x ``\n\n 1. one\n\n    two\n* {lit}`c`\n-/\naxiom p : Prop\n/-- *a -/\naxiom q : Prop"
+    let .Some((good,at)) = parse_command(mut s,src,0)? else { fail ElabError.Unsupported("doc") }
+    let .Some((bad,_)) = parse_command(mut s,src,at)? else { fail ElabError.Unsupported("doc") }
+    let blocks = parser_args(s,s.stx_arg(s.stx_arg(s.stx_arg(s.stx_arg(good,0),0),0),1))
+    let kinds = [s.names.last(s.stx_kind(b)) for b in parser_args(s,blocks[0])]
+    assert kinds == ["para","ol","ul"]
+    let failed = s.stx_arg(s.stx_arg(s.stx_arg(s.stx_arg(bad,0),0),0),1)
+    assert s.stx_kind(s.stx_arg(failed,0)) == s.name("Lean.Doc.Syntax.parseFailure")
+}
+
+test "parser compiles nested syntax items with Lean's grouping and token kinds" {
+    let s = State.new()
+    s.scope.main_module = s.name("M")
+    let src = "syntax \"many! \" many(\"at\" num) : term\nsyntax \"alt! \" orelse(\"aa\", num) : term\nsyntax term \"!!\" : term\nmacro \"arg! \" num noWs \"?\" : term => `(x)\n#check many! at 1 at 2\n#check alt! aa\n#check x !! !!\n#check arg! 1?"
+    let at = 0u64
+    for _ in 0..4 {
+        let .Some((cmd,next)) = parse_command(mut s,src,at)? else { fail ElabError.Unsupported("syntax") }
+        elab_syntax_command(mut s,cmd)?; at = next
+    }
+    let terms: Vec<u64> = []
+    for _ in 0..4 {
+        let .Some((cmd,next)) = parse_command(mut s,src,at)? else { fail ElabError.Unsupported("check") }
+        terms.push(s.stx_arg(cmd,1)); at = next
+    }
+    let items = parser_args(s,s.stx_arg(terms[0],1))
+    assert items.len() == 2 && s.stx_kind(items[0]) == s.name("group")
+    assert s.stx_kind(s.stx_arg(terms[1],1)) == s.names.str(s.name("token"),"aa")
+    assert s.stx_kind(terms[2]) == s.name("term_!!") && s.stx_kind(s.stx_arg(terms[2],0)) == s.name("term_!!")
+    assert parser_args(s,terms[3]).len() == 4 && s.stx_kind(s.stx_arg(terms[3],2)) == s.name("group")
+}
+
+test "parser grammar tables define every rule that they refer to" {
+    let s = State.new()
+    parser_builtins(mut s)
+    let missing: Vec<str> = []
+    for name in s.parser.grammar.names.keys_view() {
+        let id = s.parser.grammar.names.get_cloned(name) ?? 0
+        if !s.parser.grammar.rules.contains(id) { missing.push(name.clone()) }
+    }
+    assert missing == []
+}
+
+test "parser set notation refers to the class methods, not to their exported names" {
+    let s = State.new()
+    parser_set_quot_context(mut s,s.name("Sets"),2)
+    let k = s.name("term{_}")
+    s.parser.registry.transformers.insert(k,[(0,s.name("_aux_Init_NotationExtra___macroRules_term{_}_1"))])
+    let x = parser_macro_ident(mut s,s.name("x"),"x",0)
+    let y = parser_macro_ident(mut s,s.name("y"),"y",0)
+    let comma = parser_matom(mut s,",",0)
+    for pair in [false,true] {
+        let items: Vec<u64> = if pair { [x,comma,y] } else { [x] }
+        let node = parser_mnode(mut s,"term{_}",[parser_matom(mut s,"{",0),parser_mnode(mut s,"null",move items),parser_matom(mut s,"}",0)])
+        let .Some(e) = expand_macro(mut s,node)? else { fail ElabError.Unsupported("set notation macro") }
+        let target = s.name(if pair { "Insert.insert" } else { "Singleton.singleton" })
+        assert s.terms_elab.preresolved.get_cloned(s.stx_arg(e,0)) == .Some(target)
+    }
+}

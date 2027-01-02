@@ -1,0 +1,325 @@
+namespace loeb.elab
+
+/// The unassigned metavariables from `first` on in the order of their creation.
+priv fn tactic_holes(s: State, t: u64, first: u64) -> Vec<u64> {
+    let holes = tactic_holes_in_order(s,t,first)
+    holes.sort()
+    holes
+}
+
+/// The same, in the order in which they occur from left to right.
+priv fn tactic_holes_in_order(s: State, t: u64, first: u64) -> Vec<u64> {
+    let holes: Vec<u64> = []
+    let stack: Vec<u64> = [t]
+    let seen: Set<u64> = Set.new()
+    while !stack.is_empty() {
+        let e = stack.pop() ?? break
+        if !s.terms.facts_of(e).mvar || !seen.insert(e) { continue }
+        match s.terms.at(e) {
+            .MVar { id } => {
+                if s.mvars[id].value is .Some(v) { stack.push(v) }
+                else if id >= first { holes.push(id) }
+            },
+            .App { fun, arg } => { stack.push(arg); stack.push(fun) },
+            .Lam { ty, body, .. } | .Pi { ty, body, .. } => { stack.push(body); stack.push(ty) },
+            .Let { ty, value, body, .. } => { stack.push(body); stack.push(value); stack.push(ty) },
+            .Proj { value, .. } => stack.push(value),
+            _ => {},
+        }
+    }
+    holes
+}
+
+// elabTermEnsuringType enables synthetic-opaque assignment only for its final
+// type check; term elaboration itself must leave explicit proof holes open.
+priv fn tactic_ensure_goal_type(mut s: State, actual: u64, expected: u64) -> bool fails { ElabError } {
+    let ids = tactic_open_holes(s,actual)
+    ids.append_move(tactic_open_holes(s,expected))
+    let changed: Vec<u64> = []
+    for id in ids {
+        if s.mvars[id].kind == .SyntheticOpaque {
+            s.mvars[id].kind = .Synthetic
+            changed.push(id)
+        }
+    }
+    let outcome = try is_def_eq(mut s,actual,expected,.SemiReducible)
+    for id in changed { s.mvars[id].kind = .SyntheticOpaque }
+    outcome?
+}
+
+priv fn tactic_elab_holes(mut s: State, stx: u64, ty: u64, assign_opaque: bool = true) -> u64 fails { ElabError } {
+    let start = s.terms_elab.pending.len()
+    let named = s.terms_elab.named_holes.len()
+    defer s.terms_elab.pending.truncate(start)
+    defer s.terms_elab.named_holes.truncate(named)
+    let e = tactic_elab(mut s, stx, .Some(ty))?
+    term_synthesize(mut s, start)?
+    let actual = instantiate_mvars(mut s,infer_type(mut s,e)?)?
+    if !(if assign_opaque { tactic_ensure_goal_type(mut s,actual,ty)? } else { is_def_eq(mut s,actual,ty,.SemiReducible)? }) {
+        fail tactic_err(s, stx, "type mismatch")
+    }
+    instantiate_mvars(mut s, e)?
+}
+
+/// elabTermWithHoles with natural holes, which become goals like `?_`.
+priv fn tactic_elab_natural(mut s: State, stx: u64, ty: Option<u64>) -> u64 fails { ElabError } {
+    let old = (s.terms_elab.opaque_holes,s.meta.assign_opaque)
+    s.terms_elab.opaque_holes = true
+    s.meta.assign_opaque = true
+    defer { s.terms_elab.opaque_holes = old.0; s.meta.assign_opaque = old.1 }
+    if ty is .Some(t) { tactic_elab_holes(mut s,stx,t)? } else { elab_open_term(mut s,stx,.None)? }
+}
+
+/// The metavariables of `e` from `first` on as goals, with tagUntaggedGoals.
+priv fn tactic_hole_goals(mut s: State, e: u64, first: u64, tag: u64, suffix: str) -> Vec<u64> {
+    let holes = [id for id in tactic_open_holes(s,e) if id >= first]
+    holes.sort()
+    let unnamed = 0u64
+    for id in holes { if s.mvars[id].user == 0 { unnamed += 1 } }
+    let index = 1u64
+    for id in holes {
+        if s.mvars[id].user == 0 {
+            s.mvars[id].user = if unnamed == 1 { tag } else { s.names.str(tag,"${suffix}_$index") }
+            index += 1
+        }
+    }
+    [s.terms.mk(.MVar { id }) for id in holes]
+}
+
+priv fn tactic_exact(mut s: State, mut f: TacticFrame, goal: u64, decl: MVarDecl, stx: u64, kind: str) fails { ElabError } {
+    let first = s.mvars.len()
+    let arg = s.stx_arg(stx,1)
+    let natural = kind == "refine'"
+    let expr = if natural { tactic_elab_natural(mut s,arg,.Some(decl.ty))? } else { tactic_elab_holes(mut s,arg,decl.ty)? }
+    if !natural {
+        for id in tactic_open_holes(s,expr) {
+            if id >= first && (kind == "exact" || s.mvars[id].kind is .Natural) { fail tactic_err(s, stx, "unassigned term hole") }
+        }
+    }
+    let goals = tactic_hole_goals(mut s,expr,first,decl.user,kind)
+    if kind != "exact" && expr == goal { return }
+    tactic_assign(mut s, goal, expr, stx)?
+    tactic_replace(mut f, move goals)
+}
+
+priv fn tactic_intro(mut s: State, mut f: TacticFrame, goal: u64, decl: MVarDecl, stx: u64, intros: bool) fails { ElabError } {
+    let args = s.stx_arg(stx, 1)
+    let count = tactic_arity(s, args)
+    if !intros && count > 1 {
+        for arg in command_args(s,args) {
+            let d = s.mvars[tactic_id(s,f.goals[0])?]
+            s.ctx = d.ctx
+            let one = s.stx_node(s.name("null"),[arg],0,0)
+            let intro = s.stx_node(s.stx_kind(stx),[0,one],s.stx[arg].start,s.stx[arg].end)
+            tactic_intro(mut s,mut f,f.goals[0],d,intro,false)?
+        }
+        return
+    }
+    if !intros && count == 1 {
+        let pattern = s.stx_arg(args,0)
+        let kind = term_kind(s,pattern)
+        let inner = s.stx_arg(pattern,1)
+        let named = kind == "Lean.Parser.Term.typeAscription" && (s.stx[inner].node is .Ident { .. } || term_kind(s,inner) == "Lean.Parser.Term.hole")
+        if kind == "Lean.Parser.Term.anonymousCtor" || kind == "Lean.Parser.Term.structInst" || (kind == "Lean.Parser.Term.typeAscription" && !named) {
+            return tactic_intro_pattern(mut s,mut f,goal,stx,pattern)?
+        }
+        if named {
+            let ann = s.stx_arg(s.stx_arg(pattern,3),0)
+            let one = s.stx_node(s.name("null"),[inner],0,0)
+            tactic_intro(mut s,mut f,goal,decl,s.stx_node(s.stx_kind(stx),[0,one],s.stx[pattern].start,s.stx[pattern].end),false)?
+            let sub = f.goals[0]
+            let x = f.binders[f.binders.len()-1].locals[0]
+            // The type cannot refer to the hypothesis itself.
+            s.ctx = decl.ctx
+            let start = s.terms_elab.pending.len()
+            let want = elab_type(mut s,ann)?
+            term_synthesize(mut s,start)?
+            s.ctx = s.mvars[tactic_id(s,sub)?].ctx
+            if !is_def_eq(mut s,infer_type(mut s,x)?,want,.SemiReducible)? { fail tactic_err(s,ann,"type mismatch at `intro`") }
+            let next = tactic_rcases_retype(mut s,mut f,sub,x,want,ann,stx)?.0
+            return tactic_replace(mut f,[next])
+        }
+    }
+    let subst = false
+    let locals: Vec<u64> = []
+    let ty = decl.ty
+    while locals.len() < count || (count == 0 && (intros || locals.is_empty())) {
+        s.tick()?
+        ty = instantiate_mvars(mut s, ty)?
+        let node = s.terms.at(ty)
+        if !(node is .Pi { .. } | .Let { .. }) {
+            if intros && count == 0 { break }
+            ty = whnf(mut s, ty, .SemiReducible)?
+            node = s.terms.at(ty)
+        }
+        let (bound, info, domain, value, body, nondep) = match node {
+            .Pi { name, info, ty, body } => (name, info, ty, Option.None<u64>, body, false),
+            .Let { name, ty, value, body, nondep } => (name, BinderInfo.Default, ty, Option.Some(value), body, nondep),
+            _ => fail tactic_err(s, stx, "no binder to introduce"),
+        }
+        let arg = s.stx_arg(args, locals.len())
+        let named = if s.stx[arg].node is .Ident { name, .. } { name } else { 0u64 }
+        if !intros && named == s.name("rfl") { subst = true; named = 0 }
+        let name = if subst { tactic_inaccessible(mut s,bound) } else if named != 0 { named } else if count == 0 || s.names.show(s.stx_kind(arg)) == "Lean.Parser.Term.hole" {
+            tactic_inaccessible(mut s,bound)
+        } else { fail .Unsupported("intro pattern") }
+        let fv = s.push_local(LocalDecl { name, info, ty: domain, value, nondep })
+        locals.push(fv)
+        ty = s.terms.instantiate(body, [fv])
+    }
+    if locals.is_empty() { return }
+    let sub = mk_mvar(mut s, ty, .SyntheticOpaque, decl.user)?
+    let last = locals[locals.len()-1]
+    f.binders.push(TacticBinder { goal, body: sub, locals: move locals })
+    if subst {
+        // substEq, which does not search for the equation of a variable.
+        let eq = whnf(mut s,infer_type(mut s,last)?,.SemiReducible)?
+        if tactic_app_of(mut s,eq,"Eq",3).is_none() && tactic_app_of(mut s,eq,"HEq",4).is_none() { fail tactic_err(s,stx,"invalid equality proof") }
+        sub = tactic_subst_var(mut s,mut f,sub,last,stx)?
+    }
+    tactic_replace(mut f, [sub])
+}
+
+priv fn tactic_on_goal(mut s: State, mut f: TacticFrame, stx: u64, kind: str) fails { ElabError } {
+    let goal = tactic_main(s, f, stx)?
+    let decl = s.mvars[tactic_id(s, goal)?]
+    let old_ctx = s.ctx
+    defer s.ctx = old_ctx
+    s.ctx = decl.ctx
+    match kind {
+        "guardTarget" => {
+            let eq = s.stx_arg(stx,1)
+            let k = if term_kind(s,eq) == "Lean.Parser.equal" {s.stx_arg(eq,0)} else {eq}
+            let mode = match term_kind(s,k) {
+                "Lean.Parser.equalR" => Reducibility.Reducible,
+                "Lean.Parser.equalD" => Reducibility.SemiReducible,
+                _ => fail .Unsupported("guard_target comparison: ${term_kind(s,k)}"),
+            }
+            let target = instantiate_mvars(mut s,decl.ty)?
+            let pending = s.terms_elab.pending.len()
+            let named = s.terms_elab.named_holes.len()
+            defer s.terms_elab.pending.truncate(pending)
+            defer s.terms_elab.named_holes.truncate(named)
+            let e = tactic_elab(mut s,s.stx_arg(stx,2),.Some(infer_type(mut s,target)?))?
+            term_synthesize(mut s,pending)?
+            let v = instantiate_mvars(mut s,e)?
+            let point = save(mut s)?
+            defer meta_rollback(mut s,point)
+            if !is_def_eq(mut s,v,target,mode)? { fail tactic_err(s,stx,"guard_target mismatch") }
+        },
+        "congr" => {
+            let opt = s.stx_arg(stx,1)
+            let depth = if tactic_arity(s,opt) == 0 {1000000u64} else {
+                std.num.parse_u64(term_atom(s,s.stx_arg(s.stx_arg(opt,0),0))) ?? (fail .Unsupported("congr depth"))
+            }
+            let gs = tactic_congr_go(mut s,mut f,goal,depth,stx)?
+            tactic_replace(mut f,move gs)
+        },
+        "simpAll" => tactic_simp_all(mut s,mut f,goal,decl,stx)?,
+        "split" => tactic_split(mut s,mut f,goal,decl,stx)?,
+        "decide" => tactic_decide(mut s,mut f,goal,stx)?,
+        "contradiction" => { tactic_contradiction(mut s,goal,decl,stx)?; tactic_replace(mut f,[]) },
+        "renameI" => {
+            let sub = tactic_rename_vars(mut s,goal,s.stx_arg(stx,1),stx,mut f)?
+            tactic_replace(mut f,[sub])
+        },
+        "generalize" => tactic_generalize(mut s,mut f,goal,stx)?,
+        "specialize" => {
+            let first = s.mvars.len()
+            let e = tactic_elab_natural(mut s,s.stx_arg(stx,1),.None)?
+            let goals = tactic_hole_goals(mut s,e,first,decl.user,kind)
+            let body = e
+            while s.terms.at(body) is .Lam { body: b, .. } { body = b }
+            let .FVar { id } = s.terms.at(s.terms.head(body)) else { fail tactic_err(s,stx,"local application expected") }
+            let ty = match_head_beta(mut s.terms,infer_type(mut s,e)?)
+            goals.push(tactic_replace_local(mut s,mut f,goal,id,ty,e,false,stx)?)
+            tactic_replace(mut f,move goals)
+        },
+        "injection" => tactic_injection(mut s,mut f,goal,decl,stx)?,
+        "subst" => {
+            let args = s.stx_arg(stx,1)
+            let g = goal
+            for i in 0..tactic_arity(s,args) {
+                s.ctx = s.mvars[tactic_id(s,g)?].ctx
+                let x = term_head(mut s,s.stx_arg(args,i))?
+                let is_let = s.terms.at(x) is .FVar { id } && s.fvars[id].value.is_some() && !s.fvars[id].nondep
+                g = if is_let { tactic_subst_let(mut s,mut f,g,x,stx)? } else { tactic_subst_var(mut s,mut f,g,x,stx)? }
+            }
+            tactic_replace(mut f,[g])
+        },
+        "rcases" | "obtain" => tactic_rcases(mut s,mut f,goal,stx,kind)?,
+        "rintro" => {
+            let rest = f.goals.slice(1,f.goals.len())
+            let patterns = tactic_rintro_patterns(mut s,s.stx_arg(stx,1),s.stx_arg(s.stx_arg(stx,2),1))
+            let current = tactic_rintro(mut s,mut f,goal,patterns,stx)?
+            current.append_move(move rest)
+            f.goals = move current
+        },
+        "induction" | "cases" => tactic_elim(mut s, mut f, goal, stx, kind == "cases")?,
+        "unfold" | "delta" => tactic_delta(mut s, mut f, stx, kind == "unfold")?,
+        "calc" => tactic_calc(mut s, mut f, goal, decl, stx)?,
+        "simpa" | "simpaUsingBang" => tactic_simpa(mut s, mut f, goal, decl, stx)?,
+        "dsimp" | "simp" => {
+            if kind == "simp" && s.tactics.trace_simp { tactic_trace_simp(mut s,mut f,goal,decl,stx)? }
+            else { tactic_simp(mut s,mut f,goal,stx)? }
+        },
+        "rewriteSeq" => tactic_rewrite(mut s, mut f, stx)?,
+        "clear" | "revert" => tactic_replace(mut f, [tactic_clear_revert(mut s, goal, stx, kind == "revert")?]),
+        "show" | "change" => {
+            if kind == "change" && tactic_arity(s, s.stx_arg(stx, 2)) != 0 { fail .Unsupported("change at") }
+            let n = if kind == "show" { f.goals.len() } else { 1u64 }
+            for i in 0..n {
+                let g = f.goals[i]
+                s.ctx = s.mvars[tactic_id(s, g)?].ctx
+                let pt = save(mut s)?
+                let result = try tactic_change_mode(mut s, g, s.stx_arg(stx, 1), stx, f.transparency)
+                match move result {
+                    .Ok(sub) => {
+                        let goals: Vec<u64> = [sub]
+                        for j in 0..f.goals.len() { if j != i { goals.push(f.goals[j]) } }
+                        f.goals = move goals
+                        return
+                    },
+                    .Err(err) => {
+                        if i + 1 == n || !(err is .Message { .. }) { fail move err }
+                        restore(mut s, pt)?
+                    },
+                }
+            }
+        },
+        "constructor" | "left" | "right" => tactic_replace(mut f, tactic_ctor(mut s, goal, stx, kind)?),
+        "apply" => {
+            let arg = s.stx_arg(stx, 1)
+            let pending = s.terms_elab.pending.len()
+            let named = s.terms_elab.named_holes.len()
+            defer s.terms_elab.pending.truncate(pending)
+            defer s.terms_elab.named_holes.truncate(named)
+            let e = tactic_elab_apply_mode(mut s,arg,pending,f.transparency)?
+            if s.terms.at(e) is .MVar { term_synthesize(mut s,pending)?; e = instantiate_mvars(mut s,e)? }
+            let goals = tactic_apply_config(mut s,goal,e,stx,false,false,f.transparency)?
+            term_synthesize(mut s,pending)?
+            tactic_replace(mut f,move goals)
+            tactic_prune(s,mut f)?
+        },
+        "exact" | "refine" | "refine'" => tactic_exact(mut s, mut f, goal, decl, stx, kind)?,
+        "intro" | "intros" => tactic_intro(mut s, mut f, goal, decl, stx, kind == "intros")?,
+        "assumption" => {
+            let c = s.ctx
+            while c != 0 {
+                let entry = s.contexts[c]
+                let local = s.fvars[entry.fvar]
+                if !local.hidden && is_def_eq(mut s, decl.ty, local.ty, f.transparency)? {
+                    let v = s.terms.mk(.FVar { id: entry.fvar })
+                    tactic_assign(mut s, goal, v, stx)?
+                    tactic_replace(mut f, [])
+                    return
+                }
+                c = entry.parent
+            }
+            fail tactic_err(s, stx, "assumption failed")
+        },
+        "eqRefl" => tactic_eq_refl(mut s,mut f,goal,whnf(mut s,decl.ty,f.transparency)?,stx)?,
+        "applyRfl" => tactic_apply_rfl(mut s,mut f,goal,whnf(mut s,decl.ty,.Reducible)?,stx)?,
+        _ => fail .Unsupported(kind.clone()),
+    }
+}

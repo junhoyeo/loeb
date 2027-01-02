@@ -14,6 +14,9 @@ bundles. For each it prints one compact JSON object:
 bundle grammar or the importer's structural rules. The manifest, one bundle path per
 line, is `$LOEB_MANIFEST` (default `manifest.txt`). Run with
 `elan run leanprover/lean4:v4.35.0 lean --run Replay.lean`.
+For the recorded primitive-name cases, set `LOEB_REAL_NAMES=1` and use a manifest
+of only those cases. That mode installs the builtin inductives from Lean before
+adding the bundle under its written names.
 -/
 
 namespace Loeb.Replay
@@ -114,7 +117,9 @@ def popTerm (stack : Array Entry) : Step (Expr × Array Entry) := do
   let (e, s) ← pop stack
   match e with | .term t => return (t, s) | .lvl _ => throw "expected a term"
 
-def levelParam (n : Nat) : Name := Name.mkSimple s!"u{n}"
+/-- Lean's `normalize` sorts parameters with `name::cmp`, and `param N` is the N-th name in that
+order. Numeric components compare as numbers; as strings, `u10` would sort before `u2`. -/
+def levelParam (n : Nat) : Name := .num (.mkSimple "u") n
 
 /-- `const NAME K`: an earlier block under its fresh name, or a builtin; `K` must be its arity. -/
 def resolveConst (ctx : Ctx) (name : String) (k : Nat) : Step Name :=
@@ -170,12 +175,12 @@ def finalPair (b : Block) (stack : Array Entry) : Step (Expr × Expr) :=
   | _ => .error s!"block `{b.name}` ends with {stack.size} entries, not [type, value]"
 
 /-- Run a block's opcodes and turn the final `[type, value]` into a declaration under a fresh name. -/
-def buildDecl (ctx : Ctx) (b : Block) : Step (Name × Declaration) := do
+def buildDecl (realNames : Bool) (ctx : Ctx) (b : Block) : Step (Name × Declaration) := do
   let mut stack : Array Entry := #[]
   for line in b.ops do
     stack ← step { ctx with arity := b.arity } stack line
   let (ty, val) ← finalPair b stack
-  let name := Name.mkSimple ("loeb:" ++ b.name)
+  let name := if realNames then b.name.toName else Name.mkSimple ("loeb:" ++ b.name)
   let params := (List.range b.arity).map levelParam
   let decl : Declaration :=
     if b.kind == "def" then
@@ -185,7 +190,7 @@ def buildDecl (ctx : Ctx) (b : Block) : Step (Name × Declaration) := do
   return (name, decl)
 
 /-- Replay one bundle from `base`: every block is added to the growing environment; the first failure wins. -/
-def replay (base : Kernel.Environment) (text : String) : IO Outcome := do
+def replay (base : Kernel.Environment) (text : String) (realNames : Bool := false) : IO Outcome := do
   match parseBundle text with
   | .error msg => return .malformed msg
   | .ok blocks => go base {} 0 blocks
@@ -193,13 +198,32 @@ where
   go (env : Kernel.Environment) (names : Std.HashMap String (Name × Nat)) (i : Nat) (blocks : Array Block) : IO Outcome := do
     if i < blocks.size then
       let b := blocks[i]!
-      match buildDecl { names, arity := b.arity } b with
+      match buildDecl realNames { names, arity := b.arity } b with
       | .error msg => return .malformed msg
       | .ok (name, decl) =>
         match env.addDeclCore 0 0 decl none with
         | .ok env' => go env' (names.insert b.name (name, b.arity)) (i + 1) blocks
         | .error e => return .rejected (← (e.toMessageData {}).toString)
     else return .accepted
+
+/-- Copy a builtin inductive from Lean, without installing ordinary Init definitions. -/
+def installBuiltinInductive (source env : Kernel.Environment) (name : Name) : IO Kernel.Environment := do
+  let some (.inductInfo info) := source.find? name
+    | throw (IO.userError s!"missing builtin inductive {name}")
+  let constructors ← info.ctors.mapM fun c => do
+    let some (.ctorInfo ci) := source.find? c
+      | throw (IO.userError s!"missing builtin constructor {c}")
+    pure { name := ci.name, type := ci.type : Constructor }
+  let decl := Declaration.inductDecl info.levelParams info.numParams
+    [{ name, type := info.type, ctors := constructors }] false
+  match env.addDeclCore 0 0 decl none with
+  | .ok env' => return env'
+  | .error e => throw (IO.userError (← (e.toMessageData {}).toString))
+
+def realNameBase (source : Kernel.Environment) : IO Kernel.Environment := do
+  let env ← mkEmptyEnvironment
+  [``Eq, ``Nat, ``Bool, ``And, ``Or, ``Exists, ``True, ``False, ``Iff, ``List].foldlM
+    (installBuiltinInductive source) env.toKernelEnv
 
 def jsonString (s : String) : String :=
   let esc := s.foldl (fun out c =>
@@ -230,16 +254,18 @@ open Loeb.Replay
 /-- Read the manifest and replay every bundle from one base environment, one JSON line each. -/
 def main : IO UInt32 := do
   let manifest := (← IO.getEnv "LOEB_MANIFEST") |>.getD "manifest.txt"
-  let base := (← Lean.importModules #[{ module := `Lean }] {}).toKernelEnv
+  let source := (← Lean.importModules #[{ module := `Lean }] {}).toKernelEnv
+  let realNames := (← IO.getEnv "LOEB_REAL_NAMES") == some "1"
+  let base ← if realNames then realNameBase source else pure source
   for (_, n, arity) in builtins do
-    unless (base.find? n).map (·.levelParams.length) == some arity do
+    unless (source.find? n).map (·.levelParams.length) == some arity do
       (← IO.getStderr).putStrLn s!"builtin {n}: universe parameter count differs from the whitelist"
       return 2
   let out ← IO.getStdout
   for path in (← IO.FS.readFile manifest).splitOn "\n" |>.filter (!·.isEmpty) do
     let text ← IO.FS.readFile path
     let start ← IO.monoMsNow
-    let r ← replay base text
+    let r ← replay base text realNames
     out.putStrLn (jsonLine path r ((← IO.monoMsNow) - start))
     out.flush
   return 0

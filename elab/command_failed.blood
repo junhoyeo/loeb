@@ -1,0 +1,128 @@
+namespace loeb.elab
+
+/// Lean.Elab.Command keeps the environment of a command that threw as it was before. Only the
+/// names of what failed stay, for later reports.
+priv fn command_failed(mut s: State, mut b: Bridge, mark: CommandMark, cmd: u64, admitted: bool) fails { ElabError } {
+    let failed: Vec<u64> = [s.scope.pending_instance]
+    for i in mark.consts..s.env.consts.len() {
+        if !bridge_imported(s,i) { failed.push(s.env.consts[i].name) }
+    }
+    // Lean accepts the command, so its main branch knows the lemmas that the command realized there,
+    // such as the congruence lemmas of the statement. They do not advance the name generator again.
+    // An attempt that is repeated counts them itself, so only a final failure keeps them.
+    let realized = s.matching.realized.items_view().to_vec()
+    match_lose(mut s,mark.by_value)
+    command_undo(mut s,mark)?
+    for n in realized { let _ = s.matching.realized.insert(n) }
+    // The kernel cannot remove a constant. A new one admits the dependencies again on demand.
+    if admitted { b = Bridge.new(b.budget) }
+    command_failed_syntax(mut s,cmd)?
+    if failed[0] == 0 { command_failed_instance(mut s,cmd) }
+    s.scope.gaps = true
+    for n in failed { command_failed_name(mut s,n) }
+}
+
+/// Remember the matchers that a failed command made after the first `count`. Lean has them, so a later
+/// command must not make them again under its own name.
+priv fn match_lose(mut s: State, count: u64) {
+    let keys = s.matching.by_value.keys_view().to_vec()
+    for k in keys.slice(count,keys.len()) {
+        if s.matching.by_value.get_cloned(k) is .Some(id) { s.matching.lost.insert(k,s.env.consts[id].name) }
+    }
+}
+
+/// These names describe earlier source failures; they never denote constants.
+priv fn command_failed_name(mut s: State, n: u64) {
+    if n != 0 { let _ = s.scope.failed_source.insert(n) }
+}
+
+priv fn command_failed_child(mut s: State, owner: u64, stx: u64) {
+    if s.stx[stx].node is .Ident {name,..} { command_failed_name(mut s,s.names.append(owner,name)) }
+}
+
+/// An unnamed instance without a name so far. A part that cannot be resolved makes the later check
+/// stricter, and without any part it refuses every unnamed instance of the namespace.
+priv fn command_failed_instance(mut s: State, cmd: u64) {
+    if term_kind(s,cmd) == "Lean.Parser.Command.in" { return command_failed_instance(mut s,s.stx_arg(cmd,2)) }
+    let d = s.stx_arg(cmd,1)
+    if term_kind(s,cmd) != "Lean.Parser.Command.declaration" || term_kind(s,d) != "Lean.Parser.Command.instance" || command_present(s,s.stx_arg(d,3)) { return }
+    let parts: Vec<str> = []
+    if (try command_instance_parts(mut s,s.stx_arg(s.stx_arg(d,4),1),mut parts)).is_err() { parts.clear() }
+    s.scope.failed_instances.push((s.scope.curr_namespace,move parts))
+}
+
+priv fn command_failed_syntax(mut s: State, cmd: u64) fails { ElabError } {
+    let kind = term_kind(s,cmd)
+    if kind == "Lean.Parser.Command.in" { command_failed_syntax(mut s,s.stx_arg(cmd,2))?; return }
+    if kind == "Lean.Parser.Command.mutual" {
+        for c in command_args(s,s.stx_arg(cmd,1)) { command_failed_syntax(mut s,c)? }
+        return
+    }
+    if command_failed_notation(mut s,cmd)? { return }
+    let n = command_decl_name(mut s,cmd)
+    if n == 0 { return }
+    command_failed_name(mut s,n)
+    if command_present(s,s.stx_arg(s.stx_arg(cmd,0),3)) { let _ = s.env.protected.insert(n) }
+    let d = s.stx_arg(cmd,1)
+    let k = term_kind(s,d)
+    let structure = k == "Lean.Parser.Command.structure"
+    if !structure && k != "Lean.Parser.Command.inductive" && k != "Lean.Parser.Command.classInductive" { return }
+    command_failed_name(mut s,s.names.str(n,"rec"))
+    if structure {
+        let body = s.stx_arg(d,4)
+        let ctor = s.stx_arg(s.stx_arg(body,1),0)
+        if ctor == 0 { command_failed_name(mut s,s.names.join(n, "mk")) }
+        else { command_failed_child(mut s,n,s.stx_arg(ctor,1)) }
+        for field in command_args(s,s.stx_arg(s.stx_arg(body,2),0)) {
+            if term_kind(s,field) == "Lean.Parser.Command.structSimpleBinder" { command_failed_child(mut s,n,s.stx_arg(field,1)) }
+            else { for id in command_args(s,s.stx_arg(field,2)) { command_failed_child(mut s,n,id) } }
+        }
+    } else { for ctor in command_args(s,s.stx_arg(d,4)) { command_failed_child(mut s,n,s.stx_arg(ctor,3)) } }
+}
+
+/// The syntax of a failed `syntax`, `notation` or `macro` stays, so that the rest of the file can
+/// be read. A use of it has no expansion and fails.
+priv fn command_failed_notation(mut s: State, cmd: u64) -> bool fails { ElabError } {
+    match term_kind(s,cmd) {
+        "Lean.Parser.Command.syntax" | "Lean.Parser.Command.macro" | "Lean.Parser.Command.elab" | "Lean.Parser.Command.notation" |
+        "Lean.Parser.Command.mixfix" | "Lean.Parser.Command.syntaxCat" | "Lean.Parser.Command.syntaxAbbrev" |
+        "Mathlib.Notation3.notation3" | "Mathlib.Tactic.scopedNS" => {},
+        _ => return false,
+    }
+    let mark = command_mark(mut s)
+    s.parser.registry.installing_failed = true
+    defer s.parser.registry.installing_failed = false
+    match try parser_install(mut s,cmd) {
+        .Ok(_) => for i in mark.rules..s.parser.registry.rules.len() {
+            let _ = s.parser.registry.failed_kinds.insert(s.parser.registry.rules[i].kind)
+        },
+        .Err(_) => command_undo(mut s,mark)?,
+    }
+    true
+}
+
+priv fn command_failed_at(mut s: State, name: u64) -> Option<u64> {
+    if s.scope.failed_source.contains(name) { return .Some(name) }
+    if s.scope.main_module != 0 && s.scope.failed_source.contains(command_private_name(mut s,name)) { return .Some(name) }
+    .None
+}
+
+priv fn command_failed_resolve(mut s: State,id: u64) -> Option<u64> {
+    if s.scope.failed_source.is_empty() { return .None }
+    let root = s.name("_root_")
+    if command_replace_prefix(mut s.names,id,root,0) is .Some(n) { return command_failed_at(mut s,n) }
+    let ns = s.scope.curr_namespace
+    loop {
+        if command_failed_at(mut s,s.names.append(ns,id)) is .Some(n) { return .Some(n) }
+        if ns == 0 { break }
+        ns = s.names.parent(ns)
+    }
+    for entry in s.scope.opens {
+        let n = match entry {
+            .Simple {ns,hiding} => { if hiding.contains(id) { continue }; s.names.append(ns,id) },
+            .Explicit {alias,target} => command_replace_prefix(mut s.names,id,alias,target) ?? (continue),
+        }
+        if command_failed_at(mut s,n) is .Some(failed) { return .Some(failed) }
+    }
+    .None
+}

@@ -1,0 +1,119 @@
+namespace loeb.elab
+
+/// The alternatives of one command are one macro and share `rule`.
+@derive(Copy)
+priv struct ParserMacroClause { pattern: u64, rhs: u64, rule: u64 }
+
+/// Lean's getQuotContent, or 0 if the term is not a quotation.
+priv fn parser_quoted_syntax(s: State, stx: u64) -> u64 {
+    if !(s.stx[stx].node is .Node {..}) { return 0 }
+    let kind = s.names.show(s.stx_kind(stx))
+    if kind == "Lean.Parser.Term.dynamicQuot" { return s.stx_arg(stx,3) }
+    if !kind.ends_with(".quot") { return 0 }
+    s.stx_arg(if parser_args(s,stx).len() == 1 { s.stx_arg(stx,0) } else { stx },1)
+}
+
+priv fn parser_macro_rules(mut s: State, cmd: u64) fails { ElabError } {
+    let alts = s.stx_arg(s.stx_arg(cmd, 5), 0)
+    let clauses: Vec<(u64, ParserMacroClause)> = []
+    for alt in parser_args(s, alts) {
+        let patterns = s.stx_arg(alt, 1)
+        let alternatives = parser_args(s, patterns)
+        if alternatives.len() != 1 { fail .Unsupported("macro pattern alternatives") }
+        let pats = parser_args(s, alternatives[0])
+        if pats.len() != 1 { fail .Unsupported("multiple macro rule patterns") }
+        let rhs = s.stx_arg(alt, 3)
+        let pattern = parser_quoted_syntax(s,pats[0])
+        let template = parser_quoted_syntax(s,rhs)
+        if pattern == 0 || template == 0 { fail .Unsupported("macro implemented in Lean") }
+        let kind = s.stx_kind(pattern)
+        if kind == 0 || s.names.last(kind) == "antiquot" { fail .Unsupported("unindexed macro pattern") }
+        let bound: Set<u64> = Set.new()
+        parser_capture_names(mut s,template,bound)?
+        clauses.push((kind, ParserMacroClause { pattern, rhs: template, rule: cmd }))
+    }
+    if clauses.is_empty() { fail .Unsupported("empty macro rules") }
+    clauses.reverse()
+    for clause in clauses {
+        let list = s.parser.registry.clauses.remove(clause.0) ?? []
+        s.env.undo.push(.Clauses { kind: clause.0, len: list.len() })
+        list.push(clause.1)
+        s.parser.registry.clauses.insert(clause.0, move list)
+    }
+}
+
+priv fn parser_matches(mut s: State, pat: u64, value: u64, mut bindings: Map<u64,u64>) -> bool {
+    let p = s.stx[pat].node.clone()
+    match p {
+        .Missing => s.stx[value].node is .Missing,
+        .Ident { name, .. } => s.stx[value].node is .Ident { name: other, .. } && name == other,
+        .Atom(text) => s.stx[value].node is .Atom(other) && other == text,
+        .Node { kind, args } => {
+            if s.names.last(kind) == "antiquot" {
+                if args.len() != 4 { return false }
+                let .Ident { name, .. } = s.stx[args[2]].node else { return false }
+                let cat = s.names.parent(kind)
+                if s.names.last(cat) != "pseudo" && parser_quote_kind(mut s,value) != cat { return false }
+                if bindings.contains(name) { return false }
+                bindings.insert(name, value)
+                return true
+            }
+            let .Node { kind: other, args: children } = s.stx[value].node.clone() else { return false }
+            if kind != other { return false }
+            if kind == s.name("null") && args.len() == 1 {
+                let splice = s.stx_kind(args[0])
+                if s.names.last(splice) == "antiquot_scope" { return parser_match_splice(mut s,args[0],value,mut bindings) }
+                if s.names.last(splice) == "antiquot_suffix_splice" {
+                    let variable = s.stx_arg(s.stx_arg(args[0], 0), 2)
+                    let .Ident { name, .. } = s.stx[variable].node else { return false }
+                    if bindings.contains(name) { return false }
+                    let capture = value
+                    if s.names.parent(splice) == s.name("sepBy") {
+                        let elems: Vec<u64> = []
+                        for j in 0..children.len() { if j % 2 == 0 { elems.push(children[j]) } }
+                        capture = parser_node(mut s, kind, move elems)
+                    }
+                    bindings.insert(name, capture)
+                    return true
+                }
+            }
+            if children.len() != args.len() { return false }
+            for j in 0..args.len() { if !parser_matches(mut s, args[j], children[j], mut bindings) { return false } }
+            true
+        },
+    }
+}
+
+/// Definition-site candidates are attached only to introduced identifiers;
+/// antiquoted syntax keeps the caller's own binding and lookup context.
+priv fn parser_capture_names(mut s: State, stx: u64, bound: Set<u64>) fails { ElabError } {
+    match s.stx[stx].node {
+        .Ident {name,..} => {
+            if name == 0 || bound.contains(name) || s.parser.registry.installing_failed { return }
+            // resolveSectionVariable: the longest prefix that is a variable; the rest are fields.
+            let prefix = name
+            let fields: Vec<u64> = []
+            while prefix != 0 && s.names.node(prefix) is .Str {..} {
+                if term_local(mut s,prefix) is .Some(x) {
+                    fields.reverse()
+                    s.parser.registry.notation_locals.insert(stx,(x,move fields))
+                    return
+                }
+                fields.push(s.names.str(0,s.names.last(prefix)))
+                prefix = s.names.parent(prefix)
+            }
+            let choices = resolve_global(mut s,name)?
+            if choices.len() == 1 {
+                let suffix: Vec<str> = if choices[0].1 == 0 { [] } else { [s.names.last(f) for f in term_field_components(mut s,choices[0].1)?] }
+                s.parser.registry.notation_targets.insert(stx,(choices[0].0,move suffix))
+            }
+            else if choices.is_empty() && s.terms_elab.preresolved.get_cloned(stx) is .Some(target) { s.parser.registry.notation_targets.insert(stx,(target,[])) }
+        },
+        .Node {kind,args} => {
+            if s.names.last(kind) == "antiquot" { return }
+            let children = args.clone()
+            for i in children { parser_capture_names(mut s,i,bound)? }
+        },
+        _ => {},
+    }
+}

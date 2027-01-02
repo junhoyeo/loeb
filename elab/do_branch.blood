@@ -1,0 +1,154 @@
+namespace loeb.elab
+
+// Join points, `if`, `unless` and the macros of loops: `DoElemCont.withDuplicableCont`,
+// Lean.Elab.BuiltinDo.If and parts of Misc and Repeat.
+
+/// `withDuplicableCont`: the branches jump to one copy of the continuation. The join point stays
+/// as a `have` when more than one branch can reach it.
+priv fn do_fork(mut s: State, ctx: DoCtx, info: DoInfo, run: DoFork, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    if dec.shared { return do_fork_run(mut s, ctx, run, elem, dec)? }
+    let old = s.ctx
+    defer s.ctx = old
+    let ty = do_m(mut s.terms, ctx.monad, ctx.ty)
+    let vars: Vec<DoVar> = []
+    for v in ctx.vars { if info.reassigns.contains(v.name) { vars.push(v) } }
+    let types: Vec<u64> = []
+    for v in vars { types.push(infer_type(mut s, do_local(mut s, v.name)?)?) }
+    let join_ty = ty
+    let i = vars.len()
+    while i > 0 { i -= 1; join_ty = s.terms.mk(.Pi { name: vars[i].name, info: .Default, ty: types[i], body: join_ty }) }
+    join_ty = s.terms.mk(.Pi { name: dec.result, info: .Default, ty: dec.ty, body: join_ty })
+    let hole = mk_mvar(mut s, join_ty, .SyntheticOpaque, 0)?
+    let name = term_fresh_binder_name(mut s, "__do_jp")
+    let jp = do_push(mut s, name, join_ty, .Some(hole), true)
+    let inner = s.ctx
+    let jump = do_cont(mut s, dec.result, dec.ty, true, .Jump { jp: name, vars: vars.clone() })
+    let point = match_point(mut s)?
+    let res = try do_fork_run(mut s, ctx, run, elem, jump)
+    let body = match res {
+        .Ok(e) => Option.Some(e),
+        .Err(.Postpone) => { match_rewind(mut s, point)?; Option.None<u64> },
+        .Err(e) => fail e,
+    }
+    s.ctx = old
+    let xs: Vec<u64> = [s.push_local(LocalDecl { name: dec.result, info: .Default, ty: dec.ty })]
+    for j in 0..vars.len() { xs.push(s.push_local(LocalDecl { name: vars[j].name, info: .Default, ty: types[j] })) }
+    let rhs = mk_lambda(mut s, xs, do_run(mut s, ctx, dec)?)?
+    if !assign(mut s, hole, rhs)? { fail .Unsupported("join point of a do block") }
+    s.ctx = inner
+    let e = body ?? term_pending(mut s, ty, .Postponed { stx: do_embed(mut s, ctx, .Fork { run, elem, dec: jump }, elem) })?
+    s.ctx = old
+    if info.exits > 1 { return mk_lambda(mut s, [jp], e)? }
+    meta_instantiate_beta(mut s.terms, s.terms.abstract_over(meta_revert_deps(mut s, jp, [jp], e)?, [jp]), [rhs])
+}
+
+priv fn do_fork_run(mut s: State, ctx: DoCtx, run: DoFork, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    match run {
+        .If => do_if_branches(mut s, ctx, elem, dec)?,
+        .Match => do_match_branches(mut s, ctx, elem, dec)?,
+        .TermMatch => do_term_match(mut s, ctx, elem, dec)?,
+        .MatchExpr { discr } => do_match_expr_branches(mut s, ctx, elem, discr, dec)?,
+    }
+}
+
+/// `elabDoIf`. The macro has already removed `else if`, `if let` and a missing `else`.
+priv fn do_if(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let yes = do_info_seq(mut s, s.stx_arg(elem, 3))?
+    let info = do_info_or(yes, do_info_seq(mut s, s.stx_arg(s.stx_arg(elem, 5), 1))?)
+    do_fork(mut s, ctx, info, .If, elem, dec)?
+}
+
+priv fn do_if_branches(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let a = term_children(s, elem)
+    let yes = do_embed(mut s, ctx, .Seq { seq: a[3], dec }, a[3])
+    let other = s.stx_arg(a[5], 1)
+    let no = do_embed(mut s, ctx, .Seq { seq: other, dec }, other)
+    let word = s.stx_arg(a[5], 0)
+    let binder = s.stx_arg(a[1], 0)
+    let cond = s.stx_arg(a[1], 1)
+    let stx = if s.stx_arg(binder, 0) == 0 { match_syntax(mut s, "termIfThenElse", [a[0], cond, a[2], yes, word, no], elem) }
+        else { match_syntax(mut s, "termDepIfThenElse", [a[0], s.stx_arg(binder, 0), s.stx_arg(binder, 1), cond, a[2], yes, word, no], elem) }
+    term_checked(mut s, stx, .Some(do_m(mut s.terms, ctx.monad, ctx.ty)))?
+}
+
+priv fn do_if_syntax(mut s: State, cond: u64, yes: u64, no: u64, at: u64) -> u64 {
+    let empty = match_syntax(mut s, "null", [], at)
+    let other = if no == 0 { empty } else { match_syntax(mut s, "null", [parser_matom(mut s, "else", at), no], at) }
+    match_syntax(mut s, "Lean.Parser.Term.doIf", [parser_matom(mut s, "if", at), cond, parser_matom(mut s, "then", at), yes, empty, other], at)
+}
+
+priv fn do_prop_syntax(mut s: State, cond: u64) -> u64 {
+    match_syntax(mut s, "Lean.Parser.Term.doIfProp", [match_syntax(mut s, "null", [], cond), cond], cond)
+}
+
+/// `elabDoUnless`.
+priv fn do_unless(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    let skip = match_syntax(mut s, "Lean.Parser.Term.InternalSyntax.doSkip", [parser_matom(mut s, "skip", elem)], elem)
+    let cond = do_prop_syntax(mut s, s.stx_arg(elem, 1))
+    do_element(mut s, ctx, do_if_syntax(mut s, cond, do_seq_syntax(mut s, [skip], elem), s.stx_arg(elem, 3), elem), dec)?
+}
+
+/// `expandDoWhile` and `expandDoRepeatUntil`.
+priv fn do_loop_macro(mut s: State, elem: u64) -> Option<u64> {
+    let kind = term_kind(s, elem)
+    let a = term_children(s, elem)
+    if kind != "Lean.Parser.Term.doWhile" && kind != "Lean.Parser.Term.doRepeatUntil" { return .None }
+    let stop = do_seq_syntax(mut s, [match_syntax(mut s, "Lean.Parser.Term.doBreak", [parser_matom(mut s, "break", elem)], elem)], elem)
+    if kind == "Lean.Parser.Term.doWhile" {
+        let body = do_seq_syntax(mut s, [do_if_syntax(mut s, a[1], a[5], stop, elem)], elem)
+        return .Some(match_syntax(mut s, "Lean.Parser.Term.doRepeat", [a[0], a[2], a[3], body], elem))
+    }
+    let nested = match_syntax(mut s, "Lean.Parser.Term.doNested", [parser_matom(mut s, "do", elem), a[3]], elem)
+    let last = do_if_syntax(mut s, do_prop_syntax(mut s, a[5]), stop, 0, elem)
+    .Some(match_syntax(mut s, "Lean.Parser.Term.doRepeat", [a[0], a[1], a[2], do_seq_syntax(mut s, [nested, last], elem)], elem))
+}
+
+/// `dbg_trace`, `assert!` and `debug_assert!` with the rest of the block as their body.
+priv fn do_debug(mut s: State, ctx: DoCtx, elem: u64, dec: DoCont) -> u64 fails { ElabError } {
+    do_check_unit(mut s, ctx.monad, dec, elem)?
+    let body = do_embed(mut s, ctx, .Vars { vars: [], mutable: false, dec }, elem)
+    let kind = match term_kind(s, elem) {
+        "Lean.Parser.Term.doDbgTrace" => "Lean.Parser.Term.dbgTrace",
+        "Lean.Parser.Term.doAssert" => "Lean.Parser.Term.assert",
+        _ => "Lean.Parser.Term.debugAssert",
+    }
+    let stx = match_syntax(mut s, kind, [s.stx_arg(elem, 0), s.stx_arg(elem, 1), parser_matom(mut s, ";", elem), body], elem)
+    elab_term(mut s, stx, .Some(do_m(mut s.terms, ctx.monad, ctx.ty)))?
+}
+
+/// The term macros `expandAssert`, `expandDbgTrace` and `elabDebugAssert`.
+priv fn do_debug_term(mut s: State, stx: u64) -> u64 fails { ElabError } {
+    let kind = term_kind(s, stx)
+    let arg = s.stx_arg(stx, 1)
+    let body = s.stx_arg(stx, 3)
+    if kind == "Lean.Parser.Term.debugAssert" && (s.scope.options.get_cloned(s.name("debugAssertions")) ?? "false") != "true" { return body }
+    if kind == "Lean.Parser.Term.dbgTrace" {
+        let text = if term_kind(s, arg) == "interpolatedStrKind" { match_syntax(mut s, "termS!_", [parser_matom(mut s, "s!", stx), arg], stx) }
+            else { parser_mapp(mut s, match_name_syntax(mut s, s.name("ToString.toString"), stx, true), [arg]) }
+        return parser_mapp(mut s, match_name_syntax(mut s, s.name("dbgTrace"), stx, true), [parser_macro_paren(mut s, text), term_branch_lambda(mut s, match_syntax(mut s, "null", [parser_mhole(mut s)], stx), body)])
+    }
+    let code = ""
+    do_reprint(s, arg, mut code)?
+    let message = parser_macro_paren(mut s, match_syntax(mut s, "term_++_", [term_ref(mut s, stx, s.terms.string("assertion violation: ")), parser_matom(mut s, "++", stx), term_ref(mut s, stx, s.terms.string(code))], stx))
+    let panic = match_syntax(mut s, "Lean.Parser.Term.panic", [parser_matom(mut s, "panic!", stx), message], stx)
+    match_syntax(mut s, "termIfThenElse", [parser_matom(mut s, "if", stx), arg, parser_matom(mut s, "then", stx), body, parser_matom(mut s, "else", stx), panic], stx)
+}
+
+/// `Syntax.reprint`: a leaf of the source keeps the white space after it.
+priv fn do_reprint(s: State, stx: u64, mut out: str) fails { ElabError } {
+    match s.stx[stx].node {
+        .Missing => {},
+        .Node { args, .. } => {
+            if term_kind(s, stx) == "choice" { return do_reprint(s, args[0], mut out)? }
+            for a in args { do_reprint(s, a, mut out)? }
+        },
+        .Atom { .. } | .Ident { .. } => {
+            let start = s.stx[stx].start
+            let end = s.stx[stx].end
+            // Lean prints the full hygienic name of the variable of a nested action.
+            if s.stx[stx].node is .Ident { name, .. } && do_internal(s, name) { fail .Unsupported("assertion over a nested action") }
+            if end == 0 || end > s.parser.source.len() { fail .Unsupported("assertion without its source text") }
+            out.push(s.parser.source[start..parser_space(s.parser.source, end)?])
+        },
+    }
+}

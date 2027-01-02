@@ -1,0 +1,462 @@
+namespace loeb.elab
+
+priv struct TermBinderGroup { ids: Vec<u64>, ty: u64, info: BinderInfo, default_value: u64 = 0, tactic: u64 = 0 }
+
+priv fn term_binder_group(s: State, stx: u64, common_ty: u64) -> TermBinderGroup fails { ElabError } {
+    let k = term_kind(s, stx)
+    if s.stx[stx].node is .Ident { .. } || k == "Lean.Parser.Term.hole" {
+        return TermBinderGroup { ids: [stx], ty: common_ty, info: .Default }
+    }
+    if common_ty != 0 { fail .Unsupported("type annotation on bracketed binder") }
+    if k == "Lean.Parser.Term.instBinder" {
+        let id = s.stx_arg(s.stx_arg(stx, 1), 0)
+        return TermBinderGroup { ids: [id], ty: s.stx_arg(stx, 2), info: .InstImplicit }
+    }
+    if k == "Lean.Parser.Term.typeAscription" {
+        let inner = s.stx_arg(stx, 1)
+        let ids: Vec<u64> = [inner]
+        if term_kind(s, inner) == "Lean.Parser.Term.app" {
+            ids = [s.stx_arg(inner, 0)]
+            for id in term_children(s, s.stx_arg(inner, 1)) { ids.push(id) }
+        }
+        return TermBinderGroup { ids: move ids, ty: s.stx_arg(s.stx_arg(stx, 3), 0), info: .Default }
+    }
+    let info = if k == "Lean.Parser.Term.implicitBinder" { BinderInfo.Implicit }
+        else if k == "Lean.Parser.Term.strictImplicitBinder" { BinderInfo.StrictImplicit }
+        else if k == "Lean.Parser.Term.explicitBinder" { BinderInfo.Default }
+        else { fail .Unsupported(k) }
+    let modifier = if info == .Default { s.stx_arg(s.stx_arg(stx, 3), 0) } else { 0 }
+    if modifier != 0 && term_kind(s, modifier) == "Lean.Parser.Term.binderTactic" {
+        return TermBinderGroup { ids: term_children(s, s.stx_arg(stx,1)), info,
+            ty: s.stx_arg(s.stx_arg(stx,2),1), tactic: s.stx_arg(modifier,2) }
+    }
+    if modifier != 0 && term_kind(s, modifier) != "Lean.Parser.Term.binderDefault" {
+        fail .Unsupported("binder modifier")
+    }
+    TermBinderGroup { ids: term_children(s, s.stx_arg(stx, 1)), info,
+        ty: s.stx_arg(s.stx_arg(stx, 2), 1), default_value: s.stx_arg(modifier, 1) }
+}
+
+/// Lean gives such a binder a metavariable for its type. mk_lambda sees the difference only when the
+/// domain has a beta redex at its head.
+priv fn term_expected_domain(mut s: State, dom: u64) -> u64 fails { ElabError } {
+    let ty = term_arg_domain(mut s,dom)
+    if match_head_beta(mut s.terms,ty) == ty { return ty }
+    let hole = term_fresh_type(mut s)?
+    if is_def_eq(mut s,hole,ty,.SemiReducible)? { hole } else { ty }
+}
+
+priv fn term_bind(mut s: State, binders: Vec<u64>, common: u64, expected: Option<u64>, lambda: bool)
+    -> (Vec<u64>, Option<u64>) fails { ElabError } {
+    let next = expected
+    let xs: Vec<u64> = []
+    for stx in binders {
+        let g = term_binder_group(s, stx, common)?
+        for id in g.ids {
+            let hidden = id == 0 || term_kind(s, id) == "Lean.Parser.Term.hole"
+            let name = if hidden {
+                let base = if id == 0 { "inst" } else { "x" }
+                term_fresh_binder_name(mut s, base)
+            } else if s.stx[id].node is .Ident { name:n,.. } { n } else { fail .Unsupported("expected binder identifier") }
+            let source_name = derive_erase_scopes(s.names,name)
+            if !hidden && s.names.parent(source_name) != 0 && !s.terms_elab.pattern_binders.contains(id) {
+                fail .Message { text: "atomic binder name expected", pos: s.stx[id].start }
+            }
+            let pi: Option<Term> = if next is .Some(e) { Option.Some(s.terms.at(whnf(mut s, e, .SemiReducible)?)) } else { .None }
+            // Without a type Lean elaborates a hole, which takes a macro scope.
+            if g.ty == 0 { s.terms_elab.next_macro_scope += 1 }
+            let ty = if g.ty != 0 { elab_type(mut s, g.ty)? }
+                else if pi is .Some(.Pi { ty: dom, .. }) { term_expected_domain(mut s,dom)? } else { term_fresh_type(mut s)? }
+            if g.info == .InstImplicit && !lambda && s.terms_elab.check_binder_annotations &&
+                s.scope.options.get_cloned(s.name("checkBinderAnnotations")) != Option.Some("false") {
+                if class_of(mut s, ty)?.is_none() {
+                    fail .Message { text: "instance binder type is not a class", pos: s.stx[id].start }
+                }
+                term_check_instance_binders(mut s,ty,id)?
+            }
+            if g.tactic != 0 {
+                if lambda { fail .Unsupported("auto parameter in lambda") }
+                let l = term_type_level(mut s,ty)?
+                let op = term_builtin(mut s,"autoParam",[l])?
+                ty = s.terms.apps(op,[ty,term_declare_auto(mut s,g.tactic)?])
+            }
+            if g.default_value != 0 {
+                if lambda { fail .Unsupported("optional lambda binder") }
+                let value = term_checked(mut s, g.default_value, .Some(ty))?
+                let l = term_type_level(mut s, ty)?
+                let op = term_builtin(mut s, "optParam", [l])?
+                ty = s.terms.apps(op, [ty, value])
+            }
+            // A source `_` receives an inaccessible name but remains a normal local instance.
+            let x = s.push_local(LocalDecl { name, info: g.info, ty })
+            xs.push(x)
+            next = if pi is .Some(.Pi { ty: dom, body, .. }) {
+                if g.ty != 0 { let _ = is_def_eq(mut s,ty,term_arg_domain(mut s,dom),.SemiReducible)? }
+                .Some(s.terms.instantiate(body, [x]))
+            } else { .None }
+        }
+    }
+    (move xs, next)
+}
+
+pub fn elab_binders(mut s: State, binders: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let original = s.ctx
+    errdefer s.ctx = original
+    if s.terms_elab.auto_header {
+        let (xs, _) = term_bind(mut s,binders,0,.None,false)?
+        return xs
+    }
+    let (xs, _) = elab_term_header(mut s, binders, 0, s.terms_elab.auto_bound_levels)?
+    xs
+}
+
+priv fn term_abstraction(mut s: State, stx: u64, kind: str, expected: Option<u64>) -> u64 fails { ElabError } {
+    let original = s.ctx
+    defer s.ctx = original
+    if kind == "Lean.Parser.Term.arrow" {
+        let dom = elab_type(mut s, s.stx_arg(stx, 0))?
+        let body = elab_type(mut s, s.stx_arg(stx, 2))?
+        let prefix = s.name("a._@._internal._hyg")
+        let name = s.names.num(prefix, 0)
+        return s.terms.mk(.Pi { name, info: .Default, ty: dom, body })
+    }
+    if kind == "Lean.Parser.Term.depArrow" {
+        // Not elab_binders: goals inside of a type wait for the end of the whole declaration header.
+        let (xs,_) = term_bind(mut s, [s.stx_arg(stx, 0)], 0, .None, false)?
+        let body = elab_type(mut s, s.stx_arg(stx, 2))?
+        return mk_pi(mut s, xs, body)?
+    }
+    let lambda = kind == "Lean.Parser.Term.fun"
+    let spec = if lambda { s.stx_arg(stx, 1) } else { stx }
+    if lambda && term_kind(s, spec) != "Lean.Parser.Term.basicFun" { return elab_match(mut s, stx, expected)? }
+    let base = if lambda { 0u64 } else { 1u64 }
+    let args = term_children(s, s.stx_arg(spec, base))
+    let common = s.stx_arg(s.stx_arg(s.stx_arg(spec, base + 1), 0), 1)
+    let raw_body = s.stx_arg(spec, base + 3)
+    let (normalized,body_stx) = if lambda { term_fun_patterns(mut s,args,raw_body)? } else { (args.clone(),raw_body) }
+    let (xs, next) = term_bind(mut s, normalized, common, if lambda { expected } else { .None }, lambda)?
+    if lambda {
+        let body = term_checked(mut s, body_stx, next)?
+        return mk_lambda(mut s, xs, body)?
+    }
+    let body = elab_type(mut s, body_stx)?
+    mk_pi(mut s, xs, body)?
+}
+
+@derive(Copy)
+priv struct TermLetConfig { nondep: bool, zeta: bool, used_only: bool = false, eq: u64 = 0, delayed: bool = false }
+
+/// Lean's mkLetConfig.
+priv fn term_let_config(mut s: State, stx: u64) -> TermLetConfig fails { ElabError } {
+    let kind = term_kind(s,stx)
+    let cfg = TermLetConfig {
+        nondep: kind == "Lean.Parser.Term.have" || kind == "Lean.Parser.Term.haveI",
+        zeta: kind == "Lean.Parser.Term.letI" || kind == "Lean.Parser.Term.haveI",
+    }
+    for item in term_children(s,s.stx_arg(s.stx_arg(stx,1),0)) {
+        let k = term_kind(s,item)
+        if k == "Lean.Parser.Term.letOptEq" {
+            let id = s.stx_arg(item,3)
+            if term_kind(s,id) == "Lean.binderIdent" { id = s.stx_arg(id,0) }
+            if !(s.stx[id].node is .Ident) { fail .Unsupported("let configuration") }
+            cfg.eq = term_binder_id(s,id)?
+            continue
+        }
+        let on = k == "Lean.Parser.Term.letPosOpt"
+        if !on && k != "Lean.Parser.Term.letNegOpt" { fail .Unsupported("let configuration") }
+        match term_kind(s,s.stx_arg(s.stx_arg(item,1),0)) {
+            "Lean.Parser.Term.letOptNondep" => cfg.nondep = on,
+            "Lean.Parser.Term.letOptUsedOnly" => cfg.used_only = on,
+            "Lean.Parser.Term.letOptZeta" => cfg.zeta = on,
+            _ => fail .Unsupported("let configuration"),
+        }
+    }
+    cfg
+}
+
+priv fn term_let(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    // let_delayed has no configuration node.
+    let delayed = term_kind(s,stx) == "Lean.Parser.Term.let_delayed"
+    let cfg = if delayed { TermLetConfig { nondep: false, zeta: false, delayed } } else { term_let_config(mut s,stx)? }
+    let decl = s.stx_arg(s.stx_arg(stx, if delayed { 1 } else { 2 }), 0)
+    let kind = term_kind(s,decl)
+    let body = s.stx_arg(stx,if delayed { 3 } else { 4 })
+    if kind == "Lean.Parser.Term.letPatDecl" {
+        let pat = s.stx_arg(decl,0)
+        let rhs = s.stx_arg(decl,4)
+        let ann = s.stx_arg(s.stx_arg(s.stx_arg(decl,2),0),1)
+        if term_kind(s,pat) == "Lean.Parser.Term.hole" {
+            let name = term_fresh_binder_name(mut s,"x")
+            return term_let_decl(mut s,name,[],ann,rhs,body,expected,cfg)?
+        }
+        if cfg.zeta || cfg.used_only || cfg.eq != 0 { fail .Unsupported("let configuration") }
+        if ann != 0 { rhs = parser_type_ascribe(mut s,rhs,ann) }
+        let lhs = parser_mnode(mut s,"null",[parser_mnode(mut s,"null",[pat])])
+        let alt = parser_mnode(mut s,"Lean.Parser.Term.matchAlt",[0,lhs,0,body])
+        let alts = parser_mnode(mut s,"Lean.Parser.Term.matchAlts",[parser_mnode(mut s,"null",[alt])])
+        return elab_term(mut s,parser_mmatch(mut s,[rhs],alts,false),expected)?
+    }
+    let rhs = s.stx_arg(decl,4)
+    if kind == "Lean.Parser.Term.letEqnsDecl" {
+        rhs = term_let_equations(mut s,decl)
+    } else if kind != "Lean.Parser.Term.letIdDecl" { fail .Unsupported("let declaration: $kind") }
+    let ident = s.stx_arg(s.stx_arg(decl, 0), 0)
+    let name = if term_kind(s, ident) == "hygieneInfo" { s.name("this") }
+        else if term_kind(s, ident) == "Lean.Parser.Term.hole" { term_fresh_binder_name(mut s, "x") }
+        else { term_binder_id(s,ident)? }
+    let ann = s.stx_arg(s.stx_arg(s.stx_arg(decl, 2), 0), 1)
+    term_let_decl(mut s,name,term_children(s,s.stx_arg(decl,1)),ann,rhs,body,expected,cfg)?
+}
+
+/// The value of expandLetEqnsDecl, which disables implicit lambdas for the alternatives.
+priv fn term_let_equations(mut s: State, decl: u64) -> u64 {
+    let alts = s.stx_arg(decl,3)
+    let fun = s.stx_node(s.name("Lean.Parser.Term.fun"),[alts,alts],s.stx[alts].start,s.stx[alts].end)
+    s.stx_node(s.name("Lean.Parser.Term.noImplicitLambda"),[alts,fun],s.stx[alts].start,s.stx[alts].end)
+}
+
+/// Lean's elabLetDeclAux without `generalize`; `delayed` is `postponeValue`.
+priv fn term_let_decl(mut s: State, name: u64, binders: Vec<u64>, ann: u64, rhs: u64, body_stx: u64, expected: Option<u64>, cfg: TermLetConfig)
+    -> u64 fails { ElabError } {
+    let original = s.ctx
+    defer s.ctx = original
+    let xs = elab_binders(mut s,binders)?
+    let start = s.terms_elab.pending.len()
+    if ann == 0 { s.terms_elab.next_macro_scope += 1 }
+    let ty = if ann == 0 { term_fresh_type(mut s)? } else { elab_type(mut s,ann)? }
+    term_synth(mut s,start,.Partial)?
+    if cfg.delayed { return term_let_delayed(mut s,name,xs,mk_pi(mut s,xs,ty)?,rhs,body_stx,expected,original)? }
+    let val = {
+        let clean = term_clean_locals(mut s)
+        defer term_restore_locals(mut s,clean)
+        mk_lambda(mut s,xs,term_checked(mut s,rhs,.Some(ty))?)?
+    }
+    ty = mk_pi(mut s,xs,ty)?
+    s.ctx = original
+    let vars: Vec<u64> = [s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(val), nondep: cfg.nondep })]
+    let values: Vec<u64> = [val]
+    if cfg.eq != 0 {
+        let l = term_type_level(mut s,ty)?
+        let eq = s.terms.apps(term_builtin(mut s,"Eq",[l])?,[ty,vars[0],val])
+        let refl = term_builtin(mut s,"Eq.refl",[l])?
+        values.push(s.terms.apps(refl,[ty,val]))
+        let proof = s.terms.apps(refl,[ty,vars[0]])
+        vars.push(s.push_local(LocalDecl { name:cfg.eq,info:.Default,ty:eq,value:.Some(proof),nondep:true }))
+    }
+    let body = instantiate_mvars(mut s,term_checked(mut s,body_stx,expected)?)?
+    if !cfg.zeta && !(cfg.eq != 0 && cfg.nondep) { return if cfg.used_only { mk_lambda(mut s,vars,body)? } else { term_bind_lets(mut s,vars,body)? } }
+    let closed = term_bind_lets(mut s,vars,body)?
+    if !cfg.zeta { closed = term_let_lambda(mut s.terms,closed,vars.len()); return s.terms.apps(closed,values) }
+    for v in values {
+        let .Let {body:b,..} = s.terms.at(closed) else { fail .Unsupported("let telescope") }
+        closed = s.terms.instantiate(b,[v])
+    }
+    closed
+}
+
+/// The value of let_delayed is elaborated after the body, which can fix its type.
+priv fn term_let_delayed(mut s: State, name: u64, xs: Vec<u64>, ty: u64, rhs: u64, body_stx: u64, expected: Option<u64>, outer: u64) -> u64 fails { ElabError } {
+    s.ctx = outer
+    let val = mk_mvar(mut s,ty,.Natural,0)?
+    let x = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(val) })
+    let result = term_bind_lets(mut s,[x],instantiate_mvars(mut s,term_checked(mut s,body_stx,expected)?)?)?
+    s.ctx = outer
+    let ys: Vec<u64> = []
+    let dom = instantiate_mvars(mut s,ty)?
+    for _ in xs {
+        let .Pi {name:n,info,ty:d,body} = s.terms.at(dom) else { fail .Unsupported("let_delayed type") }
+        let y = s.push_local(LocalDecl { name:n,info,ty:term_arg_domain(mut s,d) })
+        ys.push(y)
+        dom = s.terms.instantiate(body,[y])
+    }
+    let v = mk_lambda(mut s,ys,term_checked(mut s,rhs,.Some(dom))?)?
+    if !is_def_eq(mut s,val,v,.SemiReducible)? { fail .Unsupported("let_delayed value") }
+    result
+}
+
+/// Lean's mkLetFVars with `usedLetOnly := false`.
+priv fn term_bind_lets(mut s: State, vars: Vec<u64>, body: u64) -> u64 fails { ElabError } {
+    let e = body
+    let i = vars.len()
+    while i > 0 {
+        i -= 1
+        let .FVar {id} = s.terms.at(vars[i]) else { fail .Unsupported("let variable") }
+        let d = s.fvars[id]
+        let .Some(v) = d.value else { fail .Unsupported("let variable without a value") }
+        let closed = s.terms.abstract_over(meta_revert_deps(mut s,vars[i],vars,e)?,[vars[i]])
+        e = s.terms.mk(.Let {name:d.name,ty:instantiate_mvars(mut s,d.ty)?,value:instantiate_mvars(mut s,v)?,body:closed,nondep:d.nondep})
+    }
+    e
+}
+
+priv fn term_let_lambda(mut ts: Terms, t: u64, n: u64) -> u64 {
+    if n != 0 && ts.at(t) is .Let {name,ty,body,..} {
+        let b = term_let_lambda(mut ts,body,n-1)
+        return ts.mk(.Lam {name,info:.Default,ty,body:b})
+    }
+    t
+}
+
+priv fn term_block_implicit(s: State, stx: u64) -> bool {
+    let t = stx
+    while term_kind(s, t) == "Lean.Parser.Term.paren" { t = s.stx_arg(t, 1) }
+    let k = term_kind(s, t)
+    if k == "Lean.Parser.Term.fun" {
+        let spec = s.stx_arg(t, 1)
+        if s.stx_arg(t,0) == 0 && term_kind(s,spec) != "Lean.Parser.Term.basicFun" { return true }
+        for binder in term_children(s, s.stx_arg(spec, 0)) {
+            let info = term_kind(s, binder)
+            if info == "Lean.Parser.Term.implicitBinder" || info == "Lean.Parser.Term.instBinder" { return true }
+        }
+    }
+    k == "Lean.Parser.Term.noImplicitLambda" || k == "Lean.Parser.Term.explicit" || k == "Lean.Parser.Term.hole" || k == "Lean.Parser.Term.syntheticHole" ||
+        k == "Lean.Parser.Term.byTactic" || k == "Lean.Parser.Term.typeAscription" ||
+        (k == "Lean.Parser.Term.app" && term_kind(s, s.stx_arg(t, 0)) == "Lean.Parser.Term.explicit")
+}
+
+@derive(Copy)
+priv enum TermImplicit { No, Yes, Postpone }
+
+/// Lean's useImplicitLambda, after blockImplicitLambda.
+priv fn term_use_implicit(mut s: State, stx: u64, ty: u64) -> TermImplicit fails { ElabError } {
+    let .Pi {info,..} = s.terms.at(whnf(mut s,ty,.SemiReducible)?) else { return .No }
+    if info != .Implicit && info != .InstImplicit { return .No }
+    if !s.terms_elab.preresolved.contains(stx) && s.stx[stx].node is .Ident {name,..} && term_local(mut s,name) is .Some(x) &&
+        term_mvar_app(mut s,infer_type(mut s,x)?)? { return .Postpone }
+    .Yes
+}
+
+priv fn term_implicit_lambda(mut s: State, stx: u64, ty: u64, catch_postpone: bool) -> u64 fails { ElabError } {
+    let original = s.ctx
+    defer s.ctx = original
+    let xs: Vec<u64> = []
+    let expected = term_implicit_binders(mut s,ty,mut xs)?
+    let body = ensure_has_type(mut s,expected,term_elaborate(mut s,stx,.Some(expected),catch_postpone)?,stx)?
+    mk_lambda(mut s,xs,body)?
+}
+
+/// The binders of elabImplicitLambda. The result is the type below them.
+priv fn term_implicit_binders(mut s: State, ty: u64, mut xs: Vec<u64>) -> u64 fails { ElabError } {
+    let expected = ty
+    loop {
+        let .Pi { name, info, ty: dom, body } = s.terms.at(whnf(mut s,expected,.SemiReducible)?) else { break }
+        if info == .Default { break }
+        let scoped_name = term_fresh_binder_name(mut s, s.names.last(name))
+        let x = s.push_local(LocalDecl { name: scoped_name, info, ty: dom, hidden: info != .InstImplicit, unnamed: info != .InstImplicit })
+        xs.push(x)
+        expected = s.terms.instantiate(body, [x])
+    }
+    expected
+}
+
+priv fn term_fresh_binder_name(mut s: State, base: str) -> u64 {
+    let ctx = if s.terms_elab.quotation_context != 0 { s.terms_elab.quotation_context } else { s.scope.main_module }
+    let root = s.names.str(s.name(base), "_@")
+    let prefix = s.names.str(s.names.append(root, ctx), "_hyg")
+    let scope = s.terms_elab.next_macro_scope
+    s.terms_elab.next_macro_scope += 1
+    s.names.num(prefix, scope)
+}
+
+/// getFunBinderIds?: `x`, `_` or a sequence of them.
+priv fn term_fun_ids(s: State, stx: u64) -> bool {
+    let ids: Vec<u64> = [stx]
+    if term_kind(s,stx) == "Lean.Parser.Term.app" {
+        ids = [s.stx_arg(stx,0)]
+        for id in term_children(s,s.stx_arg(stx,1)) { ids.push(id) }
+    }
+    for id in ids { if !(s.stx[id].node is .Ident { .. }) && term_kind(s,id) != "Lean.Parser.Term.hole" { return false } }
+    true
+}
+
+/// A pattern in a basic lambda introduces a fresh major and one nested match,
+/// as in expandFunBinders; later pattern binders become inner matches.
+priv fn term_fun_patterns(mut s: State, args: Vec<u64>, rhs: u64) -> (Vec<u64>,u64) fails { ElabError } {
+    let binders: Vec<u64> = []
+    let patterns: Vec<(u64,u64)> = []
+    let null_kind = s.name("null")
+    for arg in args {
+        let k = term_kind(s,arg)
+        if k == "Lean.Parser.Term.paren" {
+            let inner = s.stx_arg(arg,1)
+            let ids: Vec<u64> = [inner]
+            if term_kind(s,inner) == "Lean.Parser.Term.app" {
+                ids = [s.stx_arg(inner,0)]
+                for id in term_children(s,s.stx_arg(inner,1)) { ids.push(id) }
+            }
+            let ordinary = for id in ids {
+                if term_kind(s,id) == "Lean.Parser.Term.hole" { continue }
+                if !(s.stx[id].node is .Ident { .. }) || !resolve_global(mut s,term_id(s,id)?)?.is_empty() { break false }
+            } else { true }
+            if ordinary { for id in ids { binders.push(id) }; continue }
+        } else if s.stx[arg].node is .Ident { .. } || k == "Lean.Parser.Term.hole" ||
+            (k == "Lean.Parser.Term.typeAscription" && term_fun_ids(s,s.stx_arg(arg,1))) || k == "Lean.Parser.Term.explicitBinder" ||
+            k == "Lean.Parser.Term.implicitBinder" || k == "Lean.Parser.Term.instBinder" ||
+            k == "Lean.Parser.Term.strictImplicitBinder" {
+            binders.push(arg)
+            continue
+        }
+        let name = term_fresh_binder_name(mut s,"x")
+        s.stx.push(SyntaxNode { node:.Ident { name,raw:"x",scopes:[] },start:s.stx[arg].start,end:s.stx[arg].end })
+        let major = s.stx.len()-1
+        s.terms_elab.pattern_binders.insert(major)
+        binders.push(major)
+        patterns.push((major,arg))
+    }
+    let body = rhs
+    patterns.reverse()
+    for pair in patterns {
+        let pos = s.stx[pair.1].start
+        let end = s.stx[rhs].end
+        let pats = s.stx_node(null_kind,[pair.1],pos,end)
+        let lhs = s.stx_node(null_kind,[pats],pos,end)
+        let alt = s.stx_node(s.name("Lean.Parser.Term.matchAlt"),[0,lhs,0,body],pos,end)
+        let rows = s.stx_node(null_kind,[alt],pos,end)
+        let alts = s.stx_node(s.name("Lean.Parser.Term.matchAlts"),[rows],pos,end)
+        let discr = s.stx_node(s.name("Lean.Parser.Term.matchDiscr"),[0,pair.0],pos,end)
+        let ds = s.stx_node(null_kind,[discr],pos,end)
+        body = s.stx_node(s.name("Lean.Parser.Term.match"),[0,0,0,ds,0,alts],pos,end)
+    }
+    (move binders,body)
+}
+
+priv fn term_check_instance_binders(mut s: State, ty: u64, ref: u64) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let next = ty
+    loop {
+        let w = whnf(mut s,next,.SemiReducible)?
+        let .Pi { name,info,ty: dom,body } = s.terms.at(w) else { break }
+        let x = s.push_local(LocalDecl { name, info, ty: dom })
+        next = s.terms.instantiate(body,[x])
+        if info != .InstImplicit && s.terms.abstract_over(next,[x]) == next {
+            fail .Message { text:"instance binder has a parameter that cannot be inferred",pos:s.stx[ref].start }
+        }
+    }
+}
+
+/// Lean's elabClear: drop a local from the context of the body unless something depends on it.
+priv fn term_clear(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let id = s.stx_arg(stx,1)
+    let body = s.stx_arg(stx,3)
+    let name = if s.stx[id].node is .Ident {name:n,..} { n } else { 0 }
+    let .Some(x) = term_local(mut s,name) else { fail .Message {text:"not in scope",pos:s.stx[id].start} }
+    let .FVar {id:cleared} = s.terms.at(x) else { fail .Unsupported("cleared local") }
+    if expected is .Some(e) && meta_depends_on(mut s,e,[x])? { return elab_term(mut s,body,expected)? }
+    let original = s.ctx
+    let locals = s.locals(original)
+    for l in locals {
+        if l == cleared { continue }
+        let d = s.fvars[l]
+        if meta_depends_on(mut s,d.ty,[x])? || (d.value is .Some(v) && meta_depends_on(mut s,v,[x])?) { return elab_term(mut s,body,expected)? }
+    }
+    defer s.ctx = original
+    while s.contexts[s.ctx].fvar != cleared { s.ctx = s.contexts[s.ctx].parent }
+    s.ctx = s.contexts[s.ctx].parent
+    let at = locals.find_index { l => l == cleared } ?? (fail .Unsupported("cleared local"))
+    for i in at+1..locals.len() {
+        s.contexts.push(Context {parent:s.ctx,fvar:locals[i]})
+        s.ctx = s.contexts.len()-1
+    }
+    elab_term(mut s,body,expected)?
+}

@@ -1,0 +1,258 @@
+namespace loeb.elab
+
+// Assert the transported proof and abstract over the new local when its goal
+// closes. simp appends the replacement; rewrite inserts it after its last dependency.
+priv fn tactic_replace_local(mut s: State, mut frame: TacticFrame, goal: u64, fid: u64, ty: u64,
+                             value: u64, append: bool, stx: u64) -> u64 fails { ElabError } {
+    let d = s.mvars[tactic_id(s,goal)?]
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let vars = s.locals(d.ctx)
+    let position = vars.len()
+    let original = s.terms.mk(.FVar { id: fid })
+    let keep = tactic_depends(mut s,d.ty,[original])? || tactic_depends(mut s,ty,[original])?
+    for i in 0..vars.len() {
+        let id = vars[i]
+        if id == fid { position = i }
+        else if i > position {
+            if tactic_local_depends(mut s,id,[original])? { keep = true }
+        }
+    }
+    if position == vars.len() { fail tactic_err(s,stx,"unknown hypothesis") }
+    let insert = if append { vars.len()-1 } else { position }
+    if !append {
+        for i in (position+1)..vars.len() {
+            let x = s.terms.mk(.FVar { id: vars[i] })
+            if tactic_depends(mut s,ty,[x])? { insert = i }
+        }
+    }
+    let name = s.fvars[fid].name
+    let pi = s.terms.mk(.Pi { name, info: .Default, ty, body: d.ty })
+    let aux = mk_mvar(mut s,pi,.SyntheticOpaque,d.user)?
+    tactic_assign_unchecked(mut s,goal,s.terms.apps(aux,[value]))?
+    s.ctx = 0
+    let locals: Vec<u64> = []
+    let before: Vec<u64> = []
+    let after: Vec<u64> = []
+    for i in 0..vars.len() {
+        let id = vars[i]
+        if i > insert {
+            // assertAfter reverts the suffix and introduces it again. A have
+            // is reintroduced as a plain hypothesis, without its original value.
+            let l = s.fvars[id]
+            l.ty = instantiate_mvars(mut s,l.ty)?
+            if l.value is .Some(z) { l.value = .Some(instantiate_mvars(mut s,z)?) }
+            let dom = s.terms.instantiate(s.terms.abstract_over(l.ty,before),after)
+            let val = if !l.nondep && l.value is .Some(z) { Option.Some(s.terms.instantiate(s.terms.abstract_over(z,before),after)) } else { Option.None<u64> }
+            if l.nondep || dom != l.ty || val != l.value {
+                if tactic_is_aux(s,id) { fail .Unsupported("assertAfter dependent recursive reference") }
+                let x = s.push_local(LocalDecl {name:l.name,ty:dom,info:l.info,hidden:l.hidden,value:val})
+                before.push(s.terms.mk(.FVar {id}))
+                after.push(x)
+                continue
+            }
+        }
+        if id != fid || keep {
+            s.contexts.push(Context { parent: s.ctx, fvar: id })
+            s.ctx = s.contexts.len()-1
+        }
+        if i == insert { locals.push(s.push_local(LocalDecl { name,ty,info: .Default })) }
+    }
+    let target = s.terms.instantiate(s.terms.abstract_over(instantiate_mvars(mut s,d.ty)?,before),after)
+    let sub = mk_mvar(mut s,target,.SyntheticOpaque,d.user)?
+    let intermediate = sub
+    if !after.is_empty() {
+        let .FVar {id: xid} = s.terms.at(locals[0]) else { fail .Unsupported("assertAfter binder") }
+        s.contexts.push(Context {parent:d.ctx,fvar:xid})
+        s.ctx = s.contexts.len()-1
+        intermediate = mk_mvar(mut s,d.ty,.SyntheticOpaque,d.user)?
+    }
+    frame.binders.push(TacticBinder {goal:aux,body:intermediate,locals:move locals})
+    if intermediate != sub {
+        frame.binders.push(TacticBinder {goal:intermediate,body:sub,locals:[],rename_old:move before,rename_new:move after})
+    }
+    sub
+}
+
+/// getNondepPropHyps: hypotheses that neither the target nor another local uses.
+priv fn tactic_nondep_props(mut s: State, d: MVarDecl) -> Vec<u64> fails { ElabError } {
+    let found: Set<u64> = Set.new()
+    for id in s.locals(d.ctx) {
+        let l = s.fvars[id]
+        if l.hidden { continue }
+        tactic_remove_used(mut s,l.ty,mut found)?
+        // The value of a `have` does not show, and may not be finished yet.
+        if !l.nondep && l.value is .Some(v) { tactic_remove_used(mut s,v,mut found)?; continue }
+        if term_type_level(mut s,instantiate_mvars(mut s,l.ty)?)? == 0 { let _ = found.insert(id) }
+    }
+    tactic_remove_used(mut s,d.ty,mut found)?
+    [id for id in s.locals(d.ctx) if found.contains(id)]
+}
+
+priv fn tactic_remove_used(mut s: State, term: u64, mut found: Set<u64>) fails { ElabError } {
+    if found.is_empty() { return }
+    let uses = CommandUses { locals_only: true }
+    command_uses(s.terms,mut uses,instantiate_mvars(mut s,term)?)?
+    for id in uses.fvars.items_view() { let _ = found.remove(id) }
+}
+
+/// The hypotheses of a location, and whether the target is one of its places.
+priv fn tactic_simp_location(mut s: State, g: u64, loc: u64) -> (Vec<u64>,bool) fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = s.mvars[tactic_id(s,g)?].ctx
+    let where = s.stx_arg(loc,1)
+    if term_kind(s,where) == "Lean.Parser.Tactic.locationWildcard" {
+        return (tactic_nondep_props(mut s,s.mvars[tactic_id(s,g)?])?,true)
+    }
+    if term_kind(s,where) != "Lean.Parser.Tactic.locationHyp" { fail .Unsupported("simp location syntax") }
+    let ids: Vec<u64> = []
+    let target = false
+    let refs = s.stx_arg(where,0)
+    for j in 0..tactic_arity(s,refs) {
+        let arg = s.stx_arg(refs,j)
+        if term_kind(s,arg) == "Lean.Parser.Tactic.locationType" { target = true; continue }
+        let .FVar { id } = s.terms.at(term_head(mut s,arg)?) else { fail tactic_err(s,arg,"expected local hypothesis") }
+        ids.push(id)
+    }
+    (move ids,target)
+}
+
+/// applySimpResult for `proof : ty`: the new proof and its type, or nothing when `False`
+/// closed the goal. A hypothesis that only changes by definition keeps its proof as it is.
+priv fn tactic_simp_proof(mut s: State, g: u64, proof: u64, ty: u64, mut set: TacticSimpSet, stx: u64, hint: bool = true) -> Option<(u64,u64)> fails { ElabError } {
+    let r = tactic_simp_run(mut s,ty,mut set)?
+    let v = proof
+    if r.proof is .Some(h) { v = tactic_constant_app(mut s,"Eq.mp",[term_type_level(mut s,ty)?],[ty,r.expr,h,proof])? }
+    else if hint && !tactic_eqv(mut s,r.expr,ty) && !tactic_is_const(mut s,r.expr,"False") { v = tactic_hint(mut s,proof,r.expr)? }
+    if tactic_is_const(mut s,r.expr,"False") {
+        let goal = s.mvars[tactic_id(s,g)?].ty
+        tactic_assign_unchecked(mut s,g,tactic_constant_app(mut s,"False.elim",[term_type_level(mut s,goal)?],[goal,v])?)?
+        return .None
+    }
+    .Some((v,r.expr))
+}
+
+/// simpGoal and dsimpGoal: the new goal and the hypotheses that it asserts at the end.
+priv fn tactic_simp_goal(mut s: State, mut f: TacticFrame, start: u64, hyps: Vec<u64>, target: bool, mut set: TacticSimpSet, stx: u64) -> Option<(u64,Vec<u64>)> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let g = start
+    let ids = hyps.clone()
+    let clear: Vec<u64> = []
+    let names: Vec<u64> = []
+    let types: Vec<u64> = []
+    let values: Vec<u64> = []
+    for i in 0..ids.len() {
+        let id = ids[i]
+        s.ctx = s.mvars[tactic_id(s,g)?].ctx
+        let ty = instantiate_mvars(mut s,s.fvars[id].ty)?
+        let local = set.clone()
+        if set.thms.any({ t => t.origin == TacticSimpOrigin.Local(id) }) { tactic_simp_erase_local(mut local,id); local.cache.clear() }
+        let r = tactic_simp_run(mut s,ty,mut local)?
+        let x = s.terms.mk(.FVar { id })
+        if tactic_is_const(mut s,r.expr,"False") {
+            let goal = s.mvars[tactic_id(s,g)?].ty
+            let v = if r.proof is .Some(h) { tactic_constant_app(mut s,"Eq.mp",[0],[ty,r.expr,h,x])? } else { x }
+            tactic_assign_unchecked(mut s,g,tactic_constant_app(mut s,"False.elim",[term_type_level(mut s,goal)?],[goal,v])?)?
+            return .None
+        }
+        if r.proof is .Some(h) {
+            names.push(s.fvars[id].name)
+            types.push(r.expr)
+            values.push(tactic_constant_app(mut s,"Eq.mp",[term_type_level(mut s,ty)?],[ty,r.expr,h,x])?)
+            clear.push(id)
+        } else if r.expr != ty {
+            let (sub,from,to) = tactic_retype_local(mut s,mut f,g,id,r.expr,stx)?
+            g = sub
+            for j in 0..ids.len() { ids[j] = tactic_moved(s,ids[j],from,to) }
+            for j in 0..clear.len() { clear[j] = tactic_moved(s,clear[j],from,to) }
+            for j in 0..values.len() {
+                values[j] = s.terms.instantiate(s.terms.abstract_over(values[j],from),to)
+                types[j] = s.terms.instantiate(s.terms.abstract_over(types[j],from),to)
+            }
+        }
+    }
+    if target {
+        let .Some(sub) = tactic_simp_target(mut s,g,mut set,stx)? else { return .None }
+        g = sub
+    }
+    if values.is_empty() { return .Some((g,[])) }
+    let (sub,added) = tactic_assert_all(mut s,mut f,g,names,types,values,clear,stx)?
+    .Some((sub,move added))
+}
+
+priv fn tactic_moved(s: State, id: u64, from: Vec<u64>, to: Vec<u64>) -> u64 {
+    for i in 0..from.len() {
+        if s.terms.at(from[i]) is .FVar { id: a } && a == id && s.terms.at(to[i]) is .FVar { id: b } { return b }
+    }
+    id
+}
+
+/// replaceLocalDeclDefEq. Our locals have one type each, so the changed hypothesis and the
+/// ones that depend on it get new variables with the same names.
+priv fn tactic_retype_local(mut s: State, mut f: TacticFrame, g: u64, id: u64, ty: u64, stx: u64) -> (u64,Vec<u64>,Vec<u64>) fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = 0
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    for v in s.locals(d.ctx) {
+        let l = s.fvars[v]
+        l.ty = instantiate_mvars(mut s,l.ty)?
+        if l.value is .Some(z) { l.value = .Some(instantiate_mvars(mut s,z)?) }
+        let next = l
+        if v == id { next.ty = ty } else if !from.is_empty() {
+            next.ty = s.terms.instantiate(s.terms.abstract_over(l.ty,from),to)
+            if l.value is .Some(z) { next.value = .Some(s.terms.instantiate(s.terms.abstract_over(z,from),to)) }
+        }
+        if v != id && next.ty == l.ty && next.value == l.value {
+            s.contexts.push(Context { parent: s.ctx,fvar: v })
+            s.ctx = s.contexts.len()-1
+            continue
+        }
+        if tactic_is_aux(s,v) { fail .Unsupported("recursive reference that depends on a changed hypothesis") }
+        to.push(s.push_local(next))
+        from.push(s.terms.mk(.FVar { id: v }))
+    }
+    let sub = mk_mvar(mut s,s.terms.instantiate(s.terms.abstract_over(instantiate_mvars(mut s,d.ty)?,from),to),.SyntheticOpaque,d.user)?
+    f.binders.push(TacticBinder { goal: g,body: sub,locals: [],rename_old: from.clone(),rename_new: to.clone() })
+    (sub,move from,move to)
+}
+
+/// assertHypotheses, then tryClearMany.
+priv fn tactic_assert_all(mut s: State, mut f: TacticFrame, g: u64, names: Vec<u64>, types: Vec<u64>, values: Vec<u64>, clear: Vec<u64>, stx: u64) -> (u64,Vec<u64>) fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    let signature = d.ty
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        signature = s.terms.mk(.Pi { name: names[i],info: .Default,ty: types[i],body: signature })
+    }
+    let aux = mk_mvar(mut s,signature,.SyntheticOpaque,d.user)?
+    tactic_assign_unchecked(mut s,g,s.terms.apps(aux,values))?
+    let added: Vec<u64> = []
+    for i in 0..names.len() { added.push(s.push_local(LocalDecl { name: names[i],info: .Default,ty: types[i] })) }
+    let keep = s.locals(s.ctx)
+    let k = clear.len()
+    while k > 0 {
+        k -= 1
+        let x = s.terms.mk(.FVar { id: clear[k] })
+        if tactic_depends(mut s,d.ty,[x])? { continue }
+        let used = for id in keep {
+            if tactic_local_depends(mut s,id,[x])? { break true }
+        } else { false }
+        if !used { keep = [v for v in keep if v != clear[k]] }
+    }
+    s.ctx = 0
+    for id in keep { s.contexts.push(Context { parent: s.ctx,fvar: id }); s.ctx = s.contexts.len()-1 }
+    let sub = mk_mvar(mut s,d.ty,.SyntheticOpaque,d.user)?
+    f.binders.push(TacticBinder { goal: aux,body: sub,locals: added.clone() })
+    let ids: Vec<u64> = []
+    for x in added { if s.terms.at(x) is .FVar { id } { ids.push(id) } }
+    (sub,move ids)
+}

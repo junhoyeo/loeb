@@ -1,0 +1,198 @@
+namespace loeb.elab
+
+// Lean.Elab.Tactic.Ext: the `ext` attribute generates `S.ext` for a structure and the `_iff` form
+// of an extensionality theorem. The proofs are the tactic blocks of Lean.
+
+priv const EXT_PROOF: str = "intros; subst_eqs; rfl)"
+priv const EXT_IFF_PROOF: str = "example := by\n  intros\n  refine ⟨?_, ?_⟩\n  · intro h; cases h; and_intros <;> (intros; first | rfl | simp | fail \"Failed to prove converse of ext theorem\")\n  · intro; (repeat cases ‹_ ∧ _›); apply loebExtTheorem <;> assumption\n"
+
+priv fn term_ext_generator(mut s: State, call: CommandGeneratorCall, mut batch: CommandGeneratorBatch) -> Result<(), ElabError> {
+    try term_ext_generate(mut s, call, mut batch)
+}
+
+priv fn term_ext_generate(mut s: State, call: CommandGeneratorCall, mut batch: CommandGeneratorBatch) fails { ElabError } {
+    let attr = s.stx_arg(call.raw, 1)
+    let iff = !command_present(s, s.stx_arg(attr, 1))
+    let flat = !command_present(s, s.stx_arg(attr, 2))
+    let theorem = call.parent
+    if s.env.structures.contains(call.parent) {
+        theorem = s.names.str(call.parent, "ext")
+        batch.expected.push(s.names.show(theorem))
+        if iff { batch.expected.push(s.names.show(s.names.str(call.parent, "ext_iff"))) }
+        if find_const(mut s, theorem)?.is_none() { term_ext_theorem(mut s, call.parent, theorem, flat, call.raw)? }
+    } else if !flat { fail command_fail(s, call.raw, "unexpected `flat` configuration on an `ext` theorem") }
+    if !iff { return }
+    let target = s.names.str(s.names.parent(theorem), "${s.names.last(theorem)}_iff")
+    if theorem == call.parent { batch.expected.push(s.names.show(target)) }
+    if find_const(mut s, target)?.is_none() { term_ext_iff(mut s, theorem, target, call.raw)? }
+}
+
+/// realizeExtTheorem.
+priv fn term_ext_theorem(mut s: State, strukt: u64, name: u64, flat: bool, raw: u64) fails { ElabError } {
+    let .Some(id) = find_const(mut s, strukt)? else { fail .Unsupported("structure of an ext theorem") }
+    let .Inductive { nparams, .. } = s.env.consts[id].kind else { fail .Unsupported("structure of an ext theorem") }
+    let ty = term_ext_type(mut s, strukt, s.env.consts[id].clone(), flat)?
+    let holes = ""
+    for _ in 0..nparams { holes.push("_ ") }
+    let proof = term_ext_script(mut s, "example := (by intro ${holes}{..} {..}; $EXT_PROOF", 0)?
+    let old = s.terms_elab.no_implicit_at
+    defer s.terms_elab.no_implicit_at = old
+    s.terms_elab.no_implicit_at = .Some(proof)
+    term_ext_add(mut s, name, s.env.consts[id].params.clone(), ty, proof)?
+}
+
+/// mkExtType.
+priv fn term_ext_type(mut s: State, strukt: u64, info: ConstInfo, flat: bool) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    s.ctx = 0
+    let us = s.terms.list([s.terms.level(.Param { name: p }) for p in info.params])
+    let xs: Vec<u64> = []
+    let t = info.ty
+    loop {
+        let .Pi { name, ty, body, .. } = s.terms.at(whnf(mut s, t, .SemiReducible)?) else { break }
+        let x = s.push_local(LocalDecl { name, info: .Implicit, ty })
+        xs.push(x)
+        t = s.terms.instantiate(body, [x])
+    }
+    let family = s.terms.apps(s.terms.mk(.Const { name: strukt, levels: us }), xs)
+    let x = s.push_local(LocalDecl { name: s.name("x"), info: .Implicit, ty: family })
+    let y = s.push_local(LocalDecl { name: s.name("y"), info: .Implicit, ty: family })
+    xs.push(x)
+    xs.push(y)
+    let fields: Vec<u64> = []
+    if flat { term_flat_fields(s, strukt, mut fields)? } else {
+        let .Some(si) = s.env.structures.get_view(strukt) else { fail .Unsupported("structure metadata") }
+        fields = si.fields.clone()
+    }
+    let hyps: Vec<(u64, u64)> = []
+    for f in fields {
+        let a = induct_project(mut s, x, f)?
+        let b = induct_project(mut s, y, f)?
+        if !meta_is_proof(mut s, a)? { hyps.push((f, term_eq_heq(mut s, a, b)?)) }
+    }
+    let result = match_eq(mut s, family, x, .Some(y))?
+    while !hyps.is_empty() {
+        let (n, h) = hyps.pop() ?? break
+        result = s.terms.mk(.Pi { name: n, info: .Default, ty: h, body: result })
+    }
+    mk_pi(mut s, xs, result)?
+}
+
+/// getStructureFieldsFlattened without the subobject fields.
+priv fn term_flat_fields(s: State, strukt: u64, mut out: Vec<u64>) fails { ElabError } {
+    let .Some(si) = s.env.structures.get_view(strukt) else { fail .Unsupported("structure metadata") }
+    for f in si.fields {
+        if si.subobjects.get_cloned(f) is .Some(parent) { term_flat_fields(s, parent, mut out)? } else { out.push(f) }
+    }
+}
+
+/// mkEqHEq.
+priv fn term_eq_heq(mut s: State, a: u64, b: u64) -> u64 fails { ElabError } {
+    let ta = infer_type(mut s, a)?
+    let tb = infer_type(mut s, b)?
+    if is_def_eq(mut s, ta, tb, .SemiReducible)? { return match_eq(mut s, ta, a, .Some(b))? }
+    match_heq(mut s, a, ta, b, tb, term_type_level(mut s, ta)?)?
+}
+
+/// realizeExtIffTheorem.
+priv fn term_ext_iff(mut s: State, theorem: u64, name: u64, raw: u64) fails { ElabError } {
+    let .Some(id) = find_const(mut s, theorem)? else { fail .Unsupported("ext theorem") }
+    let ty = term_ext_iff_type(mut s, s.env.consts[id].ty, raw)?
+    let proof = term_ext_script(mut s, EXT_IFF_PROOF, theorem)?
+    term_ext_add(mut s, name, s.env.consts[id].params.clone(), ty, proof)?
+}
+
+/// mkExtIffType.
+priv fn term_ext_iff_type(mut s: State, ty: u64, raw: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    s.ctx = 0
+    let xs: Vec<u64> = []
+    let t = ty
+    loop {
+        let .Pi { name, info, ty: dom, body } = s.terms.at(whnf(mut s, t, .SemiReducible)?) else { break }
+        let x = s.push_local(LocalDecl { name, info, ty: dom })
+        xs.push(x)
+        t = s.terms.instantiate(body, [x])
+    }
+    let .Some(eq) = tactic_eq_args(mut s, t)? else { fail command_fail(s, raw, "`ext` applies only to a theorem that proves `x = y`") }
+    let .Some(i) = xs.find_index({ v => v == eq[1] }) else { fail command_fail(s, raw, "`ext` applies only to a theorem that proves `x = y`") }
+    if i+1 >= xs.len() || xs[i+1] != eq[2] { fail command_fail(s, raw, "`ext`: the sides of the equation are not consecutive arguments") }
+    let hyps = xs.slice(i+2, xs.len())
+    let types: Vec<u64> = []
+    for j in 0..hyps.len() {
+        if !meta_is_proof(mut s, hyps[j])? { fail command_fail(s, raw, "`ext`: an argument after the sides of the equation is not a proof") }
+        let dom = infer_type(mut s, hyps[j])?
+        if tactic_depends(mut s, dom, hyps.slice(0, j))? { fail command_fail(s, raw, "`ext`: an argument depends on a proof") }
+        types.push(dom)
+    }
+    let conj = if types.is_empty() { meta_const(mut s, "True") } else { types[types.len()-1] }
+    let j = types.len()
+    while j > 1 {
+        j -= 1
+        conj = match_builtin_app(mut s, "And", [], [types[j-1], conj])?
+    }
+    let args = xs.slice(0, i+2)
+    for x in args {
+        if s.terms.at(x) is .FVar { id } && (s.fvars[id].info == .Default || s.fvars[id].info == .StrictImplicit) { s.fvars[id].info = .Implicit }
+    }
+    mk_pi(mut s, args, match_builtin_app(mut s, "Iff", [], [t, conj])?)?
+}
+
+/// The term of `example := term`, with `theorem` in place of its placeholder.
+priv fn term_ext_script(mut s: State, source: str, theorem: u64) -> u64 fails { ElabError } {
+    let .Some((cmd, _)) = parse_command(mut s, source, 0)? else { fail .Unsupported("ext proof script") }
+    let ref: u64 = if theorem == 0 { 0 } else { parser_macro_const(mut s, theorem, s.names.show(theorem)) }
+    let hole = s.name("loebExtTheorem")
+    let term = term_ext_replace(mut s, cmd, hole, ref)
+    let .Some(by) = term_ext_find(s, term) else { fail .Unsupported("ext proof script") }
+    by
+}
+
+priv fn term_ext_replace(mut s: State, stx: u64, hole: u64, ref: u64) -> u64 {
+    if s.stx[stx].node is .Ident { name, .. } { return if name == hole { ref } else { stx } }
+    let children = term_children(s, stx)
+    let changed = false
+    for i in 0..children.len() {
+        let c = term_ext_replace(mut s, children[i], hole, ref)
+        if c != children[i] { children[i] = c; changed = true }
+    }
+    if changed { s.stx_node(s.stx_kind(stx), move children, s.stx[stx].start, s.stx[stx].end) } else { stx }
+}
+
+priv fn term_ext_find(s: State, stx: u64) -> Option<u64> {
+    if term_kind(s, stx) == "Lean.Parser.Term.byTactic" { return .Some(stx) }
+    for c in term_children(s, stx) { if term_ext_find(s, c) is .Some(r) { return .Some(r) } }
+    .None
+}
+
+priv fn term_ext_add(mut s: State, name: u64, params: Vec<u64>, ty: u64, proof: u64) fails { ElabError } {
+    let ctx = s.ctx
+    let owner = s.terms_elab.aux_owner
+    let levels = s.terms_elab.level_names.clone()
+    let decl = s.matching.decl_name
+    let private = s.matching.private_aux
+    let indices = s.matching.parent_indices.clone()
+    let proofs = s.scope.proof_owner
+    defer {
+        s.ctx = ctx
+        s.terms_elab.aux_owner = owner
+        s.terms_elab.level_names = move levels
+        s.matching.decl_name = decl
+        s.matching.private_aux = private
+        s.matching.parent_indices = move indices
+        s.scope.proof_owner = proofs
+    }
+    s.ctx = 0
+    s.terms_elab.aux_owner = name
+    s.terms_elab.level_names = params.clone()
+    s.matching.decl_name = name
+    s.matching.private_aux = s.scope.module_mode
+    s.matching.parent_indices = []
+    s.scope.proof_owner = 0
+    let value = elab_term_and_synthesize(mut s, proof, .Some(ty))?
+    if s.terms.facts_of(value).level_mvar { fail .Unsupported("open universe in an ext proof") }
+    let _ = s.add_const(ConstInfo { name, params: params.clone(), ty, kind: .Theorem(value) })
+    if s.names.parent(name) != 0 { let _ = s.env.protected.insert(name) }
+}

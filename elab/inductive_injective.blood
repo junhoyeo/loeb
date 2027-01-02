@@ -1,0 +1,259 @@
+namespace loeb.elab
+
+priv fn induct_eq(mut s: State,a: u64,b: u64) -> u64 fails { ElabError } {
+    let ty = infer_type(mut s,a)?
+    let l = induct_field_level(mut s,ty)?
+    induct_builtin_app(mut s,"Eq",[l],[ty,a,b])?
+}
+
+priv fn induct_and(mut s: State,xs: Vec<u64>) -> u64 fails { ElabError } {
+    let j = xs.len()-1
+    let r = xs[j]
+    while j > 0 { j -= 1; r = induct_builtin_app(mut s,"And",[],[xs[j],r])? }
+    r
+}
+
+priv fn induct_inj_subst(mut s: State,t: u64,old: u64,new: u64) -> u64 {
+    s.terms.instantiate(s.terms.abstract_over(t,[old]),[new])
+}
+
+/// introSubstEq reverts every later field whose type depends on the
+/// eliminated variable, including proofs omitted from the conjunction.
+/// After specializing the motive, a formerly heterogeneous equation becomes
+/// homogeneous and can eliminate with HEq.homo_ndrec.
+priv fn induct_inj_backward(mut s: State,first: Vec<u64>,second: Vec<u64>,all_second: Vec<u64>,eqs: Vec<u64>,goal: u64,
+                           refl: u64,i: u64) -> u64 fails { ElabError } {
+    if i == first.len() { return refl }
+    let a = first[i]
+    let b = second[i]
+    let d = induct_decl(s,b)?
+    let later = goal
+    if i+1 < first.len() {
+        let rest = induct_and(mut s,eqs.slice(i+1,eqs.len()))?
+        let v = induct_local(mut s,s.name("a"),rest,.Default)
+        later = mk_pi(mut s,[v],later)?
+    }
+    let deps: Vec<u64> = [b]
+    let positions: Vec<u64> = []
+    for j in 0..all_second.len() {
+        let t = induct_decl(s,all_second[j])?.ty
+        if s.terms.abstract_over(t,deps) != t {
+            positions.push(j)
+            deps.push(all_second[j])
+        }
+    }
+    let moved = deps.slice(1,deps.len())
+    let motive = mk_lambda(mut s,[b],mk_pi(mut s,moved,later)?)?
+    let fresh: Vec<u64> = []
+    let next_all = all_second.clone()
+    let next_right = second.clone()
+    let subst: Vec<u64> = [a]
+    for j in positions {
+        let old = all_second[j]
+        let fd = induct_decl(s,old)?
+        let dt = s.terms.instantiate(s.terms.abstract_over(fd.ty,deps.slice(0,subst.len())),subst)
+        let var = induct_local(mut s,fd.name,dt,fd.info)
+        next_all[j] = var
+        for k in i+1..second.len() { if second[k] == old { next_right[k] = var } }
+        fresh.push(var)
+        subst.push(var)
+    }
+    let rest_eqs = eqs.clone()
+    for j in i+1..eqs.len() {
+        rest_eqs[j] = s.terms.instantiate(s.terms.abstract_over(eqs[j],deps),subst)
+    }
+    let spec_goal = s.terms.instantiate(s.terms.abstract_over(goal,deps),subst)
+    let inner = induct_inj_backward(mut s,first,next_right,next_all,rest_eqs,spec_goal,refl,i+1)?
+    let minor = mk_lambda(mut s,fresh,inner)?
+    let u = induct_field_level(mut s,d.ty)?
+    let hetero = s.terms.at(s.terms.head(eqs[i])) is .Const { name,.. } && name == s.name("HEq")
+    // A variable with forward dependencies goes through an ordinary equality.
+    let rec_name = if hetero && moved.is_empty() { "HEq.homo_ndrec" } else { "Eq.ndrec" }
+    let f = induct_builtin_app(mut s,rec_name,[0,u],[d.ty,a,motive,minor,b])?
+    if !moved.is_empty() {
+        let h = induct_local(mut s,s.name("a"),eqs[i],.Default)
+        let eq = if hetero { induct_builtin_app(mut s,"eq_of_heq",[u],[d.ty,a,b,h])? } else { h }
+        f = mk_lambda(mut s,[h],s.terms.apps(s.terms.apps(f,[eq]),moved))?
+    }
+    if i+1 == first.len() { return f }
+    let tail = induct_and(mut s,eqs.slice(i+1,eqs.len()))?
+    induct_builtin_app(mut s,"Lean.injEq_helper",[],[eqs[i],tail,goal,f])?
+}
+
+/// The fields of the second constructor application. A field that the result type determines is
+/// the same in both (occursOrInType); the others are new variables.
+priv fn induct_shared_fields(mut s: State,tail: u64,xs: Vec<u64>,ret: u64) -> (Vec<u64>,Vec<u64>) fails { ElabError } {
+    let in_types: Vec<u64> = [ret]
+    for x in xs { if s.terms.abstract_over(ret,[x]) != ret { in_types.push(induct_decl(s,x)?.ty) } }
+    let all: Vec<u64> = []
+    let fresh: Vec<u64> = []
+    let rest = tail
+    for x in xs {
+        let .Pi { name,info,ty,body } = s.terms.at(rest) else { fail .Unsupported("injectivity telescope") }
+        let shared = for t in in_types { if s.terms.abstract_over(t,[x]) != t { break true } } else { false }
+        let y = if shared { x } else { induct_local(mut s,name,ty,info) }
+        if !shared { fresh.push(y) }
+        all.push(y)
+        rest = s.terms.instantiate(body,[y])
+    }
+    (all,fresh)
+}
+
+priv fn induct_index_proof(mut s: State,dom: u64,major: Option<(u64,u64,u64,u64)>) -> u64 fails { ElabError } {
+    let .Const { name,levels } = s.terms.at(s.terms.head(dom)) else { fail .Unsupported("constructor equality telescope") }
+    let hetero = name == s.name("HEq")
+    let us = s.terms.list_at(levels)
+    if major is .Some((ty,a,b,h)) {
+        return if hetero { induct_builtin_app(mut s,"heq_of_eq",[induct_field_level(mut s,ty)?],[ty,a,b,h])? } else { h }
+    }
+    let args = s.terms.args(dom)
+    induct_builtin_app(mut s,if hetero { "HEq.refl" } else { "Eq.refl" },us,[args[0],args[1]])?
+}
+
+/// Lean.Meta.Injective.elimOptParam on the binders of a constructor type.
+priv fn induct_elim_opt_param(mut s: State,t: u64) -> u64 {
+    let .Pi { name,info,ty,body } = s.terms.at(t) else { return t }
+    let args = s.terms.args(ty)
+    let opt = s.name("optParam")
+    if args.len() == 2 && s.terms.at(s.terms.head(ty)) is .Const { name:n,.. } && n == opt { ty = args[0] }
+    let rest = induct_elim_opt_param(mut s,body)
+    s.terms.mk(.Pi { name,info,ty,body:rest })
+}
+
+priv fn induct_make_inj(mut s: State,ind: ConstInfo,ci: ConstInfo,mut added: Set<u64>) fails { ElabError } {
+    let .Constructor { nparams,nfields,.. } = ci.kind else { fail .Unsupported("injectivity constructor") }
+    if nfields == 0 { return }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let ps: Vec<u64> = []
+    let tail = induct_open(mut s,induct_elim_opt_param(mut s,ci.ty),mut ps,nparams)
+    let xs: Vec<u64> = []
+    let ret = induct_open(mut s,tail,mut xs,std.u64.MAX)
+    let (ys,fresh) = induct_shared_fields(mut s,tail,xs,ret)?
+    let us = induct_levels(mut s.terms,ind.params)
+    let ctor = s.terms.apps(s.terms.mk(.Const { name:ci.name,levels:us }),ps)
+    let a = s.terms.apps(ctor,xs)
+    let b = s.terms.apps(ctor,ys)
+    let major = induct_eq(mut s,a,b)?
+    let eqs: Vec<u64> = []
+    let first: Vec<u64> = []
+    let second: Vec<u64> = []
+    let positions: Vec<Option<u64>> = []
+    for i in 0..xs.len() {
+        let d = induct_decl(s,xs[i])?
+        let u = induct_field_level(mut s,d.ty)?
+        if u == 0 { continue }
+        if xs[i] == ys[i] { positions.push(.None); continue }
+        positions.push(.Some(first.len()))
+        let rt = induct_decl(s,ys[i])?.ty
+        let eq = if d.ty == rt || is_def_eq(mut s,d.ty,rt,.SemiReducible)? { induct_eq(mut s,xs[i],ys[i])? }
+            else { induct_builtin_app(mut s,"HEq",[u],[d.ty,xs[i],rt,ys[i]])? }
+        eqs.push(eq)
+        first.push(xs[i])
+        second.push(ys[i])
+    }
+    if eqs.is_empty() { return }
+    // injectionIntro introduces the equation of every field with a fresh name, and so does each
+    // `subst` in the proof of `injEq` that has to revert other fields.
+    s.terms_elab.next_macro_scope += positions.len()
+    for y in second {
+        for z in fresh { if s.terms.abstract_over(induct_decl(s,z)?.ty,[y]) != induct_decl(s,z)?.ty { s.terms_elab.next_macro_scope += 1; break } }
+    }
+    let nc_name = s.names.str(ci.name,"noConfusion")
+    let .Some(ni) = find_const(mut s,nc_name)? else { fail .Unsupported("missing constructor noConfusion") }
+    let nc_levels: Vec<u64> = [0]
+    nc_levels.append_copy(s.terms.list_at(us))
+    let nu = s.terms.list(move nc_levels)
+    let nc = s.terms.mk(.Const { name:nc_name,levels:nu })
+    let result = induct_and(mut s,eqs)?
+    let bs = ps.clone()
+    bs.append_copy(xs)
+    bs.append_copy(fresh)
+    let infos: Vec<BinderInfo> = []
+    for x in bs {
+        let .FVar(id) = s.terms.at(x) else { fail .Unsupported("injectivity telescope") }
+        infos.push(s.fvars[id].info)
+        s.fvars[id].info = .Implicit
+    }
+    let hn = term_fresh_binder_name(mut s,"x")
+    let h = induct_local(mut s,hn,major,.Default)
+    let args = ps.clone()
+    args.push(result)
+    args.append_copy(xs)
+    args.append_copy(ys)
+    let app = s.terms.apps(nc,args)
+    let ct = s.terms.instantiate_params(s.env.consts[ni].ty,s.env.consts[ni].params,s.terms.list_at(nu))
+    let kt = induct_apply_pi(mut s.terms,ct,args)?
+    let cont: u64 = 0
+    // The equalities of the indices hold by reflexivity. The last two arguments are the equality of
+    // the constructor applications and the continuation.
+    while s.terms.at(kt) is .Pi { ty:dom,body,.. } {
+        cont = dom
+        if !(s.terms.at(body) is .Pi { .. }) { break }
+        let last = s.terms.at(body) is .Pi { body:end,.. } && !(s.terms.at(end) is .Pi { .. })
+        let e = induct_index_proof(mut s,dom,if last { .Some((ret,a,b,h)) } else { .None })?
+        app = s.terms.apps(app,[e])
+        kt = s.terms.instantiate(body,[e])
+    }
+    let hs: Vec<u64> = []
+    let _ = induct_open(mut s,cont,mut hs,std.u64.MAX)
+    if hs.len() != positions.len() { fail .Unsupported("constructor equality fields") }
+    let proofs: Vec<u64> = []
+    for j in 0..hs.len() {
+        let .Some(i) = positions[j] else { continue }
+        let t = induct_decl(s,hs[j])?.ty
+        // `assumption` closes the goal, also when a field type has an optParam.
+        if t == eqs[i] || (s.terms.head(t) == s.terms.head(eqs[i]) && is_def_eq(mut s,t,eqs[i],.SemiReducible)?) { proofs.push(hs[j]) }
+        else {
+            let eq_name = s.name("HEq")
+            if !(s.terms.at(s.terms.head(t)) is .Const { name,.. } && name == eq_name) { fail .Unsupported("injectivity equality shape") }
+            let d = s.terms.args(t)[0]
+            let u = induct_field_level(mut s,d)?
+            proofs.push(induct_builtin_app(mut s,"eq_of_heq",[u],[d,first[i],second[i],hs[j]])?)
+        }
+    }
+    let j = proofs.len()-1
+    let p = proofs[j]
+    let t = eqs[j]
+    while j > 0 {
+        j -= 1
+        p = induct_builtin_app(mut s,"And.intro",[],[eqs[j],t,proofs[j],p])?
+        t = induct_builtin_app(mut s,"And",[],[eqs[j],t])?
+    }
+    let body = s.terms.apps(app,[mk_lambda(mut s,hs,p)?])
+    let binders = bs.clone()
+    binders.push(h)
+    let inj = s.names.join(ci.name, "inj")
+    induct_add(mut s,ConstInfo { name:inj,params:ind.params.clone(),ty:mk_pi(mut s,binders,result)?,
+        kind:.Theorem(mk_lambda(mut s,binders,body)?) })?
+    let _ = added.insert(inj)
+    for i in 0..bs.len() {
+        if s.terms.at(bs[i]) is .FVar(id) { s.fvars[id].info = if i >= ps.len()+xs.len() { .Default } else { infos[i] } }
+    }
+    let inj_app = s.terms.apps(s.terms.mk(.Const { name:inj,levels:us }),bs)
+    let u = induct_field_level(mut s,ret)?
+    let refl = induct_builtin_app(mut s,"Eq.refl",[u],[ret,a])?
+    let back = induct_inj_backward(mut s,first,second,fresh,eqs,major,refl,0)?
+    let both = induct_builtin_app(mut s,"Eq.propIntro",[],[major,result,inj_app,back])?
+    let lemma = s.names.join(ci.name, "injEq")
+    let ty = mk_pi(mut s,bs,induct_eq(mut s,major,result)?)?
+    induct_add(mut s,ConstInfo { name:lemma,params:ind.params.clone(),ty,kind:.Theorem(mk_lambda(mut s,bs,both)?) })?
+    command_simp(mut s,lemma)?
+    let _ = added.insert(lemma)
+}
+
+pub fn induct_gen_injective(mut s: State,name: u64) fails { ElabError } {
+    let .Some(ii) = find_const(mut s,name)? else { fail .Unsupported("injectivity target") }
+    let ind = s.env.consts[ii].clone()
+    let .Inductive { ctors,.. } = ind.kind else { fail .Unsupported("injectivity target is not inductive") }
+    if (s.scope.options.get_cloned(s.name("genInjectivity")) ?? "true") == "false" ||
+        (find_const(mut s,s.name("Eq.propIntro"))?).is_none() || s.terms.at(induct_pi_end(s.terms,ind.ty)) is .Sort(0) { return }
+    let added: Set<u64> = Set.new()
+    for n in ctors {
+        let .Some(id) = find_const(mut s,n)? else { fail .Unsupported("missing injective constructor") }
+        let c = s.env.consts[id].clone()
+        let cp = induct_checkpoint(s)
+        let result = try induct_make_inj(mut s,ind,c,mut added)
+        induct_finish_aux(mut s,cp,name,"injectivity",[s.names.join(n, "inj"),s.names.join(n, "injEq")],result,mut added)?
+    }
+}

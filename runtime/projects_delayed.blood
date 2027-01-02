@@ -1,0 +1,240 @@
+namespace loeb.rt
+
+// The imported state of an extension, computed when compiled code first reads it. A tactic
+// reads few of these states, and they are most of the work of an import.
+//
+// A `Delayed` object is a call that has not run: the import of a simple extension,
+// `ScopedEnvExtension.addImportedFn`, or one of the
+// functions that change such a state (`push`, `pop`, `activate`, an added entry) applied to a state
+// that is itself delayed. So the changes of a state form a chain in the order of the commands. The
+// chain is part of the environment value, like any state: an older environment keeps its own.
+// The first read runs the call in the frame of the reader and puts the result into the object.
+//
+// This is right only for a call without other effects. The VM checks that while the call runs: it
+// must not write a reference that is older than the call, nor read one that is not global or that
+// has changed since the call was delayed. A failure inside a delayed call leaves the VM `broken`, with the name of the
+// extension, and never becomes the failure of a tactic.
+
+priv const DELAY_OP: u64 = NATIVE_OP+256
+priv const DELAY_IMPORT: u64 = 0
+priv const DELAY_PUSH: u64 = 1
+priv const DELAY_POP: u64 = 2
+priv const DELAY_ACTIVATE: u64 = 3
+priv const DELAY_LIMITS: u64 = 4
+priv const DELAY_ENTRY: u64 = 5
+priv const DELAY_LOCAL: u64 = 6
+/// The import of a `SimplePersistentEnvExtension`: one call of a pure function.
+priv const DELAY_SIMPLE: u64 = 7
+/// The call of this object is running.
+priv const DELAY_RUNNING: u64 = 8
+
+/// A running delayed call: the object, the arguments that it borrows, and what to restore.
+pub struct Forcing { slot: u64, op: u64, keep: Vec<Value> = [], born: u64, heartbeats: u64, name: str, fresh: Set<u64> = Set.new() }
+
+/// The operation, the types of the parameters and the type of the result.
+priv fn delayed_function(name: str) -> Option<(u64,Vec<u64>,u64)> {
+    match name {
+        "Lean.ScopedEnvExtension.addImportedFn._redArg" => .Some((DELAY_OP+DELAY_IMPORT,[7,7,7,13],7)),
+        "Lean.registerSimplePersistentEnvExtension._redArg._lam_4" => .Some((DELAY_OP+DELAY_SIMPLE,[8,8,7,7,13],7)),
+        "Lean.ScopedEnvExtension.pushScope._redArg._lam_0" => .Some((DELAY_OP+DELAY_PUSH,[7],7)),
+        "Lean.ScopedEnvExtension.popScope._redArg._lam_0" => .Some((DELAY_OP+DELAY_POP,[7],7)),
+        "Lean.ScopedEnvExtension.activateScoped._redArg._lam_0" => .Some((DELAY_OP+DELAY_ACTIVATE,[8,7,7],7)),
+        "Lean.ScopedEnvExtension.setDelimitsLocal._redArg._lam_0" => .Some((DELAY_OP+DELAY_LIMITS,[8,7],7)),
+        "Lean.ScopedEnvExtension.addEntryFn._redArg" => .Some((DELAY_OP+DELAY_ENTRY,[7,7,7],7)),
+        "Lean.ScopedEnvExtension.addLocalEntry._redArg._lam_0" => .Some((DELAY_OP+DELAY_LOCAL,[7,8,7],7)),
+        _ => .None,
+    }
+}
+
+/// An import: its last argument is the world, and its result is an `EST.Out`.
+priv fn delayed_import(op: u64) -> bool { op == DELAY_IMPORT || op == DELAY_SIMPLE }
+
+/// The position of the state among the arguments.
+priv fn delayed_state(op: u64) -> u64 {
+    if op == DELAY_ACTIVATE || op == DELAY_LOCAL { 2 } else if op == DELAY_LIMITS || op == DELAY_ENTRY { 1 } else { 0 }
+}
+
+/// Whether the compiled function borrows argument `i`.
+priv fn delayed_borrows(op: u64, i: u64) -> bool {
+    (op == DELAY_IMPORT && (i == 1 || i == 2)) || (op == DELAY_SIMPLE && i == 3) || (op == DELAY_LIMITS && i == 0)
+}
+
+/// The slot of a value whose call has not run.
+priv fn delayed_slot(vm: Vm, v: Value) -> Option<u64> {
+    if vm.delayed == 0 { return .None }
+    let .Ref { id } = v else { return .None }
+    if id < vm.heap.len() && vm.heap[id].obj is .Delayed { .. } { .Some(id) } else { .None }
+}
+
+/// The delayed result of a call, or nothing when the call has to run now. The arguments follow the
+/// convention of the compiled function.
+priv fn delayed_make(mut vm: Vm, op: u64, fun: u64, args: [Value]) -> Option<Value> fails { RtError } {
+    if !delayed_import(op) && delayed_slot(vm,args[delayed_state(op)]).is_none() { return .None }
+    if op == DELAY_POP && delayed_pop(vm,args[0]) is .Some(before) {
+        vm.inc(before,1)?
+        vm.dec(args[0],1)?
+        return .Some(before)
+    }
+    let held: Vec<Value> = []
+    for i in 0..args.len() {
+        if delayed_import(op) && i+1 == args.len() { continue }
+        if delayed_borrows(op,i) { vm.inc(args[i],1)? }
+        held.push(args[i])
+    }
+    let v = vm.alloc(.Delayed { op,fun:native_original(mut vm,fun),args:move held,born:vm.writes })
+    vm.delayed += 1
+    vm.delaying = true
+    if delayed_import(op) { .Some(vm.ctor(0,[v],0)?) } else { .Some(v) }
+}
+
+/// The state before the `push` that a `pop` undoes, when nothing between the two has been read or
+/// changes more than the top of the stack.
+priv fn delayed_pop(vm: Vm, state: Value) -> Option<Value> {
+    let cur = state
+    while delayed_slot(vm,cur) is .Some(id) {
+        let .Delayed { op,args, .. } = vm.heap[id].obj else { return .None }
+        if op == DELAY_PUSH { return .Some(args[0]) }
+        if op != DELAY_ACTIVATE && op != DELAY_LOCAL { return .None }
+        cur = args[2]
+    }
+    .None
+}
+
+/// Take the call out of its object. The caller runs the frame; `delayed_finish` ends it.
+priv fn delayed_start(mut vm: Vm, slot: u64) -> Frame fails { RtError } {
+    let name = delayed_name(vm,slot)
+    let obj = std.mem.replace(mut vm.heap[slot].obj,Object.Delayed { op:DELAY_RUNNING,fun:0,args:[],born:0 })
+    let .Delayed { op,fun,args,born } = move obj else { fail .Panic }
+    vm.forcing.push(Forcing { slot,op,born,heartbeats:vm.heartbeats,name })
+    if op == DELAY_RUNNING { fail .Missing { name:"delayed state that needs itself" } }
+    ir_decl(mut vm,fun)?
+    let .Some(d) = vm.ir.decls.get_view(fun) else { fail .Panic }
+    let f = Frame { name:fun,image:d.image,pc:d.body,force:.Some(slot) }
+    for i in 0..d.params.len() { put(mut f,d.params[i],if i < args.len() { args[i] } else { Value.Tagged(0) })? }
+    let top = vm.forcing.len()-1
+    for i in 0..args.len() { if delayed_borrows(op,i) { vm.forcing[top].keep.push(args[i]) } }
+    f
+}
+
+/// The entry in `forcing` goes last: a failure before that leaves the VM broken.
+priv fn delayed_finish(mut vm: Vm, slot: u64, result: Value) fails { RtError } {
+    if vm.forcing.is_empty() { fail .Panic }
+    let top = vm.forcing.len()-1
+    if vm.forcing[top].slot != slot { fail .Panic }
+    let v = result
+    if delayed_import(vm.forcing[top].op) {
+        // Lean refuses the header of the file here.
+        if vm.tag(result)? != 0 { fail .Missing { name:"the import of an extension failed" } }
+        v = vm.field(result,0)?
+        vm.inc(v,1)?
+        vm.dec(result,1)?
+    }
+    let keep = vm.forcing[top].keep.clone()
+    for k in keep { vm.dec(k,1)? }
+    if vm.heap[slot].rc == std.u64.MAX { vm.persist(v)? }
+    let vid = vm.object_id(v)?
+    let voff = pool_off(vid)
+    let copy: Object = if voff < vm.pool.len() {
+        let obj = pool_to_object(vm, voff)?
+        let children: Vec<Value> = if obj is .Ctor { fields, .. } { fields.clone() } else { [] }
+        for c in children { vm.inc(c,1)? }
+        move obj
+    } else {
+        let id = vm.slot(v)?
+        let .Ctor { tag,fields,scalars } = vm.heap[id].obj else { fail .Panic }
+        let res: Object = .Ctor { tag,fields:fields.clone(),scalars:scalars.clone() }
+        let children = fields.clone()
+        for c in children { vm.inc(c,1)? }
+        move res
+    }
+    vm.heap[slot].obj = move copy
+    vm.dec(v,1)?
+    vm.delayed -= 1
+    // Lean did this work in the import, not in the tactic that reads the state.
+    vm.heartbeats = vm.forcing[top].heartbeats
+    vm.forcing.truncate(top)
+}
+
+/// The extension of a delayed state, for messages.
+priv fn delayed_name(vm: Vm, slot: u64) -> str {
+    let id = slot
+    while true {
+        let .Delayed { op,args, .. } = vm.heap[id].obj else { break }
+        if op == DELAY_RUNNING || op == DELAY_SIMPLE { break }
+        let holder: Option<Value> = if op == DELAY_IMPORT || op == DELAY_ENTRY { .Some(args[0]) }
+            else if op == DELAY_ACTIVATE || op == DELAY_LOCAL { try vm.field(args[if op == DELAY_ACTIVATE { 1 } else { 0 }],0) } else { .None }
+        if holder is .Some(descr) {
+            let ns = loeb.elab.Names.new()
+            let n: Option<Value> = try vm.field(descr,0)
+            if n is .Some(v) { let k: Option<u64> = try name_from_vm(vm,mut ns,v); if k is .Some(name) { return ns.show(name) } }
+        }
+        let .Some(next) = delayed_slot(vm,args[delayed_state(op)]) else { break }
+        id = next
+    }
+    "an extension"
+}
+
+/// Called when an evaluation fails.
+priv fn delayed_fail(mut vm: Vm) {
+    if vm.forcing.is_empty() || vm.broken.is_some() { return }
+    vm.broken = .Some("delayed state of ${vm.forcing[vm.forcing.len()-1].name}")
+}
+
+/// Whether a running delayed call made this reference.
+priv fn delayed_owns(vm: Vm, id: u64) -> bool {
+    for f in vm.forcing { if f.fresh.contains(id) { return true } }
+    false
+}
+
+/// Called before a reference is read or written.
+priv fn delayed_read(vm: Vm, id: u64) fails { RtError } {
+    if vm.forcing.is_empty() || delayed_owns(vm,id) { return }
+    // Only the references of initialized constants are global, and only they are persistent.
+    if vm.heap[id].rc != std.u64.MAX { fail .Missing { name:"a delayed state reads a local reference" } }
+    if (vm.changed.get_cloned(id) ?? 0) > vm.forcing[vm.forcing.len()-1].born {
+        fail .Missing { name:"a delayed state reads a reference that has changed" }
+    }
+}
+
+priv fn delayed_write(mut vm: Vm, id: u64) fails { RtError } {
+    if !vm.delaying { return }
+    if !vm.forcing.is_empty() {
+        if delayed_owns(vm,id) { return }
+        fail .Missing { name:"a delayed state writes an older reference" }
+    }
+    if vm.heap[id].rc == std.u64.MAX { vm.writes += 1; vm.changed.insert(id,vm.writes) }
+}
+
+/// Called after a reference is made.
+priv fn delayed_fresh(mut vm: Vm, v: Value) {
+    if vm.forcing.is_empty() { return }
+    if v is .Ref { id } { let _ = vm.forcing[vm.forcing.len()-1].fresh.insert(id) }
+}
+
+/// Effects outside of the VM that a delayed call must not have.
+priv fn delayed_effect(vm: Vm, id: u64) fails { RtError } {
+    if vm.forcing.is_empty() { return }
+    let op = if id >= LEAN_OP && id < EXTERN_MISSING { id-LEAN_OP } else { std.u64.MAX }
+    if op == 2 || op == 7 || (op >= 10 && op <= 12) || (op >= 17 && op <= 22) || op == 31 || op == 34 || op == 37 || op == 100 || (op >= 101 && op <= 103)
+        || (id >= 17*256 && id < 17*256+3) { fail .Missing { name:"a delayed state has an effect outside of the runtime" } }
+}
+
+/// Compute delayed states now: all, or about half of them, chosen by `seed`.
+pub fn Vm.force_delayed(mut vm: Vm, seed: Option<u64>) -> u64 needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { RtError } {
+    let done = 0u64
+    let r = seed ?? 0
+    for id in 0..vm.heap.len() {
+        if vm.heap[id].rc == 0 || delayed_slot(vm,.Ref { id }).is_none() { continue }
+        r = delayed_mix(r)
+        if seed.is_some() && (r >> 33) & 1 == 0 { continue }
+        vm.inc(.Ref { id },1)?
+        let ev = Eval { action:.Force { slot:id } }
+        let _ = run_io(mut vm,mut ev)?
+        vm.dec(.Ref { id },1)?
+        done += 1
+    }
+    done
+}
+
+@overflow(wrap)
+priv fn delayed_mix(x: u64) -> u64 { x*6364136223846793005+1442695040888963407 }

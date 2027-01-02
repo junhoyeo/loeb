@@ -1,0 +1,113 @@
+namespace loeb.elab
+
+/// A native goal closed over exactly its local context. The caller transports
+/// only the closed type and proof across VM arenas; no local ids cross.
+pub struct RuntimeGoal { mvar: u64, ctx: u64, target: u64, hidden: Vec<bool>, args: Vec<u64>, locals:Vec<u64> = [], params:Vec<u64> = [], levels:Vec<u64> = [] }
+
+pub fn close_runtime_goal(mut s: State, mvar: u64) -> RuntimeGoal fails { ElabError } {
+    let .MVar { id } = s.terms.at(mvar) else { fail .Unsupported("expected native goal") }
+    let d = s.mvars[id]
+    if d.value.is_some() { fail .Unsupported("native goal already assigned") }
+    let ids = [i for i in s.locals(d.ctx) if !tactic_is_aux(s,i)]
+    let args: Vec<u64> = []
+    let target = instantiate_mvars(mut s,d.ty)?
+    let xs: Vec<u64> = []
+    let hidden: Vec<bool> = []
+    for local in ids { xs.push(s.terms.mk(.FVar { id:local })); hidden.push(s.fvars[local].hidden) }
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        let local = s.fvars[ids[i]]
+        let body = s.terms.abstract_over(target,[xs[i]])
+        let ty = instantiate_mvars(mut s,local.ty)?
+        // The value of a `have` is not visible in its body. It can still be a goal, and it can mention
+        // a hypothesis that `revert` or `clear` has removed.
+        let value = instantiate_mvars(mut s,local.value ?? xs[i])?
+        let open = s.terms.facts_of(value).mvar || s.terms.facts_of(s.terms.abstract_over(value,xs.slice(0,i))).fvar
+        if local.value.is_some() && !(local.nondep && open) {
+            target = s.terms.mk(.Let { name:local.name,ty,value,body,nondep:local.nondep })
+        } else {
+            target = s.terms.mk(.Pi { name:local.name,info:local.info,ty,body })
+            args.push(xs[i])
+        }
+    }
+    args.reverse()
+    let facts = s.terms.facts_of(target)
+    if facts.loose != 0 || facts.fvar || facts.mvar { fail .Unsupported("open native tactic target") }
+    let params:Vec<u64>=[]
+    let levels:Vec<u64>=[]
+    if facts.level_mvar {
+        let c=MatchClosure {}
+        match_collect(s.terms,target,mut c)?
+        let names:Set<u64>=Set.new()
+        for u in c.universe_args {if s.terms.level_at(u) is .Param {name} {let _=names.insert(name)}}
+        for n in s.terms_elab.level_names {let _=names.insert(n)}
+        let visit=MetaVisit {}
+        let j=0u64
+        // Lean orders metavariables by age.
+        let open:Vec<(u64,u64)>=[]
+        for u in c.universe_args {if s.terms.level_at(u) is .MVar {id} {open.push((id,u))}}
+        open.sort()
+        for (_,u) in open {
+            let n=s.names.num(s.name("_runtimeUniverse"),j)
+            while names.contains(n) {j+=1; n=s.names.num(s.name("_runtimeUniverse"),j)}
+            j+=1
+            visit.levels.insert(u,s.terms.level(.Param {name:n}))
+            params.push(n);levels.push(u)
+        }
+        target=meta_visit(mut s,target,mut visit)?
+    }
+    RuntimeGoal { mvar,ctx:d.ctx,target,hidden:move hidden,args:move args,locals:move xs,params:move params,levels:move levels }
+}
+
+/// The body of a closed result under the binders of the goal's context, at its original locals.
+/// Lean made one binder for every local, `let` for a `let`, so no redex remains.
+pub fn open_runtime_result(mut s: State, goal: RuntimeGoal, closed: u64) -> u64 fails { ElabError } {
+    let facts = s.terms.facts_of(closed)
+    if facts.loose != 0 || facts.fvar || facts.mvar || facts.level_mvar { fail .Unsupported("open compiled result") }
+    let t = s.terms.instantiate_params(closed,goal.params,goal.levels)
+    for x in goal.locals {
+        let .FVar { id } = s.terms.at(x) else { fail .Unsupported("invalid runtime goal local") }
+        t = match s.terms.at(t) {
+            .Lam { body,.. } if s.fvars[id].value.is_none() || s.fvars[id].nondep => body,
+            .Let { body,.. } if s.fvars[id].value.is_some() => body,
+            _ => fail .Unsupported("compiled result lacks a binder of the goal"),
+        }
+    }
+    s.terms.instantiate(t,goal.locals)
+}
+
+/// An elaborator may assign the open levels of its context. The binders of its closed result have
+/// the assigned types.
+pub fn unify_runtime_levels(mut s: State, goal: RuntimeGoal, closed: u64) -> bool fails { ElabError } {
+    if goal.levels.len() == 0 { return true }
+    let t = s.terms.instantiate_params(closed,goal.params,goal.levels)
+    for i in 0..goal.locals.len() {
+        let .FVar { id } = s.terms.at(goal.locals[i]) else { fail .Unsupported("invalid runtime goal local") }
+        let (ty,body) = match s.terms.at(t) {
+            .Lam { ty,body,.. } => (ty,body),
+            .Let { ty,body,.. } => (ty,body),
+            _ => fail .Unsupported("compiled result lacks a binder of the goal"),
+        }
+        if !is_def_eq(mut s,s.fvars[id].ty,s.terms.instantiate(ty,goal.locals.slice(0,i)),.Reducible)? { return false }
+        t = body
+    }
+    true
+}
+
+/// The same for the levels of the goal itself, when `value` is its solution.
+priv fn unify_runtime_goal(mut s: State, goal: RuntimeGoal, closed: u64, value: u64) fails { ElabError } {
+    if goal.levels.len() == 0 { return }
+    let ok = if unify_runtime_levels(mut s,goal,closed)? { let ty = infer_type(mut s,value)?; is_def_eq(mut s,infer_type(mut s,goal.mvar)?,ty,.SemiReducible)? } else { false }
+    if !ok { fail .Unsupported("compiled result assigns the universes of its goal differently") }
+}
+
+/// Assign a proof that the kernel accepted for the closed goal.
+pub fn assign_runtime_goal(mut s: State, goal: RuntimeGoal, proof: u64) fails { ElabError } {
+    let ctx = s.ctx
+    defer { s.ctx = ctx }
+    s.ctx = goal.ctx
+    let value = open_runtime_result(mut s,goal,proof)?
+    unify_runtime_goal(mut s,goal,proof,value)?
+    if !assign(mut s,goal.mvar,value)? { fail .Unsupported("runtime proof did not assign native goal") }
+}

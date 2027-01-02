@@ -1,0 +1,223 @@
+namespace loeb.elab
+
+/// PostponeBehavior of Lean.Elab.SyntheticMVars. `Light` is `.yes` without default instances,
+/// `Defaults` is `withSynthesize (postpone := .yes)`.
+@derive(Copy, Eq)
+priv enum TermSynth { Light, Defaults, Partial, Full }
+
+/// Lean's tryPostpone: a no-op while elaboration must not be postponed.
+priv fn term_try_postpone(s: State) fails { ElabError } { if s.terms_elab.may_postpone { fail .Postpone } }
+
+/// Lean's isMVarApp.
+priv fn term_mvar_app(mut s: State, e: u64) -> bool fails { ElabError } {
+    s.terms.at(s.terms.head(whnf(mut s,e,.Reducible)?)) is .MVar
+}
+
+priv fn term_postpone_mvar(mut s: State, e: u64) fails { ElabError } {
+    if term_mvar_app(mut s,e)? { term_try_postpone(s)? }
+}
+
+priv fn term_postpone_expected(mut s: State, expected: Option<u64>) fails { ElabError } {
+    if expected is .Some(e) { term_postpone_mvar(mut s,e)? } else { term_try_postpone(s)? }
+}
+
+/// Lean's tryPostponeIfHasMVars?.
+priv fn term_known_expected(mut s: State, expected: Option<u64>) -> Option<u64> fails { ElabError } {
+    term_postpone_expected(mut s,expected)?
+    let .Some(e) = expected else { return .None }
+    let ty = instantiate_mvars(mut s,e)?
+    if s.terms.facts_of(ty).mvar { term_try_postpone(s)?; return .None }
+    .Some(ty)
+}
+
+/// Lean's mkInstMVar: solve the class now, or register the goal.
+priv fn term_instance(mut s: State, ty: u64) -> u64 fails { ElabError } {
+    let goal = mk_mvar(mut s,ty,.Synthetic,0)?
+    if !term_synth_instance(mut s,goal)? { term_register(mut s,goal,.Instance)? }
+    goal
+}
+
+priv fn term_register(mut s: State, goal: u64, problem: TermProblem) fails { ElabError } {
+    let .MVar {id} = s.terms.at(goal) else { fail .Unsupported("invalid synthesis goal") }
+    s.terms_elab.pending.push(PendingTerm {goal,ctx:s.mvars[id].ctx,ty:s.mvars[id].ty,problem})
+}
+
+/// Lean's delayOnMVars: a `by` in a public statement or body waits until its goal has no
+/// metavariables. This also decides the order, and so the number, of the proofs.
+priv fn term_delays_tactic(s: State) -> bool { s.scope.proof_owner != 0 && !s.tactics.compiled.in_proof }
+
+/// Lean's containsPendingMVar, which also looks into the values of local definitions.
+priv fn term_has_pending(mut s: State, e: u64, mut seen: Set<u64>) -> bool fails { ElabError } {
+    let t = instantiate_mvars(mut s,e)?
+    if s.terms.facts_of(t).mvar { return true }
+    if !s.terms.facts_of(t).fvar || !seen.insert(t) { return false }
+    match s.terms.at(t) {
+        .FVar {id} => if s.fvars[id].value is .Some(v) { term_has_pending(mut s,v,mut seen)? } else { false },
+        .App {fun,arg} => term_has_pending(mut s,fun,mut seen)? || term_has_pending(mut s,arg,mut seen)?,
+        .Lam {ty,body,..} | .Pi {ty,body,..} => term_has_pending(mut s,ty,mut seen)? || term_has_pending(mut s,body,mut seen)?,
+        .Let {ty,value,body,..} => term_has_pending(mut s,ty,mut seen)? || term_has_pending(mut s,value,mut seen)? ||
+            term_has_pending(mut s,body,mut seen)?,
+        .Proj {value,..} => term_has_pending(mut s,value,mut seen)?,
+        _ => false,
+    }
+}
+
+/// Lean's synthesizeInstMVarCore. False means that metavariables block the search.
+priv fn term_synth_instance(mut s: State, goal: u64) -> bool fails { ElabError } {
+    let .MVar {id} = s.terms.at(goal) else { fail .Unsupported("invalid synthesis goal") }
+    let old_ctx = s.ctx
+    defer s.ctx = old_ctx
+    s.ctx = s.mvars[id].ctx
+    let ty = instantiate_mvars(mut s,s.mvars[id].ty)?
+    let answer = try { synth_instance(mut s,ty)? } catch { ElabError.Postpone => return false, _ => ? }
+    let .Some(v) = answer else {
+        if s.terms_elab.ignore_instances || (s.scope.gaps && s.terms.facts_of(ty).mvar) { return false }
+        fail .Message {text:"failed to synthesize instance: ${term_head_name(s,ty)}",pos:0}
+    }
+    if s.mvars[id].value.is_none() {
+        if assign(mut s,goal,v)? { return true }
+        fail .Message {text:"failed to assign instance: ${term_head_name(s,ty)}",pos:0}
+    }
+    if is_def_eq(mut s,goal,v,.SemiReducible)? { return true }
+    let seen: Set<u64> = Set.new()
+    if term_has_pending(mut s,goal,mut seen)? || term_has_pending(mut s,v,mut seen)? { return false }
+    fail .Message {text:"synthesized instance differs from the inferred one: ${term_head_name(s,ty)}",pos:0}
+}
+
+priv fn term_head_name(s: State, ty: u64) -> str {
+    if s.terms.at(s.terms.head(ty)) is .Const {name,..} { s.names.show(name) } else { "nonconstant" }
+}
+
+/// Older callers: no defaults, defaults with postponement, or no postponement.
+priv fn term_synthesis_loop(mut s: State, start: u64, defaults: bool, finish: bool) fails { ElabError } {
+    term_synth(mut s,start,if finish { TermSynth.Full } else if defaults { TermSynth.Defaults } else { TermSynth.Light })?
+}
+
+priv fn term_synthesize(mut s: State, start: u64) fails { ElabError } { term_synth(mut s,start,.Full)? }
+
+/// Lean's synthesizeSyntheticMVars for the goals from `start` on.
+priv fn term_synth(mut s: State, start: u64, mode: TermSynth) fails { ElabError } {
+    let floor = s.terms_elab.synth_floor
+    defer s.terms_elab.synth_floor = floor
+    s.terms_elab.synth_floor = std.num.max(floor,start)
+    while s.terms_elab.pending.len() > start {
+        s.tick()?
+        if term_synth_step(mut s,start,s.terms_elab.may_postpone,false,false)? { continue }
+        if mode == .Light { return }
+        if mode == .Defaults { if term_default_step(mut s,start)? { continue }; return }
+        if term_synth_step(mut s,start,false,true,false)? { continue }
+        if term_default_step(mut s,start)? { continue }
+        if term_synth_step(mut s,start,false,false,false)? { continue }
+        if term_synth_step(mut s,start,s.terms_elab.may_postpone,false,true)? { continue }
+        if mode == .Partial { return }
+        let p = s.terms_elab.pending[start]
+        if p.problem is .Coercion {stx,..} && !s.scope.gaps { fail .Message {text:"type mismatch",pos:s.stx[stx].start} }
+        fail .Unsupported(term_stuck(mut s,p)?)
+    }
+    // processPostponedUniverseConstraints
+    if mode == .Full && !meta_process_postponed(mut s,true)? { fail .Unsupported("unsolved universe constraints") }
+}
+
+/// Lean's synthesizeSyntheticMVarsUsingDefault over the goals in scope.
+priv fn term_synth_defaults(mut s: State) fails { ElabError } {
+    let start = std.num.min(s.terms_elab.synth_floor,s.terms_elab.pending.len())
+    term_synth(mut s,start,.Defaults)?
+}
+
+priv fn term_stuck(mut s: State, p: PendingTerm) -> str fails { ElabError } {
+    let label = term_head_name(s,instantiate_mvars(mut s,p.ty)?)
+    let problem = if p.problem is .Instance { "instance" } else if p.problem is .Postponed {stx} { "term ${term_kind(s,stx)} at ${s.stx[stx].start}" } else { "coercion" }
+    "stuck $problem: $label"
+}
+
+/// Lean's synthesizeSyntheticMVarsStep. Goals that a step creates come after the remaining ones,
+/// and nested elaboration sees only its own goals.
+priv fn term_synth_step(mut s: State, start: u64, may_postpone: bool, on_error: bool, tactics: bool) -> bool fails { ElabError } {
+    let ctx = s.ctx
+    let floor = s.terms_elab.synth_floor
+    let may = s.terms_elab.may_postpone
+    defer s.ctx = ctx
+    defer s.terms_elab.synth_floor = floor
+    defer s.terms_elab.may_postpone = may
+    let last = s.terms_elab.pending.len()
+    s.terms_elab.synth_floor = last
+    s.terms_elab.may_postpone = may_postpone
+    let kept: Vec<PendingTerm> = []
+    for i in start..last {
+        let p = s.terms_elab.pending[i]
+        s.ctx = p.ctx
+        if !term_synth_goal(mut s,p,on_error,tactics)? { kept.push(p) }
+    }
+    let progress = kept.len() != last-start
+    for i in last..s.terms_elab.pending.len() { kept.push(s.terms_elab.pending[i]) }
+    s.terms_elab.pending.truncate(start)
+    s.terms_elab.pending.append_move(move kept)
+    progress
+}
+
+priv fn term_synth_goal(mut s: State, p: PendingTerm, on_error: bool, tactics: bool) -> bool fails { ElabError } {
+    let .MVar {id} = s.terms.at(p.goal) else { fail .Unsupported("invalid synthesis goal") }
+    if p.problem is .Instance {
+        return try { term_synth_instance(mut s,p.goal)? } catch {
+            ElabError.Message {..} if s.terms_elab.observing => { s.terms_elab.logged = true; true },
+            _ => ?,
+        }
+    }
+    if s.mvars[id].value.is_some() { return true }
+    match p.problem {
+        .Instance => false,
+        .Tactic {stx,delay} => {
+            if !tactics || (delay && s.terms.facts_of(instantiate_mvars(mut s,p.ty)?).mvar) { return false }
+            // Term.runTactic: a proof in a public statement or body runs outside the exporting
+            // context, and becomes one public theorem at the end.
+            let outer = s.tactics.compiled.in_proof
+            defer s.tactics.compiled.in_proof = outer
+            let private_aux = s.matching.private_aux
+            defer s.matching.private_aux = private_aux
+            if s.scope.proof_owner != 0 && !outer {
+                let ty = instantiate_mvars(mut s,p.ty)?
+                s.tactics.compiled.in_proof = term_type_level(mut s,ty)? == 0
+                if s.tactics.compiled.in_proof { s.matching.private_aux = true }
+            }
+            run_tactic(mut s,p.goal,stx)?
+            if s.scope.proof_owner != 0 && !outer { command_abstract_tactic(mut s,p.goal)? }
+            true
+        },
+        .Coercion {value,stx} => {
+            let mark = save(mut s)?
+            let ty = instantiate_mvars(mut s,p.ty)?
+            let coerced = if is_def_eq(mut s,infer_type(mut s,value)?,ty,.SemiReducible)? { value } else {
+                let res = try term_coerce(mut s,value,.To {ty},stx)
+                match res {
+                    .Ok(v) => v,
+                    .Err(.Postpone | .Message {..}) => { restore(mut s,mark)?; return false },
+                    .Err(e) => fail e,
+                }
+            }
+            assign(mut s,p.goal,coerced)?
+        },
+        .Postponed {stx} => {
+            let mark = save(mut s)?
+            let size = s.terms_elab.pending.len()
+            let holes = s.terms_elab.named_holes.len()
+            let res = try {
+                let ty = instantiate_mvars(mut s,p.ty)?
+                let v = ensure_has_type(mut s,ty,term_step(mut s,stx,.Some(ty),false)?,stx)?
+                assign(mut s,p.goal,v)?
+            }
+            match res {
+                .Ok(true) => return true,
+                .Ok(false) | .Err(.Postpone) => {},
+                .Err(e) => {
+                    if !(e is .Message) { fail e }
+                    if !on_error && !s.terms_elab.observing { fail e }
+                    if !on_error { s.terms_elab.logged = true; return true }
+                },
+            }
+            restore(mut s,mark)?
+            s.terms_elab.pending.truncate(size)
+            s.terms_elab.named_holes.truncate(holes)
+            false
+        },
+    }
+}

@@ -1,0 +1,174 @@
+namespace loeb.elab
+
+@derive(Copy)
+priv struct TacticIndexedRule { index: u64, scope: u64, priority: u64, proc: bool = false }
+priv struct TacticRuleTrie { edges: Map<(u64, InstanceKey), u64> = Map.new(), leaves: Map<u64,Vec<TacticIndexedRule>> = Map.new(), size: u64 = 1 }
+priv struct TacticSimpIndex {
+    declared_procs: Map<u64,Vec<InstanceKey>> = Map.new(), procedures: Set<u64> = Set.new(), proc_paths: Map<u64,Vec<InstanceKey>> = Map.new(), recursive: Set<u64> = Set.new(), aux: Set<u64> = Set.new(), aux_count: u64 = 0,
+    generated: Map<u64,Vec<u64>> = Map.new(),
+    pre: TacticRuleTrie = TacticRuleTrie {}, post: TacticRuleTrie = TacticRuleTrie {},
+    unfolds: Map<u64,Vec<u64>> = Map.new(), congr: Map<u64,Vec<TacticCongrRule>> = Map.new(),
+    images: u64 = 0, count: u64 = 0, own_congr: u64 = 0, builtins: bool = false,
+    named: Map<u64,TacticNamedSet> = Map.new(),
+    /// Imported theorems without a `no_index` part.
+    indexed: Set<u64> = Set.new(),
+    loaded_heads: Set<u64> = Set.new(),
+    indexed_rules: Set<u64> = Set.new(),
+}
+
+priv fn tactic_index_insert(mut t: TacticRuleTrie, path: Vec<InstanceKey>, rule: TacticIndexedRule) {
+    let at = 0u64
+    for key in path {
+        if t.edges.get_cloned((at,key)) is .Some(next) { at = next }
+        else {
+            let next = t.size
+            t.size += 1
+            t.edges.insert((at,key),next)
+            at = next
+        }
+    }
+    let values = t.leaves.remove(at) ?? []
+    values.push(rule)
+    t.leaves.insert(at,move values)
+}
+
+priv fn tactic_index_hits(t: TacticRuleTrie, path: Vec<InstanceKey>, ends: Vec<u64>, node: u64, at: u64, mut out: Vec<TacticIndexedRule>) {
+    if at == path.len() {
+        if t.leaves.get_view(node) is .Some(entries) { for e in entries { out.push(e) } }
+        return
+    }
+    if t.edges.get_cloned((node,InstanceKey.Star)) is .Some(n) { tactic_index_hits(t,path,ends,n,ends[at],mut out) }
+    if path[at] != .Star && t.edges.get_cloned((node,path[at])) is .Some(n) { tactic_index_hits(t,path,ends,n,at+1,mut out) }
+}
+
+priv fn tactic_proc_path(mut s: State, path: Vec<InstanceKey>, name: u64, scope: u64, post: bool) {
+    let _ = s.tactics.simp.procedures.insert(name)
+    s.tactics.simp.proc_paths.insert(name,path.clone())
+    let rule = TacticIndexedRule { index: name, scope, priority: 0, proc: true }
+    if post { tactic_index_insert(mut s.tactics.simp.post,path,rule) }
+    else { tactic_index_insert(mut s.tactics.simp.pre,path,rule) }
+}
+
+priv fn tactic_import_simp_info(mut s: State, mut img: ModuleImage) fails { ElabError } {
+    for (ext,list) in module_extension_table(mut img,mut s.names)? {
+        if ext == s.name("recExt") {
+            for name in module_name_array(mut img,mut s.names,list)? {
+                let _ = s.tactics.simp.recursive.insert(name)
+            }
+            continue
+        }
+        if tactic_named_attr(mut s,ext) is .Some(attr) {
+            let named = s.tactics.simp.named.remove(attr) ?? TacticNamedSet {}
+            named.sources.push((s.tactics.simp.images,list))
+            s.tactics.simp.named.insert(attr,move named)
+            continue
+        }
+        if ext == s.name("Lean.Meta.Simp.simprocDeclExt") {
+            let a = module_array(img,list)?
+            for j in 0..module_count(img,a) {
+                let decl = module_obj(img,module_item(img,a,j)?)?
+                let n = module_named(mut img,mut s.names,decl,0)?
+                let keys = module_keys(mut img,mut s.names,module_child(img,decl,1)?)?
+                s.tactics.simp.declared_procs.insert(n,imported_instance_path(mut s,keys)?)
+            }
+            continue
+        }
+        let cong = ext == s.name("Lean.Meta.congrExtension")
+        if ext == s.name("Lean.Meta.congrKindsExt") {
+            let arr = module_array(img,list)?
+            for j in 0..module_count(img,arr) {
+                let entry = module_obj(img,module_item(img,arr,j)?)?
+                let name = module_named(mut img,mut s.names,entry,0)?
+                if s.names.last(name) == "congr_simp" {
+                    s.tactics.simp.generated.insert(name,module_nats(img,module_child(img,entry,1)?)?)
+                }
+            }
+            continue
+        }
+        if !cong && ext != s.name("Lean.Meta.Simp.simprocExtension") { continue }
+        let arr = module_array(img,list)?
+        for j in 0..module_count(img,arr) {
+            let (scope,obj) = module_scoped(mut img,mut s.names,module_item(img,arr,j)?)?
+            let name = module_named(mut img,mut s.names,obj,0)?
+            if cong {
+                let head = module_named(mut img,mut s.names,obj,1)?
+                let hyps = module_nats(img,module_child(img,obj,2)?)?
+                let priority = module_field_nat(img,obj,3)?
+                tactic_add_congr(mut s,head,TacticCongrRule { name,scope,priority,hyps: move hyps })
+            } else {
+                let keys = module_keys(mut img,mut s.names,module_child(img,obj,1)?)?
+                let path = imported_instance_path(mut s,keys)?
+                tactic_proc_path(mut s,path,name,scope,module_byte(img,obj,0)? != 0)
+            }
+        }
+    }
+}
+
+priv fn tactic_simp_index_one(mut s: State, i: u64) fails { ElabError } {
+    let (scope,entry) = s.modules.extensions.simp[i]
+    if entry is .Saved { return }
+    if !s.tactics.simp.indexed_rules.insert(i) { return }
+    match entry {
+        .Theorem { keys, priority, post, .. } => {
+            let path = imported_instance_path(mut s,keys)?
+            let rule = TacticIndexedRule { index: i, scope, priority }
+            if post { tactic_index_insert(mut s.tactics.simp.post,path,rule) }
+            else { tactic_index_insert(mut s.tactics.simp.pre,path,rule) }
+        },
+        .Unfold { name } | .UnfoldThms { name, .. } => {
+            let values = s.tactics.simp.unfolds.remove(name) ?? []
+            values.push(i)
+            s.tactics.simp.unfolds.insert(name,move values)
+        },
+        .Saved => {},
+    }
+}
+
+priv fn tactic_simp_ensure_bucket(mut s: State, hk: u64) fails { ElabError } {
+    if s.tactics.simp.loaded_heads.contains(hk) { return }
+    let entries = s.modules.extensions.simp_head_buckets.get_cloned(hk) ?? []
+    for (index,image,at) in entries {
+        module_simp_decode_one(mut s,index,image,at)?
+        tactic_simp_index_one(mut s,index)?
+    }
+    let _ = s.tactics.simp.loaded_heads.insert(hk)
+}
+
+priv fn tactic_simp_ensure_head(mut s: State, key: InstanceKey) fails { ElabError } {
+    tactic_simp_ensure_bucket(mut s,0)?
+    let hk = module_simp_head_key(key)
+    if hk != 0 { tactic_simp_ensure_bucket(mut s,hk)? }
+}
+
+priv fn tactic_simp_index(mut s: State) fails { ElabError } {
+    if !s.tactics.simp.builtins {
+        tactic_builtin_procs(mut s)?
+        s.tactics.simp.builtins = true
+    }
+    while s.tactics.simp.images < s.modules.images.len() {
+        let i = s.tactics.simp.images
+        let img = std.Vec.replace(mut s.modules.images,i,ModuleImage {}) ?? (fail .Unsupported("invalid simp module index"))
+        defer { s.modules.images[i] = move img }
+        try { tactic_import_simp_info(mut s,mut img)? } catch { e => fail module_blame(img.file,e) }
+        s.tactics.simp.images += 1
+    }
+    tactic_own_congr(mut s)?
+    module_simp_bucket_saved(mut s)?
+    // Unfold / UnfoldThms entries have no proof terms and are needed eagerly.
+    tactic_simp_ensure_bucket(mut s,std.u64.MAX)?
+    while s.tactics.simp.count < s.modules.extensions.simp.len() {
+        let i = s.tactics.simp.count
+        tactic_simp_index_one(mut s,i)?
+        s.tactics.simp.count += 1
+    }
+}
+
+priv fn tactic_aux_rec(mut s: State, name: u64) -> bool {
+    if s.env.attributes.get_view(s.name("Lean.auxRecExt")) is .Some(ns) {
+        while s.tactics.simp.aux_count < ns.len() {
+            let _ = s.tactics.simp.aux.insert(ns[s.tactics.simp.aux_count])
+            s.tactics.simp.aux_count += 1
+        }
+    }
+    s.tactics.simp.aux.contains(name)
+}

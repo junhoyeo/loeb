@@ -1,0 +1,132 @@
+namespace loeb.rt
+
+priv struct ExprRead {
+    kernel_view: bool = false,
+    levels: Map<u64,u64> = Map.new(),
+    exprs: Map<u64,u64> = Map.new(),
+}
+
+priv fn read_level_value(vm: Vm,mut s: loeb.elab.State,mut b: ExprRead,v: Value,d: u64) -> u64 fails { RtError } {
+    if d>512 { fail .Timeout }
+    if v is .Ref { id } && b.levels.get_cloned(id) is .Some(l) { return l }
+    let node: loeb.elab.Level = match vm.tag(v)? {
+        0 => .Zero,
+        1 => .Succ {of:read_level_value(vm,mut s,mut b,vm.field(v,0)?,d+1)?},
+        2 | 3 => {
+            let a = read_level_value(vm,mut s,mut b,vm.field(v,0)?,d+1)?
+            let r = read_level_value(vm,mut s,mut b,vm.field(v,1)?,d+1)?
+            if vm.tag(v)? == 2 { .Max {a,b:r} } else { .IMax {a,b:r} }
+        },
+        4 => .Param {name:name_from_vm(vm,mut s.names,vm.field(v,0)?)?},
+        5 => .MVar {id:var_id_from_vm(vm,.LevelMVar,vm.field(v,0)?)?},
+        _ => fail .Panic,
+    }
+    let out = s.terms.level(node)
+    if v is .Ref { id } { b.levels.insert(id,out) }
+    out
+}
+
+priv fn convert_nat_text(vm: Vm,v: Value) -> str fails { RtError } {
+    if v is .Tagged { n } { return "$n" }
+    let n = extern_nat(vm,v)?
+    if n.is_zero() { return "0" }
+    let base = loeb.BigNat.from_u64(1000000000)
+    let parts: Vec<u64> = []
+    while !n.is_zero() {
+        parts.push(n.mod(base).to_u64() ?? (fail .Panic))
+        n = n.div(base)
+    }
+    let i = parts.len()-1
+    let digits = "${parts[i]}"
+    while i > 0 {
+        i -= 1
+        let part = "${parts[i]}"
+        for _ in part.len()..9 { digits.push("0") }
+        digits.push(part)
+    }
+    digits
+}
+
+priv fn read_expr_value(vm: Vm,mut s: loeb.elab.State,mut b: ExprRead,v: Value,d: u64) -> u64 fails { RtError } {
+    let id = vm.object_id(v)?
+    if b.exprs.get_cloned(id) is .Some(t) { return t }
+    if d>512 { fail .Timeout }
+    let tag = vm.tag(v)?
+    let out = match tag {
+        0 => s.terms.mk(.BVar {index:convert_u64(vm,vm.field(v,0)?)?}),
+        1 => s.terms.mk(.FVar {id:var_id_from_vm(vm,.FVar,vm.field(v,0)?)?}),
+        2 => s.terms.mk(.MVar {id:var_id_from_vm(vm,.MVar,vm.field(v,0)?)?}),
+        3 => s.terms.mk(.Sort {level:read_level_value(vm,mut s,mut b,vm.field(v,0)?,0)?}),
+        4 => {
+            let name = name_from_vm(vm,mut s.names,vm.field(v,0)?)?
+            let us: Vec<u64> = []
+            let ls = vm.field(v,1)?
+            while ls != .Tagged(0) {
+                if vm.tag(ls)? != 1 || us.len() >= vm.heap.len() + vm.pool.len() { fail .Panic }
+                us.push(read_level_value(vm,mut s,mut b,vm.field(ls,0)?,0)?)
+                ls = vm.field(ls,1)?
+            }
+            let levels = s.terms.list(move us)
+            s.terms.mk(.Const {name,levels})
+        },
+        5 => {
+            let fun = read_expr_value(vm,mut s,mut b,vm.field(v,0)?,d+1)?
+            let arg = read_expr_value(vm,mut s,mut b,vm.field(v,1)?,d+1)?
+            s.terms.mk(.App {fun,arg})
+        },
+        6 | 7 | 8 => {
+            let name = name_from_vm(vm,mut s.names,vm.field(v,0)?)?
+            let ty = read_expr_value(vm,mut s,mut b,vm.field(v,1)?,d+1)?
+            if tag==8 {
+                let value = read_expr_value(vm,mut s,mut b,vm.field(v,2)?,d+1)?
+                let body = read_expr_value(vm,mut s,mut b,vm.field(v,3)?,d+1)?
+                let flag = vm.scalar(v,4,8,1)?
+                if flag>1 { fail .Panic }
+                s.terms.mk(.Let {name,ty,value,body,nondep:flag==1})
+            } else {
+                let body = read_expr_value(vm,mut s,mut b,vm.field(v,2)?,d+1)?
+                let info: loeb.elab.BinderInfo = match vm.scalar(v,3,8,1)? {
+                    0 => .Default, 1 => .Implicit, 2 => .StrictImplicit, 3 => .InstImplicit, _ => fail .Panic,
+                }
+                if tag==6 {s.terms.mk(.Lam {name,info,ty,body})} else {s.terms.mk(.Pi {name,info,ty,body})}
+            }
+        },
+        9 => {
+            let lit = vm.field(v,0)?
+            let payload = vm.field(lit,0)?
+            match vm.tag(lit)? {
+                0 => s.terms.nat(convert_nat_text(vm,payload)?),
+                1 => s.terms.string(vm.text(payload)?),
+                _ => fail .Panic,
+            }
+        },
+        10 => {
+            if !b.kernel_view { fail .Missing { name:"native Expr.mdata representation" } }
+            read_expr_value(vm,mut s,mut b,vm.field(v,1)?,d+1)?
+        },
+        11 => {
+            let strukt = name_from_vm(vm,mut s.names,vm.field(v,0)?)?
+            let index = convert_u64(vm,vm.field(v,1)?)?
+            let value = read_expr_value(vm,mut s,mut b,vm.field(v,2)?,d+1)?
+            s.terms.mk(.Proj {strukt,index,value})
+        },
+        _ => fail .Panic,
+    }
+    b.exprs.insert(id,out)
+    out
+}
+
+/// Reads a borrowed Lean expression. Cached hashes are derived by the receiving
+/// arena; they are never a source of truth for identifying native terms.
+pub fn expr_from_vm(vm: Vm,mut s: loeb.elab.State,v: Value) -> u64 fails { RtError } {
+    let b = ExprRead {}
+    read_expr_value(vm,mut s,mut b,v,0)?
+}
+
+
+// Lean.Expr.mdata is definitionally equal to its body. Only kernel checking
+// and proof import use this view; structural comparisons retain the strict API.
+pub fn expr_from_vm_for_kernel(vm: Vm,mut s: loeb.elab.State,v: Value) -> u64 fails { RtError } {
+    let b = ExprRead {kernel_view:true}
+    read_expr_value(vm,mut s,mut b,v,0)?
+}

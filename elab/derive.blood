@@ -1,0 +1,254 @@
+namespace loeb.elab
+
+/// Lean's `InductiveVal`.
+priv struct DeriveType {
+    name: u64, params: Vec<u64>, ty: u64, nparams: u64, nindices: u64, all: Vec<u64>, ctors: Vec<u64>,
+    nested: bool, recursive: bool,
+}
+
+/// Lean's `ConstructorVal` with its telescope as locals. A use of it restores `s.ctx`.
+priv struct DeriveCtor { name: u64, xs: Vec<u64>, nparams: u64, nfields: u64, result: u64 }
+
+/// `Lean.Elab.Deriving.Context`. The names are relative to the current namespace.
+priv struct DeriveContext { inst_name: u64, types: Vec<DeriveType>, aux_names: Vec<u64>, use_partial: bool }
+
+/// `Lean.Elab.Deriving.Header`
+priv struct DeriveHeader { binders: Vec<u64>, arg_names: Vec<u64>, target_names: Vec<u64>, target_type: u64 }
+
+priv fn derive_type(mut s: State, name: u64) -> DeriveType fails { ElabError } {
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("deriving target is not an inductive type") }
+    let c = s.env.consts[id]
+    let .Inductive { nparams, nindices, all, ctors, nested, recursive } = c.kind else {
+        fail .Unsupported("deriving target is not an inductive type")
+    }
+    DeriveType { name: c.name, params: c.params.clone(), ty: c.ty, nparams, nindices, all: all.clone(), ctors: ctors.clone(), nested, recursive }
+}
+
+/// Lean's `Name.eraseMacroScopes`.
+priv fn derive_erase_scopes(ns: Names, n: u64) -> u64 {
+    if !derive_has_scopes(ns, n) { return n }
+    let p = n
+    while ns.last(p) != "_@" || ns.node(p) is .Num { .. } { p = ns.parent(p) }
+    ns.parent(p)
+}
+
+/// Lean's `Name.hasMacroScopes`.
+priv fn derive_has_scopes(ns: Names, n: u64) -> bool {
+    let p = n
+    while ns.node(p) is .Num { parent, .. } { p = parent }
+    p != n && ns.node(p) is .Str { .. } && ns.last(p) == "_hyg"
+}
+
+/// Lean's `forallTelescopeReducing`, up to `limit` binders.
+priv fn derive_telescope(mut s: State, ty: u64, limit: u64) -> (Vec<u64>, u64) fails { ElabError } {
+    let xs: Vec<u64> = []
+    let t = ty
+    while xs.len() != limit {
+        if !(s.terms.at(t) is .Pi { .. }) { t = whnf(mut s, t, .SemiReducible)? }
+        let .Pi { name, info, ty: dom, body } = s.terms.at(t) else { break }
+        let x = s.push_local(LocalDecl { name, info, ty: dom })
+        xs.push(x)
+        t = s.terms.instantiate(body, [x])
+    }
+    (xs, t)
+}
+
+priv fn derive_local(s: State, x: u64) -> LocalDecl fails { ElabError } {
+    let .FVar { id } = s.terms.at(x) else { fail .Unsupported("deriving telescope") }
+    s.fvars[id]
+}
+
+priv fn derive_ctor(mut s: State, name: u64) -> DeriveCtor fails { ElabError } {
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("missing constructor of a derived type") }
+    let .Constructor { nparams, nfields, .. } = s.env.consts[id].kind else { fail .Unsupported("invalid constructor of a derived type") }
+    let (xs, result) = derive_telescope(mut s, s.env.consts[id].ty, std.u64.MAX)?
+    if xs.len() < nparams + nfields { fail .Unsupported("constructor telescope of a derived type") }
+    DeriveCtor { name, xs, nparams, nfields, result }
+}
+
+/// `type.isAppOf name`
+priv fn derive_is_app_of(s: State, ty: u64, name: u64) -> bool { s.terms.at(s.terms.head(ty)) is .Const { name: n, .. } && n == name }
+
+/// `mkInductArgNames`: fresh names for the parameters and the indices.
+priv fn derive_arg_names(mut s: State, t: DeriveType) -> Vec<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let (xs, _) = derive_telescope(mut s, t.ty, std.u64.MAX)?
+    let names: Vec<u64> = []
+    for x in xs { names.push(derive_fresh(mut s, s.names.show(derive_erase_scopes(s.names, derive_local(s, x)?.name)))) }
+    names
+}
+
+/// `mkInductiveApp`: `@T a₁ ... aₙ`
+priv fn derive_inductive_app(mut s: State, t: DeriveType, names: Vec<u64>) -> u64 {
+    let args: Vec<u64> = []
+    for n in names { args.push(derive_ident(mut s, n)) }
+    derive_app(mut s, derive_explicit(mut s, derive_cident(mut s, t.name)), move args)
+}
+
+priv fn derive_implicit_binders(mut s: State, names: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in names { out.push(derive_implicit_binder(mut s, n)) }
+    out
+}
+
+/// Is `mkAppM class #[x]` type correct?
+priv fn derive_class_applies(mut s: State, class: u64, x: u64) -> bool fails { ElabError } {
+    let .Some(cid) = find_const(mut s, class)? else { fail .Unsupported("missing deriving class") }
+    let point = save(mut s)?
+    let us = mk_level_mvars(mut s, s.env.consts[cid].params.len())?
+    let ty = s.terms.instantiate_params(s.env.consts[cid].ty, s.env.consts[cid].params, us)
+    let ok = loop {
+        let .Pi { info, ty: dom, body, .. } = s.terms.at(ty) else { break false }
+        if info == .Default { break is_def_eq(mut s, dom, infer_type(mut s, x)?, .SemiReducible)? }
+        ty = s.terms.instantiate(body, [mk_mvar(mut s, dom, .Natural, 0)?])
+    }
+    restore(mut s, point)?
+    ok
+}
+
+/// `mkInstImplicitBinders`: `[Class a]` for every parameter `a` that the class accepts.
+priv fn derive_inst_binders(mut s: State, class: u64, t: DeriveType, arg_names: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let (xs, _) = derive_telescope(mut s, t.ty, t.nparams)?
+    let binders: Vec<u64> = []
+    for i in 0..xs.len() {
+        if !derive_class_applies(mut s, class, xs[i])? { continue }
+        let arg = derive_ident(mut s, arg_names[i])
+        binders.push(derive_inst_binder(mut s, 0, derive_app(mut s, derive_cident(mut s, class), [arg])))
+    }
+    binders
+}
+
+/// `mkInstName`: the name of an anonymous instance, relative to the current namespace.
+priv fn derive_inst_name(mut s: State, class: u64, t: DeriveType) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    let point = save(mut s)?
+    let holes = s.terms_elab.pending.len()
+    let levels = s.terms_elab.level_names.clone()
+    let auto = s.terms_elab.auto_bound_levels
+    defer {
+        s.ctx = ctx
+        s.terms_elab.pending.truncate(holes)
+        s.terms_elab.level_names = levels
+        s.terms_elab.auto_bound_levels = auto
+    }
+    let arg_names = derive_arg_names(mut s, t)?
+    let binders = derive_implicit_binders(mut s, arg_names)
+    let ty = derive_app(mut s, derive_cident(mut s, class), [derive_inductive_app(mut s, t, arg_names)])
+    let (xs, header) = elab_term_header(mut s, binders, ty, true)?
+    let .Some(result) = header else { fail .Unsupported("deriving instance type") }
+    let full = command_instance_name(mut s, mk_pi(mut s, xs, result)?)?
+    restore(mut s, point)?
+    command_replace_prefix(mut s.names, full, s.scope.curr_namespace, 0) ?? full
+}
+
+/// `mkContext`
+priv fn derive_context(mut s: State, class: str, fn_prefix: str, target: u64, supports_rec: bool) -> DeriveContext fails { ElabError } {
+    let t = derive_type(mut s, target)?
+    let types: Vec<DeriveType> = []
+    for n in t.all { types.push(derive_type(mut s, n)?) }
+    let inst_name = derive_inst_name(mut s, s.name(class), t)?
+    let aux_names: Vec<u64> = []
+    if types.len() == 1 { aux_names.push(s.names.join(inst_name, fn_prefix)) }
+    else { for i in 0..types.len() { aux_names.push(s.names.join(inst_name, "${fn_prefix}_${i + 1}")) } }
+    let use_partial = t.nested || types.len() > 1 || (t.recursive && !supports_rec)
+    DeriveContext { inst_name, types: move types, aux_names: move aux_names, use_partial }
+}
+
+/// `mkHeader`
+priv fn derive_header(mut s: State, class: str, arity: u64, t: DeriveType) -> DeriveHeader fails { ElabError } {
+    let arg_names = derive_arg_names(mut s, t)?
+    let binders = derive_implicit_binders(mut s, arg_names)
+    let target_type = derive_inductive_app(mut s, t, arg_names)
+    let target_names: Vec<u64> = []
+    for _ in 0..arity { target_names.push(derive_fresh(mut s, "x")) }
+    binders.append_move(derive_inst_binders(mut s, s.name(class), t, arg_names)?)
+    for n in target_names { binders.push(derive_explicit_binder(mut s, n, target_type)) }
+    DeriveHeader { binders: move binders, arg_names: move arg_names, target_names: move target_names, target_type }
+}
+
+/// `mkDiscrs`: the indices, then the targets.
+priv fn derive_discrs(mut s: State, h: DeriveHeader, t: DeriveType) -> Vec<u64> {
+    let discrs: Vec<u64> = []
+    for i in t.nparams..h.arg_names.len() { discrs.push(derive_match_discr(mut s, 0, derive_ident(mut s, h.arg_names[i]))) }
+    for n in h.target_names { discrs.push(derive_match_discr(mut s, 0, derive_ident(mut s, n))) }
+    discrs
+}
+
+priv fn derive_holes(mut s: State, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..n { out.push(derive_hole(mut s)) }
+    out
+}
+
+/// `@Ctor args`. The parser reaches a private name only through its public spelling.
+priv fn derive_ctor_pattern(mut s: State, ctor: u64, move args: Vec<u64>) -> u64 {
+    derive_app(mut s, derive_explicit(mut s, derive_cident(mut s, ctor)), move args)
+}
+
+/// `mkLocalInstanceLetDecls` with the instance `⟨aux⟩` for every type of the block, around `body`.
+priv fn derive_local_instances(mut s: State, ctx: DeriveContext, class: str, arg_names: Vec<u64>, body: u64) -> u64 fails { ElabError } {
+    let decls: Vec<u64> = []
+    for i in 0..ctx.types.len() {
+        let t = ctx.types[i]
+        let curr = derive_arg_names(mut s, t)?
+        let indices = curr.slice(t.nparams, curr.len())
+        let binders = derive_implicit_binders(mut s, indices)
+        let args = arg_names.slice(0, t.nparams)
+        args.append_copy(indices)
+        let ty = derive_call(mut s, class, [derive_inductive_app(mut s, t, args)])
+        let val = derive_anon_ctor(mut s, [derive_ident(mut s, ctx.aux_names[i])])
+        decls.push(derive_let_decl(mut s, derive_fresh(mut s, "localinst"), move binders, ty, val))
+    }
+    derive_lets(mut s, decls, body)
+}
+
+/// `mkLet`
+priv fn derive_lets(mut s: State, decls: Vec<u64>, body: u64) -> u64 {
+    let b = body
+    for i in 0..decls.len() { b = derive_let(mut s, decls[decls.len() - 1 - i], b) }
+    b
+}
+
+/// `mkInstanceCmds`: `instance inst {params} [Class params] : Class (@T params) := ⟨aux⟩`
+priv fn derive_instance_cmds(mut s: State, ctx: DeriveContext, class: str, targets: Vec<u64>, anon_ctor: bool) -> Vec<u64> fails { ElabError } {
+    let cmds: Vec<u64> = []
+    for i in 0..ctx.types.len() {
+        let t = ctx.types[i]
+        if !targets.contains(t.name) { continue }
+        let arg_names = derive_arg_names(mut s, t)?
+        let binders = derive_implicit_binders(mut s, arg_names)
+        binders.append_move(derive_inst_binders(mut s, s.name(class), t, arg_names)?)
+        let ty = derive_call(mut s, class, [derive_inductive_app(mut s, t, arg_names)])
+        let aux = derive_ident(mut s, ctx.aux_names[i])
+        let value = if anon_ctor { derive_anon_ctor(mut s, [aux]) } else { aux }
+        cmds.push(derive_instance(mut s, ctx.inst_name, move binders, ty, derive_value(mut s, value)))
+    }
+    cmds
+}
+
+/// Lean's `Array.qsort`, which is not stable. `items` are pairs of a value and its key.
+priv fn derive_qsort(mut items: Vec<(u64, u64)>, lo: u64, hi: u64) {
+    if lo >= hi { return }
+    let mid = (lo + hi) / 2
+    if items[mid].1 < items[lo].1 { derive_swap(mut items, lo, mid) }
+    if items[hi].1 < items[lo].1 { derive_swap(mut items, lo, hi) }
+    if items[mid].1 < items[hi].1 { derive_swap(mut items, mid, hi) }
+    let pivot = items[hi].1
+    let i = lo
+    for k in lo..hi {
+        if items[k].1 < pivot { derive_swap(mut items, i, k); i += 1 }
+    }
+    derive_swap(mut items, i, hi)
+    if i >= hi { return }
+    derive_qsort(mut items, lo, i)
+    derive_qsort(mut items, i + 1, hi)
+}
+
+priv fn derive_swap(mut items: Vec<(u64, u64)>, i: u64, j: u64) {
+    let x = items[i]
+    items[i] = items[j]
+    items[j] = x
+}

@@ -1,0 +1,352 @@
+namespace loeb.elab
+
+/// Internal syntax references are allocated here only; source nodes cannot refer to an expression id.
+priv fn term_ref(mut s: State, stx: u64, expr: u64) -> u64 {
+    let node = s.stx_node(0, [], s.stx[stx].start, s.stx[stx].end)
+    s.terms_elab.references.insert(node, expr)
+    node
+}
+
+priv fn term_ctor(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    term_postpone_expected(mut s,expected)?
+    let unknown = ElabError.Message { text: "unknown expected type of an anonymous constructor", pos: s.stx[stx].start }
+    let .Some(e) = expected else { fail unknown }
+    let ty = whnf(mut s, e, .SemiReducible)?
+    let head = s.terms.at(s.terms.head(ty))
+    if head is .MVar { .. } { fail unknown }
+    let .Const { name, .. } = head else { fail .Message { text: "expected an inductive type", pos: s.stx[stx].start } }
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("missing inductive") }
+    let .Inductive { ctors, .. } = s.env.consts[id].kind else { fail .Unsupported("expected inductive constructor") }
+    if ctors.len() != 1 { fail .Message { text: "expected exactly one constructor", pos: s.stx[stx].start } }
+    let ctor_name = ctors[0]
+    let .Some(ci) = find_const(mut s, ctor_name)? else { fail .Unsupported("missing constructor") }
+    let .Constructor { nparams, .. } = s.env.consts[ci].kind else { fail .Unsupported("invalid constructor metadata") }
+    let ds = s.env.consts[ci].ty
+    let n = 0u64
+    let fields = 0u64
+    while s.terms.at(ds) is .Pi { info, body, .. } {
+        if n >= nparams && info == .Default { fields += 1 }
+        n += 1
+        ds = body
+    }
+    if n < nparams { fail .Unsupported("constructor type telescope") }
+    let seq = s.stx_arg(stx, 1)
+    let elems = term_children(s, seq)
+    let args: Vec<u64> = []
+    let i = 0u64
+    while i < elems.len() { args.push(elems[i]); i += 2 }
+    if args.len() < fields || (fields == 0 && !args.is_empty()) {
+        fail .Message { text: "incorrect constructor field count", pos: s.stx[stx].start }
+    }
+    if args.len() > fields {
+        let tail = elems.slice(2 * (fields - 1), elems.len())
+        let nested = s.stx_node(s.stx_kind(seq), move tail, s.stx[seq].start, s.stx[seq].end)
+        let node = s.stx_node(s.stx_kind(stx), [s.stx_arg(stx, 0), nested, s.stx_arg(stx, 2)], s.stx[stx].start, s.stx[stx].end)
+        args.truncate(fields - 1)
+        args.push(node)
+    }
+    let f = term_const(mut s, ctor_name, [], stx)?
+    term_apply(mut s, f, args, expected, false)?
+}
+
+priv fn term_field(mut s: State, receiver: u64, field: u64, idx: Option<u64>, args: Vec<u64>,
+        expected: Option<u64>, explicit: bool, stx: u64) -> u64 fails { ElabError } {
+    let target_expr = receiver
+    let ty = instantiate_mvars(mut s, infer_type(mut s, receiver)?)?
+    let strukt = 0u64
+    let method: Option<u64> = .None
+    let local_rec: Option<u64> = .None
+    loop {
+        ty = meta_whnf_core(mut s,ty,.SemiReducible,false)?
+        if s.terms.at(ty) is .Pi { info,ty: dom,body,.. } {
+            // consumeImplicits
+            let implicit = info == .Implicit || (info == .StrictImplicit && !args.is_empty())
+            let default_value = term_default(s.terms,dom,s.name("optParam"),0)
+            let v = if implicit { mk_mvar(mut s,dom,.Natural,0)? } else if info == .InstImplicit { term_instance(mut s,dom)? }
+                else if default_value.1 is .Some(d) { d } else { strukt = s.name("Function"); break }
+            target_expr = s.terms.mk(.App { fun:target_expr,arg:v })
+            ty = s.terms.instantiate(body,[v])
+            continue
+        }
+        if term_mvar_app(mut s,ty)? {
+            term_try_postpone(s)?
+            term_synth_defaults(mut s)?
+            ty = instantiate_mvars(mut s,ty)?
+            if s.terms.at(s.terms.head(ty)) is .MVar { fail .Message { text: "field notation on a term of unknown type", pos: s.stx[stx].start } }
+        }
+        let head = s.terms.at(s.terms.head(ty))
+        if head is .Const { name: base, .. } {
+            strukt = base
+            if idx.is_some() && s.env.structures.contains(base) { break }
+            if idx.is_none() && induct_field_path(s,base,field).is_none() {
+                local_rec = term_aux_field(mut s,base,field)
+                if local_rec.is_some() { break }
+            }
+            if idx.is_none() && term_find_method(mut s,base,field,stx)? is .Some((path,owner,n)) {
+                method = .Some(n)
+                if base != owner {
+                    let (value, view_ty) = term_parent_view(mut s,target_expr,ty,path)?
+                    target_expr = value
+                    ty = view_ty
+                    strukt = owner
+                }
+                break
+            }
+            if term_field_unfold(mut s,ty,.SemiReducible)? is .Some(next) { ty = next; continue }
+            break
+        }
+        reserved_field(mut s,target_expr,field)?
+        fail .Message { text: "field receiver has no type namespace", pos: s.stx[stx].start }
+    }
+    let name = field
+    if idx is .Some(i) {
+        if i == 0 { fail .Message { text: "projection indices start at 1", pos: s.stx[stx].start } }
+        if s.env.structures.get_view(strukt) is .Some(info) {
+            if i > info.fields.len() { fail .Message { text: "projection index out of range", pos: s.stx[stx].start } }
+            name = info.fields[i-1]
+        } else {
+            let .Some(id) = find_const(mut s, strukt)? else { fail .Unsupported("projection receiver type") }
+            let .Inductive { ctors, nindices, .. } = s.env.consts[id].kind else { fail .Unsupported("inductive projection") }
+            if ctors.len() != 1 || nindices != 0 { fail .Unsupported("projection from indexed or multi-constructor type") }
+            let proj = s.terms.mk(.Proj { strukt, index: i-1, value: target_expr })
+            let field_ty = infer_type(mut s, proj)?
+            if term_type_level(mut s, ty)? == 0 && term_type_level(mut s, field_ty)? != 0 {
+                fail .Message { text: "cannot project data from a proposition", pos: s.stx[stx].start }
+            }
+            return term_apply(mut s, proj, args, expected, explicit)?
+        }
+    }
+    let full = if local_rec.is_some() { 0u64 } else if method is .Some(n) { n } else if idx.is_some() {
+        if s.names.parent(name) == strukt { name } else { s.names.append(strukt,name) }
+    } else if term_root_method(mut s,strukt,name,stx)? is .Some(n) { n } else {
+        reserved_field(mut s,target_expr,name)?
+        fail .Message { text: "unavailable field: ${s.names.show(strukt)}.${s.names.show(name)}", pos: s.stx[stx].start }
+    }
+    if local_rec.is_none() && find_const(mut s, full)?.is_none() { fail .Unsupported("inherited or unresolved field") }
+    let f = if local_rec is .Some(x) { x } else { term_const(mut s, full, [], stx)? }
+    let ref = term_ref(mut s, stx, target_expr)
+    let ann = infer_type(mut s, f)?
+    let prefix: Vec<u64> = []
+    let user_pos: Vec<u64> = []
+    let user_named: Map<u64, u64> = Map.new()
+    for arg in args {
+        if term_kind(s, arg) == "Lean.Parser.Term.namedArgument" {
+            user_named.insert(term_arg_name(s, arg)?, arg)
+            prefix.push(arg)
+        } else { user_pos.push(arg) }
+    }
+    let pos = 0u64
+    let seen: Set<u64> = Set.new()
+    let mark = save(mut s)?
+    let probe = f
+    let allow_named = true
+    loop {
+        if !(s.terms.at(ann) is .Pi) {
+            ann = whnf(mut s,ann,.SemiReducible)?
+            if !(s.terms.at(ann) is .Pi) {
+                if !allow_named && pos > user_pos.len() { break }
+                let coe = try term_coerce(mut s,probe,.Function,stx)
+                match coe {
+                    .Ok(v) => { probe = v; ann = infer_type(mut s,v)?; allow_named = false; s.tick()?; continue },
+                    .Err(.Message {..}) => break,
+                    .Err(e) => { restore(mut s,mark)?; fail e },
+                }
+            }
+        }
+        let .Pi { name:param, ty:dom, info, body } = s.terms.at(ann) else { break }
+        let consumed = user_named.remove(param).is_some()
+        if !consumed && term_domain_matches(mut s,dom,strukt)? {
+            restore(mut s,mark)?
+            if pos <= user_pos.len() && (explicit || info == .Default) {
+                for p in user_pos.slice(0,pos) { prefix.push(p) }
+                prefix.push(ref)
+                for p in user_pos.slice(pos,user_pos.len()) { prefix.push(p) }
+            } else {
+                if !allow_named || param == 0 || seen.contains(param) { fail .Unsupported("unnamable receiver argument") }
+                s.stx.push(SyntaxNode {node:.Ident {name:param,raw:s.names.last(param),scopes:[]},start:0,end:0})
+                let key = s.stx.len()-1
+                prefix.push(s.stx_node(s.name("Lean.Parser.Term.namedArgument"),[0,key,0,ref,0],0,0))
+                for p in user_pos { prefix.push(p) }
+            }
+            return term_apply(mut s,f,prefix,expected,explicit)?
+        }
+        if !consumed && (explicit || info == .Default) { pos += 1 }
+        let _ = seen.insert(param)
+        let x = mk_mvar(mut s,dom,.Natural,param)?
+        probe = s.terms.apps(probe,[x])
+        ann = s.terms.instantiate(body,[x])
+    }
+    restore(mut s,mark)?
+    fail .Message { text: "generalized field receiver type", pos: s.stx[stx].start }
+}
+
+priv fn term_dotted(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    term_postpone_expected(mut s,expected)?
+    let .Some(e) = expected else { fail .Message { text: "dotted identifier without an expected type", pos: s.stx[stx].start } }
+    // The name belongs to the namespace of the type, so macro scopes do not count.
+    let .Ident { name:written,.. } = s.stx[s.stx_arg(stx, 1)].node else { fail .Unsupported("expected identifier") }
+    let name = term_erase_scopes(s.names, written)
+    if s.names.parent(name) != 0 { fail .Message { text: "atomic dotted identifier expected", pos: s.stx[stx].start } }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let ty = e
+    loop {
+        ty = meta_whnf_core(mut s,ty,.SemiReducible,false)?
+        if s.terms.at(ty) is .Pi { name:n,info,ty:dom,body } {
+            let x = s.push_local(LocalDecl { name:n,info,ty:dom,hidden:true })
+            ty = s.terms.instantiate(body,[x])
+            continue
+        }
+        let h = s.terms.at(s.terms.head(ty))
+        term_postpone_mvar(mut s,s.terms.head(ty))?
+        let .Const { name:base,.. } = h else {
+            fail .Message { text: "the expected type of a dotted identifier is not of the form C ...", pos: s.stx[stx].start }
+        }
+        if term_root_method(mut s,base,name,stx)? is .Some(n) { return term_const(mut s,n,[],stx)? }
+        if term_local(mut s,s.names.append(base,name)) is .Some(x) { return x }
+        let .Some(next) = term_field_unfold(mut s,ty,.SemiReducible)? else {
+            fail .Message { text: "unknown constant ${s.names.show(s.names.append(base,name))}", pos: s.stx[stx].start }
+        }
+        ty = next
+    }
+    fail .Unsupported("dotted identifier expected type")
+}
+
+priv fn term_if(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let dep = term_kind(s, stx) == "termDepIfThenElse"
+    let slot = if dep { 3u64 } else { 1u64 }
+    let c = s.stx_arg(stx,slot)
+    let cond = if s.terms_elab.references.get_cloned(c) is .Some(e) { e } else {
+        // let_mvar% elaborates the condition once; only the wait_if_type_mvar% part is postponed.
+        let parts = term_children(s,stx)
+        parts[slot] = term_ref(mut s,c,elab_term(mut s,c,.None)?)
+        return elab_term(mut s,s.stx_node(s.stx_kind(stx),move parts,s.stx[stx].start,s.stx[stx].end),expected)?
+    }
+    term_postpone_mvar(mut s,infer_type(mut s,cond)?)?
+    let f = term_const(mut s, s.name(if dep { "dite" } else { "ite" }), [], stx)?
+    if !dep { return term_apply(mut s, f, [c, s.stx_arg(stx, 3), s.stx_arg(stx, 5)], expected, false)? }
+    let binder = s.stx_arg(stx, 1)
+    if term_kind(s,binder) == "Lean.binderIdent" { binder = s.stx_arg(binder,0) }
+    let xs = s.stx_node(s.name("null"), [binder], s.stx[binder].start, s.stx[binder].end)
+    let yes = term_branch_lambda(mut s, xs, s.stx_arg(stx, 5))
+    let no = term_branch_lambda(mut s, xs, s.stx_arg(stx, 7))
+    term_apply(mut s, f, [c, yes, no], expected, false)?
+}
+
+priv fn term_branch_lambda(mut s: State, binders: u64, body: u64) -> u64 {
+    let pos = s.stx[body].start
+    let end = s.stx[body].end
+    let spec = s.stx_node(s.name("Lean.Parser.Term.basicFun"), [binders,0,0,body], pos, end)
+    // A nonmissing introducer distinguishes a genuine lambda from command equation syntax.
+    s.stx_node(s.name("Lean.Parser.Term.fun"), [binders,spec], pos,end)
+}
+
+
+/// elabCheckedNamedError: `throwNamedError name msg` is `Lean.throwNamedError `name msg`. The name
+/// has to be registered in an imported module.
+priv fn term_named_error(mut s: State, stx: u64, kind: str) -> Option<u64> fails { ElabError } {
+    let op = kind["Lean.Parser.Term.".len()..kind.len()-"Macro".len()].clone()
+    let at = match op {
+        "throwNamedError" | "logNamedError" | "logNamedWarning" => false,
+        "throwNamedErrorAt" | "logNamedErrorAt" | "logNamedWarningAt" => true,
+        _ => return .None,
+    }
+    let decl = s.name("Lean.$op")
+    if find_const(mut s,decl)?.is_none() { fail .Message {text:"the constant Lean.$op has not been imported",pos:s.stx[stx].start} }
+    let a = term_children(s,stx)
+    let i: u64 = if at { 2 } else { 1 }
+    if a.len() != i+3 || term_children(s,a[i+1]).len() != 0 { fail .Message {text:"unexpected syntax of $op",pos:s.stx[stx].start} }
+    let .Ident {name,..} = s.stx[a[i]].node else { fail .Unsupported("error name of $op") }
+    if !tactic_has_attr(mut s,"Lean.errorExplanationExt",term_erase_scopes(s.names,name)) {
+        if s.scope.gaps { fail .Unsupported("error explanation of a failed command: ${s.names.show(name)}") }
+        fail .Message {text:"there is no explanation registered with the name ${s.names.show(name)}",pos:s.stx[a[i]].start}
+    }
+    let msg = a[i+2]
+    if term_kind(s,msg) == "interpolatedStrKind" { msg = match_syntax(mut s,"Lean.termM!_",[parser_matom(mut s,"m!",stx),msg],stx) }
+    let args: Vec<u64> = if at { [a[1]] } else { [] }
+    args.push(derive_quote_name(mut s,name))
+    args.push(msg)
+    .Some(parser_mapp(mut s,match_name_syntax(mut s,decl,stx,true),args))
+}
+
+priv fn term_collect_cdots(s: State, stx: u64, hygiene: u64, mut found: Vec<u64>) fails { ElabError } {
+    let k = term_kind(s, stx)
+    if k == "Lean.Parser.Term.paren" || k == "Lean.Parser.Term.typeAscription" || k == "Lean.Parser.Term.tuple" { return }
+    if k == "Lean.Parser.Term.cdot" {
+        let info = s.stx_arg(s.stx_arg(stx, 1), 0)
+        if s.stx[info].node is .Ident { name,.. } && name == hygiene { found.push(stx) }
+        return
+    }
+    if k == "choice" {
+        for alt in term_children(s,stx) {
+            let hits: Vec<u64> = []
+            term_collect_cdots(s,alt,hygiene,mut hits)?
+            if !hits.is_empty() { fail .Unsupported("ambiguous notation in a section") }
+        }
+        return
+    }
+    for child in term_children(s, stx) { term_collect_cdots(s, child, hygiene, mut found)? }
+}
+
+priv fn term_tuple(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let seq = s.stx_arg(stx,1)
+    if s.stx_arg(seq,0) == 0 { return term_builtin(mut s,"Unit.unit",[])? }
+    let rest = term_children(s,s.stx_arg(seq,2))
+    let elems: Vec<u64> = [s.stx_arg(seq,0)]
+    let i = 0u64
+    while i < rest.len() { elems.push(rest[i]); i += 2 }
+    let template = elems[elems.len()-1]
+    let pos = s.stx[stx].start
+    let end = s.stx[stx].end
+    let n = elems.len()-1
+    let prod = s.name("Prod.mk")
+    while n > 0 {
+        n -= 1
+        s.stx.push(SyntaxNode { node: .Ident { name: prod,raw:"Prod.mk",scopes:[] }, start:pos,end })
+        let f = s.stx.len()-1
+        s.terms_elab.preresolved.insert(f,prod)
+        let args = s.stx_node(s.name("null"),[elems[n],template],pos,end)
+        template = s.stx_node(s.name("Lean.Parser.Term.app"),[f,args],pos,end)
+    }
+    let paren = s.stx_node(s.name("Lean.Parser.Term.paren"),[s.stx_arg(stx,0),template,s.stx_arg(stx,2)],pos,end)
+    elab_term(mut s,paren,expected)?
+}
+
+/// waitExpectedTypeAndDiscrs, after expandNonAtomicDiscrs? has elaborated each discriminant once.
+priv fn term_match(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    if s.stx_arg(s.stx_arg(stx,2),0) != 0 { return elab_match(mut s,stx,expected)? }
+    let rows = match_alts(mut s,s.stx_arg(stx,5))?
+    let discrs = term_children(s,s.stx_arg(stx,3))
+    if discrs.len() == 1 && rows.len() == 1 && rows[0].pats.len() == 1 && s.stx[rows[0].pats[0]].node is .Ident &&
+        match_head_const(mut s,rows[0].pats[0])?.is_none() { return elab_match(mut s,stx,expected)? }
+    let i = 0u64
+    let changed = false
+    while i < discrs.len() {
+        let d = s.stx_arg(discrs[i],1)
+        if !term_atomic_discr(mut s,d) {
+            let v = elab_term(mut s,d,.None)?
+            discrs[i] = s.stx_node(s.stx_kind(discrs[i]),[s.stx_arg(discrs[i],0),term_ref(mut s,d,v)],s.stx[d].start,s.stx[d].end)
+            changed = true
+        }
+        i += 2
+    }
+    if changed {
+        let parts = term_children(s,stx)
+        parts[3] = s.stx_node(s.stx_kind(parts[3]),move discrs,s.stx[parts[3]].start,s.stx[parts[3]].end)
+        return elab_term(mut s,s.stx_node(s.stx_kind(stx),move parts,s.stx[stx].start,s.stx[stx].end),expected)?
+    }
+    term_postpone_expected(mut s,expected)?
+    i = 0
+    while i < discrs.len() {
+        let v = elab_term(mut s,s.stx_arg(discrs[i],1),.None)?
+        term_postpone_mvar(mut s,infer_type(mut s,v)?)?
+        i += 2
+    }
+    elab_match(mut s,stx,expected)?
+}
+
+priv fn term_atomic_discr(mut s: State, stx: u64) -> bool {
+    if s.terms_elab.references.contains(stx) { return true }
+    let id = if term_kind(s,stx) == "Lean.Parser.Term.explicit" { s.stx_arg(stx,1) } else { stx }
+    s.stx[id].node is .Ident {name,..} && term_local(mut s,name).is_some()
+}

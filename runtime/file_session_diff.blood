@@ -1,0 +1,104 @@
+namespace loeb.session_diff
+
+/// `loeb.session_diff.main ROOTS FILE.lean`: elaborate a file, then bring two sessions up to date with
+/// its commands, one with the direct commits and one where Lean elaborates every command. Print
+/// each environment extension whose state differs.
+pub fn main() -> u8 {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let args = std.os.args()
+        if args.len() != 2 { std.sys.Stdio.eprintln("usage: ROOTS FILE.lean"); return 2 }
+        try {
+            let source = std.sys.Fs.read_text(args[1]) ?? (fail loeb.rt.RtError.Missing("cannot read ${args[1]}"))
+            loeb.elab.file_session_diff(args[0].split(":"),source)?
+            0u8
+        } catch {
+            loeb.elab.ElabError.Unsupported(w) => { std.sys.Stdio.eprintln(w); 1u8 },
+            loeb.elab.ElabError.Message { text,.. } => { std.sys.Stdio.eprintln(text); 1u8 },
+            loeb.rt.RtError.Missing(n) => { std.sys.Stdio.eprintln(n); 1u8 },
+            _ => { std.sys.Stdio.eprintln("the session failed"); 1u8 },
+        }
+    }
+}
+
+namespace loeb.elab
+
+pub fn file_session_diff(roots: Vec<str>, source: str)
+    needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError,loeb.rt.RtError } {
+    let s = State.new()
+    s.fuel = 1000000
+    s.scope.main_module = s.name("SessionDiff")
+    let (imports,at) = parse_header(mut s,source)?
+    let start = parser_space(source,0)?
+    s.scope.module_mode = parser_header_kw(mut s,source,start,"module")? != start
+    module_search_path(mut s,roots)
+    for name in imports {
+        if s.scope.module_mode { import_module(mut s,roots,name)? } else { import_private_module(mut s,roots,name)? }
+    }
+    parser_prepare_imports(mut s)?
+    let index = prepare_known_names(mut s)?
+    command_import_noncomputable(mut s)?
+    let direct = file_runtime_new(s,source,"SessionDiff.lean",roots,imports)
+    direct.pure_vm = true
+    let pos = 0u64
+    let axioms: Vec<str> = []
+    let worker: Option<NativeWorker> = .None
+    defer worker_slot_close(move worker)
+    let _ = check_commands_io(mut direct,mut worker,mut s,mut index,source,at,mut pos,mut axioms,false)?
+    file_runtime_prepare(mut direct,mut worker,s)?
+    let lean = file_runtime_new(s,source,"SessionDiff.lean",roots,imports)
+    fr_start(mut lean,s)?
+    let count = 0u64
+    for row in direct.journal {
+        lean.vm.fuel = 1000000000
+        lean.ids = direct.ids.clone()
+        fr_commit(mut lean,s,row,0)?
+        if fr_direct(s,row,direct.ids.slice(row.first,row.last)) != 0 { count += 1 }
+    }
+    direct.vm.fuel = 1000000000
+    while direct.vm.delayed != 0 && direct.vm.force_delayed(.None)? != 0 {}
+    while lean.vm.delayed != 0 && lean.vm.force_delayed(.None)? != 0 {}
+    let different = loeb.rt.session_extensions(mut direct.vm,direct.env,mut lean.vm,lean.env)?
+    std.sys.Stdio.eprintln("commands: ${direct.journal.len()}; direct: $count; extensions that differ: ${different.len()}")
+    for line in different { std.sys.Stdio.eprintln("  $line") }
+}
+
+namespace loeb.rt
+
+priv const KERNEL_EXTENSIONS: u64 = 3
+
+/// The names of the extensions whose states differ, with the path of the first difference: in the
+/// checked environment, and in the one of the main branch, which alone has the extensions that Lean
+/// keeps per branch (`asyncMode := .local`).
+pub fn session_extensions(mut a: Vm, x: Value, mut b: Vm, y: Value) -> Vec<str> fails { RtError } {
+    let names: Map<u64,str> = Map.new()
+    let .Some(cell) = a.constants.get_cloned(a.ir.names.of("Lean.persistentEnvExtensionsRef")) else { fail .Missing { name:"extension registry" } }
+    let .Reference { value } = a.heap[a.slot(cell)?].obj else { fail .Panic }
+    for ext in a.items(value)? {
+        let shown = loeb.elab.Names.new()
+        let n = name_from_vm(a,mut shown,a.field(ext,1)?)?
+        names.insert(convert_u64(a,a.field(a.field(ext,0)?,0)?)?,shown.show(n))
+    }
+    let out: Vec<str> = []
+    let known: Set<u64> = Set.new()
+    a.inc(x,1)?
+    b.inc(y,1)?
+    let checked = (a.call_boxed(a.ir.names.of("Lean.Environment.toKernelEnv"),[x])?,b.call_boxed(b.ir.names.of("Lean.Environment.toKernelEnv"),[y])?)
+    // `Environment.base.private`
+    let branch = (a.field(a.field(x,0)?,0)?,b.field(b.field(y,0)?,0)?)
+    for (env,place) in [(checked,""),(branch," on the main branch")] {
+        let xs = a.items(a.field(env.0,KERNEL_EXTENSIONS)?)?
+        let ys = b.items(b.field(env.1,KERNEL_EXTENSIONS)?)?
+        if xs.len() != ys.len() { fail .Missing { name:"number of extensions" } }
+        for i in 0..xs.len() {
+            let (_,found) = session_graph(a,xs[i],b,ys[i])?
+            if !found.is_empty() && known.insert(i) { out.push("${names.get_cloned(i) ?? "extension $i"}$place: ${found.len()} at ${std.text.join(found.slice(0,std.num.min(3u64,found.len())),", ")}") }
+        }
+    }
+    out
+}
+
+/// `projects_same` without the global registries.
+priv fn session_graph(a: Vm, x: Value, b: Vm, y: Value) -> (u64,Vec<str>) fails { RtError } {
+    let todo: Vec<(Value,Value,u64,u64)> = [(x,y,std.u64.MAX,0)]
+    projects_walk(a,b,mut todo)?
+}

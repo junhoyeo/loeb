@@ -1,0 +1,307 @@
+namespace loeb.elab
+
+/// `binders` has one entry per child of the node: the variable that a notation or macro
+/// binds to it, 0 for an anonymous child and u64.MAX for a token.
+priv struct ParserSyntaxRule {
+    cat: u64, kind: u64, prec: u64, trailing: bool, pc: u64, lhs: u64 = 0, priority: u64 = 1000,
+    /// The time when a rule of this file was declared, 0 for an imported one.
+    declared: u64 = 0,
+    binders: Vec<u64> = [], items: Vec<u64> = [], rhs: u64 = 0, mixfix: bool = false, quotation: bool = false,
+}
+priv struct ParserRegistry {
+    command_heads: Set<str> = Set.new(),
+    clock: u64 = 0, activations: Vec<(u64,u64)> = [],
+    abbreviations: Map<u64,u64> = Map.new(),
+    unsupported_refs: Map<u64,str> = Map.new(),
+    local_executable: Map<u64,bool> = Map.new(),
+    nonreserved_heads: Set<u64> = Set.new(),
+    native: Map<u64,ParserNativeMacro> = Map.new(), builtin_macro: Map<u64,ParserNativeMacro> = Map.new(),
+    /// The declaration that an identifier of a notation names, and the fields behind it.
+    notation_targets: Map<u64,(u64,Vec<str>)> = Map.new(),
+    /// Section variables that a quotation names (Lean's resolveSectionVariable).
+    notation_locals: Map<u64,(u64,Vec<u64>)> = Map.new(),
+    /// Kinds whose `syntax`, `notation` or `macro` command failed: they parse, but have no expansion.
+    failed_kinds: Set<u64> = Set.new(), installing_failed: bool = false,
+    fallback: Map<(u64,u64,bool),Vec<u64>> = Map.new(),
+    scoped_tokens: Map<u64, ParserTrie> = Map.new(),
+    normalized: Map<u64,u64> = Map.new(), unfolded: Map<u64,u64> = Map.new(), visited: Set<u64> = Set.new(), programs: Map<u64,u64> = Map.new(),
+    skipped: Map<u64,str> = Map.new(),
+    imported: u64 = 0, transformers: Map<u64,Vec<(u64,u64)>> = Map.new(), rejected_macros: Map<u64,str> = Map.new(), imported_macros: u64 = 0,
+    clauses: Map<u64,Vec<ParserMacroClause>> = Map.new(),
+    rules: Vec<ParserSyntaxRule> = [],
+    by_token: Map<(u64, u64, bool, u64), Vec<u64>> = Map.new(),
+    kinds: Map<u64, u64> = Map.new(), cats: Set<u64> = Set.new(),
+    resolutions: Map<u64,Vec<ParserResolution>> = Map.new(),
+    used_contexts: Set<u64> = Set.new(), quot_context: Option<u64> = .None, scope: u64 = 1,
+}
+
+priv fn parser_args(s: State, id: u64) -> Vec<u64> {
+    if s.stx[id].node is .Node { args, .. } { args.clone() } else { [] }
+}
+
+priv fn parser_text(s: State, id: u64) -> str {
+    match s.stx[id].node {
+        .Atom(v) => v.clone(), .Ident { raw, .. } => raw.clone(),
+        .Node { args, .. } => if args.len() == 1 { parser_text(s, args[0]) } else { "" }, _ => "",
+    }
+}
+
+/// isValidAtom, for a symbol without the spaces around it.
+priv fn parser_valid_atom(sym: str) -> bool {
+    let first = 0u32
+    let second = 0u32
+    let n = 0u64
+    for c in sym.chars() {
+        if c == 32 || c == 9 || c == 10 || c == 13 { return false }
+        let code: u32 = c
+        if n == 0 { first = code } else if n == 1 { second = code }
+        n += 1
+    }
+    if n == 0 || (first == 39 && second != 39) || first == 34 || first == 0xab || (48 <= first && first <= 57) { return false }
+    let letter = (65 <= second && second <= 90) || (97 <= second && second <= 122) || second == 95 || second == 0xab || derive_letter_like(second)
+    !(first == 96 && (n == 1 || letter))
+}
+
+priv fn parser_symbol(s: State, id: u64) -> str fails { ElabError } {
+    let text = parser_text(s, id)
+    let v = term_unquote(text, false)?
+    let sym = v.trim()
+    if !parser_valid_atom(sym) { fail .Message { text: "invalid atom", pos: s.stx[id].start } }
+    sym
+}
+
+priv fn parser_precedence(mut s: State, id: u64, fallback: u64) -> u64 fails { ElabError } {
+    let args = parser_args(s, id)
+    if args.is_empty() { return fallback }
+    if args.len() == 1 { return parser_precedence(mut s, args[0], fallback)? }
+    parser_eval_nat(mut s,args[1])?
+}
+
+/// Lean.evalPrec and Lean.evalPrio: expand macros until a numeral is left. The macros of
+/// parentheses return their content, those of `+` and `-` evaluate both operands; subtraction stops at zero.
+priv fn parser_eval_nat(mut s: State, stx: u64) -> u64 fails { ElabError } {
+    let expr = stx
+    for _ in 0..512 {
+        let kind = s.names.show(s.stx_kind(expr))
+        if kind == "num" {
+            let text = parser_text(s,expr)
+            return std.num.parse_u64(text.replace("_","")) ?? fail ElabError.Unsupported("precedence or priority $text")
+        }
+        if kind == "prec(_)" || kind == "prio(_)" { expr = s.stx_arg(expr,1); continue }
+        let add = kind == "Lean.Parser.Syntax.addPrec" || kind == "Lean.Parser.Syntax.addPrio"
+        if add || kind == "Lean.Parser.Syntax.subPrec" || kind == "Lean.Parser.Syntax.subPrio" {
+            let a = parser_eval_nat(mut s,s.stx_arg(expr,0))?
+            let b = parser_eval_nat(mut s,s.stx_arg(expr,2))?
+            if !add { return if a > b { a-b } else { 0 } }
+            if a > std.u64.MAX-b { fail .Unsupported("precedence or priority outside machine range") }
+            return a+b
+        }
+        expr = expand_macro(mut s,expr)? ?? fail ElabError.Unsupported("computed precedence or priority")
+    }
+    fail .Timeout
+}
+
+priv fn parser_ident_id(s: State, id: u64) -> u64 fails { ElabError } {
+    if s.stx[id].node is .Ident { name, .. } { name } else { fail .Unsupported("expected syntax identifier") }
+}
+
+priv fn parser_capitalize(sym: str) -> str {
+    let b = sym.byte(0)
+    if b < 97 || b > 122 { return sym.clone() }
+    let out = ""
+    out.push_byte(b - 32)
+    out.push(sym[1..sym.len()])
+    out
+}
+
+// Source-level nullary parser references may point at an imported abbreviation
+// that no earlier production used. Load only references present in this command.
+priv fn parser_prepare_syntax_refs(mut s: State, id: u64) needs { std.sys.Fs } fails { ElabError } {
+    if s.stx_kind(id) == s.name("Lean.Parser.Syntax.cat") {
+        let child = s.stx_arg(id,0)
+        if s.stx[child].node is .Ident {name,..} && !s.parser.registry.cats.contains(name) {
+            let choices = resolve_global(mut s,name)?
+            if choices.len() == 1 && choices[0].1 == 0 {
+                let decl = choices[0].0
+                if !s.parser.registry.unsupported_refs.contains(decl) {
+                    try { let _ = parser_load_descr(mut s,decl)? } catch {
+                        ElabError.Unsupported(reason) => s.parser.registry.unsupported_refs.insert(decl,reason.clone()), _ => ?,
+                    }
+                }
+            }
+        }
+    } else if s.stx[id].node is .Node {args,..} {
+        let children = args.clone()
+        for c in children { parser_prepare_syntax_refs(mut s,c)? }
+    }
+}
+
+priv fn parser_install(mut s: State, stx: u64) fails { ElabError } {
+    parser_init(mut s)
+    parser_builtins(mut s)
+    let k = s.names.show(s.stx_kind(stx))
+    let args = parser_args(s, stx)
+    if k == "Lean.Parser.Command.syntaxAbbrev" && args.len() == 6 {
+        parser_stx_abbreviation(mut s,args)?
+        return
+    }
+    if k == "Mathlib.Notation3.notation3" && args.len() == 11 {
+        parser_install_notation3(mut s,args)?
+        return
+    }
+    if k == "Mathlib.Tactic.scopedNS" && args.len() == 7 {
+        let inner = args[6]
+        let form = s.names.show(s.stx_kind(inner))
+        if form != "Lean.Parser.Command.notation" && form != "Lean.Parser.Command.mixfix" && form != "Mathlib.Notation3.notation3" { fail .Unsupported("scoped command $form") }
+        let a = parser_args(s,inner)
+        if !parser_text(s,a[2]).is_empty() { fail .Unsupported("nested scoped syntax modifier") }
+        let saved = s.scope.curr_namespace
+        defer s.scope.curr_namespace = saved
+        s.scope.curr_namespace = parser_ident_id(s,args[4])?
+        let ns = s.scope.curr_namespace
+        while ns != 0 { let _ = s.env.namespaces.insert(ns); ns = s.names.parent(ns) }
+        a[0] = args[0]; a[1] = args[1]
+        let keyword = parser_mnode(mut s,"Lean.Parser.Term.scoped",[args[2]])
+        a[2] = parser_mnode(mut s,"Lean.Parser.Term.attrKind",[parser_mnode(mut s,"null",[keyword])])
+        let decl = parser_node(mut s,s.stx_kind(inner),move a)
+        parser_install(mut s,decl)?
+        return
+    }
+    if k == "Lean.Parser.Command.macro_rules" { parser_macro_rules(mut s, stx)?
+        return
+    }
+    if k == "Lean.Parser.Command.syntaxCat" {
+        if args.len() != 4 { fail .Unsupported("syntax category") }
+        let cat = parser_ident_id(s, args[2])?
+        if !s.parser.registry.cats.insert(cat) { fail .Message { text: "syntax category already exists", pos: s.stx[stx].start } }
+        // LeadingIdentBehavior: `symbol` and `both` keep a leading atom unreserved.
+        if s.stx_arg(args[3],0) != 0 { let _ = s.parser.registry.nonreserved_heads.insert(cat) }
+        parser_category_quotation(mut s,cat)?
+        return
+    }
+    let mixfix = k == "Lean.Parser.Command.mixfix"
+    let notation = k == "Lean.Parser.Command.notation"
+    let elab = k == "Lean.Parser.Command.elab"
+    let mac = k == "Lean.Parser.Command.macro" || elab
+    if !mixfix && !notation && !mac && k != "Lean.Parser.Command.syntax" { fail .Unsupported(k) }
+    if args.len() != (if mac { 9 } else { 10 }) { fail .Unsupported("malformed syntax command") }
+    let mode = parser_text(s, args[2])
+
+    let scope = if mode == "scoped" { s.scope.curr_namespace } else if mode == "local" {
+        s.names.num(s.name("_loebParserLocalScope"), s.parser.registry.rules.len())
+    } else { 0u64 }
+    if mode == "scoped" && scope == 0 { fail .Message { text: "scoped syntax outside namespace", pos: s.stx[stx].start } }
+    let prio_node = s.stx_arg(args[6],0)
+    let priority = if prio_node == 0 { 1000u64 } else { parser_eval_nat(mut s,s.stx_arg(prio_node,3))? }
+    let cat = if notation || mixfix { s.name("term") } else {
+        parser_ident_id(s, if mac { s.stx_arg(args[8], 1) } else { args[9] })?
+    }
+    if !s.parser.registry.cats.contains(cat) { fail .Unsupported("unknown syntax category") }
+    let rhs = if notation || mixfix { args[9] } else if mac && !elab { s.stx_arg(s.stx_arg(args[8], 3), 0) } else { 0 }
+    let quot = !elab && mac && parser_quoted_syntax(s,rhs) != 0
+    if mac && !elab && !quot { rhs = 0 }
+    // The items of the equivalent `syntax` command, and what the notation binds.
+    let items: Vec<u64> = []
+    let binders: Vec<u64> = []
+    if mixfix {
+        let f = parser_text(s, args[3])
+        let prec = parser_precedence(mut s, args[4], 0)?
+        if f != "prefix" { items.push(parser_stx_term(mut s,if f == "infix" || f == "infixr" { prec + 1 } else { prec })); binders.push(0) }
+        items.push(args[7]); binders.push(std.u64.MAX)
+        if f != "postfix" { items.push(parser_stx_term(mut s,if f == "infixl" || f == "infix" { prec + 1 } else { prec })); binders.push(0) }
+    } else {
+        for node in parser_args(s, args[7]) {
+            let item = node
+            let bind = if mac { s.stx_arg(s.stx_arg(item, 0), 0) } else { 0 }
+            if mac { item = parser_stx_macro_arg(mut s,s.stx_arg(item,1),bind != 0)? }
+            let form = s.names.show(s.stx_kind(item))
+            if form == "Lean.Parser.Command.identPrec" {
+                binders.push(parser_ident_id(s,s.stx_arg(item,0))?)
+                let term = parser_mid(mut s,s.name("term"),"term",[],0)
+                item = parser_mnode(mut s,"Lean.Parser.Syntax.cat",[term,s.stx_arg(item,1)])
+            } else if form == "str" || form == "Lean.Parser.Syntax.atom" || form == "Lean.Parser.Syntax.nonReserved" || form == "Lean.Parser.Syntax.unicodeAtom" { binders.push(std.u64.MAX) }
+            else { binders.push(if bind != 0 { parser_ident_id(s,bind)? } else { 0 }) }
+            items.push(item)
+        }
+    }
+    if items.is_empty() { fail .Unsupported("empty syntax production") }
+    let ctx = ParserStxCtx {cat}
+    let body = parser_stx_seq(mut s,items,mut ctx,true)?
+    let atom_like = parser_stx_atom_like(s,items[0]) && parser_stx_atom_like(s,items[items.len()-1])
+    let prec = parser_precedence(mut s, args[4], if atom_like { 1024 } else { 1022 })?
+    let name = s.names.last(cat)
+    for item in items { parser_stx_label(s,item,mut name)? }
+    let named = s.stx_arg(args[5], 0)
+    let kind = if named != 0 { parser_ident_id(s, s.stx_arg(named, 3))? } else { s.names.str(0, name) }
+    kind = s.names.append(s.scope.curr_namespace, kind)
+    if named == 0 {
+        let base = kind
+        let i = 1u64
+        loop {
+            let private_name = command_private_name(mut s,kind)
+            if !s.parser.registry.kinds.contains(kind) && !s.parser.registry.kinds.contains(private_name) &&
+                !s.env.by_name.contains(kind) && !module_has(s,kind) &&
+                !s.env.by_name.contains(private_name) && !module_has(s,private_name) { break }
+            kind = s.names.str(s.names.parent(base),"${s.names.last(base)}_$i")
+            i += 1
+        }
+    }
+    if mode == "local" { kind = command_private_name(mut s, kind) }
+    if s.parser.registry.kinds.contains(kind) || s.env.by_name.contains(kind) { fail .Unsupported("syntax kind collision") }
+    let descr = if ctx.lhs is .Some(lhs) { parser_stx_push(mut s,1,.Trailing {kind,prec,lhs,body:body.id}) }
+        else { parser_stx_push(mut s,1,.Node {kind,prec,body:body.id}) }
+    parser_scoped_descr(mut s,scope,cat,descr.id,priority)?
+    if mode == "local" { s.scope.scoped.push(scope) }
+    // A quotation can name a `syntax` declaration, also in the file that declares it.
+    if named != 0 && !mixfix && !notation && ctx.lhs.is_none() {
+        if !s.modules.extensions.descr_by_name.contains(kind) { s.env.undo.push(.Descr { name: kind }) }
+        s.modules.extensions.descr_by_name.insert(kind,(true,descr.id))
+        s.parser.registry.abbreviations.insert(kind,parser_descr_code(mut s,descr.id,0)?)
+    }
+    for token in ctx.tokens { parser_scoped_token(mut s,scope,token) }
+    if mixfix || notation || quot {
+        let bound: Set<u64> = Set.new()
+        for binder in binders { let _ = bound.insert(binder) }
+        parser_capture_names(mut s,rhs,bound)?
+    }
+    if mac && !elab && !quot { s.parser.registry.local_executable.insert(kind,true) }
+    let id = s.parser.registry.rules.len()-1
+    s.parser.registry.clock += 1
+    s.parser.registry.rules[id].declared = s.parser.registry.clock
+    s.parser.registry.rules[id].binders = move binders
+    s.parser.registry.rules[id].items = move items
+    s.parser.registry.rules[id].rhs = rhs
+    s.parser.registry.rules[id].mixfix = mixfix
+    s.parser.registry.rules[id].quotation = quot
+}
+
+/// declareSyntaxCatQuotParser: the term quotation of a category.
+priv fn parser_category_quotation(mut s: State, cat: u64) fails { ElabError } {
+    let token = "`(${s.names.last(cat)}|"
+    let andthen = s.name("andthen")
+    let open = parser_stx_push(mut s,1,.Symbol(token.clone()))
+    let body = parser_stx_push(mut s,1,.Category {name:cat,prec:0})
+    let close = parser_stx_push(mut s,1,.Symbol(")"))
+    let tail = parser_stx_push(mut s,2,.Binary {name:andthen,left:body.id,right:close.id})
+    let all = parser_stx_push(mut s,3,.Binary {name:andthen,left:open.id,right:tail.id})
+    let inner = parser_stx_push(mut s,1,.Node {kind:s.names.str(cat,"quot"),prec:1024,body:all.id})
+    let root = parser_stx_push(mut s,1,.Node {kind:s.name("Lean.Parser.Term.quot"),prec:1024,body:inner.id})
+    parser_add_token(mut s,token)
+    parser_add_descr(mut s,s.name("term"),root.id,1000)?
+}
+
+priv fn parser_stx_term(mut s: State, prec: u64) -> u64 {
+    let term = parser_mid(mut s,s.name("term"),"term",[],0)
+    let num = parser_mnode(mut s,"num",[parser_matom(mut s,"$prec",0)])
+    let spec = parser_mnode(mut s,"Lean.Parser.precedence",[parser_matom(mut s,":",0),num])
+    parser_mnode(mut s,"Lean.Parser.Syntax.cat",[term,parser_mnode(mut s,"null",[spec])])
+}
+
+priv fn parser_scoped_token(mut s: State, scope: u64, sym: str) {
+    if scope == 0 { parser_add_token(mut s, sym)
+        return }
+    let trie = s.parser.registry.scoped_tokens.remove(scope) ?? ParserTrie {}
+    s.env.undo.push(.ScopedTokens { scope, edges: trie.edges.len(), ends: trie.ends.len() })
+    parser_trie_add(mut trie, sym)
+    s.parser.registry.scoped_tokens.insert(scope, move trie)
+}

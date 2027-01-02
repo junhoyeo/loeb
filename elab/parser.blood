@@ -1,0 +1,127 @@
+namespace loeb.elab
+
+/// Tokens, notations and macros that are in scope. Owner: parser.
+pub struct ParserState { tokens: ParserTrie = ParserTrie {}, grammar: ParserGrammar = ParserGrammar {},
+    registry: ParserRegistry = ParserRegistry {},
+    runtime: loeb.rt.IrStore = loeb.rt.IrStore {},
+    runtime_externs: Map<str,u64> = Map.new(),
+    source: str = "",
+    prepare_runtime: bool = true,
+    ir_errors: Map<u64,str> = Map.new(),
+    all_imports: Vec<u64> = [],
+    /// The imports that a module passes on.
+    public_imports: Vec<u64> = [],
+    furthest: u64 = 0,
+    candidates: Map<(u64,bool,u64,u64),Vec<u64>> = Map.new(),
+    cache: Map<ParserKey, ParserResult> = Map.new(),
+}
+
+/// Register a reserved symbol. Imported parser extensions use the same table.
+pub fn parser_add_token(mut s: State, token: str) {
+    parser_init(mut s)
+    if !token.is_empty() { parser_trie_add(mut s.parser.tokens, token) }
+}
+
+priv fn parser_init(mut s: State) {
+    if s.parser.tokens.edges.len() != 0 { return }
+    // (getTokenTable (← mkEmptyEnvironment)).values in Lean 4.35.0.
+    let builtin = "! #check #check_assertions #check_failure #dump_async_env_state #eval #eval! #exit #import_path #print #show_deprecated_modules #synth #version #where #with_exporting $$ & ( ) * + , ,* - -> . .( .. .{ /-! /-- : :: := ; ;* < <- <= <| =/= => =?= ? @ @& @[ Prop Sort StateRefT Type [ ] _ ` `( `(tactic| abbrev add_decl_doc assert! assert_not_exists assert_not_imported attribute axiom binder_predicate binop% binop_lazy% binrel% binrel_no_prop% break builtin_initialize by catch class clear% coinductive coinductive_fixpoint continue dbg_trace debug_assert! decl_name% declare_syntax_cat decreasing_by def default_or_ofNonempty% deprecated_module deprecated_syntax deriving do docs_to_verso elab elabToSyntax% elab_rules else end ensure_expected_type% ensure_type_of% example export extends finally for for_in% for_in'% forall from fun gen_injective_theorems% grind_pattern have haveI hiding idbg if import in include inductive inductive_fixpoint inferInstanceAs infix infixl infixr init_grind_norm init_quot initialize instance leading_parser leftact% let letI let_delayed let_expr let_fun let_mvar% let_tmp let_λ local logNamedError logNamedErrorAt logNamedWarning logNamedWarningAt macro macro_rules match match_expr meta monotonicity_by mut mutual namespace no_error_if_unused% no_implicit_lambda% no_index nofun nomatch noncomputable nonrec notation omit opaque open panic! partial partial_fixpoint postfix prefix private private_decl% protected public recall recall? recommended_spelling register_error_explanation register_tactic_tag renaming repeat return rightact% scoped section sepBy( sepBy1( set_option show show_term_elab sorry struct_inst_default% structure suffices syntax tactic_alt tactic_extension tactic_name tactic_tag termination_by termination_by? then theorem throwNamedError throwNamedErrorAt trailing_parser try type_of% unicode( universe unless unlock_limits unop% unreachable! unsafe until value_of% variable wait_for_expected_type% wait_if_contains_mvar% wait_if_type_contains_mvar% wait_if_type_mvar% where while with with_decl_name% with_weak_namespace { | |* |>. } · λ ← → ↦ ∀ ⋯ ▸ ⟨ ⟩ ⦃ ⦄"
+    for token in builtin.split(" ") { parser_trie_add(mut s.parser.tokens, token) }
+}
+
+
+/// Parse the header of a file: the names of the imported modules, and the offset after the header.
+pub fn parse_header(mut s: State, src: str) -> (Vec<u64>, u64) fails { ElabError } {
+    parser_init(mut s)
+    s.parser.all_imports.clear()
+    s.parser.public_imports.clear()
+    s.parser.source = src.clone()
+    let imports: Vec<u64> = []
+    let pos = parser_space(src, 0)?
+    let module_end = parser_header_kw(mut s, src, pos, "module")?
+    let module_mode = module_end != pos
+    pos = module_end
+    let prelude_end = parser_header_kw(mut s, src, pos, "prelude")?
+    if prelude_end == pos { imports.push(s.name("Init")); s.parser.public_imports.push(s.name("Init")) }
+    pos = prelude_end
+    while pos < src.len() {
+        let pub_end = parser_header_kw(mut s, src, pos, "public")?
+        let meta_end = parser_header_kw(mut s, src, pub_end, "meta")?
+        let imp = parser_header_kw(mut s, src, meta_end, "import")?
+        if imp == meta_end { break }
+        let mod = parser_header_kw(mut s, src, imp, "all")?
+        if !module_mode && (meta_end != pos || mod != imp) {
+            fail .Message { text: "import modifier requires module", pos }
+        }
+        if mod != imp && pub_end != pos { fail .Message { text: "public import all", pos: imp } }
+        let tk = parser_token(mut s, src, mod)?
+        if tk.tag != .Ident || parser_header_word(src[tk.start..tk.end]) {
+            fail .Message { text: "expected module name", pos: mod }
+        }
+        if mod != imp { s.parser.all_imports.push(tk.name) }
+        if pub_end != pos { s.parser.public_imports.push(tk.name) }
+        imports.push(tk.name)
+        pos = parser_space(src, tk.end)?
+        if pos == tk.end && parser_byte(src, pos) == 46 { fail .Message { text: "incomplete import", pos } }
+    }
+    (move imports, pos)
+}
+
+/// Parse the command at the byte offset `at`: its syntax and the offset after it, or `.None` at
+/// the end of the file. The tokens and notations are those of the commands before it.
+pub fn parse_command(mut s: State, src: str, at: u64) -> Option<(u64, u64)> fails { ElabError } {
+    if at > src.len() || !src.is_char_boundary(at) { fail .Message { text: "invalid source offset", pos: at } }
+    parser_init(mut s)
+    parser_builtins(mut s)
+    parser_import_extensions(mut s)?
+    parser_sync_scopes(mut s)
+    s.parser.candidates = Map.new()
+    s.parser.cache = Map.new()
+    let start = parser_space(src, at)?
+    if start == src.len() { return .None }
+    let tk = parser_token(mut s, src, start)?
+    let c = ParserCursor { tk, prev: start, col: parser_column(src, start) }
+    s.parser.furthest = start
+    let stack: Vec<u64> = []
+    let arena = s.stx.len()
+    if !parser_command_core(mut s, src, mut c, mut stack)? {
+        s.stx.truncate(arena)
+        fail .Unsupported("command at byte $start; furthest token at byte ${s.parser.furthest}")
+    }
+    // An unsupported trailing parser must not turn part of a command into a
+    // successful declaration. Check that the next token can start a command.
+    if c.tk.tag != .Eof && !parser_command_start(s, src, c.tk) && !parser_new_command_head(mut s,src,stack[0],c.tk) {
+        s.stx.truncate(arena)
+        fail .Unsupported("unconsumed syntax at byte ${c.tk.start}")
+    }
+    .Some((stack[0], c.tk.start))
+}
+
+/// Expand one macro step at the root of `stx` (Lean's `expandMacro?`), or `.None`.
+pub fn expand_macro(mut s: State, stx: u64) -> Option<u64> fails { ElabError } {
+    let tried = 0u64
+    expand_macro_next(mut s,stx,mut tried)?
+}
+
+/// The expansion by the first applicable rule behind the `tried` ones.
+priv fn expand_macro_next(mut s: State, stx: u64, mut tried: u64) -> Option<u64> fails { ElabError } {
+    let context = s.terms_elab.quotation_context
+    if context != 0 { s.parser.registry.quot_context = .Some(context) }
+    s.parser.registry.scope = s.terms_elab.next_macro_scope-1
+    defer s.terms_elab.next_macro_scope = s.parser.registry.scope+1
+    parser_expand_next(mut s, stx, mut tried)?
+}
+
+/// Elaborate `syntax`, `macro`, `macro_rules`, `notation`, `infix` and their relatives.
+pub fn elab_syntax_command(mut s: State, stx: u64) fails { ElabError } {
+    parser_install(mut s, stx)?
+}
+
+priv fn parser_header_word(word: str) -> bool { word == "module" || word == "prelude" || word == "all" }
+
+priv fn parser_header_kw(mut s: State, src: str, pos: u64, kw: str) -> u64 fails { ElabError } {
+    if pos + kw.len() > src.len() || !src[pos..src.len()].starts_with(kw) { return pos }
+    let tk = parser_token(mut s, src, pos)?
+    if tk.end - pos != kw.len() { return pos }
+    parser_space(src, tk.end)?
+}

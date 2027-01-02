@@ -1,0 +1,253 @@
+namespace loeb.elab
+
+priv fn tactic_match_shape(s: State, n: u64) -> Option<(u64,u64,Vec<u64>,Option<u64>)> {
+    if s.matching.rec_info.get_view(n) is .Some(m) { return .Some((m.captures,m.discrs,m.alt_arity.clone(),m.uelim)) }
+    if s.modules.extensions.matchers.get_view(n) is .Some(m) {
+        let arities: Vec<u64> = []
+        for a in m.alternatives { arities.push(if a.2 { 1u64 } else { a.0+a.1 }) }
+        return .Some((m.params,m.discrs,move arities,m.elim_pos))
+    }
+    .None
+}
+
+priv fn tactic_match_arity(s: State, n: u64) -> u64 {
+    if tactic_match_shape(s,n) is .Some(m) { m.0+1+m.1+m.2.len() } else { 0 }
+}
+
+/// simpMatchCore in Split: the reduction of the matcher, else its i-th equation.
+priv fn tactic_split_rewrite(mut s: State, e: u64, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    let .Const { name, .. } = s.terms.at(s.terms.head(e)) else { return .None }
+    let any = set.matcher == std.u64.MAX
+    if name != set.matcher && !any { return .None }
+    let args = s.terms.args(e)
+    if any && (tactic_match_shape(s,name).is_none() || args.len() < tactic_match_arity(s,name)) { return .None }
+    if tactic_reduce_rec(mut s,e,args)? is .Some(v) && v != e { return .Some(TacticSimpStep { expr: v,done: true }) }
+    if any {
+        // simpMatch: every matcher, with the first of its equations that applies.
+        let .Some(m) = tactic_match_shape(s,name) else { return .None }
+        let .Some(r) = tactic_simp_match_equations(mut s,e,name,m.2.len(),args.len()-tactic_match_arity(s,name),mut set)? else { return .None }
+        return .Some(TacticSimpStep { done: true,..r })
+    }
+    if find_const(mut s,set.equation)?.is_none() { fail .Unsupported("split requires conditional matcher equation") }
+    let .Some(shape) = tactic_match_shape(s,name) else { return .None }
+    let n = shape.0+1+shape.1+shape.2.len()
+    if args.len() < n { return .None }
+    let thm = TacticSimpThm { proof: s.terms.mk(.Const { name: set.equation,levels: 0 }),rfl: tactic_is_rfl(mut s,set.equation,tactic_use_backward(mut s)) }
+    let .Some(r) = tactic_simp_apply(mut s,e,thm,args.len()-n,mut set)? else { return .None }
+    .Some(TacticSimpStep { done: true,..r })
+}
+
+/// splitMatch for the matcher application `candidate` in the target. `hyps` are the equations between
+/// the original discriminants and the variables that replaced them.
+priv fn tactic_split_match(mut s: State,mut f: TacticFrame,g: u64,candidate: u64,stx: u64,hyps: Vec<u64> = []) -> Vec<u64> fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let t = instantiate_mvars(mut s,d.ty)?
+    let .Const { name,levels } = s.terms.at(s.terms.head(candidate)) else { fail .Unsupported("split match head") }
+    let .Some((np,nd,arities,elim)) = tactic_match_shape(s,name) else { fail .Unsupported("split matcher info") }
+    let args = s.terms.args(candidate)
+    let ds = args.slice(np+1,np+nd+1)
+    if ds.any({ x => !(s.terms.at(x) is .FVar) }) {
+        return tactic_generalize_match(mut s,mut f,g,d,t,candidate,name,np,ds,stx)?
+    }
+    let original_ctx = s.ctx
+    defer s.ctx = original_ctx
+    s.ctx = d.ctx
+    s.ctx = tactic_clear_dependent_aux(mut s,d,ds)?
+    match_aux_splitter(mut s,name)?
+    let splitter = tactic_realize_splitter(mut s,name)?
+    arities = match_splitter_arities(mut s,splitter,np,nd,arities.len())?
+    let neqs = match_named_discrs(mut s,name)?.0.filter({ h => h != 0 }).len()
+    let ls = s.terms.list_at(levels)
+    let u = term_type_level(mut s,d.ty)?
+    if elim is .Some(i) && i < ls.len() { ls[i] = u } else if u != 0 { fail .Unsupported("splitter elimination universe") }
+    let c = s.terms.mk(.Const { name: splitter,levels: s.terms.list(move ls) })
+    let app = s.terms.apps(c,args.slice(0,np))
+    let w = whnf(mut s,infer_type(mut s,app)?,.SemiReducible)?
+    let .Pi { ty: motive_ty, .. } = s.terms.at(w) else { fail .Unsupported("splitter motive") }
+    let (motive,refls) = tactic_cases_motive(mut s,motive_ty,ds,d.ty)?
+    // The new discriminants of generalizeTargetsEq stay in the context of every branch.
+    let outer = s.ctx
+    let news: Vec<u64> = []
+    let sub_ty = motive
+    for _ in ds {
+        let .Lam { name: n,info,ty: dom,body } = s.terms.at(sub_ty) else { fail .Unsupported("splitter motive") }
+        let x = s.push_local(LocalDecl { name: n,info,ty: dom })
+        news.push(x)
+        sub_ty = s.terms.instantiate(body,[x])
+    }
+    let inner = mk_mvar(mut s,sub_ty,.SyntheticOpaque,d.user)?
+    let aux_ty = mk_pi(mut s,news,sub_ty)?
+    app = s.terms.apps(app,[motive])
+    app = s.terms.apps(app,news)
+    let gs: Vec<u64> = []
+    let saved = s.ctx
+    s.ctx = outer
+    let aux = mk_mvar(mut s,aux_ty,.SyntheticOpaque,d.user)?
+    s.ctx = saved
+    f.binders.push(TacticBinder { goal: aux,body: inner,locals: move news })
+    for i in 0..arities.len() {
+        s.ctx = saved
+        let w = whnf(mut s,infer_type(mut s,app)?,.SemiReducible)?
+        let .Pi { name: n,ty: dom, .. } = s.terms.at(w) else { fail .Unsupported("splitter branch") }
+        let pair = tactic_minor(mut s,mut f,saved,d.user,dom,arities[i]-neqs,n,.None,[],stx)?
+        app = s.terms.apps(app,[pair.0])
+        let .Some(sub) = tactic_cases_unify(mut s,mut f,pair.1,neqs+nd,stx)? else { continue }
+        sub = tactic_subst_discrs(mut s,mut f,sub,hyps,stx)?
+        let decl = s.mvars[tactic_id(s,sub)?]
+        s.ctx = decl.ctx
+        let ty = instantiate_mvars(mut s,decl.ty)?
+        let set = tactic_split_set(mut s)?
+        set.matcher = name
+        set.equation = s.names.str(s.names.parent(splitter),"eq_${i+1}")
+        let next = tactic_simp_retarget(mut s,sub,ty,tactic_simp_run(mut s,ty,mut set)?,stx)?
+        gs.push(next)
+    }
+    s.ctx = saved
+    tactic_assign(mut s,inner,app,stx)?
+    s.ctx = outer
+    let inputs = ds
+    inputs.append_copy(refls)
+    tactic_assign(mut s,g,s.terms.apps(aux,inputs),stx)?
+    gs
+}
+
+/// substDiscrEqs: an equation stays only when neither side can be substituted. Its unique name finds
+/// it again after the unification of the indices.
+priv fn tactic_subst_discrs(mut s: State,mut f: TacticFrame,g: u64,hyps: Vec<u64>,stx: u64) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let out = g
+    for h in hyps {
+        let .FVar(id) = s.terms.at(h) else { fail .Unsupported("split equation") }
+        s.ctx = s.mvars[tactic_id(s,out)?].ctx
+        let .Some(hyp) = term_local(mut s,s.fvars[id].name) else { continue }
+        let .Some(a) = tactic_eq_args(mut s,infer_type(mut s,hyp)?)? else { continue }
+        let lhs = s.terms.at(a[1]) is .FVar
+        if lhs || s.terms.at(a[2]) is .FVar { out = tactic_subst_core(mut s,mut f,out,hyp,stx,.Some(!lhs),false)? }
+    }
+    out
+}
+
+// Expr equality ignores the names of binders.
+priv fn tactic_same_discrs(mut s: State, xs: Vec<u64>, ys: Vec<u64>) -> bool {
+    let seen: Map<u64,u64> = Map.new()
+    for i in 0..xs.len() {
+        if xs[i] != ys[i] && match_key(mut s.terms,xs[i],mut seen) != match_key(mut s.terms,ys[i],mut seen) { return false }
+    }
+    true
+}
+
+/// The matcher whose discriminants `ds` become the variables `ys`. `eqs` are the hypotheses
+/// `ds[j] = ys[j]` of the discriminants written as `h : discr`.
+priv struct TacticDiscrs { matcher: u64, np: u64, ds: Vec<u64>, ys: Vec<u64>, eqs: Vec<(u64,u64)>, fields: Vec<u64> }
+
+/// withNewAltEqs: the alternative takes `h' : y = pattern` and uses `heq.trans h'` for `h`.
+priv fn tactic_replace_alt_eqs(mut s: State,alt: u64,fields: u64,r: TacticDiscrs) -> u64 fails { ElabError } {
+    if s.terms.facts_of(alt).loose != 0 { fail .Unsupported("split a match with an equation below a binder") }
+    let old = s.ctx
+    defer s.ctx = old
+    let xs: Vec<u64> = []
+    let t = alt
+    for _ in 0..fields {
+        let .Lam { name,info,ty,body } = s.terms.at(t) else { fail .Unsupported("split alternative") }
+        let x = s.push_local(LocalDecl { name,info,ty })
+        xs.push(x)
+        t = s.terms.instantiate(body,[x])
+    }
+    for (j,heq) in r.eqs {
+        let .Lam { name,ty,body, .. } = s.terms.at(t) else { fail .Unsupported("split alternative") }
+        let .Some(a) = tactic_eq_args(mut s,ty)? else { fail .Unsupported("split alternative with a heterogeneous equation") }
+        let h = s.push_local(LocalDecl { name,info: .Default,ty: match_eq(mut s,a[0],r.ys[j],.Some(a[2]))? })
+        xs.push(h)
+        let proof = tactic_constant_app(mut s,"Eq.trans",[term_type_level(mut s,a[0])?],[a[0],r.ds[j],r.ys[j],a[2],heq,h])?
+        t = s.terms.instantiate(body,[proof])
+    }
+    mk_lambda(mut s,xs,t)?
+}
+
+// Generalize only occurrences in this matcher's discriminant slots. Other
+// occurrences of the same expression in the goal remain unchanged.
+priv fn tactic_replace_discrs(mut s: State,t: u64,r: TacticDiscrs,mut memo: Map<u64,u64>) -> u64 fails { ElabError } {
+    if memo.get_cloned(t) is .Some(v) { return v }
+    let head = s.terms.head(t)
+    let a = s.terms.args(t)
+    let v = if s.terms.at(head) is .Const { name, .. } && name == r.matcher && a.len() > r.np+r.ds.len() && tactic_same_discrs(mut s,a.slice(r.np+1,r.np+1+r.ds.len()),r.ds) {
+        let first = r.np+1+r.ds.len()
+        for j in 0..r.ds.len() { a[r.np+1+j] = r.ys[j] }
+        for j in first..a.len() {
+            a[j] = tactic_replace_discrs(mut s,a[j],r,mut memo)?
+            if !r.eqs.is_empty() && j-first < r.fields.len() { a[j] = tactic_replace_alt_eqs(mut s,a[j],r.fields[j-first],r)? }
+        }
+        s.terms.apps(head,a)
+    } else {
+        match s.terms.at(t) {
+            .App { fun,arg } => {
+                let h = tactic_replace_discrs(mut s,fun,r,mut memo)?
+                let x = tactic_replace_discrs(mut s,arg,r,mut memo)?
+                s.terms.mk(.App { fun: h,arg: x })
+            },
+            .Pi { name,info,ty,body } => {
+                let dom = tactic_replace_discrs(mut s,ty,r,mut memo)?
+                s.terms.mk(.Pi { name,info,ty: dom,body: tactic_replace_discrs(mut s,body,r,mut memo)? })
+            },
+            .Lam { name,info,ty,body } => {
+                let dom = tactic_replace_discrs(mut s,ty,r,mut memo)?
+                s.terms.mk(.Lam { name,info,ty: dom,body: tactic_replace_discrs(mut s,body,r,mut memo)? })
+            },
+            .Let { name,ty,value,body,nondep } => {
+                let dom = tactic_replace_discrs(mut s,ty,r,mut memo)?
+                let val = tactic_replace_discrs(mut s,value,r,mut memo)?
+                s.terms.mk(.Let { name,ty: dom,value: val,body: tactic_replace_discrs(mut s,body,r,mut memo)?,nondep })
+            },
+            .Proj { strukt,index,value } => s.terms.mk(.Proj { strukt,index,value: tactic_replace_discrs(mut s,value,r,mut memo)? }),
+            _ => t,
+        }
+    }
+    memo.insert(t,v)
+    v
+}
+
+priv fn tactic_generalize_match(mut s: State,mut f: TacticFrame,g: u64,d: MVarDecl,t: u64,candidate: u64,
+    name: u64,np: u64,ds: Vec<u64>,stx: u64) -> Vec<u64> fails { ElabError } {
+    let saved = s.ctx
+    defer s.ctx = saved
+    s.ctx = d.ctx
+    let args = s.terms.args(candidate)
+    let mut_ty = infer_type(mut s,s.terms.apps(s.terms.head(candidate),args.slice(0,np)))?
+    let .Pi { ty: motive_ty, .. } = s.terms.at(whnf(mut s,mut_ty,.SemiReducible)?) else { fail .Unsupported("match motive") }
+    let next = motive_ty
+    let ys: Vec<u64> = []
+    let hyps: Vec<u64> = []
+    let inputs = ds.clone()
+    for x in ds {
+        if meta_is_proof(mut s,x)? && !(s.terms.at(x) is .FVar) { fail .Unsupported("generalizing a proof discriminant") }
+        let (y,b) = match_open_pi(mut s,next)?
+        ys.push(y)
+        next = b
+    }
+    for j in 0..ds.len() {
+        let a = infer_type(mut s,ds[j])?
+        if !is_def_eq(mut s,a,infer_type(mut s,ys[j])?,.SemiReducible)? { fail .Unsupported("dependent computed discriminants") }
+        let h = match_eq(mut s,a,ds[j],.Some(ys[j]))?
+        let x = s.push_local(LocalDecl { name: term_fresh_binder_name(mut s,"heq"),info: .Default,ty: h })
+        hyps.push(x)
+        inputs.push(match_eq(mut s,a,ds[j],.None)?)
+    }
+    let (names,fields) = match_named_discrs(mut s,name)?
+    let r = TacticDiscrs { matcher: name,np,ds: ds.clone(),ys: ys.clone(),eqs: [(j,hyps[j]) for j in 0..ds.len() if names[j] != 0],fields }
+    let memo: Map<u64,u64> = Map.new()
+    let ty = tactic_replace_discrs(mut s,t,r,mut memo)?
+    if ty == t { fail .Unsupported("generalized matcher not found") }
+    let checked: Set<u64> = Set.new()
+    tactic_check(mut s,ty,mut checked,stx)?
+    let selected = tactic_replace_discrs(mut s,candidate,r,mut memo)?
+    let xs = ys
+    xs.append_copy(hyps)
+    let pi = mk_pi(mut s,xs,ty)?
+    let sub = mk_mvar(mut s,ty,.SyntheticOpaque,d.user)?
+    s.ctx = d.ctx
+    let aux = mk_mvar(mut s,pi,.SyntheticOpaque,d.user)?
+    tactic_assign(mut s,g,s.terms.apps(aux,inputs),stx)?
+    f.binders.push(TacticBinder { goal: aux,body: sub,locals: move xs })
+    tactic_split_match(mut s,mut f,sub,selected,stx,hyps)?
+}

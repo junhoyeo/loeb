@@ -1,0 +1,254 @@
+namespace loeb.rt
+
+/// Bits is an unboxed IR register (including IEEE float bits). Tagged is an immediate
+/// Lean object: zero, small Nat, or nullary constructor. Ref indexes Vm.heap.
+@derive(Copy, Eq, Hash)
+pub enum Value { Bits { bits: u64 }, Tagged { n: u64 }, Ref { id: u64 } }
+
+pub enum RtError { Missing { name: str }, Lean { value: Value }, Panic, Timeout }
+
+pub enum Object {
+    Dead,
+    Ctor { tag: u64, fields: Vec<Value>, scalars: Vec<u8> },
+    Closure { fun: u64, captures: Vec<Value> },
+    Array { items: Vec<Value> },
+    ScalarArray { width: u64, bytes: Vec<u8> },
+    String { text: str },
+    Big { negative: bool, magnitude: loeb.BigNat },
+    Thunk { value: Value, forced: bool },
+    Task { result: Value }, PendingTask, TaskMap { source:Value,fnv:Value,bind:bool,io:bool }, Promise { task: Value },
+    Reference { value: Value },
+    External { class: u64, handle: u64 },
+    /// A call of `fun` that has not run, see projects_delayed.blood.
+    Delayed { op: u64, fun: u64, args: Vec<Value>, born: u64 },
+}
+
+/// Recycled buffers for interpreter arguments, closure captures, and returned call frames.
+pub struct Spare { values: Vec<Vec<Vec<Value>>> = [[],[],[],[],[],[],[],[],[]], frames: Vec<Vec<Value>> = [] }
+
+pub struct Slot { rc: u64, obj: Object, marked_linear: bool = false, undo_gen: u64 = 0 }
+
+pub struct Vm {
+    // Hot fields placed at offset 0 so pool/array/RC/fuel operations share the first cache lines.
+    pool: Vec<u64> = [],
+    pool_h0: u64 = std.u64.MAX, pool_h1: u64 = std.u64.MAX, pool_h2: u64 = std.u64.MAX, pool_h3: u64 = std.u64.MAX,
+    pool_h4: u64 = std.u64.MAX, pool_h5: u64 = std.u64.MAX, pool_h6: u64 = std.u64.MAX, pool_h7: u64 = std.u64.MAX,
+    arrays: Vec<ArrSlot> = [], arr_free: Vec<u64> = [],
+    fuel: u64 = 10000000,
+    heartbeats: u64 = 0,
+    delayed: u64 = 0,
+    undo_gen: u64 = 0,
+    heap: Vec<Slot> = [], free: Vec<u64> = [],
+    dec_work: Vec<u64> = [],
+    read_regions: Vec<ReadRegion> = [],
+    writers: Vec<RegionWriter> = [],
+    lazy: Vec<LazyMap> = [],
+    /// The kernel that answers Lean's `addDecl`, see lean_kernel_session.blood.
+    kernel_session: Option<KernelSession> = .None,
+    session_log: Option<SessionLog> = .None, session_restarts: u64 = 0,
+    region_handles: Map<u64,u64> = Map.new(),
+    /// The slots of mapped objects that have one.
+    opened: Map<u64,u64> = Map.new(),
+    private_modules: Vec<PrivateModule> = [], private_wanted: u64 = 0,
+    ir: IrStore = IrStore {},
+    aot: AotState = AotState {},
+    constants: Map<u64,Value> = Map.new(),
+    active_constants: Set<u64> = Set.new(),
+    steps: u64 = 0,
+    last_function: u64 = 0,
+    last_pc: u64 = 0,
+    startup: bool = true,
+    streams: Vec<Option<Value>> = [.None,.None,.None],
+    recorded_module_inits: u64 = 0,
+    initialized_modules: u64 = 0,
+    initialized: Set<u64> = Set.new(),
+    init_failure: Option<RtError> = .None,
+    spare: Spare = Spare {},
+    /// Stable interned C symbol ids; the library resolves each symbol at load time.
+    extern_names: Map<str,u64> = Map.new(),
+    /// Tasks with effects that wait for a promise, and whether one was resolved since the last look.
+    waiting: Vec<Value> = [], wake: bool = false,
+    kernel: Option<loeb.elab.KnownKernel> = .None,
+    undo: UndoLog = UndoLog {},
+    /// Whether there has been a delayed state.
+    delaying: bool = false, forcing: Vec<Forcing> = [],
+    /// The number of writes to global references since the first delayed call, and the last one of each.
+    writes: u64 = 0, changed: Map<u64,u64> = Map.new(),
+    /// Why nothing that this VM computes can be used any more.
+    broken: Option<str> = .None,
+    /// The files that Lean's code may still write, see `projects_save`, and the last effect that it was refused.
+    saving: Vec<str> = [], refused: Option<str> = .None,
+    /// The output of the program is its verdict, so what Lean's code prints goes elsewhere.
+    stdout_taken: bool = false,
+    /// Set when a VM fault (panic, timeout, corrupt result) occurs during compiled tactic service,
+    /// signaling `command_replay_tactics` to evict and rebuild once if the VM came from a saved heap.
+    heap_fault: bool = false,
+}
+
+pub fn Vm.alloc(mut vm: Vm, move obj: Object) -> Value {
+    vm.heartbeats = next_heartbeat(vm.heartbeats)
+    let slot = Slot { rc: 1, obj: move obj }
+    if (try vm.free.pop()) is .Ok(id) { vm.heap[id] = move slot; return .Ref { id } }
+    let id = vm.heap.len()
+    vm.heap.push(move slot)
+    .Ref { id }
+}
+
+/// An owned copy of a few values.
+priv fn value_buffer(mut vm: Vm, xs: [Value]) -> Vec<Value> {
+    let n = xs.len()
+    if n < 9 && (try vm.spare.values[n].pop()) is .Ok(out) {
+        for i in 0..n { out[i] = xs[i] }
+        return move out
+    }
+    xs.to_vec()
+}
+
+@inline
+priv fn recycle(mut vm: Vm, move xs: Vec<Value>) {
+    let n = xs.len()
+    if n != 0 && n < 9 && vm.spare.values[n].len() < 1024 { vm.spare.values[n].push(move xs) }
+}
+
+pub fn Vm.object_id(vm: Vm, v: Value) -> u64 fails { RtError } {
+    let .Ref { id } = v else { fail .Panic }
+    let off = pool_off(id)
+    if off < vm.pool.len() {
+        if (vm.pool[off] & 0xffff_ffff) == 0 { fail .Panic }
+        return id
+    }
+    let aidx = arr_idx(id)
+    if aidx < vm.arrays.len() {
+        if vm.arrays[aidx].rc == 0 { fail .Panic }
+        return id
+    }
+    if id >= MAPPED { return id }
+    if id >= vm.heap.len() || vm.heap[id].rc == 0 { fail .Panic }
+    id
+}
+
+pub fn Vm.exclusive(vm: Vm, v: Value) -> bool fails { RtError } {
+    let .Ref { id } = v else { return false }
+    let off = pool_off(id)
+    if off < vm.pool.len() {
+        let rc = vm.pool[off] & 0xffff_ffff
+        if rc == 0 { fail .Panic }
+        return rc == 1
+    }
+    let aidx = arr_idx(id)
+    if aidx < vm.arrays.len() {
+        let rc = vm.arrays[aidx].rc
+        if rc == 0 { fail .Panic }
+        return rc == 1
+    }
+    if id < MAPPED { vm.heap[vm.object_id(v)?].rc == 1 } else { false }
+}
+
+/// Whether a reference in `vm.arrays` or `vm.heap` carries the `markLinear` flag.
+priv fn obj_is_marked_linear(vm: Vm, id: u64) -> bool {
+    let aidx = arr_idx(id)
+    if aidx < vm.arrays.len() { return vm.arrays[aidx].linear }
+    id < vm.heap.len() && vm.heap[id].marked_linear
+}
+
+/// Set the `markLinear` flag on a reference in `vm.arrays` or `vm.heap`.
+priv fn obj_set_marked_linear(mut vm: Vm, id: u64, marked: bool) {
+    let aidx = arr_idx(id)
+    if aidx < vm.arrays.len() { vm.arrays[aidx].linear = marked }
+    else if id < vm.heap.len() { vm.heap[id].marked_linear = marked }
+}
+
+/// Whether `v` is a shared reference carrying the `markLinear` flag (for `LEAN_ABORT_ON_NONLINEAR`).
+priv fn obj_is_shared_linear(vm: Vm, v: Value) -> bool {
+    let .Ref { id } = v else { return false }
+    let aidx = arr_idx(id)
+    if aidx < vm.arrays.len() { return vm.arrays[aidx].linear && vm.arrays[aidx].rc != 1 }
+    id < vm.heap.len() && vm.heap[id].marked_linear && vm.heap[id].rc != 1
+}
+
+pub fn Vm.inc(mut vm: Vm, v: Value, n: u64) fails { RtError } {
+    if v is .Ref { id } {
+        let off = pool_off(id)
+        if off < vm.pool.len() {
+            let h = vm.pool[off]
+            let rc = h & 0xffff_ffff
+            if rc == POOL_IMMORTAL { return }
+            if rc == 0 || n >= POOL_IMMORTAL - rc { fail .Panic }
+            vm.pool[off] = h + n
+            return
+        }
+        let aidx = arr_idx(id)
+        if aidx < vm.arrays.len() {
+            let rc = vm.arrays[aidx].rc
+            if rc == std.u64.MAX { return }
+            if rc == 0 || n >= std.u64.MAX - rc { fail .Panic }
+            vm.arrays[aidx].rc = rc + n
+            return
+        }
+        if id < MAPPED {
+            if id >= vm.heap.len() || vm.heap[id].rc == 0 { fail .Panic }
+            let rc = vm.heap[id].rc
+            if rc == std.u64.MAX { return }
+            if n >= std.u64.MAX - rc { fail .Panic }
+            vm.heap[id].rc = rc + n
+        }
+    }
+}
+
+pub fn Vm.dec(mut vm: Vm, v: Value, n: u64) fails { RtError } {
+    if v is .Ref { id } && n != 0 {
+        dec_obj(mut vm, id << 1, n)?
+    }
+}
+
+pub fn Vm.ctor(mut vm: Vm, tag: u64, move fields: Vec<Value>, scalar_bytes: u64) -> Value fails { RtError } {
+    if fields.is_empty() && scalar_bytes == 0 { return .Tagged { n: tag } }
+    if tag > 243 || fields.len() > 255 || scalar_bytes > 1024 { fail .Panic }
+    if pool_fits(fields.len(), scalar_bytes) { return pool_ctor_values(mut vm, tag, move fields, scalar_bytes)? }
+    vm.alloc(.Ctor { tag,fields: move fields,scalars: if scalar_bytes == 0 { [] } else { Vec.zeroed_u8(scalar_bytes) } })
+}
+
+pub fn Vm.field(vm: Vm, v: Value, index: u64) -> Value fails { RtError } {
+    let .Ref { id } = v else { fail .Panic }
+    let off = pool_off(id)
+    if off < vm.pool.len() {
+        let h = vm.pool[off]
+        let nf = (h >> 48) & 0xff
+        if (h & 0xffff_ffff) != 0 && index < nf { return aot_val(vm.pool[off + 1 + index]) }
+        fail .Panic
+    }
+    if id >= MAPPED { return mapped_field(vm,id,index)? }
+    if id < vm.heap.len() && vm.heap[id].rc != 0 && vm.heap[id].obj is .Ctor { fields, .. } && index < fields.len() { return fields[index] }
+    fail .Panic
+}
+
+pub fn Vm.tag(vm: Vm, v: Value) -> u64 fails { RtError } {
+    match v {
+        .Tagged { n } => n, .Bits { bits } => bits,
+        .Ref { id } => {
+            let off = pool_off(id)
+            if off < vm.pool.len() {
+                let h = vm.pool[off]
+                if (h & 0xffff_ffff) == 0 { fail .Panic }
+                return h >> 56
+            }
+            let aidx = arr_idx(id)
+            if aidx < vm.arrays.len() {
+                if vm.arrays[aidx].rc == 0 { fail .Panic }
+                return 246
+            }
+            if id >= MAPPED { return mapped_tag(vm,id) }
+            if id >= vm.heap.len() || vm.heap[id].rc == 0 { fail .Panic }
+            match vm.heap[id].obj {
+                .Ctor { tag, .. } => tag, .Closure { .. } => 245, .Array { .. } => 246,
+                .ScalarArray { .. } => 248, .String { .. } => 249, .Big { .. } => 250,
+                .Thunk { .. } => 251, .Task { .. } | .TaskMap { .. } | .PendingTask => 252, .Promise { .. } => 244, .Reference { .. } => 253,
+                .External { .. } => 254, .Dead => fail .Panic,
+                .Delayed { .. } => fail .Missing { name:"tag of a delayed state" },
+            }
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn next_heartbeat(n: u64) -> u64 { n+1 }

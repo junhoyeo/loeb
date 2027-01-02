@@ -1,0 +1,664 @@
+namespace loeb.elab
+
+priv struct MatchRecInfo {
+    captures: u64,
+    /// The columns whose pattern is inaccessible, for each alternative. Lean annotates the minor types.
+    forced: Vec<Vec<u64>>,
+    discrs: u64,
+    split: Vec<u64>,
+    alt_arity: Vec<u64>,
+    uelim: Option<u64>,
+    overlaps: Map<u64, Vec<u64>> = Map.new(),
+}
+
+priv fn match_open_lambda(mut s: State, t: u64) -> (u64, u64) fails { ElabError } {
+    let .Lam { name, ty, info, body } = s.terms.at(t) else { fail .Unsupported("structural recursion lambda telescope") }
+    let x = s.push_local(LocalDecl { name, ty, info })
+    (x, s.terms.instantiate(body, [x]))
+}
+
+/// What replaceRecApps needs to know about the functions of a group.
+priv struct MatchBelow {
+    fs: Vec<u64>,
+    recs: Vec<MatchRecArg>,
+    /// The parameters that a recursive hypothesis does not take, for each function.
+    fixed: Vec<Vec<bool>>,
+    /// The motives with a variable for each function, and these variables.
+    motives: Vec<u64>,
+    markers: Vec<u64>,
+    mentions: Map<u64, bool> = Map.new(),
+}
+
+/// searchPProd over a dictionary type whose motives are the marker variables. `arg` is applied to
+/// the hypotheses of a reflexive type in the first round.
+priv fn match_below_search(mut s: State, ty: u64, dict: u64, marker: u64, arg: u64, inner: bool) -> Option<u64> fails { ElabError } {
+    s.tick()?
+    let w = whnf(mut s, ty, .SemiReducible)?
+    if s.terms.at(s.terms.head(w)) is .Const { name, .. } {
+        let args = s.terms.args(w)
+        if args.len() == 2 && (name == s.name("PProd") || name == s.name("And")) {
+            for i in 0..2 {
+                let p = s.terms.mk(.Proj { strukt: name, index: i, value: dict })
+                if match_below_search(mut s, args[i], p, marker, arg, inner)? is .Some(v) { return .Some(v) }
+            }
+            return .None
+        }
+        if args.is_empty() && (name == s.name("PUnit") || name == s.name("True")) { return .None }
+    }
+    if !inner {
+        let ctx = s.ctx
+        defer s.ctx = ctx
+        let xs: Vec<u64> = []
+        let t = w
+        while s.terms.at(t) is .Pi { .. } {
+            let (x, b) = match_open_pi(mut s, t)?
+            xs.push(x)
+            t = whnf(mut s, b, .SemiReducible)?
+        }
+        let args = s.terms.args(arg)
+        if args.len() < xs.len() { return .None }
+        let tail = args.slice(args.len() - xs.len(), args.len())
+        s.ctx = ctx
+        return match_below_search(mut s, match_replace_vars(mut s, t, xs, tail), s.terms.apps(dict, tail), marker, arg, true)?
+    }
+    if s.terms.head(w) != marker { return .None }
+    let args = s.terms.args(w)
+    if args.is_empty() || !is_def_eq(mut s, args[args.len() - 1], arg, .SemiReducible)? { return .None }
+    .Some(dict)
+}
+
+/// toBelow: the hypothesis for a call of function k at `arg`.
+priv fn match_to_below(mut s: State, r: MatchBelow, k: u64, dict: u64, arg: u64) -> Option<u64> fails { ElabError } {
+    let real = infer_type(mut s, dict)?
+    let args = s.terms.args(real)
+    let np = r.recs[k].params.len()
+    if args.len() <= np + r.motives.len() { return .None }
+    for i in 0..r.motives.len() { args[np + i] = r.motives[i] }
+    let ty = s.terms.apps(s.terms.head(real), args)
+    match_below_search(mut s, ty, dict, r.markers[k], command_zeta_delta(mut s, arg)?, false)?
+}
+
+/// recArgHasLooseBVarsAt. The function is a variable or, in a finished definition, its constant.
+priv fn match_rec_loose(ts: Terms, t: u64, f: u64, major: u64, mut seen: Set<u64>) -> bool {
+    if (ts.at(f) is .FVar { .. } && !ts.facts_of(t).fvar) || !seen.insert(t) { return false }
+    if ts.head(t) == f {
+        let args = ts.args(t)
+        if args.len() > major && ts.facts_of(args[major]).loose != 0 { return true }
+    }
+    match ts.at(t) {
+        .App { fun,arg } => match_rec_loose(ts,fun,f,major,mut seen) || match_rec_loose(ts,arg,f,major,mut seen),
+        .Lam { ty,body,.. } | .Pi { ty,body,.. } => match_rec_loose(ts,ty,f,major,mut seen) || match_rec_loose(ts,body,f,major,mut seen),
+        .Let { ty,value,body,.. } => match_rec_loose(ts,ty,f,major,mut seen) || match_rec_loose(ts,value,f,major,mut seen) || match_rec_loose(ts,body,f,major,mut seen),
+        .Proj { value,.. } => match_rec_loose(ts,value,f,major,mut seen),
+        _ => false,
+    }
+}
+
+/// matchMatcherApp? (alsoCasesOn := true): parameters, discriminants, arities and position of the
+/// result universe. None if the application has too few arguments.
+priv fn match_matcher_app(mut s: State, name: u64, levels: u64, nargs: u64) -> Option<(u64, u64, Vec<u64>, Option<u64>)> fails { ElabError } {
+    if tactic_match_shape(s, name) is .Some(m) {
+        return if nargs < m.0 + 1 + m.1 + m.2.len() { .None } else { .Some(m) }
+    }
+    if s.names.parent(name) == 0 || name != s.names.str(s.names.parent(name), "casesOn") { return .None }
+    let .Some(id) = find_const(mut s, s.names.parent(name))? else { return .None }
+    let .Inductive { nparams, nindices, ctors, .. } = s.env.consts[id].kind.clone() else { return .None }
+    if nargs < nparams + nindices + 2 + ctors.len() { return .None }
+    let arity: Vec<u64> = []
+    for c in ctors {
+        let .Some(ci) = find_const(mut s, c)? else { fail .Unsupported("missing constructor of casesOn") }
+        let .Constructor { nfields, .. } = s.env.consts[ci].kind else { fail .Unsupported("casesOn constructor") }
+        arity.push(nfields)
+    }
+    .Some((nparams, nindices + 1, move arity, if s.env.consts[id].params.len() == s.terms.list_at(levels).len() { .None } else { .Some(0) }))
+}
+
+/// A matcher application whose alternatives take one more argument: `app` ends before them, and
+/// `vars` has the variables of each, the new one last.
+priv struct MatchAdded { app: u64, vars: Vec<Vec<u64>>, bodies: Vec<u64>, rest: Vec<u64> }
+
+/// MatcherApp.addArg?. None if Lean goes on with the matcher as an ordinary application.
+priv fn match_add_arg(mut s: State, src: u64, dict: u64, shape: (u64, u64, Vec<u64>, Option<u64>)) -> Option<MatchAdded> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let (np, nd, arity, uelim) = shape
+    let args = s.terms.args(src)
+    let ds = args.slice(np + 1, np + 1 + nd)
+    let .Const { name: matcher, levels } = s.terms.at(s.terms.head(src)) else { fail .Unsupported("recursive matcher head") }
+    let ys: Vec<u64> = []
+    let motive = args[np]
+    while s.terms.at(motive) is .Lam { .. } {
+        let (y, rest) = match_open_lambda(mut s, motive)?
+        ys.push(y)
+        motive = rest
+    }
+    if ys.len() != nd { return .None }
+    let below = infer_type(mut s, dict)?
+    let refined = below
+    for j in 0..nd {
+        let i = nd - 1 - j
+        if s.terms.at(ds[i]) is .FVar { .. } { refined = match_replace_vars(mut s, refined, [ds[i]], [ys[i]]) }
+    }
+    if refined == below { return .None }
+    for y in ys {
+        let seen: Set<u64> = Set.new()
+        if !term_type_correct(mut s, refined, y, mut seen)? { return .None }
+    }
+    let arrow = s.terms.mk(.Pi { name: s.name("x"), info: .Default, ty: refined, body: motive })
+    let us = s.terms.list_at(levels)
+    if uelim is .Some(i) { us[i] = match_level(mut s, arrow)? }
+    let prefix = args.slice(0, np)
+    prefix.push(mk_lambda(mut s, ys, arrow)?)
+    prefix.append_copy(ds)
+    let app = s.terms.apps(match_const(mut s, matcher, s.terms.list(move us)), prefix)
+    s.ctx = ctx
+    let tel = infer_type(mut s, app)?
+    let vars: Vec<Vec<u64>> = []
+    let bodies: Vec<u64> = []
+    let progress = false
+    for i in 0..arity.len() {
+        if !(s.terms.at(tel) is .Pi { .. }) { tel = whnf(mut s, tel, .SemiReducible)? }
+        let .Pi { ty: minor, body: rest, .. } = s.terms.at(tel) else { return .None }
+        tel = rest
+        let xs: Vec<u64> = []
+        let alt = args[np + 1 + nd + i]
+        for _ in 0..arity[i] {
+            if !(s.terms.at(alt) is .Lam { .. }) { return .None }
+            let (x, b) = match_open_lambda(mut s, alt)?
+            xs.push(x)
+            alt = b
+            if !(s.terms.at(minor) is .Pi { .. }) { minor = whnf(mut s, minor, .SemiReducible)? }
+            let .Pi { body, .. } = s.terms.at(minor) else { return .None }
+            minor = s.terms.instantiate(body, [x])
+        }
+        // Only the application of the new motive is reduced: the binder keeps the type as it is.
+        let .Pi { ty, .. } = s.terms.at(whnf(mut s, minor, .Reducible)?) else { return .None }
+        if !progress { progress = !is_def_eq(mut s, below, ty, .SemiReducible)? }
+        xs.push(match_local(mut s, s.name("x"), ty))
+        vars.push(move xs)
+        bodies.push(alt)
+        s.ctx = ctx
+    }
+    if !progress { return .None }
+    let rest: Vec<u64> = [dict]
+    rest.append_copy(args.slice(np + 1 + nd + arity.len(), args.len()))
+    .Some(MatchAdded { app, vars: move vars, bodies: move bodies, rest: move rest })
+}
+
+priv fn match_push_vars(mut s: State, xs: Vec<u64>) {
+    for x in xs { if s.terms.at(x) is .FVar { id } { s.contexts.push(Context { parent: s.ctx, fvar: id }); s.ctx = s.contexts.len() - 1 } }
+}
+
+priv fn match_rec_refine(mut s: State, src: u64, mut r: MatchBelow, dict: u64, shape: (u64, u64, Vec<u64>, Option<u64>)) -> Option<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let .Some(m) = match_add_arg(mut s, src, dict, shape)? else { return .None }
+    let app = m.app
+    for i in 0..m.bodies.len() {
+        match_push_vars(mut s, m.vars[i])
+        let cache: Map<u64, u64> = Map.new()
+        let v = match_rec_rewrite(mut s, m.bodies[i], mut r, m.vars[i][m.vars[i].len() - 1], mut cache)?
+        app = s.terms.apps(app, [mk_lambda(mut s, m.vars[i], v)?])
+        s.ctx = ctx
+    }
+    .Some(s.terms.apps(app, m.rest))
+}
+
+/// replaceRecApps.
+priv fn match_rec_rewrite(mut s: State, t: u64, mut r: MatchBelow, dict: u64, mut cache: Map<u64, u64>) -> u64 fails { ElabError } {
+    if !match_mentions(s.terms, t, r.fs, mut r.mentions) { return t }
+    if cache.get_cloned(t) is .Some(v) { return v }
+    let out = match s.terms.at(t) {
+        .FVar { .. } | .App { .. } => {
+            let h = s.terms.head(t)
+            let args = s.terms.args(t)
+            if r.fs.find_index({ f => f == h }) is .Some(k) {
+                let info = r.recs[k].clone()
+                if args.len() <= info.pos { fail match_rec_fail("insufficient number of parameters at recursive application") }
+                let arg = match_rec_rewrite(mut s, args[info.pos], mut r, dict, mut cache)?
+                let .Some(hyp) = match_to_below(mut s, r, k, dict, arg)? else { fail match_rec_fail("failed to eliminate recursive application") }
+                let others: Vec<u64> = []
+                for i in 0..args.len() {
+                    if i == info.pos || info.indices.contains(i) || (i < r.fixed[k].len() && r.fixed[k][i]) { continue }
+                    others.push(match_rec_rewrite(mut s, args[i], mut r, dict, mut cache)?)
+                }
+                s.terms.apps(hyp, others)
+            } else {
+                let special: Option<u64> = .None
+                if s.terms.at(h) is .Const { name, levels } && match_matcher_app(mut s, name, levels, args.len())? is .Some(shape) {
+                    let loose = for k in 0..r.fs.len() {
+                        let seen: Set<u64> = Set.new()
+                        if match_rec_loose(s.terms, t, r.fs[k], r.recs[k].pos, mut seen) { break true }
+                    } else { false }
+                    if loose { special = match_rec_refine(mut s, t, mut r, dict, shape)? }
+                }
+                special ?? {
+                    let f = match_rec_rewrite(mut s, h, mut r, dict, mut cache)?
+                    let xs: Vec<u64> = []
+                    for a in args { xs.push(match_rec_rewrite(mut s, a, mut r, dict, mut cache)?) }
+                    s.terms.apps(f, xs)
+                }
+            }
+        },
+        .Proj { strukt, index, value } => s.terms.mk(.Proj { strukt, index, value: match_rec_rewrite(mut s, value, mut r, dict, mut cache)? }),
+        .Lam { name, info, ty, body } | .Pi { name, info, ty, body } => {
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let x = s.push_local(LocalDecl { name, info, ty: match_rec_rewrite(mut s, ty, mut r, dict, mut cache)? })
+            let b = match_rec_rewrite(mut s, s.terms.instantiate(body, [x]), mut r, dict, mut cache)?
+            if s.terms.at(t) is .Lam { mk_lambda(mut s, [x], b)? } else { mk_pi(mut s, [x], b)? }
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let d = match_rec_rewrite(mut s, ty, mut r, dict, mut cache)?
+            let v = match_rec_rewrite(mut s, value, mut r, dict, mut cache)?
+            let x = s.push_local(LocalDecl { name, ty: d, info: .Default, value: .Some(v), nondep })
+            let b = match_rec_rewrite(mut s, s.terms.instantiate(body, [x]), mut r, dict, mut cache)?
+            s.terms.mk(.Let { name, ty: d, value: v, body: s.terms.abstract_over(b, [x]), nondep })
+        },
+        _ => t,
+    }
+    cache.insert(t, out)
+    out
+}
+
+/// PProdN.packLambdas, or PProdN.mkLambdas for values.
+priv fn match_pack_lambdas(mut s: State, ty: u64, es: Vec<u64>, values: bool) -> u64 fails { ElabError } {
+    if es.len() == 1 { return es[0] }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let xs: Vec<u64> = []
+    let t = ty
+    while s.terms.at(t) is .Pi { .. } {
+        let (x, b) = match_open_pi(mut s, t)?
+        xs.push(x)
+        t = b
+    }
+    let level = if values { match_level(mut s, t)? } else {
+        let .Sort { level } = s.terms.at(t) else { fail .Unsupported("motive of a structural recursor") }
+        level
+    }
+    let parts: Vec<u64> = [meta_beta_apps(mut s.terms, e, xs) for e in es]
+    mk_lambda(mut s, xs, induct_pack(mut s, level, parts, values)?)?
+}
+
+/// Slot i of the mutual recursor uses the ordinary declaration for a named inductive, or a numbered
+/// auxiliary for a nested type former.
+priv fn match_former_aux(mut s: State, all: Vec<u64>, slot: u64, suffix: str) -> u64 {
+    if slot < all.len() { s.names.str(all[slot], suffix) } else { s.names.str(all[0], "${suffix}_${slot - all.len() + 1}") }
+}
+
+/// A group of recursive functions with its parameters opened. The first function owns the variables
+/// of the fixed parameters.
+priv struct MatchRecGroup {
+    names: Vec<u64>,
+    fs: Vec<u64>,
+    args: Vec<Vec<u64>>,
+    bodies: Vec<u64>,
+    results: Vec<u64>,
+    params: Vec<u64>,
+    levels: u64,
+}
+
+/// elimMutualRecursion: declares the functionals of a group of data types and returns the values.
+priv fn match_brec(mut s: State, g: MatchRecGroup, recs: Vec<MatchRecArg>, fixed: Vec<Vec<bool>>) -> Vec<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let n = g.fs.len()
+    let group = recs[0].clone()
+    let .Some(rid) = find_const(mut s, s.names.str(group.all[0], "rec"))? else { fail .Unsupported("missing recursor") }
+    let .Recursor { nmotives, .. } = s.env.consts[rid].kind else { fail .Unsupported("recursor metadata") }
+    let predicate = meta_is_proof(mut s, g.args[0][group.pos])?
+    let fun_types: Vec<(u64, u64)> = []
+    if predicate {
+        for k in 0..n {
+            let ty = match_head_beta(mut s.terms, infer_type(mut s, g.bodies[k])?)
+            let value = mk_lambda(mut s, [g.args[k][i] for i in 0..g.args[k].len() if !fixed[k][i]], ty)?
+            let x = s.push_local(LocalDecl { name: s.name("funType_${k + 1}"), ty: infer_type(mut s, value)?, info: .Default, value: .Some(value) })
+            fun_types.push((x, value))
+        }
+    }
+    let majors: Vec<Vec<u64>> = []
+    let others: Vec<Vec<u64>> = []
+    let motives: Vec<u64> = []
+    let u = 0u64
+    let first = 0u64
+    for k in 0..n {
+        let ms: Vec<u64> = [g.args[k][i] for i in recs[k].indices]
+        ms.push(g.args[k][recs[k].pos])
+        let rest = [g.args[k][i] for i in 0..g.args[k].len() if !fixed[k][i] && i != recs[k].pos && !recs[k].indices.contains(i)]
+        let result = if predicate { s.terms.apps(fun_types[k].0, [g.args[k][i] for i in 0..g.args[k].len() if !fixed[k][i]]) } else { g.results[k] }
+        let body = mk_pi(mut s, rest, result)?
+        let level = match_sort_level(mut s, body)?
+        // getLevel keeps the level as it was inferred.
+        if k == 0 { u = match_level(mut s, body)?; first = level } else if level != first { fail match_rec_fail("result types must be in the same universe level") }
+        motives.push(mk_lambda(mut s, ms, body)?)
+        majors.push(move ms)
+        others.push(move rest)
+    }
+    let us: Vec<u64> = [u]
+    us.append_copy(s.terms.list_at(group.levels))
+    let levels = if predicate { group.levels } else { s.terms.list(move us) }
+    let heads: Vec<u64> = []
+    for j in 0..nmotives {
+        let brec = match_former_aux(mut s, group.all, j, "brecOn")
+        heads.push(s.terms.apps(match_const(mut s, brec, levels), group.params))
+    }
+    let slots = [[k for k in 0..n if recs[k].slot == j] for j in 0..nmotives]
+    let tel = infer_type(mut s, heads[0])?
+    let packed: Vec<u64> = []
+    let marked: Vec<u64> = []
+    let markers: Vec<u64> = [0u64 for _ in g.fs]
+    for j in 0..nmotives {
+        let .Pi { ty, body, .. } = s.terms.at(tel) else { fail .Unsupported("structural motive telescope") }
+        let own: Vec<u64> = []
+        for k in slots[j] {
+            markers[k] = match_local(mut s, s.name("C"), ty)
+            own.push(markers[k])
+        }
+        packed.push(match_pack_lambdas(mut s, ty, [motives[k] for k in slots[j]], false)?)
+        marked.push(match_pack_lambdas(mut s, ty, own, false)?)
+        tel = s.terms.instantiate(body, [packed[j]])
+    }
+    let steps: Vec<u64> = []
+    let rest = infer_type(mut s, s.terms.apps(heads[group.slot], packed))?
+    for _ in majors[0] { let (_, b) = match_open_pi(mut s, rest)?; rest = b }
+    for _ in 0..nmotives {
+        let .Pi { ty, body, .. } = s.terms.at(rest) else { fail .Unsupported("structural step telescope") }
+        steps.push(ty)
+        rest = body
+    }
+    let params = group.params.clone()
+    params.append_copy(packed)
+    let pred = MatchPredRun { fs: g.fs.clone(), recs: [r.clone() for r in recs], fixed: fixed.clone(), params: move params, slots: slots.clone() }
+    let below = MatchBelow { fs: g.fs.clone(), recs: [r.clone() for r in recs], fixed: fixed.clone(), motives: move marked, markers }
+    let xs = [g.args[0][i] for i in 0..g.args[0].len() if fixed[0][i]]
+    let functionals: Vec<ConstInfo> = []
+    let helpers: Vec<u64> = []
+    for k in 0..n {
+        // mkIndPredBRecOnF opens the function again, after the types of the functions.
+        let from: Vec<u64> = []
+        let to: Vec<u64> = []
+        if predicate {
+            for i in 0..g.args[k].len() {
+                if fixed[k][i] { continue }
+                let .FVar { id } = s.terms.at(g.args[k][i]) else { fail .Unsupported("structural recursion parameter") }
+                let d = s.fvars[id]
+                let ty = match_replace_vars(mut s, d.ty, from, to)
+                from.push(g.args[k][i])
+                to.push(s.push_local(LocalDecl { name: d.name, info: d.info, ty }))
+            }
+        }
+        let major: Vec<u64> = [match_replace_vars(mut s, x, from, to) for x in majors[k]]
+        let step = steps[recs[k].slot]
+        for x in major {
+            let .Pi { body, .. } = s.terms.at(step) else { fail .Unsupported("structural functional type") }
+            step = s.terms.instantiate(body, [x])
+        }
+        let .Pi { name, ty, .. } = s.terms.at(step) else { fail .Unsupported("structural functional type") }
+        let dict = match_local(mut s, name, ty)
+        let cache: Map<u64, u64> = Map.new()
+        if predicate {
+            let end = ty
+            while s.terms.at(end) is .Pi { body, .. } { end = body }
+            let .Const { name: pn, .. } = s.terms.at(s.terms.head(end)) else { fail .Unsupported("predicate below type") }
+            let start = MatchPredCtx {}
+            start.belows.insert(major[major.len() - 1], (pn, dict))
+            let binders = major.clone()
+            binders.push(dict)
+            for x in others[k] { binders.push(match_replace_vars(mut s, x, from, to)) }
+            match_aux_skip(mut s, n)
+            let body = match_replace_vars(mut s, g.bodies[k], from, to)
+            helpers.push(mk_lambda(mut s, binders, match_pred_body(mut s, g.names[k], body, mut pred, start)?)?)
+            continue
+        }
+        let body = match_rec_rewrite(mut s, g.bodies[k], mut below, dict, mut cache)?
+        let binders = xs.clone()
+        binders.append_copy(majors[k])
+        binders.push(dict)
+        binders.append_copy(others[k])
+        let value = mk_lambda(mut s, binders, body)?
+        if s.terms.facts_of(value).fvar || s.terms.facts_of(value).mvar { fail .Unsupported("open structural functional") }
+        let helper = s.names.str(g.names[k], "_f")
+        if (find_const(mut s, helper)?).is_some() { fail .Message { text: "declaration already exists: ${s.names.show(helper)}", pos: 0 } }
+        functionals.push(ConstInfo { name: helper, params: g.params.clone(), ty: let_to_have(mut s, infer_type(mut s, value)?)?,
+            kind: .Definition { value, abbreviation: true, height: command_height(mut s, value)? - 1 } })
+    }
+    for c in functionals {
+        let _ = s.add_const(c.clone())
+        s.env.reducibility.insert(c.name, .Reducible)
+        helpers.push(s.terms.apps(match_const(mut s, c.name, g.levels), xs))
+    }
+    let packed_steps: Vec<u64> = []
+    for j in 0..nmotives { packed_steps.push(match_pack_lambdas(mut s, steps[j], [helpers[k] for k in slots[j]], true)?) }
+    let out: Vec<u64> = []
+    for k in 0..n {
+        let j = recs[k].slot
+        let app = s.terms.apps(s.terms.apps(s.terms.apps(heads[j], packed), majors[k]), packed_steps)
+        let i = slots[j].find_index({ x => x == k }) ?? 0
+        for step in 0..slots[j].len() {
+            if step == slots[j].len() - 1 || step > i { break }
+            let ty = whnf(mut s, infer_type(mut s, app)?, .SemiReducible)?
+            let .Const { name, .. } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("packed structural recursion") }
+            app = s.terms.mk(.Proj { strukt: name, index: if step < i { 1 } else { 0 }, value: app })
+        }
+        app = s.terms.apps(app, others[k])
+        for i in 0..fun_types.len() {
+            let (x, value) = fun_types[fun_types.len() - 1 - i]
+            let .FVar { id } = s.terms.at(x) else { fail .Unsupported("function type variable") }
+            let body = s.terms.abstract_over(app, [x])
+            if body != app { app = s.terms.mk(.Let { name: s.fvars[id].name, ty: s.fvars[id].ty, value, body, nondep: false }) }
+        }
+        out.push(mk_lambda(mut s, g.args[k], app)?)
+    }
+    out
+}
+
+/// mkIndPredBRecOnF under withDeclNameForAuxNaming, which starts a new generator for another name.
+priv fn match_pred_body(mut s: State, name: u64, body: u64, mut r: MatchPredRun, ctx: MatchPredCtx) -> u64 fails { ElabError } {
+    let owner = s.matching.decl_name
+    let parents = s.matching.parent_indices.clone()
+    defer { s.matching.decl_name = owner; s.matching.parent_indices = parents }
+    if owner != name {
+        s.matching.decl_name = name
+        s.matching.parent_indices = []
+        let key = match_aux_key(mut s)
+        s.env.undo.push(.Index { key, old: s.matching.aux_progress.get_cloned(key) })
+        let _ = s.matching.aux_progress.remove(key)
+    }
+    let cache: Map<u64, u64> = Map.new()
+    match_pred_rewrite(mut s, body, mut r, ctx, mut cache)?
+}
+
+/// One candidate of tryCandidates. `perms` maps the parameters of each function to the fixed
+/// parameters of the first function, or to std.u64.MAX.
+priv fn match_rec_try(mut s: State, g: MatchRecGroup, recs: Vec<MatchRecArg>, info: MatchFixed, perms: Vec<Vec<u64>>) -> Vec<u64> fails { ElabError } {
+    if (find_const(mut s, match_former_aux(mut s, recs[0].all, 0, "brecOn"))?).is_none() { fail match_rec_fail("the type does not have a `.brecOn` recursor") }
+    let fixed = [[p != std.u64.MAX for p in row] for row in perms]
+    // FixedParamPerms.erase: the recursive arguments, their indices and what depends on them vary.
+    let erase: Vec<u64> = []
+    for k in 0..recs.len() {
+        for i in recs[k].indices { if fixed[k][i] { erase.push(perms[k][i]) } }
+    }
+    loop {
+        let more: Vec<u64> = []
+        for k in 0..perms.len() {
+            for i in 0..perms[k].len() {
+                if !fixed[k][i] || !erase.contains(perms[k][i]) { continue }
+                for j in info.deps[k][i] { if fixed[k][j] && !erase.contains(perms[k][j]) && !more.contains(perms[k][j]) { more.push(perms[k][j]) } }
+            }
+        }
+        if more.is_empty() { break }
+        erase.append_move(move more)
+    }
+    for k in 0..perms.len() {
+        for i in 0..perms[k].len() { if fixed[k][i] && erase.contains(perms[k][i]) { fixed[k][i] = false } }
+        let gone = [g.args[k][i] for i in 0..perms[k].len() if perms[k][i] != std.u64.MAX && !fixed[k][i]]
+        for p in recs[k].params { if meta_depends_on(mut s, p, gone)? { fail match_rec_fail("a parameter of the data type depends on an index") } }
+    }
+    match_brec(mut s, g, recs, fixed)?
+}
+
+/// Structural.structuralRecursion.
+priv fn match_structural(mut s: State, names: Vec<u64>, fs: Vec<u64>, types: Vec<u64>, values: Vec<u64>, hints: Vec<MatchHint> = [], shared: Option<Vec<u64>> = .None) -> Vec<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    if match_rec_close(mut s, names, fs, types, values)? is .Some((captures, lifted, ty, value)) {
+        let out = match_structural(mut s, names, [lifted], [ty], [value], hints, shared)?
+        s.matching.structural = names[0]
+        return [meta_beta_apps(mut s.terms, out[0], captures)]
+    }
+    let headers: Vec<u64> = []
+    let sources: Vec<u64> = []
+    let bodies: Vec<u64> = []
+    for k in 0..fs.len() {
+        headers.push(command_generalize(mut s, types[k])?)
+        sources.push(instantiate_mvars(mut s, values[k])?)
+        bodies.push(match_rec_beta(mut s, sources[k], fs)?)
+    }
+    let params = match_group_params(s, headers, sources, shared)?
+    let levels = s.terms.list([s.terms.level(.Param { name: p }) for p in params])
+    let info = match_fixed_params(mut s, fs, bodies)?
+    let first: Vec<u64> = []
+    let xs: Vec<u64> = []
+    let argss: Vec<Vec<u64>> = []
+    let varying: Vec<Vec<u64>> = []
+    let perms: Vec<Vec<u64>> = []
+    let results: Vec<u64> = []
+    for k in 0..fs.len() {
+        let args: Vec<u64> = []
+        let own: Vec<u64> = []
+        let perm: Vec<u64> = []
+        let t = bodies[k]
+        let ty = headers[k]
+        for i in 0..info.graph[k].len() {
+            let .Lam { name, info: binder, ty: dom, body } = s.terms.at(t) else { fail .Unsupported("structural recursion lambda telescope") }
+            if !(s.terms.at(ty) is .Pi { .. }) { ty = whnf(mut s, ty, .SemiReducible)? }
+            let .Pi { name: tn, info: ti, ty: td, body: rest } = s.terms.at(ty) else { fail .Unsupported("structural recursion function type") }
+            let row = info.graph[k][i].clone()
+            let x = if row.is_empty() {
+                perm.push(std.u64.MAX)
+                let y = s.push_local(LocalDecl { name, info: binder, ty: dom })
+                own.push(y)
+                y
+            } else if k == 0 {
+                // The fixed parameters come from the type, without `optParam` and its relatives
+                // (FixedParamPerm.forallTelescope).
+                perm.push(xs.len())
+                let y = s.push_local(LocalDecl { name: tn, info: ti, ty: term_arg_domain(mut s, td) })
+                xs.push(y)
+                y
+            } else {
+                if row[0] == std.u64.MAX { fail .Unsupported("fixed parameter of an uncalled function") }
+                perm.push(first[row[0]])
+                xs[first[row[0]]]
+            }
+            args.push(x)
+            t = s.terms.instantiate(body, [x])
+            ty = s.terms.instantiate(rest, [x])
+        }
+        if k == 0 { first = perm.clone() }
+        argss.push(move args)
+        varying.push(move own)
+        perms.push(move perm)
+        results.push(ty)
+        bodies[k] = t
+    }
+    let candidates = match_rec_candidates(mut s, argss, varying)?
+    if !hints.is_empty() {
+        // `termination_by structural` names the argument.
+        let majors: Vec<u64> = []
+        for k in 0..fs.len() { majors.push(if hints[k].term == 0 { std.u64.MAX } else { match_structural_arg(mut s, names[k], headers[k], argss[k].len(), hints[k])? }) }
+        candidates.retain { recs => !(for k in 0..majors.len() { if majors[k] != std.u64.MAX && recs[k].pos != majors[k] { break true } } else { false }) }
+    }
+    let g = MatchRecGroup { names: names.clone(), fs: fs.clone(), args: move argss, bodies, results, params: params.clone(), levels }
+    // preprocess, getFixedParamPerms and findRecArgCandidates each add the functions as axioms.
+    match_aux_skip(mut s, 3 * fs.len())
+    let why = "no suitable parameter"
+    for recs in candidates {
+        let point = match_point(mut s)?
+        match (try match_rec_try(mut s, g, recs, info, perms)) {
+            .Ok(out) => return match_rec_finish(mut s, g, headers, sources, [r.pos for r in recs], out)?,
+            .Err(e) => {
+                let .Message { text, .. } = e else { fail e }
+                why = text.clone()
+                match_rewind(mut s, point)?
+            },
+        }
+    }
+    fail .Unsupported("recursion that is not structural: $why")
+}
+
+priv fn match_group_params(s: State, types: Vec<u64>, values: Vec<u64>, shared: Option<Vec<u64>>) -> Vec<u64> fails { ElabError } {
+    if shared is .Some(ps) { return ps.clone() }
+    if types.len() != 1 && (types.any({ t => s.terms.facts_of(t).level_param }) || values.any({ v => s.terms.facts_of(v).level_param })) { fail .Unsupported("polymorphic mutual recursion") }
+    command_params(s, s.scope.universes.len(), types[0], .Some(values[0]), s.terms_elab.header_levels)?
+}
+
+/// Command finalization abstracts section variables after compiling recursion. The used section
+/// telescope becomes fixed arguments of the recursive constant, so its helpers are already closed.
+priv fn match_rec_close(mut s: State, names: Vec<u64>, fs: Vec<u64>, types: Vec<u64>, values: Vec<u64>) -> Option<(Vec<u64>, u64, u64, u64)> fails { ElabError } {
+    let open = for k in 0..fs.len() {
+        if s.terms.facts_of(types[k]).fvar || match_open_beyond(mut s, values[k], fs) { break true }
+    } else { false }
+    if !open { return .None }
+    if fs.len() != 1 { fail .Unsupported("open mutual recursion") }
+    let captures = command_section_vars(mut s, s.ctx, types[0], .Some(s.terms.abstract_over(values[0], fs)), false)?
+    if captures.is_empty() { fail .Unsupported("open recursive definition") }
+    let ty = mk_pi(mut s, captures, types[0])?
+    let lifted = match_local(mut s, names[0], ty)
+    let call = s.terms.apps(lifted, captures)
+    .Some((captures, lifted, ty, mk_lambda(mut s, captures, match_replace_vars(mut s, values[0], fs, [call]))?))
+}
+
+priv fn match_open_beyond(mut s: State, t: u64, fs: Vec<u64>) -> bool {
+    s.terms.facts_of(s.terms.abstract_over(t, fs)).fvar
+}
+
+/// What structuralRecursion does with the values of the functions: nested proofs and `_sunfold`.
+priv fn match_rec_finish(mut s: State, g: MatchRecGroup, types: Vec<u64>, sources: Vec<u64>, majors: Vec<u64>, compiled: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let out: Vec<u64> = []
+    for k in 0..g.fs.len() { out.push(match_rec_proofs(mut s, g, types, k, compiled[k], .None)?.0) }
+    for k in 0..g.fs.len() {
+        if match_sort_level(mut s, types[k])? == 0 { continue }
+        let c = [match_const(mut s, n, g.levels) for n in g.names]
+        let (src, clean) = match_rec_proofs(mut s, g, types, k, match_replace_vars(mut s, sources[k], g.fs, c), .Some(majors[k]))?
+        match_save_smart(mut s, g.names[k], g.params, g.levels, majors[k], types[k], src, clean, g.names, out)?
+    }
+    out
+}
+
+/// abstractNestedProofs on a value of function k that can mention the functions as constants. With
+/// the position of the major argument the second result is the value of `_sunfold`: letToHave infers
+/// types, and so needs the functions too.
+priv fn match_rec_proofs(mut s: State, g: MatchRecGroup, types: Vec<u64>, k: u64, value: u64, major: Option<u64>) -> (u64, u64) fails { ElabError } {
+    if match_sort_level(mut s, types[k])? == 0 { return (value, value) }
+    let start = s.env.consts.len()
+    let owner = s.scope.proof_owner
+    let index = s.scope.proof_index
+    defer { s.scope.proof_owner = owner; s.scope.proof_index = index }
+    s.scope.proof_owner = 0
+    s.scope.proof_index = 1
+    let added: Set<u64> = Set.new()
+    for i in 0..g.names.len() {
+        if s.env.by_name.contains(g.names[i]) { continue }
+        let _ = added.insert(g.names[i])
+        let _ = s.add_const(ConstInfo { name: g.names[i], params: g.params.clone(), ty: types[i], kind: .Axiom })
+    }
+    let name = g.names[k]
+    let private_owner = if s.matching.private_aux && command_project(s.names, name) != s.name("_private") { command_private_name(mut s, name) } else { name }
+    let memo: Map<u64, u64> = Map.new()
+    let v = try command_proof_visit(mut s, private_owner, value, mut memo)
+    let clean = v.clone()
+    if major is .Some(m) && v is .Ok(e) {
+        let c = match_const(mut s, name, g.levels)
+        let memo: Map<u64, (u64, bool)> = Map.new()
+        clean = match (try match_mark_smart(mut s, e, c, m, false, mut memo)) {
+            .Ok(r) => try command_cleanup_lets(mut s, r.0),
+            .Err(e) => .Err(e.clone()),
+        }
+    }
+    induct_restore_env(mut s, start, added)
+    (v?, clean?)
+}

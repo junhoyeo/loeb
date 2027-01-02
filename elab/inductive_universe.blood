@@ -1,0 +1,332 @@
+namespace loeb.elab
+
+// Lean.Elab.Command, LevelInference: the resulting universe of a block and the universe
+// metavariables of its constructors.
+
+/// `levels[u] = k` is the constraint u ≤ ?r + k, where u is zero, a parameter or a metavariable.
+priv struct InductBounds { levels: Map<u64, i64> = Map.new() }
+
+/// The resulting universe. The value of its metavariable is assigned when the other
+/// metavariables are parameters, because the names decide the normal form.
+@derive(Copy)
+priv struct InductUniverse { level: u64, hole: Option<(u64, u64)> = .None }
+
+priv fn induct_norm(mut s: State, u: u64) -> u64 {
+    let assigned: Map<u64, u64> = Map.new()
+    let v = meta_level_visit(mut s, u, mut assigned)
+    let seen: Map<u64, u64> = Map.new()
+    meta_norm_level_core(.Some(s.names), mut s.terms, v, mut seen)
+}
+
+/// Lean.Level.geq on normalized levels.
+priv fn induct_geq_core(ts: Terms, u: u64, v: u64) -> bool {
+    if u == v || v == 0 { return true }
+    if ts.level_at(v) is .Max { a, b } { return induct_geq_core(ts, u, a) && induct_geq_core(ts, u, b) }
+    if ts.level_at(u) is .Max { a, b } && (induct_geq_core(ts, a, v) || induct_geq_core(ts, b, v)) { return true }
+    if ts.level_at(u) is .IMax { b, .. } { return induct_geq_core(ts, b, v) }
+    if ts.level_at(u) is .Succ(x) && ts.level_at(v) is .Succ(y) { return induct_geq_core(ts, x, y) }
+    if ts.level_at(v) is .IMax { a, b } { return induct_geq_core(ts, u, a) && induct_geq_core(ts, u, b) }
+    let (x, k) = level_offset(ts, u)
+    let (y, j) = level_offset(ts, v)
+    (x == y || y == 0) && k >= j
+}
+
+priv fn induct_geq(mut ts: Terms, u: u64, v: u64) -> bool {
+    let seen: Map<u64, u64> = Map.new()
+    let lhs = meta_norm_level(mut ts, u, mut seen)
+    let rhs = meta_norm_level(mut ts, v, mut seen)
+    induct_geq_core(ts, lhs, rhs)
+}
+
+priv fn induct_add_offset(mut ts: Terms, u: u64, k: u64) -> u64 {
+    let v = u
+    for _ in 0..k { v = ts.level(.Succ(v)) }
+    v
+}
+
+priv fn induct_always_zero(ts: Terms, u: u64) -> bool {
+    match ts.level_at(u) {
+        .Zero => true,
+        .Max { a, b } => induct_always_zero(ts, a) && induct_always_zero(ts, b),
+        .IMax { b, .. } => induct_always_zero(ts, b),
+        _ => false,
+    }
+}
+
+// ------------------------------------------------------------ simplification at infinity
+
+priv fn induct_germ_insert(mut acc: Map<u64, u64>, u: u64, k: u64) { acc.insert(u, std.num.max(acc.get_cloned(u) ?? 0, k)) }
+
+priv fn induct_varies(ts: Terms, u: u64, params: bool) -> bool { ts.level_has(u).0 || (params && ts.level_has(u).1) }
+
+/// The part of a maximum that dominates when what varies is large.
+priv fn induct_germ_part(ts: Terms, acc: Map<u64, u64>, params: bool) -> Map<u64, u64> {
+    let any = for u in acc.keys_view() { if induct_varies(ts, u, params) { break true } } else { false }
+    let out: Map<u64, u64> = Map.new()
+    for u in acc.keys_view() { if !any || induct_varies(ts, u, params) { out.insert(u, acc.get_cloned(u) ?? 0) } }
+    out
+}
+
+priv fn induct_germ_max(mut ts: Terms, acc: Map<u64, u64>, params: bool) -> u64 {
+    let out: u64 = 0
+    let part = induct_germ_part(ts, acc, params)
+    for u in part.keys_view() {
+        let v = induct_add_offset(mut ts, u, part.get_cloned(u) ?? 0)
+        out = if out == 0 { v } else { term_level_max(mut ts, out, v, false) }
+    }
+    out
+}
+
+priv fn induct_germ_visit(mut ts: Terms, u: u64, k: u64, params: bool, mut acc: Map<u64, u64>) {
+    match ts.level_at(u) {
+        .Zero | .Param(_) | .MVar(_) => induct_germ_insert(mut acc, u, k),
+        .Succ(v) => induct_germ_visit(mut ts, v, k + 1, params, mut acc),
+        .Max { a, b } => {
+            induct_germ_visit(mut ts, a, k, params, mut acc)
+            induct_germ_visit(mut ts, b, k, params, mut acc)
+        },
+        .IMax { a, b } => {
+            if induct_always_zero(ts, b) { induct_germ_insert(mut acc, 0, k); return }
+            if induct_always_zero(ts, a) || meta_nonzero(ts, b) {
+                induct_germ_visit(mut ts, a, k, params, mut acc)
+                induct_germ_visit(mut ts, b, k, params, mut acc)
+                return
+            }
+            let left: Map<u64, u64> = Map.new()
+            let right: Map<u64, u64> = Map.new()
+            induct_germ_visit(mut ts, a, 0, params, mut left)
+            induct_germ_visit(mut ts, b, 0, params, mut right)
+            let both = right.clone()
+            for v in left.keys_view() { induct_germ_insert(mut both, v, left.get_cloned(v) ?? 0) }
+            let part = induct_germ_part(ts, both, params)
+            let covered = for v in part.keys_view() {
+                let n = part.get_cloned(v) ?? 0
+                if !(right.get_cloned(v) is .Some(m) && n <= m) { break false }
+            } else { true }
+            if covered { for v in right.keys_view() { induct_germ_insert(mut acc, v, (right.get_cloned(v) ?? 0) + k) } }
+            else {
+                let x = induct_germ_max(mut ts, left, params)
+                let y = induct_germ_max(mut ts, right, params)
+                induct_germ_insert(mut acc, ts.level(.IMax { a: x, b: y }), k)
+            }
+        },
+    }
+}
+
+/// simplifyResultingUniverse. With `params` the parameters vary, else only metavariables do.
+priv fn induct_germ(mut ts: Terms, u: u64, params: bool) -> u64 {
+    let acc: Map<u64, u64> = Map.new()
+    induct_germ_visit(mut ts, u, 0, params, mut acc)
+    induct_germ_max(mut ts, acc, params)
+}
+
+// ------------------------------------------------------------ constraints of the fields
+
+priv fn induct_push_bound(mut b: InductBounds, u: u64, k: i64) { b.levels.insert(u, std.num.min(b.levels.get_cloned(u) ?? k, k)) }
+
+/// accLevel: `u ≤ ?r + k`. Metavariables that are not in the header are solved later.
+priv fn induct_bound(ts: Terms, u: u64, r: u64, k: i64, header: Set<u64>, mut b: InductBounds) fails { ElabError } {
+    match ts.level_at(u) {
+        .Max { a, b: c } | .IMax { a, b: c } => {
+            induct_bound(ts, a, r, k, header, mut b)?
+            induct_bound(ts, c, r, k, header, mut b)?
+        },
+        .Succ(v) => induct_bound(ts, v, r, k - 1, header, mut b)?,
+        .Param(_) => induct_push_bound(mut b, u, k),
+        .Zero => if k < 0 { induct_push_bound(mut b, 0, k) },
+        .MVar(_) => {
+            if u == r {
+                if k < 0 { fail .Message { text: "cannot infer the universe of the inductive type: inconsistent constraint", pos: 0 } }
+            } else if header.contains(u) { induct_push_bound(mut b, u, k) }
+            else if k < 0 { induct_push_bound(mut b, 0, k) }
+        },
+    }
+}
+
+/// The fields of a constructor at the parameters `ps`, as forallTelescopeReducing opens them.
+priv fn induct_ctor_fields(mut s: State, c: InductCtor, ps: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let xs: Vec<u64> = []
+    let _ = induct_telescope(mut s, induct_apply_pi(mut s.terms, c.ty, ps)?, mut xs)?
+    xs
+}
+
+priv fn induct_telescope(mut s: State, t: u64, mut xs: Vec<u64>) -> u64 fails { ElabError } {
+    let e = t
+    loop {
+        if !(s.terms.at(e) is .Pi { .. }) { e = whnf(mut s, e, .SemiReducible)? }
+        let .Pi { name, info, ty, body } = s.terms.at(e) else { break e }
+        let x = induct_local(mut s, name, ty, info)
+        xs.push(x)
+        e = s.terms.instantiate(body, [x])
+    }
+}
+
+priv fn induct_replace_level(mut ts: Terms, u: u64, old: u64, new: u64) -> u64 {
+    if u == old { return new }
+    match ts.level_at(u) {
+        .Succ(v) => { let x = induct_replace_level(mut ts, v, old, new); ts.level(.Succ(x)) },
+        .Max { a, b } => {
+            let x = induct_replace_level(mut ts, a, old, new)
+            let y = induct_replace_level(mut ts, b, old, new)
+            ts.level(.Max { a: x, b: y })
+        },
+        .IMax { a, b } => {
+            let x = induct_replace_level(mut ts, a, old, new)
+            let y = induct_replace_level(mut ts, b, old, new)
+            ts.level(.IMax { a: x, b: y })
+        },
+        _ => u,
+    }
+}
+
+priv fn induct_level_holes(ts: Terms, u: u64, mut out: Set<u64>) {
+    if !ts.level_has(u).0 { return }
+    match ts.level_at(u) {
+        .MVar(_) => { let _ = out.insert(u) },
+        .Succ(v) => induct_level_holes(ts, v, mut out),
+        .Max { a, b } | .IMax { a, b } => { induct_level_holes(ts, a, mut out); induct_level_holes(ts, b, mut out) },
+        _ => {},
+    }
+}
+
+/// isPropCandidate: one constructor with fields, all of them proofs that do not mention the type.
+priv fn induct_prop_candidate(mut s: State, cs: Vec<InductCtor>, ps: Vec<u64>, families: Vec<u64>, max_ctors: u64) -> bool fails { ElabError } {
+    if max_ctors != 1 { return false }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let any = false
+    for c in cs {
+        s.ctx = ctx
+        for x in induct_ctor_fields(mut s, c, ps)? {
+            let ty = instantiate_mvars(mut s, induct_decl(s, x)?.ty)?
+            if s.terms.abstract_over(ty, families) != ty || induct_norm(mut s, term_type_level(mut s, ty)?) != 0 { return false }
+            any = true
+        }
+    }
+    any
+}
+
+/// inferResultingUniverse. `header` has the metavariables of the type formers.
+priv fn induct_infer_universe(mut s: State, cs: Vec<InductCtor>, ps: Vec<u64>, families: Vec<u64>, max_ctors: u64, level: u64,
+                              header: Set<u64>) -> InductUniverse fails { ElabError } {
+    let assigned: Map<u64, u64> = Map.new()
+    let u = meta_level_visit(mut s, level, mut assigned)
+    let normal = induct_norm(mut s, u)
+    if s.terms.level_at(normal) is .MVar(id) && induct_prop_candidate(mut s, cs, ps, families, max_ctors)? {
+        meta_set_level(mut s, id, 0)
+        return InductUniverse { level: 0 }
+    }
+    if !s.terms.level_has(u).0 { return InductUniverse { level: u } }
+    let holes: Set<u64> = Set.new()
+    induct_level_holes(s.terms, u, mut holes)
+    let (r, offset) = level_offset(s.terms, induct_germ(mut s.terms, normal, false))
+    let .MVar(id) = s.terms.level_at(r) else { fail .Message { text: "cannot infer the resulting universe of the inductive type", pos: 0 } }
+    if holes.len() != 1 { fail .Message { text: "cannot infer the resulting universe of the inductive type: more than one metavariable", pos: 0 } }
+    let b = InductBounds {}
+    let ctx = s.ctx
+    for c in cs {
+        for x in induct_ctor_fields(mut s, c, ps)? {
+            let v = induct_norm(mut s, term_type_level(mut s, induct_decl(s, x)?.ty)?)
+            induct_bound(s.terms, v, r, offset.to_i64(), header, mut b)?
+        }
+        s.ctx = ctx
+    }
+    if offset == 0 { induct_push_bound(mut b, 0, -1) }
+    let inferred: u64 = 0
+    for l in b.levels.keys_view() {
+        let k = b.levels.get_cloned(l) ?? 0
+        let ideal = induct_add_offset(mut s.terms, l, (offset.to_i64() - k).to_u64())
+        if induct_geq(mut s.terms, u, ideal) { continue }
+        let v = if k < 0 { induct_add_offset(mut s.terms, l, (-k).to_u64()) } else { l }
+        inferred = if inferred == 0 { v } else { s.terms.level(.Max { a: inferred, b: v }) }
+    }
+    let value = induct_norm(mut s, inferred)
+    let result = induct_norm(mut s, induct_replace_level(mut s.terms, u, r, value))
+    InductUniverse { level: result, hole: .Some((id, value)) }
+}
+
+// ------------------------------------------------------------ universes of the constructors
+
+priv struct InductLevelConstraints {
+    offsets: Map<u64,u64> = Map.new(), positive: Set<u64> = Set.new(),
+}
+
+/// extractConstraints: collect v + offset ≤ result. Only inspect the left of imax when
+/// positivity of its right operand is required at this occurrence.
+priv fn induct_ctor_constraint(ts: Terms,u: u64,r: u64,offset: u64,positive: bool,mut c: InductLevelConstraints) {
+    if !ts.level_has(u).0 { return }
+    match ts.level_at(u) {
+        .Succ(x) => induct_ctor_constraint(ts,x,r,offset+1,false,mut c),
+        .Max { a,b } | .IMax { a,b } => {
+            if positive || ts.level_at(u) is .Max { .. } { induct_ctor_constraint(ts,a,r,offset,positive,mut c) }
+            induct_ctor_constraint(ts,b,r,offset,positive,mut c)
+        },
+        .MVar(id) => if u != r {
+            c.offsets.insert(id,std.num.max(c.offsets.get_cloned(id) ?? 0,offset))
+            if positive { let _ = c.positive.insert(id) }
+        },
+        _ => {},
+    }
+}
+
+/// propagateUniversesToConstructors. If an inequality admits several assignments, the
+/// metavariable stays unsolved.
+priv fn induct_propagate_levels(mut s: State,cs: Vec<InductCtor>,ps: Vec<u64>,level: u64) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let u = induct_norm(mut s,level)
+    if u == 0 { return }
+    let (r,k) = level_offset(s.terms,induct_germ(mut s.terms,u,true))
+    if !(s.terms.level_at(r) is .Param(_) || s.terms.level_at(r) is .MVar(_) || r == 0) { return }
+    let c = InductLevelConstraints {}
+    for ctor in cs {
+        s.ctx = ctx
+        for f in induct_ctor_fields(mut s,ctor,ps)? {
+            let v = induct_norm(mut s,term_type_level(mut s,induct_decl(s,f)?.ty)?)
+            induct_ctor_constraint(s.terms,v,r,0,true,mut c)
+        }
+    }
+    for id in c.offsets.keys_view() {
+        let offset = c.offsets.get_cloned(id) ?? 0
+        let low: u64 = if c.positive.contains(id) { 1 } else { 0 }
+        if k == offset+low { meta_set_level(mut s,id,if low == 0 { r } else { s.terms.level(.Succ(r)) }) }
+    }
+}
+
+/// checkResultingUniverses.
+priv fn induct_check_universes(mut s: State,cs: Vec<InductCtor>,ps: Vec<u64>,level: u64,structure: bool) fails { ElabError } {
+    let u = induct_norm(mut s,level)
+    if u == 0 { return }
+    if !meta_nonzero(s.terms,u) &&
+        (structure || (s.scope.options.get_cloned(s.name("bootstrap.inductiveCheckResultingUniverse")) ?? "true") != "false") {
+        fail .Message { text:"the resulting universe is not Prop, but it may be Prop for some parameter values",pos:0 }
+    }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    for c in cs {
+        s.ctx = ctx
+        for x in induct_ctor_fields(mut s,c,ps)? {
+            let v = induct_norm(mut s,term_type_level(mut s,induct_decl(s,x)?.ty)?)
+            if !induct_geq(mut s.terms,u,v) { fail .Message { text:"invalid universe level in constructor ${s.names.show(c.name)}",pos:0 } }
+        }
+    }
+}
+
+/// Simplify smart max/imax constructors after replacing universe parameters.
+/// Unlike full normalization, this keeps independent operands in their original order.
+priv fn induct_simp_level(mut ts: Terms,u: u64) -> u64 {
+    match ts.level_at(u) {
+        .Max { a,b } | .IMax { a,b } => {
+            let x = induct_simp_level(mut ts,a)
+            let y = induct_simp_level(mut ts,b)
+            term_level_max(mut ts,x,y,ts.level_at(u) is .IMax { .. })
+        },
+        .Succ(a) => ts.level(.Succ(induct_simp_level(mut ts,a))),
+        _ => u,
+    }
+}
+
+priv fn induct_field_level(mut s: State,t: u64) -> u64 fails { ElabError } {
+    let u = term_type_level(mut s,t)?
+    induct_simp_level(mut s.terms,u)
+}

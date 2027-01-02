@@ -1,0 +1,204 @@
+namespace loeb.elab
+
+priv fn tactic_expected_args(mut s: State, ty: u64) -> (u64, bool) fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let e = ty
+    let n = 0u64
+    while true {
+        let w = whnf(mut s, e, .SemiReducible)?
+        let .Pi { name, info, ty: dom, body } = s.terms.at(w) else {
+            return (n, s.terms.at(s.terms.head(w)) is .MVar { .. })
+        }
+        let x = s.push_local(LocalDecl { name, info, ty: dom })
+        e = s.terms.instantiate(body, [x])
+        n += 1
+    }
+    (n, false)
+}
+
+priv fn tactic_apply_order(mut s: State, pending: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let deps: Set<u64> = Set.new()
+    for m in pending {
+        let id = tactic_id(s, m)?
+        let ty = instantiate_mvars(mut s, s.mvars[id].ty)?
+        for other in tactic_holes(s, ty, 0) {
+            if id != other { let _ = deps.insert(other) }
+        }
+    }
+    let first: Vec<u64> = []
+    let last: Vec<u64> = []
+    for m in pending {
+        if deps.contains(tactic_id(s, m)?) { last.push(m) } else { first.push(m) }
+    }
+    first.append_move(move last)
+    first
+}
+
+priv fn tactic_synth_arguments(mut s: State, move inst: Vec<u64>, skip_assigned: bool, stx: u64, transparency: Reducibility = .SemiReducible) fails { ElabError } {
+    while !inst.is_empty() {
+        let todo: Vec<u64> = []
+        for m in inst {
+            let d = s.mvars[tactic_id(s,m)?]
+            if skip_assigned && d.value.is_some() { continue }
+            let point = save(mut s)?
+            match (try synth_instance(mut s,instantiate_mvars(mut s,d.ty)?)) {
+                .Ok(.Some(value)) => if !is_def_eq(mut s,m,value,transparency)? { fail tactic_err(s,stx,"instance mismatch") },
+                .Ok(.None) => todo.push(m),
+                // Lean's synthAppInstances tries a stuck goal again when the others are solved.
+                .Err(.Postpone) => { restore(mut s,point)?; todo.push(m) },
+                .Err(e) => fail e.clone(),
+            }
+        }
+        if todo.len() == inst.len() { fail tactic_err(s,stx,"instance synthesis failed") }
+        inst = move todo
+    }
+}
+
+priv fn tactic_apply_expr(mut s: State, goal: u64, e: u64, stx: u64) -> Vec<u64> fails { ElabError } {
+    tactic_apply_config(mut s,goal,e,stx,false)?
+}
+
+priv fn tactic_apply_config(mut s: State, goal: u64, e: u64, stx: u64, all: bool, skip_assigned: bool = false, transparency: Reducibility = .SemiReducible) -> Vec<u64> fails { ElabError } {
+    let g = s.mvars[tactic_id(s, goal)?]
+    let ty = infer_type(mut s, e)?
+    let (arity, unknown) = tactic_expected_args(mut s, ty)?
+    let from = arity
+    if !unknown {
+        let (n, _) = tactic_expected_args(mut s, g.ty)?
+        from = arity - std.num.min(arity, n)
+    }
+    for count in from..=arity {
+        let pt = save(mut s)?
+        let args: Vec<u64> = []
+        let inst: Vec<u64> = []
+        let tail = ty
+        for _ in 0..count {
+            let w = whnf(mut s, tail, transparency)?
+            let .Pi { name, info, ty: dom, body } = s.terms.at(w) else { fail .Unsupported("apply telescope") }
+            let m = mk_mvar(mut s, dom, .Natural, name)?
+            args.push(m)
+            if info is .InstImplicit { inst.push(m) }
+            tail = s.terms.instantiate(body, [m])
+        }
+        if !tactic_approx_eq(mut s, tail, g.ty, transparency)? { restore(mut s, pt)?; continue }
+        tactic_synth_arguments(mut s,move inst,skip_assigned,stx,transparency)?
+        let applied = instantiate_mvars(mut s, e)?
+        let proof = s.terms.apps(applied, args)
+        tactic_assign(mut s, goal, proof, stx)?
+        let pending: Vec<u64> = []
+        for m in args { if s.mvars[tactic_id(s, m)?].value.is_none() { pending.push(m) } }
+        for m in pending {
+            let id = tactic_id(s, m)?
+            if pending.len() == 1 { s.mvars[id].user = g.user }
+            else if g.user != 0 { s.mvars[id].user = tactic_append_tag(mut s.names,g.user,s.mvars[id].user) }
+        }
+        let ordered = if all { move pending } else { tactic_apply_order(mut s,pending)? }
+        for id in tactic_open_holes(s,applied) {
+            let m = s.terms.mk(.MVar {id})
+            if !ordered.contains(m) { ordered.push(m) }
+        }
+        return ordered
+    }
+    fail tactic_err(s, stx, "application conclusion does not unify with target")
+}
+
+priv fn tactic_ctor(mut s: State, goal: u64, stx: u64, kind: str) -> Vec<u64> fails { ElabError } {
+    let d = s.mvars[tactic_id(s, goal)?]
+    let target = whnf(mut s, d.ty, .SemiReducible)?
+    let .Const { name, levels } = s.terms.at(s.terms.head(target)) else { fail tactic_err(s, stx, "inductive target expected") }
+    let .Some(ix) = find_const(mut s, name)? else { fail .Unsupported("inductive declaration") }
+    let ctors = if s.env.consts[ix].kind is .Inductive { ctors, .. } { ctors.clone() }
+        else { fail tactic_err(s, stx, "inductive target expected") }
+    if kind != "constructor" && ctors.len() != 2 { fail tactic_err(s, stx, "expected two constructors") }
+    if kind == "constructor" && tactic_arity(s, s.stx_arg(s.stx_arg(stx, 1), 0)) != 0 {
+        fail .Unsupported("constructor configuration")
+    }
+    for i in 0..ctors.len() {
+        if (kind == "left" && i != 0) || (kind == "right" && i != 1) { continue }
+        let c = s.terms.mk(.Const { name: ctors[i], levels })
+        let point = save(mut s)?
+        try { return tactic_apply_expr(mut s, goal, c, stx)? }
+        catch { ElabError.Message { .. } => restore(mut s, point)?, _ => ? }
+    }
+    fail tactic_err(s, stx, "no applicable constructor")
+}
+
+priv fn tactic_approx_eq(mut s: State, a: u64, b: u64, transparency: Reducibility = .SemiReducible) -> bool fails { ElabError } {
+    let fo = s.meta.fo_approx
+    let ctx = s.meta.ctx_approx
+    let quasi = s.meta.quasi_approx
+    defer { s.meta.fo_approx = fo; s.meta.ctx_approx = ctx; s.meta.quasi_approx = quasi }
+    s.meta.fo_approx = true
+    s.meta.quasi_approx = true
+    s.meta.ctx_approx = true
+    is_def_eq(mut s, a, b, transparency)?
+}
+
+// Apply tags and reorders its new arguments first, then appends unassigned holes
+// in the supplied term in expression traversal order (getMVarsNoDelayed).
+priv fn tactic_open_holes(s: State, term: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let todo: Vec<u64> = [term]
+    let seen: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let t = todo.pop() ?? break
+        if !s.terms.facts_of(t).mvar || !seen.insert(t) { continue }
+        match s.terms.at(t) {
+            .MVar {id} => {
+                if s.mvars[id].value is .Some(v) { todo.push(v) }
+                else if s.meta.delayed.get_view(id) is .Some(d) { todo.push(d.pending) }
+                else { out.push(id) }
+            },
+            .App {fun,arg} => { todo.push(arg); todo.push(fun) },
+            .Pi {ty,body,..} | .Lam {ty,body,..} => { todo.push(body); todo.push(ty) },
+            .Let {ty,value,body,..} => { todo.push(body); todo.push(value); todo.push(ty) },
+            .Proj {value,..} => todo.push(value),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn tactic_elab_apply_arg(mut s: State, arg: u64, start: u64, bare: bool = true) -> u64 fails { ElabError } {
+    let plain = bare && s.stx[arg].node is .Ident {name,..} && (s.names.parent(name) == 0 ||
+        term_local(mut s,name).is_some() || s.terms_elab.preresolved.contains(arg) || resolve_global(mut s,name)?.any({p => p.1 == 0}))
+    let e = if plain { term_head(mut s,arg)? } else { tactic_elab(mut s,arg,.None)? }
+    term_synthesis_loop(mut s,start,false,false)?
+    instantiate_mvars(mut s,e)?
+}
+
+/// The term of `apply` below `with_reducible`. One that elaborates only at default transparency is
+/// not decided here, because Lean's elaborators choose a mode for each comparison.
+priv fn tactic_elab_apply_mode(mut s: State, arg: u64, start: u64, mode: Reducibility) -> u64 fails { ElabError } {
+    if mode == .SemiReducible || s.stx[arg].node is .Ident { return tactic_elab_apply_arg(mut s,arg,start)? }
+    let point = save(mut s)?
+    let named = s.terms_elab.named_holes.len()
+    let old = s.meta.ambient
+    s.meta.ambient = mode
+    let result = try tactic_elab_apply_arg(mut s,arg,start)
+    s.meta.ambient = old
+    if !(result is .Err(ElabError.Message {..})) { return result? }
+    restore(mut s,point)?
+    s.terms_elab.pending.truncate(start)
+    s.terms_elab.named_holes.truncate(named)
+    if (try tactic_elab_apply_arg(mut s,arg,start)) is .Ok(_) { fail .Unsupported("with_reducible apply of an elaborated term") }
+    result?
+}
+
+// Term.elabTerm: a postponed elaborator leaves no trace except its own problem.
+priv fn tactic_elab(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let point = save(mut s)?
+    let pending = s.terms_elab.pending.len()
+    let named = s.terms_elab.named_holes.len()
+    try { elab_term(mut s,stx,expected)? } catch {
+        ElabError.Postpone => {
+            restore(mut s,point)?
+            s.terms_elab.pending.truncate(pending)
+            s.terms_elab.named_holes.truncate(named)
+            let ty = if expected is .Some(e) { e } else { term_fresh_type(mut s)? }
+            term_pending(mut s,ty,.Postponed {stx})?
+        },
+        _ => ?,
+    }
+}

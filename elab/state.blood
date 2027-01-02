@@ -1,0 +1,297 @@
+namespace loeb.elab
+
+pub enum ElabError {
+    /// Valid Lean that this elaborator does not support yet. `what` names the feature, for the
+    /// report of the harness: a syntax kind, a tactic or a short phrase.
+    Unsupported { what: str },
+    /// Lean rejects this too. `pos` is a byte offset in the source.
+    Message { text: str, pos: u64 },
+    /// The term cannot be elaborated before more metavariables are known (Lean's `postpone`).
+    Postpone,
+    /// The step budget is used up (Lean's `maxHeartbeats`).
+    Timeout,
+    /// A term or a comparison is too deep for the stack (Lean's `maxRecDepth`, with another count).
+    Depth,
+    /// The kernel rejected a term of the elaborator. This is always a bug of the elaborator.
+    Kernel { error: loeb.Error, name: str },
+}
+
+// ------------------------------------------------------------ syntax
+
+/// Lean's `Syntax`. `kind` is the name of the syntax node kind, and the children have the
+/// layout of the parser of Lean 4.35.0: for example `Lean.Parser.Term.app` has the function
+/// and one `null` node with the arguments.
+pub enum Syntax {
+    Missing,
+    Node { kind: u64, args: Vec<u64> },
+    Atom { text: str },
+    /// `raw` is the text in the source. `scopes` are Lean's macro scopes, for hygiene.
+    Ident { name: u64, raw: str, scopes: Vec<u64> },
+}
+
+/// `start` and `end` are byte offsets, without white space around the node.
+pub struct SyntaxNode { node: Syntax, start: u64, end: u64 }
+
+// ------------------------------------------------------------ local context
+
+/// A free variable. `value` is set for a `let` variable, and `nondep` too when it comes from a
+/// `have`: then the value must not be used, but `mk_lambda` makes a `have` again. `hidden` is an
+/// implementation detail; with `unnamed` it is an ordinary variable that the source cannot name,
+/// and with `visible` its name and its instance stay in scope (let_impl_detail).
+@derive(Copy)
+pub struct LocalDecl {
+    name: u64, info: BinderInfo, ty: u64, value: Option<u64> = .None, hidden: bool = false, nondep: bool = false,
+    unnamed: bool = false, visible: bool = false,
+    /// A `let rec` helper before it is lifted, in scope everywhere.
+    lifted: bool = false,
+}
+
+/// A local context is a chain: `parent` and one more variable. Context 0 is empty.
+@derive(Copy)
+pub struct Context { parent: u64, fvar: u64 }
+
+@derive(Copy, Eq)
+pub enum MVarKind { Natural, Synthetic, SyntheticOpaque }
+
+@derive(Copy)
+pub struct MVarDecl {
+    user: u64,
+    ctx: u64,
+    ty: u64,
+    kind: MVarKind,
+    depth: u64,
+    value: Option<u64> = .None,
+    /// Lean's numScopeArgs: how many arguments stand for variables that binders took out of its scope.
+    scope_args: u64 = 0,
+}
+
+// ------------------------------------------------------------ environment
+
+@derive(Copy, Eq)
+pub enum Reducibility { Reducible, Instances, SemiReducible, Irreducible, Implicit }
+
+@derive(Eq)
+pub enum ConstKind {
+    Axiom,
+    /// `height` is the height of the reducibility hint `regular`.
+    Definition { value: u64, height: u64, abbreviation: bool },
+    Theorem { value: u64 },
+    Opaque { value: u64 },
+    Quot,
+    Inductive { nparams: u64, nindices: u64, all: Vec<u64>, ctors: Vec<u64>, nested: bool, recursive: bool },
+    Constructor { induct: u64, index: u64, nparams: u64, nfields: u64 },
+    Recursor { all: Vec<u64>, nparams: u64, nindices: u64, nmotives: u64, nminors: u64, rules: Vec<RecRule>, k: bool },
+}
+
+@derive(Copy, Eq)
+pub struct RecRule { ctor: u64, nfields: u64, rhs: u64 }
+
+/// Lean's `ConstantInfo`. Names and terms are ids. `params` are universe parameter names in
+/// the order of the declaration.
+@derive(Copy, Eq)
+pub enum DeclSafety { Safe, Unsafe, Partial }
+
+@derive(Eq)
+pub struct ConstInfo { name: u64, params: Vec<u64>, ty: u64, kind: ConstKind, safety: DeclSafety = .Safe, opaque_hint: bool = false, num_nested: u64 = 0,
+    /// The module that it was read from, or 0 for a declaration of the source.
+    home: u64 = 0 }
+
+/// `depth` is the number of open scopes at a `local instance`, which ends with the innermost one.
+@derive(Copy)
+pub struct InstanceEntry { name: u64, class: u64, priority: u64, depth: u64 = 0 }
+
+pub struct StructInfo {
+    fields: Vec<u64>, parents: Vec<u64>, class: bool,
+    field_projections: Map<u64,u64> = Map.new(), subobjects: Map<u64,u64> = Map.new(),
+    parent_projections: Map<u64,u64> = Map.new(), subobject_order: Vec<u64> = [],
+}
+
+@derive(Copy)
+pub struct ProjInfo { strukt: u64, index: u64, nparams: u64, from_class: bool }
+
+/// The constants and what Lean keeps in environment extensions. Read constants with
+/// `find_const`, which can load them from an `.olean` file, not through `by_name`.
+pub struct Env {
+    consts: Vec<ConstInfo> = [],
+    by_name: Map<u64, u64>,
+    reducibility: Map<u64, Reducibility>,
+    /// Class name to the positions of its `outParam`s.
+    classes: Map<u64, Vec<u64>>,
+    instances: Vec<InstanceEntry> = [],
+    /// Lean's `@[default_instance]`.
+    default_instances: Vec<InstanceEntry> = [],
+    structures: Map<u64, StructInfo>,
+    projections: Map<u64, ProjInfo>,
+    /// auxParentProjInfoExt: functions to parents without a subobject, their parameters and whether both are classes.
+    copied_parents: Map<u64, (u64, bool)> = Map.new(),
+    namespaces: Set<u64>,
+    /// `export` aliases: the short name to the names it can mean.
+    aliases: Map<u64, Vec<u64>>,
+    protected: Set<u64>,
+    /// Declarations with an attribute, in order: the attribute name to the declarations.
+    attributes: Map<u64, Vec<u64>>,
+    /// Source attrInstance nodes indexed by (declaration name, attribute name).
+    /// Imported extensions have no source syntax in this arena.
+    attribute_syntax: Map<(u64,u64),Vec<u64>> = Map.new(),
+    /// What a failed command has to put back, see command_undo.blood.
+    priv undo: Vec<EnvUndo> = [],
+    /// Constants of an undone attempt, which keep their index.
+    priv dropped: Set<u64> = Set.new(),
+    /// Private constants that `backward.privateInPublic` exported when they were declared.
+    priv exported_private: Set<u64> = Set.new(),
+}
+
+// ------------------------------------------------------------ state
+
+/// Everything the elaborator changes. Each group of fields has one owner, see CONTRACT.md.
+pub struct State {
+    names: Names,
+    terms: Terms,
+    stx: Vec<SyntaxNode>,
+    env: Env,
+    fvars: Vec<LocalDecl>,
+    contexts: Vec<Context>,
+    /// The local context in use. A function that changes it restores it before it returns.
+    ctx: u64,
+    mvars: Vec<MVarDecl>,
+    /// Values of the universe metavariables.
+    level_mvars: Vec<Option<u64>>,
+    /// Metavariables of a smaller depth are read only (Lean's `withNewMCtxDepth`).
+    depth: u64,
+    /// Steps that remain before `Timeout`.
+    fuel: u64,
+    /// The arenas may grow to this many entries before `Timeout`. See `State.entries`.
+    max_entries: u64 = std.u64.MAX,
+    /// The `maxHeartbeats` of the command.
+    heartbeats: u64 = COMMAND_HEARTBEATS,
+    /// Lean's message, when a limit above ended the command. Other limits fail with `Timeout` too.
+    timeout: str = "",
+    /// The private state of each module.
+    parser: ParserState,
+    meta: MetaState,
+    classes: ClassState,
+    scope: ScopeState,
+    terms_elab: TermElabState,
+    tactics: TacticState,
+    matching: MatchState,
+    inductives: InductiveState,
+    modules: ModuleState,
+    dos: DoState,
+}
+
+pub fn State.new() -> State {
+    State {
+        names: Names.new(), terms: Terms.new(), stx: [SyntaxNode { node: .Missing, start: 0, end: 0 }],
+        env: Env {
+            by_name: Map.new(), reducibility: Map.new(), classes: Map.new(), structures: Map.new(),
+            projections: Map.new(), namespaces: Set.new(), aliases: Map.new(), protected: Set.new(),
+            attributes: Map.new(),
+        },
+        fvars: [], contexts: [Context { parent: 0, fvar: 0 }], ctx: 0,
+        mvars: [], level_mvars: [], depth: 0, fuel: 0,
+        parser: ParserState {}, meta: MetaState {}, classes: ClassState {}, scope: ScopeState {},
+        terms_elab: TermElabState {}, tactics: TacticState {}, matching: MatchState {},
+        inductives: InductiveState {}, modules: ModuleState {}, dos: DoState {},
+    }
+}
+
+pub fn State.name(mut s: State, dotted: str) -> u64 { s.names.of(dotted) }
+
+/// This limit protects the stack: most functions over terms are recursive, so a higher term ends the
+/// command. The walks of an unoptimized x64 build fit into half of an 8 MB stack at 1,500 levels and
+/// not at 2,000 (arm64: 2,000 and 4,000). The files of Mathlib that were measured need about 130.
+priv fn max_term_depth() -> u64 { 1500 }
+
+/// The limits of one command.
+pub fn State.start_command(mut s: State) {
+    s.terms.highest = 0
+    s.tactics.inaccessible = 0
+    s.parser.registry.scope = 1
+    s.command_limit(COMMAND_HEARTBEATS)
+}
+
+/// Lean's default for `maxHeartbeats`.
+pub const COMMAND_HEARTBEATS: u64 = 200000
+
+/// Lean counts small allocations, a thousand to a heartbeat. Nothing here is the same number, so a limit
+/// is for work without end, and its size is measured: the default allows 1,000,000 steps and 20,000,000
+/// entries, and the files of Lean and Mathlib that were measured need 921,899 and 7,000,000.
+/// More heartbeats allow more steps, but never more memory.
+pub fn State.command_limit(mut s: State, heartbeats: u64) {
+    let beats = if heartbeats == 0 { 20 * COMMAND_HEARTBEATS } else { std.num.min(heartbeats, 20 * COMMAND_HEARTBEATS) }
+    s.fuel = beats * 5
+    s.max_entries = s.entries() + 20000000
+    s.heartbeats = beats
+    s.timeout = ""
+}
+
+/// Lean's `throwMaxHeartbeat`.
+pub fn lean_timeout(at: str, heartbeats: u64) -> str {
+    "(deterministic) timeout$at, maximum number of heartbeats ($heartbeats) has been reached"
+}
+
+/// The size of everything that a command only adds to. A step may add one entry or thousands, so the
+/// steps alone do not limit memory.
+pub fn State.entries(s: State) -> u64 {
+    s.terms.len() + s.terms.levels.len() + s.fvars.len() + s.contexts.len() + s.mvars.len() + s.level_mvars.len()
+}
+
+pub fn State.tick(mut s: State) fails { ElabError } {
+    if s.fuel == 0 || s.entries() > s.max_entries { s.timeout = lean_timeout("", s.heartbeats); fail .Timeout }
+    if s.terms.highest > max_term_depth() { fail .Depth }
+    s.fuel -= 1
+}
+
+/// A new free variable that is the last one of `s.ctx`. The result is the `FVar` term.
+pub fn State.push_local(mut s: State, move decl: LocalDecl) -> u64 {
+    let id = s.fvars.len()
+    s.fvars.push(decl)
+    s.contexts.push(Context { parent: s.ctx, fvar: id })
+    s.ctx = s.contexts.len() - 1
+    s.terms.mk(.FVar { id })
+}
+
+/// The free variables of a context, oldest first.
+pub fn State.locals(s: State, ctx: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let c = ctx
+    while c != 0 {
+        out.push(s.contexts[c].fvar)
+        c = s.contexts[c].parent
+    }
+    out.reverse()
+    out
+}
+
+/// Add a constant to the elaborator's environment. This does not check it: see `admit`.
+pub fn State.add_const(mut s: State, move info: ConstInfo) -> u64 {
+    // It can be made from an import.
+    info.home = 0
+    s.add_import(move info)
+}
+
+/// Add a constant that keeps its `home`.
+pub fn State.add_import(mut s: State, move info: ConstInfo) -> u64 {
+    let id = s.env.consts.len()
+    s.env.by_name.insert(info.name, id)
+    if scope_private_in_public(mut s) { let _ = s.env.exported_private.insert(info.name) }
+    s.env.consts.push(move info)
+    id
+}
+
+// ------------------------------------------------------------ syntax helpers
+
+pub fn State.stx_node(mut s: State, kind: u64, move args: Vec<u64>, start: u64, end: u64) -> u64 {
+    s.stx.push(SyntaxNode { node: .Node { kind, args: move args }, start, end })
+    s.stx.len() - 1
+}
+
+/// Child `i` of a node, or `Missing` (0).
+pub fn State.stx_arg(s: State, stx: u64, i: u64) -> u64 {
+    if s.stx[stx].node is .Node { args, .. } && i < args.len() { args[i] } else { 0 }
+}
+
+/// The kind of a node, or the anonymous name.
+pub fn State.stx_kind(s: State, stx: u64) -> u64 {
+    if s.stx[stx].node is .Node { kind, .. } { kind } else { 0 }
+}

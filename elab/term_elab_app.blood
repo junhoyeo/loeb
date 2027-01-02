@@ -1,0 +1,560 @@
+namespace loeb.elab
+
+priv fn term_builtin(mut s: State, text: str, levels: Vec<u64>) -> u64 fails { ElabError } {
+    let name = s.name(text)
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("missing builtin: $text") }
+    if s.env.consts[id].params.len() != levels.len() { fail .Unsupported("builtin universe arity: $text") }
+    let list = s.terms.list(levels.clone())
+    s.terms.mk(.Const { name, levels: list })
+}
+
+priv fn term_type_level(mut s: State, ty: u64) -> u64 fails { ElabError } {
+    let sort = infer_type(mut s, ty)?
+    // Callers compare the level with 0, so an assigned universe must not show as a metavariable.
+    let reduced = instantiate_mvars(mut s, whnf(mut s, sort, .SemiReducible)?)?
+    if s.terms.at(reduced) is .Sort { level } { return level }
+    fail .Unsupported("expected a sort")
+}
+
+priv fn term_const(mut s: State, name: u64, univs: Vec<u64>, stx: u64) -> u64 fails { ElabError } {
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("unavailable resolved constant: ${s.names.show(name)}") }
+    if scope_hides_name(mut s, name)? { fail .Message { text: "Unknown constant: ${s.names.show(name)} is not visible in a public scope", pos: s.stx[stx].start } }
+    let arity = s.env.consts[id].params.len()
+    if univs.len() > arity { fail .Message { text: "too many universe levels", pos: s.stx[stx].start } }
+    let us = univs.clone()
+    us.append_move(mk_level_mvars(mut s, arity - us.len())?)
+    let levels = s.terms.list(move us)
+    s.terms.mk(.Const { name, levels })
+}
+
+/// MutualInductive.withAuxDecl: these locals denote families being declared.
+priv fn term_family_local(mut s: State, short: u64, full: u64, ty: u64) -> u64 {
+    let id = s.fvars.len()
+    let x = s.push_local(LocalDecl {name:short,info:.Default,ty,hidden:true})
+    s.terms_elab.family_names.insert(id,full)
+    x
+}
+
+priv fn term_local(mut s: State, name: u64) -> Option<u64> { term_local_name(mut s,name,false) }
+
+priv fn term_local_name(mut s: State, name: u64, skip_aux: bool) -> Option<u64> {
+    let ctx = s.ctx
+    while ctx != 0 {
+        let c = s.contexts[ctx]
+        let d = s.fvars[c.fvar]
+        if s.terms_elab.rec_name is .Some(rec) && s.terms.at(rec.1) is .FVar {id} && id == c.fvar {
+            if !skip_aux && (rec.0 == name || d.name == name || term_rec_matches(s,name,rec.0,d.name)) { return .Some(rec.1) }
+        } else if s.terms_elab.family_names.get_cloned(c.fvar) is .Some(full) {
+            if !skip_aux && (full == name || d.name == name || term_rec_matches(s,name,full,d.name)) { return .Some(s.terms.mk(.FVar {id:c.fvar})) }
+        } else if (!d.hidden || d.visible) && d.name == name { return .Some(s.terms.mk(.FVar { id:c.fvar })) }
+        ctx = c.parent
+    }
+    .None
+}
+
+/// matchAuxRecDecl? of resolveLocalName: a recursive function answers to every suffix of its full
+/// name that contains its short name, or to a name relative to an enclosing namespace.
+priv fn term_rec_matches(s: State, given: u64, full: u64, short: u64) -> bool {
+    let limbs = command_limbs(s.names,full)
+    let given_limbs = command_limbs(s.names,given)
+    if !term_name_suffix(s.names,given_limbs,limbs) { return false }
+    let ns = command_limbs(s.names,s.scope.curr_namespace)
+    let inside = ns.len() <= limbs.len() && (ns.is_empty() || ns[ns.len()-1] == limbs[ns.len()-1])
+    if inside { return term_name_suffix(s.names,command_limbs(s.names,short),given_limbs) }
+    let rest = limbs.len()-given_limbs.len()
+    rest == 0 || (rest <= ns.len() && ns[rest-1] == limbs[rest-1])
+}
+
+/// Both arguments are the prefixes of a name, shortest first.
+priv fn term_name_suffix(ns: Names, suffix: Vec<u64>, name: Vec<u64>) -> bool {
+    if suffix.len() > name.len() { return false }
+    let offset = name.len()-suffix.len()
+    for i in 0..suffix.len() {
+        let same = match (ns.node(suffix[i]),ns.node(name[offset+i])) {
+            (.Str { text:a,.. },.Str { text:b,.. }) => a == b,
+            (.Num { value:a,.. },.Num { value:b,.. }) => a == b,
+            _ => false,
+        }
+        if !same { return false }
+    }
+    true
+}
+
+/// LValResolution.localRec: `base.field` names a declaration that is being defined.
+priv fn term_aux_field(mut s: State, base: u64, field: u64) -> Option<u64> {
+    let visible = command_replace_prefix(mut s.names,base,command_private_name(mut s,0),0) ?? base
+    let full = s.names.append(visible,field)
+    let ctx = s.ctx
+    while ctx != 0 {
+        let c = s.contexts[ctx]
+        let x = s.terms.mk(.FVar {id:c.fvar})
+        if s.terms_elab.rec_name is .Some(rec) && rec.1 == x && rec.0 == full { return .Some(x) }
+        if s.terms_elab.family_names.get_cloned(c.fvar) == .Some(full) { return .Some(x) }
+        ctx = c.parent
+    }
+    .None
+}
+
+/// elabExplicitUnivs
+priv fn term_app_levels(mut s: State, stx: u64) -> Vec<u64> fails { ElabError } {
+    let us: Vec<u64> = []
+    let args = term_children(s, s.stx_arg(stx, 2))
+    let i = 0u64
+    while i < args.len() { us.push(elab_level(mut s, args[i])?); i += 2 }
+    us
+}
+
+priv fn term_head(mut s: State, stx: u64) -> u64 fails { ElabError } {
+    let id = stx
+    let us: Vec<u64> = []
+    if term_kind(s, stx) == "Lean.Parser.Term.explicitUniv" {
+        id = s.stx_arg(stx, 0)
+        us = term_app_levels(mut s, stx)?
+    }
+    if s.terms_elab.preresolved.get_cloned(id) is .Some(target) { return term_const(mut s,target,us,stx)? }
+    if us.is_empty() && s.terms_elab.section_refs.get_cloned(id) is .Some(x) && s.terms.at(x) is .FVar {id:f} && meta_ctx_has(s,s.ctx,f) { return x }
+    if s.stx[id].node is .Ident { name:occurrence,.. } {
+        if term_local(mut s, occurrence) is .Some(x) {
+            if !us.is_empty() { fail .Message { text: "local variable has no universe parameters", pos: s.stx[id].start } }
+            return x
+        }
+        let name = term_id(s,id)?
+        let candidates = resolve_global(mut s, name)?
+        if candidates.len() == 1 && candidates[0].1 == 0 { return term_const(mut s, candidates[0].0, us, stx)? }
+        if candidates.is_empty() {
+            // A private declaration with the name is an error, not a new implicit variable.
+            if scope_exports(s) && scope_only_private(mut s, name)? { fail .Message { text: "unknown identifier: ${s.names.show(name)} (private)", pos: s.stx[id].start } }
+            if s.terms_elab.auto_header {
+                if s.names.parent(name) == 0 {
+                    let relaxed = s.scope.options.get_cloned(s.name("relaxedAutoImplicit")) != Option.Some("false")
+                    if !term_auto_name(s, name, relaxed) {
+                        fail .Message { text: "identifier cannot be automatically bound", pos: s.stx[id].start }
+                    }
+                    s.terms_elab.auto_request = name
+                    fail .Unsupported("restart declaration header")
+                }
+                if s.terms_elab.auto_error.is_none() {
+                    s.terms_elab.auto_error = .Some(.Message { text: "unknown identifier: ${s.names.show(name)}", pos: s.stx[id].start })
+                }
+                return mk_mvar(mut s, term_fresh_type(mut s)?, .Natural, 0)?
+            }
+            if s.terms_elab.auto_bound_levels { fail .Unsupported("auto-bound implicit local") }
+            fail .Message { text: "unknown identifier: ${s.names.show(name)}", pos: s.stx[id].start }
+        }
+        fail .Unsupported("overloaded name or field notation")
+    }
+    elab_term(mut s, id, .None)?
+}
+
+/// resolveLocalName for `x.f` in a macro: the macro scopes belong to the prefix `x`.
+priv fn term_scoped_local(mut s: State, name: u64) -> Option<(u64,Vec<u64>)> {
+    let base = term_erase_scopes(s.names,name)
+    if base == name { return .None }
+    let limbs: Vec<u64> = []
+    let p = name
+    while p != base { limbs.push(p); p = s.names.parent(p) }
+    limbs.reverse()
+    let fields: Vec<u64> = []
+    while s.names.parent(base) != 0 {
+        fields.push(s.names.str(0,s.names.last(base)))
+        base = s.names.parent(base)
+        let scoped = base
+        for limb in limbs { scoped = parser_name_limb(mut s.names,scoped,limb) }
+        if term_local(mut s,scoped) is .Some(x) { fields.reverse(); return .Some((x,move fields)) }
+    }
+    .None
+}
+
+/// The only declaration in the resolutions of a quoted name, if fields follow it.
+priv fn term_scoped_fields(mut s: State, id: u64) -> Option<(u64,Vec<u64>)> fails { ElabError } {
+    let found: Vec<(u64,Vec<u64>)> = []
+    for r in parser_ident_resolutions(s,id) {
+        if r is .Decl { name, fields } { found.push((name,[s.names.str(0,f) for f in fields])) }
+    }
+    if found.len() != 1 || found[0].1.is_empty() { return .None }
+    let .Ident { name, scopes, .. } = s.stx[id].node else { return .None }
+    let prefix = tactic_case_name(s.names,name)
+    while s.names.parent(prefix) != 0 { prefix = s.names.parent(prefix) }
+    for x in s.locals(s.ctx) {
+        if tactic_case_name(s.names,s.fvars[x].name) == prefix { fail .Unsupported("field of a local in a macro") }
+    }
+    .Some(found[0].clone())
+}
+
+priv fn term_application(mut s: State, stx: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let head = stx
+    let args: Vec<u64> = []
+    if term_kind(s, stx) == "Lean.Parser.Term.app" {
+        head = s.stx_arg(stx, 0)
+        args = term_children(s, s.stx_arg(stx, 1))
+    }
+    let explicit = term_kind(s, head) == "Lean.Parser.Term.explicit"
+    if explicit { head = s.stx_arg(head, 1) }
+    let k = term_kind(s, head)
+    if k == "Lean.Parser.Term.proj" || k == "Lean.Parser.Term.pipeProj" {
+        if k == "Lean.Parser.Term.pipeProj" {
+            if s.stx_arg(s.stx_arg(head,3),0) != 0 { fail .Unsupported("piped field with explicit universe levels") }
+            let piped = term_children(s,s.stx_arg(head,4))
+            piped.append_copy(args)
+            args = move piped
+        }
+        let x = elab_term(mut s, s.stx_arg(head, 0), .None)?
+        let field = s.stx_arg(head, 2)
+        if term_kind(s, field) == "fieldIdx" {
+            let i = std.num.parse_u64(term_nat_digits(s, field)?) ?? (fail .Unsupported("oversized projection index"))
+            return term_field(mut s, x, 0, .Some(i), args, expected, explicit, stx)?
+        }
+        // identComponents erases the macro scopes of a field name in a quotation.
+        let name = if s.stx[field].node is .Ident {name:n,..} { term_erase_scopes(s.names,n) } else { term_id(s,field)? }
+        let parts = term_field_components(mut s,name)?
+        return term_fields(mut s,x,parts,args,expected,explicit,stx)?
+    }
+    if k == "choice" { return term_choice(mut s,head,args,expected,explicit,stx)? }
+    if k == "Lean.Parser.Term.explicitUniv" && !s.terms_elab.preresolved.contains(s.stx_arg(head,0)) &&
+        s.stx[s.stx_arg(head,0)].node is .Ident { name, scopes, .. } && scopes.is_empty() && term_local(mut s,name).is_none() {
+        let choices = resolve_global(mut s,name)?
+        if choices.len() > 1 {
+            let univs = term_app_levels(mut s,head)?
+            // mkConsts: one candidate with fewer parameters is an error of the whole term.
+            for c in choices { if c.1 == 0 { let _ = term_const(mut s,c.0,univs,head)? } }
+            let alts = [TermAlt.Name {name:c.0,fields:c.1} for c in choices]
+            return term_overloaded(mut s,alts,TermApp {args,expected,explicit,stx:head,univs})?
+        }
+    }
+    if !s.terms_elab.preresolved.contains(head) && s.stx[head].node is .Ident { name, .. } && s.names.parent(name) == 0 && term_local(mut s, name).is_none() {
+        let choices = resolve_global(mut s, name)?
+        if choices.len() > 1 {
+            let alts = [TermAlt.Name {name:c.0,fields:c.1} for c in choices]
+            return term_overloaded(mut s,alts,TermApp {args,expected,explicit,stx:head})?
+        }
+    }
+    if !s.terms_elab.preresolved.contains(head) && s.stx[head].node is .Ident { name, scopes, .. } &&
+        scopes.is_empty() && s.names.parent(name) != 0 && term_local(mut s, name).is_none() {
+        let choices = resolve_global(mut s,name)?
+        let global_suffix = if choices.is_empty() { std.u64.MAX } else { term_field_components(mut s,choices[0].1)?.len() }
+        let prefix = name
+        let rev: Vec<u64> = []
+        while s.names.parent(prefix) != 0 {
+            rev.push(s.names.str(0,s.names.last(prefix)))
+            prefix = s.names.parent(prefix)
+            if term_local_name(mut s,prefix,rev.len() > global_suffix) is .Some(x) {
+                rev.reverse()
+                return term_fields(mut s,x,rev,args,expected,explicit,stx)?
+            }
+        }
+        if choices.len() > 1 {
+            let alts = [TermAlt.Name {name:c.0,fields:c.1} for c in choices]
+            return term_overloaded(mut s,alts,TermApp {args,expected,explicit,stx:head})?
+        }
+        if choices.len() == 1 && choices[0].1 != 0 {
+            let x = term_const(mut s,choices[0].0,[],stx)?
+            let fields = term_field_components(mut s,choices[0].1)?
+            return term_fields(mut s,x,fields,args,expected,explicit,stx)?
+        }
+    }
+    if s.stx[head].node is .Ident { name, scopes, .. } && !scopes.is_empty() && term_local(mut s,name).is_none() {
+        if s.terms_elab.section_fields.get_cloned(head) is .Some(found) && s.terms.at(found.0) is .FVar {id:f} && meta_ctx_has(s,s.ctx,f) {
+            return term_fields(mut s,found.0,found.1,args,expected,explicit,stx)?
+        }
+        if term_scoped_local(mut s,name) is .Some(found) { return term_fields(mut s,found.0,found.1,args,expected,explicit,stx)? }
+        if term_scoped_fields(mut s,head)? is .Some(found) {
+            return term_fields(mut s,term_const(mut s,found.0,[],stx)?,found.1,args,expected,explicit,stx)?
+        }
+    }
+    if explicit && !(s.stx[head].node is .Ident { .. }) &&
+        k != "Lean.Parser.Term.explicitUniv" && k != "Lean.Parser.Term.dotIdent" {
+        // elabExplicit: here `@` only disables implicit lambdas.
+        let old = s.terms_elab.no_implicit_at
+        defer s.terms_elab.no_implicit_at = old
+        s.terms_elab.no_implicit_at = .Some(head)
+        if args.is_empty() { return elab_term(mut s,head,expected)? }
+        return term_apply(mut s,elab_term(mut s,head,.None)?,args,expected,false)?
+    }
+    let f = if k == "Lean.Parser.Term.dotIdent" { term_dotted(mut s, head, expected)? } else { term_head(mut s, head)? }
+    term_apply(mut s, f, args, expected, explicit)?
+}
+
+priv fn term_arg_domain(mut s: State, t: u64) -> u64 {
+    let dom = t
+    while s.terms.at(dom) is .App { fun, arg } {
+        if s.terms.at(fun) is .Const { name, .. } && (name == s.name("outParam") || name == s.name("semiOutParam")) {
+            dom = arg
+        } else if s.terms.at(fun) is .App { fun: ctor, arg: ty } && s.terms.at(ctor) is .Const { name, .. } &&
+            (name == s.name("optParam") || name == s.name("autoParam")) { dom = ty }
+        else { break }
+    }
+    dom
+}
+
+priv fn term_default(ts: Terms, ty: u64, opt: u64, auto: u64) -> (bool, Option<u64>) {
+    if ts.at(ty) is .App { fun, arg } && ts.at(fun) is .App { fun: ctor, .. } &&
+        ts.at(ctor) is .Const { name, .. } {
+        if name == opt { return (false, .Some(arg)) }
+        if name == auto { return (true, .Some(arg)) }
+    }
+    (false, .None)
+}
+
+priv fn term_has_defaults(ts: Terms, tail: u64, opt: u64, auto: u64) -> bool {
+    let t = tail
+    while ts.at(t) is .Pi { ty, body, .. } {
+        if term_default(ts, ty, opt, auto).1.is_some() { return true }
+        t = body
+    }
+    false
+}
+
+/// Lean's getResultingTypeCore?: the type of the application when the rest needs no elaboration.
+priv fn term_result_type(mut s: State, fun_ty: u64, count: u64, named: Map<u64,u64>, explicit: bool, ellipsis: bool,
+        opt: u64, auto: u64) -> Option<u64> fails { ElabError } {
+    let original = s.ctx
+    defer s.ctx = original
+    let n = count
+    let names = named.clone()
+    let t = fun_ty
+    loop {
+        let w = if s.terms.at(t) is .Pi || s.terms.facts_of(t).loose != 0 { t } else { whnf(mut s,t,.SemiReducible)? }
+        let .Pi { name, info, ty, body } = s.terms.at(w) else {
+            if n > 0 || !names.is_empty() { return .None }
+            break
+        }
+        if names.remove(name).is_some() { t = body; continue }
+        if !explicit && info == .StrictImplicit && n == 0 && names.is_empty() { break }
+        if !explicit && info != .Default { t = body; continue }
+        if n > 0 { n -= 1; t = body; continue }
+        if ellipsis || (!explicit && term_default(s.terms,ty,opt,auto).1.is_some()) { t = body; continue }
+        if s.terms.facts_of(w).loose != 0 { return .None }
+        if !names.is_empty() {
+            let x = s.push_local(LocalDecl {name,info:.Default,ty,hidden:true})
+            if !term_named_depends(mut s,body,x,names,opt,auto)? { return .None }
+            t = body
+            continue
+        }
+        if !explicit && term_has_defaults(s.terms,w,opt,auto) { return .None }
+        break
+    }
+    if s.terms.facts_of(t).loose == 0 { .Some(t) } else { .None }
+}
+
+/// Lean's findNamedArgDependsOn?. A named parameter can be behind a definition that unfolds to a
+/// function type, as in `r ≤ s` for relations.
+priv fn term_named_depends(mut s: State, body: u64, x: u64, named: Map<u64,u64>, opt: u64, auto: u64) -> bool fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let tail = s.terms.instantiate(body, [x])
+    let names = named.clone()
+    loop {
+        if !(s.terms.at(tail) is .Pi) { tail = whnf(mut s,tail,.SemiReducible)? }
+        let .Pi { name, info, ty, body: rest } = s.terms.at(tail) else { break }
+        if names.remove(name).is_some() {
+            let args = s.terms.args(ty)
+            let dom = if term_default(s.terms, ty, opt, auto).1.is_some() { args[0] } else { ty }
+            if s.terms.abstract_over(dom, [x]) != dom { return true }
+        }
+        tail = s.terms.instantiate(rest,[s.push_local(LocalDecl { name, info, ty, hidden: true })])
+    }
+    false
+}
+
+priv fn term_apply(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, explicit: bool) -> u64 fails { ElabError } {
+    if args.is_empty() && !explicit && !s.matching.in_pattern && s.terms_elab.no_implicit_at.is_none() &&
+        s.terms_elab.lifted_at == 0 && expected is .Some(e) && !term_mvar_app(mut s, infer_type(mut s, f)?)? {
+        if s.terms.at(whnf(mut s, e, .SemiReducible)?) is .Pi { info, .. } && (info == .Implicit || info == .InstImplicit) {
+            let original = s.ctx
+            defer s.ctx = original
+            let xs: Vec<u64> = []
+            let body_ty = term_implicit_binders(mut s, e, mut xs)?
+            let body = term_app_args(mut s, f, [], .Some(body_ty), false, true)?
+            return mk_lambda(mut s, xs, body)?
+        }
+    }
+    term_app_args(mut s,f,args,expected,explicit,true)?
+}
+
+/// The name of a named argument. Lean erases the macro scopes of a written one. The receiver that
+/// field notation passes has no parenthesis in its node and the exact name of the parameter.
+priv fn term_arg_name(s: State, arg: u64) -> u64 fails { ElabError } {
+    let name = term_binder_id(s, s.stx_arg(arg, 1))?
+    if s.stx_arg(arg, 0) == 0 { name } else { term_erase_scopes(s.names, name) }
+}
+
+/// Lean's elabAppArgs. `out_support` is resultIsOutParamSupport.
+priv fn term_app_args(mut s: State, f: u64, args: Vec<u64>, expected: Option<u64>, explicit: bool, out_support: bool) -> u64 fails { ElabError } {
+    let original = s.ctx
+    defer s.ctx = original
+    let positional: Vec<u64> = []
+    let named: Map<u64, u64> = Map.new()
+    let ellipsis = !args.is_empty() && term_kind(s,args[args.len()-1]) == "Lean.Parser.Term.ellipsis"
+    let count = if ellipsis { args.len()-1 } else { args.len() }
+    for j in 0..count {
+        let arg = args[j]
+        if term_kind(s, arg) == "Lean.Parser.Term.namedArgument" {
+            let name = term_arg_name(s, arg)?
+            if named.contains(name) { fail .Message { text: "duplicate named argument", pos: s.stx[arg].start } }
+            named.insert(name, s.stx_arg(arg, 3))
+        } else { positional.push(arg) }
+    }
+    let opt = s.name("optParam")
+    let auto = s.name("autoParam")
+    let i = 0u64
+    let eta: Vec<u64> = []
+    let inst_goals: Vec<u64> = []
+    let out: Option<u64> = .None
+    let result = f
+    let ty = instantiate_mvars(mut s,infer_type(mut s,f)?)?
+    if !args.is_empty() { term_postpone_mvar(mut s,ty)? }
+    let watch_out = out_support && !explicit && find_const(mut s,s.name("Lean.Internal.coeM"))?.is_some()
+    let propagate = expected.is_some()
+    if s.terms.at(s.terms.head(f)) is .Const { name, .. } {
+        let no_expected = s.name("elab_without_expected_type")
+        let elim = s.name("elab_as_elim")
+        if s.env.attributes.get_view(no_expected) is .Some(entries) && entries.contains(name) { propagate = false }
+        if !explicit && !ellipsis && s.terms.at(f) is .Const { .. } {
+            let tagged = s.env.attributes.get_view(elim) is .Some(entries) && entries.contains(name)
+            let recursor = find_const(mut s, name)? is .Some(id) && s.env.consts[id].kind is .Recursor { .. }
+            let aux = s.env.attributes.get_view(s.name("Lean.auxRecExt")) is .Some(entries) && entries.contains(name)
+            let short = s.names.last(name)
+            let auxiliary_elim = aux && (short == "casesOn" || short == "recOn" || short == "brecOn" ||
+                short.starts_with("casesOn_") || short.starts_with("recOn_") || short.starts_with("brecOn_"))
+            if tagged || recursor || auxiliary_elim {
+                if term_elim(mut s, f, ty, positional, named, expected)? is .Some(v) { return v }
+            }
+        }
+    }
+    loop {
+        let reduced = whnf(mut s, ty, .SemiReducible)?
+        let .Pi { name, info, ty: dom, body } = s.terms.at(reduced) else {
+            if i == positional.len() && named.is_empty() { break }
+            // synthesizePendingAndNormalizeFunType
+            term_try_instances(mut s,mut inst_goals)?
+            term_synth(mut s,std.num.min(s.terms_elab.synth_floor,s.terms_elab.pending.len()),.Light)?
+            ty = instantiate_mvars(mut s,ty)?
+            if s.terms.at(whnf(mut s,ty,.SemiReducible)?) is .Pi { continue }
+            result = term_coerce(mut s,result,.Function,if i < positional.len() { positional[i] } else { args[0] })?
+            ty = infer_type(mut s, result)?
+            continue
+        }
+        let next: Option<u64> = if named.get_cloned(name) is .Some(arg) { .Some(arg) }
+            else if (explicit || info == .Default) && i < positional.len() { .Some(positional[i]) } else { .None }
+        if next.is_none() && !explicit && info == .StrictImplicit && i == positional.len() && named.is_empty() { break }
+        let domain = term_arg_domain(mut s, dom)
+        let v = if next is .Some(arg) {
+            let kind = term_kind(s, arg)
+            let by_name = named.contains(name)
+            if !by_name && explicit && info == .InstImplicit && kind == "Lean.Parser.Term.hole" {
+                i += 1
+                term_app_instance(mut s, domain, mut inst_goals)?
+            } else {
+                if propagate && !s.terms_elab.references.contains(arg) && eta.is_empty() && expected is .Some(e) && kind != "Lean.Parser.Term.hole" &&
+                    kind != "Lean.Parser.Term.syntheticHole" && kind != "Lean.Parser.Term.byTactic" {
+                    if s.terms.at(instantiate_mvars(mut s,e)?) is .Sort { level: 0 } { propagate = false }
+                    else if term_result_type(mut s,instantiate_mvars(mut s,reduced)?,positional.len()-i,named,explicit,ellipsis,opt,auto)? is .Some(ret) {
+                        term_try_instances(mut s,mut inst_goals)?
+                        if is_def_eq(mut s, e, ret, .SemiReducible)? { propagate = false }
+                    }
+                }
+                if by_name { let _ = named.remove(name) } else { i += 1 }
+                term_checked(mut s, arg, .Some(domain))?
+            }
+        } else if !explicit && info == .InstImplicit { term_app_instance(mut s, domain, mut inst_goals)? }
+        else if !explicit && info != .Default {
+            let m = mk_mvar(mut s, domain, .Natural, 0)?
+            if watch_out && out.is_none() && term_result_out(s, body) {
+                propagate = false
+                out = .Some(m)
+            }
+            m
+        } else {
+            let (tactic, default_value) = term_default(s.terms, dom, opt, auto)
+            // In a pattern `..` makes a hole even of an argument with a default value.
+            if !explicit && !(ellipsis && s.matching.in_pattern) && default_value is .Some(d) { if tactic { term_auto_arg(mut s, domain, d)? } else { d } } else if ellipsis { mk_mvar(mut s,domain,.Natural,0)? } else {
+                if named.is_empty() && (explicit || !term_has_defaults(s.terms, body, opt, auto)) { break }
+                let ctx = s.ctx
+                let x = s.push_local(LocalDecl { name, info: .Default, ty: domain, hidden: true })
+                if !named.is_empty() && term_named_depends(mut s, body, x, named, opt, auto)? {
+                    s.ctx = ctx
+                    mk_mvar(mut s, domain, .Natural, 0)?
+                } else {
+                    eta.push(x)
+                    x
+                }
+            }
+        }
+        result = s.terms.mk(.App { fun: result, arg: v })
+        ty = meta_instantiate_beta(mut s.terms,body,[v])
+    }
+    if !eta.is_empty() { result = mk_lambda(mut s, eta, result)? }
+    let inferred = instantiate_mvars(mut s,infer_type(mut s,result)?)?
+    if out is .Some(m) {
+        term_synth_app_instances(mut s,inst_goals)?
+        if s.terms.at(m) is .MVar { id } && s.mvars[id].value.is_none() && instantiate_mvars(mut s,inferred)? == m { term_synth_defaults(mut s)? }
+        return result
+    }
+    if expected is .Some(e) {
+        term_try_instances(mut s,mut inst_goals)?
+        let _ = is_def_eq(mut s,e,inferred,.SemiReducible)?
+    }
+    term_synth_app_instances(mut s,inst_goals)?
+    result
+}
+
+/// Lean's synthesizeAppInstMVars: goals that stay blocked are registered after those of the arguments.
+priv fn term_synth_app_instances(mut s: State, goals: Vec<u64>) fails { ElabError } {
+    for g in goals { if !term_synth_instance(mut s,g)? { term_register(mut s,g,.Instance)? } }
+}
+
+/// Lean's trySynthesizeAppInstMVars.
+priv fn term_try_instances(mut s: State, mut goals: Vec<u64>) fails { ElabError } {
+    let rest: Vec<u64> = []
+    for g in goals {
+        let cls = instantiate_mvars(mut s,infer_type(mut s,g)?)?
+        let done = !(s.terms.at(cls) is .MVar) && (try { term_synth_instance(mut s,g)? } catch { ElabError.Message {..} => false, _ => ? })
+        if !done { rest.push(g) }
+    }
+    goals = move rest
+}
+
+priv fn term_app_instance(mut s: State, dom: u64, mut goals: Vec<u64>) -> u64 fails { ElabError } {
+    let x = mk_mvar(mut s,dom,.Synthetic,0)?
+    goals.push(x)
+    x
+}
+
+priv fn term_result_out(s: State, tail: u64) -> bool {
+    let i = 0u64
+    let t = tail
+    let found = false
+    while s.terms.at(t) is .Pi { ty, body, info, .. } {
+        if info == .InstImplicit && s.terms.at(s.terms.head(ty)) is .Const { name, .. } &&
+            s.env.classes.get_view(name) is .Some(outputs) {
+            let args = s.terms.args(ty)
+            for pos in outputs {
+                if pos < args.len() && s.terms.at(args[pos]) is .BVar { index } && index == i { found = true }
+            }
+        }
+        i += 1
+        t = body
+    }
+    found && s.terms.at(t) is .BVar { index } && index == i
+}
+
+priv fn term_fields(mut s: State, receiver: u64, fields: Vec<u64>, args: Vec<u64>, expected: Option<u64>,
+        explicit: bool, stx: u64) -> u64 fails { ElabError } {
+    let x = receiver
+    if fields.is_empty() { fail .Unsupported("empty field path") }
+    let last = fields.len()-1
+    for i in 0..last { x = term_field(mut s,x,fields[i],.None,[],.None,false,stx)? }
+    term_field(mut s,x,fields[last],.None,args,expected,explicit,stx)?
+}
+
+priv fn term_field_components(mut s: State, name: u64) -> Vec<u64> fails { ElabError } {
+    let fields: Vec<u64> = []
+    let n = name
+    while n != 0 {
+        let .Str { parent,.. } = s.names.node(n) else { fail .Unsupported("numeric limb in named projection") }
+        fields.push(s.names.str(0,s.names.last(n)))
+        n = parent
+    }
+    fields.reverse()
+    fields
+}

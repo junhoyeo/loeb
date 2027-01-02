@@ -1,0 +1,114 @@
+namespace loeb.elab
+
+/// Lean's `derivingHandlersRef`: the classes with a handler in the files `derive_*.blood`.
+priv fn derive_has_handler(s: State, class: u64) -> bool {
+    match s.names.show(class) { "Lean.ToJson" | "Lean.FromJson" | "Hashable" | "Repr" | "Ord" | "TypeName" | "Nonempty" | "Lean.Server.RpcEncodable" | "Lean.ToExpr" => true, _ => false }
+}
+
+/// Run the handler of one class for one inductive type, and elaborate its commands. Every new
+/// constant is in `added`, so that the caller can undo all of them.
+priv fn derive_run(mut s: State, target: u64, class: u64, mut added: Set<u64>) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    s.ctx = 0
+    let levels = s.terms_elab.level_names.clone()
+    defer s.terms_elab.level_names = levels
+    s.terms_elab.level_names = s.scope.universes.clone()
+    let label = s.names.show(class)
+    let expose = s.scope.expose
+    defer s.scope.expose = expose
+    if label != "Lean.ToJson" && label != "Lean.FromJson" && label != "TypeName" && label != "Lean.Server.RpcEncodable" && label != "Lean.ToExpr" {
+        derive_without_expose(mut s, target)?
+    }
+    let option = s.name("match.ignoreUnusedAlts")
+    // The universe levels of ToExpr are bound automatically.
+    let auto = s.name("autoImplicit")
+    let options = s.scope.options.clone()
+    defer s.scope.options = options
+    if label == "BEq" || label == "Ord" { s.scope.options.insert(option, "true") }
+    if label == "Lean.ToExpr" { s.scope.options.insert(auto, "true") }
+    let base = s.env.consts.len()
+    defer for i in base..s.env.consts.len() {
+        let n = s.env.consts[i].name
+        if !module_has(s,n) { let _ = added.insert(n) }
+    }
+    let cmds: Vec<u64> = match label {
+        "Lean.ToJson" => derive_to_json(mut s, target)?,
+        "Lean.FromJson" => derive_from_json(mut s, target)?,
+        "Hashable" => derive_hashable(mut s, target)?,
+        "Repr" => derive_repr(mut s, target)?,
+        "Nonempty" => derive_nonempty(mut s, target)?,
+        "Ord" => derive_ord(mut s, target)?,
+        "TypeName" => derive_type_name(mut s, target)?,
+        "Lean.Server.RpcEncodable" => derive_rpc(mut s, target)?,
+        "Lean.ToExpr" => derive_to_expr(mut s, target)?,
+        "DecidableEq" => {
+            let t = derive_type(mut s, target)?
+            if derive_is_enum(mut s, t)? { derive_enum_dec_eq(mut s, t)? } else { derive_equality(mut s, target, true)? }
+        },
+        "BEq" => {
+            let t = derive_type(mut s, target)?
+            if derive_is_enum(mut s, t)? { derive_enum_binary(mut s, t, false)? } else { derive_equality(mut s, target, false)? }
+        },
+        _ => fail .Unsupported("deriving $label"),
+    }
+    // The binders of Nat.decEq are borrowed (`@& Nat`). Lean's key for matchers has that annotation,
+    // so the matcher of this command and those of `decEq` are never shared.
+    let borrowed = label == "BEq" && derive_is_linear(mut s, "beq", derive_type(mut s, target)?)
+    let shared = if borrowed { std.mem.replace(mut s.matching.by_value, Map.new()) } else { Map.new() }
+    defer if borrowed { s.matching.by_value = shared }
+    for cmd in cmds {
+        // expandMutualPreamble moves the option of BEq and Ord out of the block: one macro, the list
+        // of its result, `section`, `set_option` and `end` more, and the block again.
+        let preamble = (label == "BEq" || label == "Ord") && term_kind(s, cmd) == "Lean.Parser.Command.mutual"
+        s.terms_elab.next_macro_scope += derive_command_scopes(s, cmd) + if preamble { 6 } else { 0 }
+        // A block with one definition means the same as the definition alone.
+        let block = if term_kind(s, cmd) == "Lean.Parser.Command.mutual" { term_children(s, s.stx_arg(cmd, 1)) } else { [] }
+        elab_command(mut s, if block.len() == 1 { block[0] } else { cmd })?
+    }
+    // `attribute [method_specs] inst`, which has no other effect here
+    if label == "BEq" || label == "Ord" {
+        let t = derive_type(mut s, target)?
+        let enumeration = derive_is_enum(mut s, t)?
+        let partial = t.nested || t.all.len() > 1 || (t.recursive && label == "Ord")
+        if (label == "BEq" || !enumeration) && !partial { s.terms_elab.next_macro_scope += 1 }
+    }
+}
+
+/// The macro scopes that Lean's `elabCommand` takes around a generated command, apart from those of
+/// its declarations, which have a counter of their own. It takes one for the command, and one for
+/// every macro of the syntax kind up to the first that applies: expandMutualPreamble,
+/// expandMutualElement and expandMutualNamespace, or expandDefContract and
+/// expandNamespacedDeclaration. The last of each turns a qualified name into `namespace`, the
+/// command again and `end`, for a single declaration with one more command that ends local scopes,
+/// and Lean elaborates this list as one more command.
+priv fn derive_command_scopes(s: State, cmd: u64) -> u64 {
+    let kind = term_kind(s, cmd)
+    let mutual = kind == "Lean.Parser.Command.mutual"
+    let own = if mutual { 4u64 } else if kind == "Lean.Parser.Command.declaration" { 3 } else { 1 }
+    // `variable .. in`: one macro, the list of its five commands, and the declaration inside.
+    if kind == "Lean.Parser.Command.in" { return 7 + derive_command_scopes(s, s.stx_arg(cmd, 2)) }
+    let first = if mutual { s.stx_arg(s.stx_arg(cmd, 1), 0) } else { cmd }
+    let decl = s.stx_arg(first, 1)
+    let id = s.stx_arg(s.stx_arg(decl, 1), 0)
+    let qualified = own != 1 && term_kind(s, decl) != "Lean.Parser.Command.instance" &&
+        s.stx[id].node is .Ident { name, .. } && s.names.parent(term_erase_scopes(s.names, name)) != 0
+    if !qualified { own } else if mutual { 2 * own + 3 } else { 2 * own + 4 }
+}
+
+/// `withoutExposeFromCtors`, until the caller restores the scope.
+priv fn derive_without_expose(mut s: State, target: u64) fails { ElabError } {
+    if !derive_private_ctors(mut s, target)? { return }
+    if s.scope.expose && command_project(s.names, target) != s.name("_private") {
+        let name = s.names.show(target)
+        fail .Message { text: "cannot use `deriving ... @[expose]` with `$name` as it has one or more private constructors", pos: 0 }
+    }
+    s.scope.expose = false
+}
+
+priv fn derive_private_ctors(mut s: State, target: u64) -> bool fails { ElabError } {
+    for n in derive_type(mut s, target)?.all {
+        for c in derive_type(mut s, n)?.ctors { if command_project(s.names, c) == s.name("_private") { return true } }
+    }
+    false
+}

@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / "site"
 HEIGHT = 160
+# The version that bench/lean/results.json measures. Change it together with the results.
+VERSION = "0.1.1"
 ARROW = ('<svg class="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" '
          'stroke-linecap="square" aria-hidden="true"><path d="M2.25 9.75 9.5 2.5M4.25 2.25H9.75V7.75"/></svg>')
 TABS = [("vs-kernel", "kernel"), ("vs-size", "proof size"), ("vs-command", "command"), ("vs-memory", "memory")]
@@ -60,7 +62,7 @@ def comparison(theorems, unit, word, show, show_total, label):
     ends = [f"{b / a:.1f}×" for a, b, _ in (pairs[0], pairs[-1])]
     legend = (f'<p class="legend"><span>{ends[0]}</span><span>each column is one theorem. red is Löb, the full height is '
               f"Lean.</span><span>{ends[1]}</span></p>")
-    rows = [(html.escape(name.replace("Mathlib.Tactic.", "")), a, b, 1, show)
+    rows = [(html.escape(name.replace("Mathlib.Tactic.", "")).replace(".", ".<wbr>"), a, b, 1, show)
             for a, b, name in (pairs[0], pairs[len(pairs) // 2], pairs[-1])]
     rows.append((f"all {len(pairs)} together", sum(p[0] for p in pairs), sum(p[1] for p in pairs), 1, show_total))
     return chart + legend + table("theorem", rows, word)
@@ -98,6 +100,7 @@ def section(result):
 <div class="rail"><h2>faster than Lean</h2>
 <p>every Mathlib theorem that Löb can load, checked by Löb and by the kernel of Lean {result["lean"]}.</p>
 <p>that is {count} of the {result["scanned"]:,} theorems in 12 modules. the others need features that Löb does not have yet.</p>
+<p>measured with version {VERSION}.</p>
 <a class="more" href="/compatibility#bench">how it was measured {ARROW}</a></div>
 <div class="body">
 <div class="tabs" role="tablist" aria-label="Comparisons with Lean" hidden>{tabs}</div><div class="pages">

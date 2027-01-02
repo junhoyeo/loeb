@@ -1,0 +1,203 @@
+namespace loeb.rt
+
+// Functions of Lean's library that the start of the runtime calls most, in Blood. `ir_decl` binds one of
+// them only when its compiled declaration has the expected types. Lean's own code stays callable
+// under a second name, and does every step that is not the plain case.
+
+priv const NATIVE_OP: u64 = LEAN_OP+4096
+
+/// The operation, the types of the parameters and the type of the result.
+priv fn native_function(name: str) -> Option<(u64,Vec<u64>,u64)> {
+    match name {
+        "WellFounded.opaqueFix₃._at_.Lean.finalizeImport.spec_15._redArg" => .Some((NATIVE_OP,[7,8,7,7,8,7,13],7)),
+        "_private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.Lean.finalizeImport.spec_13" => .Some((NATIVE_OP+1,[7,5,5,7,13],7)),
+        "_private.Init.Data.Array.Basic.0.Array.insertIdx.loop._redArg" => .Some((NATIVE_OP+2,[8,7,8],7)),
+        "_private.Lean.Data.Name.0.Lean.Name.quickCmpImpl" => .Some((NATIVE_OP+3,[8,8],1)),
+        "_private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_._private.Lean.Environment.0.Lean.setImportedEntries.spec_1" => .Some((NATIVE_OP+4,[7,8,7,7,5,5,7,13],7)),
+        "List.foldlM._at_.Lean.Parser.addParserTokens.spec_0" => .Some((NATIVE_OP+5,[7,8],7)),
+        _ => .None,
+    }
+}
+
+priv fn native_original(mut vm: Vm, name: u64) -> u64 { vm.ir.names.str(name,"_loeb_original") }
+
+priv fn native_bind(mut vm: Vm, name: u64, mut d: IrDecl) {
+    if vm.ir.plain || d.ext.is_some() { return }
+    let last = vm.ir.names.last(name)
+    if !(last.starts_with("_lam_") || last.starts_with("spec_") || last == "_redArg" || last == "quickCmpImpl") { return }
+    let shown = vm.ir.names.show(name)
+    let known = native_function(shown)
+    if known.is_none() { known = delayed_function(shown) }
+    let .Some((op,types,result)) = known else { return }
+    if d.types != types || d.result != result { return }
+    let original = native_original(mut vm,name)
+    vm.ir.decls.insert(original,IrDecl { params:d.params.clone(),types:d.types.clone(),result,body:d.body,image:d.image,ext:.None })
+    d.ext = .Some(op)
+}
+
+priv fn native_call(mut vm: Vm, id: u64, args: [Value]) -> Value fails { RtError } {
+    match id-NATIVE_OP {
+        0 => native_constants(mut vm,args)?,
+        1 => native_public(mut vm,args)?,
+        2 => native_shift(mut vm,args)?,
+        3 => .Bits(native_name_cmp(vm,args[0],args[1])?),
+        4 => native_entries(mut vm,args)?,
+        5 => native_tokens(mut vm,args)?,
+        _ => fail .Panic,
+    }
+}
+
+/// The bucket of a name in a hash map with `n` buckets: Lean's `mkIdx`.
+priv fn native_bucket(vm: Vm, name: Value, n: u64) -> u64 fails { RtError } {
+    let h = if name == .Tagged(0) { 1723 } else { vm.scalar(name,2,0,8)? }
+    let fold = h ^ (h >> 32)
+    if n == 0 { fail .Panic }
+    (fold ^ (fold >> 16)) & (n-1)
+}
+
+/// `Array.insertIdx.loop i as j` moves item `j` down to `i` by swaps.
+priv fn native_shift(mut vm: Vm, args: [Value]) -> Value fails { RtError } {
+    let original = native_original(mut vm,vm.last_function)
+    if !(args[0] is .Tagged { .. }) || !(args[2] is .Tagged { .. }) { return vm.call(original,args.to_vec())? }
+    let to = extern_index(args[0])
+    let j = extern_index(args[2])
+    if to >= j { return args[1] }
+    if j >= vm.count(args[1])? { fail .Panic }
+    let arr = extern_exclusive_array(mut vm,args[1],false)?
+    let slot = vm.object_id(arr)?
+    let aidx = arr_idx(slot)
+    if aidx < vm.arrays.len() {
+        let v = vm.arrays[aidx].items[j]
+        while j > to { vm.arrays[aidx].items[j] = vm.arrays[aidx].items[j-1]; j -= 1 }
+        vm.arrays[aidx].items[to] = v
+        return arr
+    }
+    let obj = std.mem.replace(mut vm.heap[slot].obj,Object.Dead)
+    let .Array { items } = move obj else { fail .Panic }
+    let v = items[j]
+    while j > to { items[j] = items[j-1]; j -= 1 }
+    items[to] = v
+    vm.heap[slot].obj = .Array { items:move items }
+    arr
+}
+
+/// `Name.quickCmp`: by hash, then by the limbs from the last one. 0, 1, 2 are lt, eq, gt.
+priv fn native_name_cmp(vm: Vm, a: Value, b: Value) -> u64 fails { RtError } {
+    if a == b { return 1 }
+    let h = if a == .Tagged(0) { 1723 } else { vm.scalar(a,2,0,8)? }
+    let k = if b == .Tagged(0) { 1723 } else { vm.scalar(b,2,0,8)? }
+    if h != k { return if h < k { 0 } else { 2 } }
+    let x = a
+    let y = b
+    while x != .Tagged(0) && y != .Tagged(0) {
+        let t = vm.tag(x)?
+        if t != vm.tag(y)? { return if t < vm.tag(y)? { 0 } else { 2 } }
+        let u = vm.field(x,1)?
+        let v = vm.field(y,1)?
+        let c = if t == 1 { vm.text(u)?.cmp(vm.text(v)?) } else { extern_nat(vm,u)?.cmp(extern_nat(vm,v)?) }
+        if c is .Less { return 0 }
+        if c is .Greater { return 2 }
+        x = vm.field(x,0)?
+        y = vm.field(y,0)?
+    }
+    if x == y { 1 } else if x == .Tagged(0) { 0 } else { 2 }
+}
+
+/// `for (extName, entries) in mod.entries` of `setImportedEntries`: put the entries of module
+/// `index` into the state of their extension.
+priv fn native_entries(mut vm: Vm, args: [Value]) -> Value fails { RtError } {
+    let original = native_original(mut vm,vm.last_function)
+    let (table,index,exts,rows,states) = (args[0],args[1],args[2],args[3],args[6])
+    let end = extern_bits(args[4])?
+    let i = extern_bits(args[5])?
+    while i < end {
+        if !native_entry(mut vm,table,index,exts,vm.item(rows,i)?,states)? {
+            vm.inc(index,1)?
+            let out = vm.call(original,[table,index,exts,rows,.Bits(i+1),.Bits(i),states,.Tagged(0)])?
+            if vm.tag(out)? != 0 { vm.dec(index,1)?; return out }
+            states = expr_copy(mut vm,vm.field(out,0)?)?
+            vm.dec(out,1)?
+        }
+        i += 1
+    }
+    vm.dec(index,1)?
+    vm.ctor(0,[states],0)?
+}
+
+/// The result is false, and nothing has changed, when an object on the way has other owners.
+priv fn native_entry(mut vm: Vm, table: Value, index: Value, exts: Value, row: Value, states: Value) -> bool fails { RtError } {
+    let name = vm.field(row,0)?
+    let buckets = vm.field(table,1)?
+    let l = vm.item(buckets,native_bucket(vm,name,vm.count(buckets)?)?)?
+    while l != .Tagged(0) && !extern_name_eq(vm,vm.field(l,0)?,name)? { l = vm.field(l,2)? }
+    if l == .Tagged(0) { return true }
+    let .Tagged { n:ext } = vm.field(l,1)? else { return false }
+    if ext >= vm.count(exts)? { return false }
+    let .Tagged { n:place } = vm.field(vm.field(vm.item(exts,ext)?,0)?,0)? else { return false }
+    let .Tagged { n:at } = index else { return false }
+    if !vm.exclusive(states)? || place >= vm.count(states)? { return false }
+    let state = vm.item(states,place)?
+    if !vm.exclusive(state)? { return false }
+    let all = vm.field(state,0)?
+    if !vm.exclusive(all)? || at >= vm.count(all)? { return false }
+    let new = vm.field(row,1)?
+    vm.inc(new,1)?
+    let slot = vm.object_id(all)?
+    let aidx = arr_idx(slot)
+    if aidx < vm.arrays.len() {
+        let old = vm.arrays[aidx].items[at]
+        vm.arrays[aidx].items[at] = aot_obj(new)?
+        dec_obj(mut vm, old, 1)?
+        return true
+    }
+    let obj = std.mem.replace(mut vm.heap[slot].obj,Object.Dead)
+    let .Array { items } = move obj else { fail .Panic }
+    let old = items[at]
+    items[at] = new
+    vm.heap[slot].obj = .Array { items:move items }
+    vm.dec(old,1)?
+    true
+}
+
+/// `newTokens.foldlM addTokenConfig tokenTable`: most tokens are already in the table.
+priv fn native_tokens(mut vm: Vm, args: [Value]) -> Value fails { RtError } {
+    let rest = args[1]
+    while rest != .Tagged(0) {
+        let token = vm.field(rest,0)?
+        if vm.text(token)?.is_empty() { break }
+        let .Some(branches) = native_known(vm,args[0],token)? else { break }
+        rest = vm.field(rest,1)?
+        // Lean allocates the result of the step, and an index at each node with several branches.
+        for _ in 0..branches+1 { vm.heartbeats = next_heartbeat(vm.heartbeats) }
+    }
+    if rest == .Tagged(0) {
+        vm.dec(args[1],1)?
+        return vm.ctor(1,[args[0]],0)?
+    }
+    vm.inc(rest,1)?
+    vm.dec(args[1],1)?
+    vm.call(native_original(mut vm,vm.last_function),[args[0],rest])?
+}
+
+/// When `Trie.find?` has a value for `key`: the number of nodes with several branches on the way.
+priv fn native_known(vm: Vm, trie: Value, key: Value) -> Option<u64> fails { RtError } {
+    let text = vm.text(key)?
+    let b = std.bytes.of_str(text)
+    let t = trie
+    let branches = 0u64
+    for i in 0..b.len() {
+        let kind = vm.tag(t)?
+        if kind == 0 { return .None }
+        if kind == 1 {
+            if vm.scalar(t,2,0,1)? != b[i].to_u64() { return .None }
+            t = vm.field(t,1)?
+            continue
+        }
+        let .ScalarArray { bytes, .. } = vm.peek(vm.field(t,1)?)? else { fail .Panic }
+        let at = for j in 0..bytes.len() { if bytes[j] == b[i] { break j } } else { std.u64.MAX }
+        if at == std.u64.MAX { return .None }
+        t = vm.item(vm.field(t,2)?,at)?
+        branches += 1
+    }
+    if vm.field(t,0)? == .Tagged(0) { .None } else { .Some(branches) }
+}

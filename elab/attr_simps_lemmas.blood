@@ -1,0 +1,207 @@
+namespace loeb.elab
+
+/// What stays the same for all lemmas of one `@[simps]`.
+priv struct SimpsRun { parent: u64, params: Vec<u64>, pos: u64, made: Vec<u64> = [], expected: Vec<str> = [] }
+
+/// The arguments of Mathlib's addProjections: the statement `lhs = rhs` over the variables `args`.
+/// `parts` are the components of the name, `todo` the projections that the user asked for, and
+/// `path` the rest of a composite projection.
+priv struct SimpsGoal {
+    parts: Vec<str>, ty: u64, lhs: u64, rhs: u64, args: Vec<u64> = [], root: bool = false,
+    todo: Vec<str> = [], path: Vec<u64> = [],
+}
+
+/// NameStruct.toName
+priv fn simps_lemma_name(mut s: State, parent: u64, parts: Vec<str>) -> u64 {
+    s.names.str(parent,if parts.len() == 1 { "${parts[0]}_def" } else { std.text.join(parts,"_") })
+}
+
+/// `dsimp` or `simp` with the default simp set and without simprocs, as addProjection calls them.
+priv fn simps_simplify(mut s: State, e: u64, defeq: bool) -> TacticSimpStep fails { ElabError } {
+    let options = s.scope.options.clone()
+    defer s.scope.options = move options
+    s.scope.options.insert(s.name("simprocs"),"false")
+    s.scope.options.insert(s.name("backward.defeqAttrib.useBackward"),"true")
+    tactic_simp_index(mut s)?
+    let set = TacticSimpSet { env: true, defeq }
+    tactic_simp_run(mut s,e,mut set)?
+}
+
+/// addProjection
+priv fn simps_add_lemma(mut s: State, mut run: SimpsRun, parts: Vec<str>, ty: u64, lhs: u64, rhs: u64, args: Vec<u64>, cfg: SimpsConfig) fails { ElabError } {
+    let name = simps_lemma_name(mut s,run.parent,parts)
+    let label = s.names.show(name)
+    if !run.expected.contains(label) { run.expected.push(label.clone()) }
+    let left = lhs
+    let right = rhs
+    let level = term_type_level(mut s,ty)?
+    let proof = induct_builtin_app(mut s,"Eq.refl",[level],[ty,lhs])?
+    if cfg.simp_rhs {
+        let r = simps_simplify(mut s,simps_simplify(mut s,rhs,true)?.expr,false)?
+        right = r.expr
+        proof = r.proof ?? proof
+    }
+    if cfg.dsimp_lhs { left = simps_simplify(mut s,lhs,true)?.expr }
+    let statement = mk_pi(mut s,args,induct_builtin_app(mut s,"Eq",[level],[ty,left,right])?)?
+    let value = mk_lambda(mut s,args,proof)?
+    if find_const(mut s,name)?.is_some() {
+        fail .Message { text: "simps tried to add lemma $label to the environment, but it already exists.", pos: run.pos }
+    }
+    let facts = (s.terms.facts_of(statement),s.terms.facts_of(value))
+    if facts.0.mvar || facts.0.level_mvar || facts.1.mvar || facts.1.level_mvar { fail .Unsupported("open simps lemma") }
+    let _ = s.add_const(ConstInfo { name, params: run.params.clone(), ty: statement, kind: .Theorem { value } })
+    command_infer_defeq(mut s,name)?
+    if cfg.simp { command_apply_attrs(mut s,name,[s.name("simp")])? }
+    command_apply_attrs(mut s,name,cfg.attrs)?
+}
+
+/// headStructureEtaReduce: `f` for `⟨f.1, …, f.n⟩`.
+priv fn simps_eta_reduce(mut s: State, e: u64) -> u64 fails { ElabError } {
+    let .Some(id) = find_const(mut s,simps_head_name(s,e))? else { return e }
+    let .Constructor { induct, nparams, .. } = s.env.consts[id].kind else { return e }
+    let .Some(info) = s.env.structures.get_cloned(induct) else { return e }
+    let args = s.terms.args(e)
+    if args.len() <= nparams || info.fields.is_empty() { return e }
+    let params = args.slice(0,nparams)
+    let fields = args.slice(nparams,args.len())
+    if simps_head_name(s,fields[0]) != s.names.append(induct,info.fields[0]) { return e }
+    let first = s.terms.args(fields[0])
+    if first.len() <= nparams || first.slice(0,nparams) != params { return e }
+    let same = first.slice(0,nparams+1)
+    for i in 1..std.num.min(fields.len(),info.fields.len()) {
+        let field = fields[i]
+        if simps_head_name(s,field) == s.names.append(induct,info.fields[i]) && s.terms.args(field) == same { continue }
+        if !meta_is_proof(mut s,field)? { return e }
+    }
+    simps_eta_reduce(mut s,first[nparams])?
+}
+
+/// getProjectionExprs: the field of the constructor application for each projection, and the
+/// projection for the parameters of the structure.
+priv fn simps_projection_fields(mut s: State, ty: u64, ctor_app: u64, pos: u64) -> Vec<(u64,SimpsProjection)> fails { ElabError } {
+    let .Const { name: strukt, levels } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("simps structure type") }
+    let params = s.terms.args(ty)
+    let known = simps_raw_projections(mut s,strukt,[],pos)?
+    let args = s.terms.args(ctor_app)
+    let out: Vec<(u64,SimpsProjection)> = []
+    for p in known.projections {
+        let expr = s.terms.instantiate_params(p.expr,known.levels,s.terms.list_at(levels))
+        let default = p.default && !meta_is_proof(mut s,expr)?
+        let at = params.len()+p.proj_nrs[0]
+        if at >= args.len() { fail .Unsupported("simps constructor arguments") }
+        out.push((args[at],SimpsProjection { name: p.name, expr: simps_beta(mut s.terms,expr,params), prefix: p.prefix,
+            proj_nrs: p.proj_nrs.slice(1,p.proj_nrs.len()), default }))
+    }
+    out
+}
+
+/// The parts of a name with the parts that `rest` of a wanted projection names, for messages.
+priv fn simps_invalid(mut s: State, run: SimpsRun, g: SimpsGoal, rest: str, why: str) -> ElabError {
+    let parts = g.parts.clone()
+    if !rest.is_empty() { parts.push(rest[0..rest.len()-1].clone()) }
+    let name = s.names.show(simps_lemma_name(mut s,run.parent,parts))
+    .Message { text: "Invalid simp lemma $name. $why", pos: run.pos }
+}
+
+/// addProjections: the lemmas for `lhs = rhs`, recursively for the fields of a structure.
+priv fn simps_add_lemmas(mut s: State, mut run: SimpsRun, g: SimpsGoal, cfg: SimpsConfig) fails { ElabError } {
+    s.tick()?
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let vars: Vec<u64> = []
+    let target = simps_telescope(mut s,g.ty,cfg.type_md,mut vars)?
+    let reduced = whnf(mut s,target,.SemiReducible)?
+    let args = g.args.clone()
+    args.append_copy(vars)
+    let lhs = simps_beta(mut s.terms,g.lhs,vars)
+    let rhs = simps_beta(mut s.terms,g.rhs,vars)
+    let strukt = simps_head_name(s,reduced)
+    let here = g.todo.contains("")
+    let next = [t.clone() for t in g.todo if !t.is_empty()]
+    let kept = cfg.not_recursive.contains(strukt)
+    if !s.env.structures.contains(strukt) || (g.todo.is_empty() && kept && !g.root && g.path.is_empty()) {
+        if g.root { fail .Message { text: "Invalid `simps` attribute. Target ${s.names.show(strukt)} is not a structure", pos: run.pos } }
+        if !next.is_empty() && !kept { fail simps_invalid(mut s,run,g,next[0],"The target is not a structure.") }
+        return simps_add_here(mut s,mut run,g,target,lhs,rhs,args,cfg)?
+    }
+    let .Some(id) = find_const(mut s,strukt)? else { fail .Unsupported("simps structure") }
+    let .Inductive { ctors, .. } = s.env.consts[id].kind else { fail .Unsupported("simps structure") }
+    let ctor = ctors[0]
+    let eta = simps_eta_reduce(mut s,rhs)?
+    let wanted = here && g.path.is_empty()
+    if wanted { simps_add_here(mut s,mut run,g,target,lhs,eta,args,cfg)? }
+    let value = whnf(mut s,eta,cfg.rhs_md)?
+    if simps_head_name(s,value) != ctor {
+        if cfg.rhs_md == .Reducible && (g.root || !next.is_empty() || !g.path.is_empty()) {
+            return simps_add_lemmas(mut s,mut run,g,SimpsConfig { rhs_md: .SemiReducible, simp_rhs: true, ..cfg.clone() })?
+        }
+        if !g.path.is_empty() { fail simps_invalid(mut s,run,g,"","The given definition is not a constructor application.") }
+        if g.root { fail .Message { text: "Invalid `simps` attribute. The body is not a constructor application", pos: run.pos } }
+        if !next.is_empty() { fail simps_invalid(mut s,run,g,next[0],"The given definition is not a constructor application.") }
+        if !wanted { simps_add_here(mut s,mut run,g,target,lhs,eta,args,cfg)? }
+        return
+    }
+    let fields = simps_projection_fields(mut s,reduced,value,run.pos)?
+    if !g.path.is_empty() {
+        if g.path[0] >= fields.len() { fail .Unsupported("index of a composite simps projection") }
+        let field = fields[g.path[0]].0
+        let goal = SimpsGoal { parts: g.parts.clone(), ty: infer_type(mut s,field)?, lhs, rhs: field, args,
+            todo: g.todo.clone(), path: g.path.slice(1,g.path.len()) }
+        return simps_add_lemmas(mut s,mut run,goal,cfg)?
+    }
+    if g.todo.len() == 1 && here { return }
+    for t in next {
+        if !std.slice.any(fields.view_of(),{ f => simps_drop_prefix(t,"${s.names.last(f.1.name)}_").is_some() }) {
+            fail simps_invalid(mut s,run,g,t,"Structure ${s.names.show(strukt)} does not have this projection.")
+        }
+    }
+    for (field,p) in fields {
+        let ty = infer_type(mut s,field)?
+        let label = s.names.last(p.name)
+        let todo: Vec<str> = []
+        for t in next { if simps_drop_prefix(t,"${label}_") is .Some(rest) { todo.push(rest.clone()) } }
+        if !(p.default && next.is_empty()) && todo.is_empty() { continue }
+        let parts: Vec<str> = if p.prefix { [label.clone()] } else { [] }
+        parts.append_cloned(g.parts)
+        if !p.prefix { parts.push(label.clone()) }
+        let goal = SimpsGoal { parts: move parts, ty, lhs: simps_beta(mut s.terms,p.expr,[lhs]), rhs: field, args: args.clone(),
+            todo: move todo, path: p.proj_nrs.clone() }
+        simps_add_lemmas(mut s,mut run,goal,cfg)?
+    }
+}
+
+/// The lemma for the goal itself: applied to all arguments, or between functions.
+priv fn simps_add_here(mut s: State, mut run: SimpsRun, g: SimpsGoal, target: u64, lhs: u64, rhs: u64, args: Vec<u64>, cfg: SimpsConfig) fails { ElabError } {
+    if cfg.applied { simps_add_lemma(mut s,mut run,g.parts,target,lhs,rhs,args,cfg)? }
+    else { simps_add_lemma(mut s,mut run,g.parts,g.ty,g.lhs,g.rhs,g.args,cfg)? }
+    let name = simps_lemma_name(mut s,run.parent,g.parts)
+    if !run.made.contains(name) { run.made.push(name) }
+}
+
+/// simpsTac: the lemmas of `@[simps]` on `decl`. `run.expected` has each name before its lemma is made.
+priv fn simps_run(mut s: State, decl: u64, attr: u64, mut run: SimpsRun) fails { ElabError } {
+    let .Some(id) = find_const(mut s,decl)? else { fail .Unsupported("simps declaration") }
+    let value = match s.env.consts[id].kind {
+        .Definition { value, .. } => value, .Theorem { value } => value, .Opaque { value } => value,
+        _ => fail .Unsupported("simps on a declaration without a value"),
+    }
+    let (cfg,todo) = simps_config(mut s,attr)?
+    let stem = s.names.last(decl)
+    let parts: Vec<str> = []
+    if cfg.stem is .Some(given) { if !given.is_empty() { parts.push(given.clone()) } }
+    else if !stem.starts_with("inst") || !s.env.instances.view_of().any({ i => i.name == decl }) { parts.push(stem.clone()) }
+    run.parent = s.names.parent(decl)
+    run.params = s.env.consts[id].params.clone()
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    s.ctx = 0
+    let lhs = s.terms.mk(.Const { name: decl, levels: induct_levels(mut s.terms,run.params) })
+    simps_add_lemmas(mut s,mut run,SimpsGoal { parts: move parts, ty: s.env.consts[id].ty, lhs, rhs: value, root: true, todo: move todo },cfg)?
+}
+
+priv fn simps_generator(mut s: State, call: CommandGeneratorCall, mut batch: CommandGeneratorBatch) -> Result<(),ElabError> {
+    let run = SimpsRun { parent: 0, params: [], pos: s.stx[call.raw].start }
+    let result = try simps_run(mut s,call.parent,s.stx_arg(call.raw,1),mut run)
+    batch.expected = run.expected.clone()
+    result
+}

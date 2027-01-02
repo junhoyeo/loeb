@@ -1,0 +1,182 @@
+namespace loeb.elab
+
+@derive(Copy)
+/// `plain` marks an attribute that only waits for a translation before it.
+pub struct CommandGeneratorCall { parent: u64, attribute: u64, raw: u64, standalone: bool = false, plain: bool = false,
+    /// One more than the index in `ScopeState.generator_scopes`, or 0 outside of an `in`.
+    scope: u64 = 0 }
+
+/// What `in` changes for an attribute. Lean runs the handler before `in` ends, and Löb after the command.
+pub struct CommandGeneratorScope { options: Map<u64,str>, opens: Vec<CommandOpen>, scoped: Vec<u64>, simp_erased: Vec<u64>,
+    /// The local instances with their places in `env.instances`.
+    priv instances: Vec<(u64,InstanceEntry)> = [] }
+
+/// At the end of an `in`, keep its scope for the attributes that wait. An inner `in` comes first.
+priv fn command_keep_generator_scope(mut s: State) {
+    if s.scope.generators.all({ c => c.scope != 0 }) { return }
+    let instances: Vec<(u64,InstanceEntry)> = []
+    for i in 0..s.env.instances.len() { if s.env.instances[i].depth != 0 { instances.push((i,s.env.instances[i])) } }
+    s.scope.generator_scopes.push(CommandGeneratorScope {
+        options: s.scope.options.clone(), opens: s.scope.opens.clone(), scoped: s.scope.scoped.clone(), simp_erased: s.scope.simp_erased.clone(), instances: move instances,
+    })
+    for c in mut s.scope.generators { if c.scope == 0 { c.scope = s.scope.generator_scopes.len() } }
+}
+
+priv fn command_swap_generator_scope(mut s: State, mut kept: CommandGeneratorScope) {
+    std.mem.swap(mut s.scope.options,mut kept.options)
+    std.mem.swap(mut s.scope.opens,mut kept.opens)
+    std.mem.swap(mut s.scope.scoped,mut kept.scoped)
+    std.mem.swap(mut s.scope.simp_erased,mut kept.simp_erased)
+    s.classes.cache.clear()
+}
+
+/// Put the instances of the scopes that have ended back, each before the instances that came after it.
+/// `end_local_instances` takes them out again.
+priv fn command_restore_instances(mut s: State, kept: CommandGeneratorScope) {
+    let open = s.scope.frames.len()
+    for (at,entry) in kept.instances {
+        if entry.depth <= open { continue }
+        if (try s.env.instances.insert(at,entry)).is_err() { s.env.instances.push(entry) }
+        for ns in s.classes.activated.keys_view().to_vec() {
+            if s.classes.activated.get_cloned(ns) is .Some(pos) && pos.0 > at { s.classes.activated.insert(ns,(pos.0+1,pos.1,pos.2)) }
+        }
+        for id in s.classes.scoped_source.keys_view().to_vec() {
+            if s.classes.scoped_source.get_cloned(id) is .Some(v) && v.1 > at { s.classes.scoped_source.insert(id,(v.0,v.1+1,v.2)) }
+        }
+        instance_reset_index(mut s)
+    }
+}
+
+/// Names remain printable after a failed transaction discards its name arena.
+/// `kernel` is for a handler whose result depends on what the kernel accepts.
+pub struct CommandGeneratorBatch { expected: Vec<str> = [], kernel: Option<Bridge> = .None }
+
+/// Register native handlers in this dispatch table. The candidate state includes the
+/// accepted parent and preceding successful generators. Add definitions in dependency
+/// order, and record anticipated names before any fallible step.
+@derive(Copy)
+pub struct CommandGenerator { run: fn(mut State,CommandGeneratorCall,mut CommandGeneratorBatch) -> Result<(),ElabError> }
+
+priv fn command_generator_handler(attr: str) -> Option<CommandGenerator> {
+    match attr {
+        "elementwise" | "map" | "reassoc" | "to_fun" => .Some(CommandGenerator { run:related_generator }),
+        "ext" => .Some(CommandGenerator { run:term_ext_generator }),
+        "mk_iff" => .Some(CommandGenerator { run:induct_iff_generator }),
+        "simps" | "simps!" | "simps?" | "simps!?" | "simps?!" => .Some(CommandGenerator { run:simps_generator }),
+        "to_additive" | "to_additive_do_translate" | "to_additive_dont_translate" | "to_dual" | "to_dual_do_translate" | "to_dual_dont_translate" => .Some(CommandGenerator { run:translate_generator }),
+        _ => .None,
+    }
+}
+
+priv fn command_generator_error(mut s: State, call: CommandGeneratorCall, names: Vec<str>, e: ElabError) {
+    let owner = s.names.show(call.parent)
+    let attr = s.names.show(call.attribute)
+    let status = command_status(e)
+    if !status.starts_with("unsupported:") { status = "unsupported: $status" }
+    if names.is_empty() {
+        s.scope.missing_generated.push(CommandMissing {declaration:owner,attribute:attr,name:.None,status})
+    } else {
+        for n in names {
+            s.scope.missing_generated.push(CommandMissing {declaration:owner.clone(),attribute:attr.clone(),name:.Some(n.clone()),status:status.clone()})
+        }
+    }
+}
+
+/// Publish the elaborator and kernel states together. The empty registry never copies
+/// the imported environment. Failure of a sibling cannot undo earlier admissions.
+priv fn command_generator_apply(mut s: State, mut b: Bridge, call: CommandGeneratorCall, mut emitted: Vec<u64>) {
+    if call.plain {
+        command_generator_transaction(mut s,mut b,call,CommandGenerator { run:command_apply_waiting },mut emitted)
+        return
+    }
+    let label = s.names.show(call.attribute)
+    let .Some(handler) = command_generator_handler(label) else {
+        let result = try command_generated(mut s,call.parent,label,call.raw)
+        if result is .Err(e) { command_generator_error(mut s,call,[],e) }
+        return
+    }
+    command_generator_transaction(mut s,mut b,call,handler,mut emitted)
+}
+
+priv fn command_generator_transaction(mut s: State,mut b: Bridge,call: CommandGeneratorCall,handler: CommandGenerator,mut emitted: Vec<u64>) {
+    let before = module_snapshot(mut s)
+    let kernel = b.clone()
+    let batch = CommandGeneratorBatch {}
+    let accepted: Option<Bridge> = .None
+    let first = s.env.consts.len()
+    let produced: Vec<u64> = []
+    let result = try {
+        let .Some(id) = find_const(mut s,call.parent)? else { fail ElabError.Unsupported("generator parent unavailable") }
+        let visiting: Set<u64> = Set.new()
+        command_admit_tree(mut kernel,mut s,id,mut visiting)?
+        let run = handler.run
+        batch.kernel = .Some(move kernel)
+        let failed: Option<ElabError> = .None
+        if run(mut s,call,mut batch) is .Err(e) { failed = .Some(e.clone()) }
+        if failed is .Some(e) { fail e.clone() }
+        let .Some(checked) = std.mem.replace(mut batch.kernel,.None) else { fail ElabError.Unsupported("generator without a kernel") }
+        command_generator_admit(mut s,mut checked,first,mut produced)?
+        accepted = .Some(move checked)
+    }
+    if result is .Err(e) {
+        let back = try module_continue(mut s,move before)
+        command_generator_error(mut s,call,batch.expected,if back is .Err(lost) { lost.clone() } else { e.clone() })
+        return
+    }
+    let .Some(next) = move accepted else { return }
+    b = move next
+    emitted.append_move(move produced)
+}
+
+priv fn command_generator_admit(mut s: State,mut b: Bridge,first: u64,mut emitted: Vec<u64>) fails { ElabError } {
+    let visiting: Set<u64> = Set.new()
+    for i in first..s.env.consts.len() {
+        let c = s.env.consts[i]
+        // A translation that the kernel refused is still in the list, without its name.
+        if module_has(s,c.name) || s.env.by_name.get_cloned(c.name) != .Some(i) { continue }
+        if c.safety != .Safe { fail .Unsupported("generated unsafe declaration") }
+        command_admit_tree(mut b,mut s,i,mut visiting)?
+        emitted.push(i)
+    }
+}
+
+/// The attributes that run after compilation and add lemmas.
+priv fn command_generator_late(attr: str) -> bool {
+    attr == "elementwise" || attr == "map" || attr == "reassoc" || attr == "to_additive" || attr == "to_dual" || attr == "to_fun" || attr.starts_with("simps")
+}
+
+/// A lemma attribute that stands after one of these: Lean applies them in this order. The names of
+/// the lemmas show it, and a generator that simplifies must not see the later `simp`.
+priv fn command_waits(s: State, name: u64, attr: u64) -> bool {
+    if !(s.scope.generators.any { c => c.parent == name && command_generator_late(s.names.show(c.attribute)) }) { return false }
+    let .Num { parent,value } = s.names.node(attr) else { return s.names.show(attr) == "simp" }
+    let label = s.names.show(parent)
+    label == "simp" || label == "norm_cast" || label == "push" || (label != "instance" && label != "default_instance" && label != "inherit_doc" && command_simp_set(s,s.stx_arg(value,1)))
+}
+
+priv fn command_apply_waiting(mut s: State, call: CommandGeneratorCall, mut batch: CommandGeneratorBatch) -> Result<(),ElabError> {
+    let standalone = std.mem.replace(mut s.scope.standalone_attr,call.standalone)
+    let result = try command_apply_attrs(mut s,call.parent,[call.attribute])
+    s.scope.standalone_attr = standalone
+    result
+}
+
+/// The queue preserves source order within each application phase. Explicit
+/// 'attribute' commands use applyAttributes without a phase filter.
+pub fn command_run_generators(mut s: State,mut b: Bridge,mut emitted: Vec<u64>) {
+    let todo = std.mem.replace(mut s.scope.generators,[])
+    let scopes = std.mem.replace(mut s.scope.generator_scopes,[])
+    for early in [true,false] {
+        for call in todo {
+            let attr = s.names.show(call.attribute)
+            if early != (call.standalone || (!call.plain && !command_generator_late(attr))) { continue }
+            if call.scope == 0 { command_generator_apply(mut s,mut b,call,mut emitted); continue }
+            let kept = scopes[call.scope-1].clone()
+            command_swap_generator_scope(mut s,mut kept)
+            command_restore_instances(mut s,kept)
+            command_generator_apply(mut s,mut b,call,mut emitted)
+            command_swap_generator_scope(mut s,mut kept)
+            end_local_instances(mut s)
+        }
+    }
+}

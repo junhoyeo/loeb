@@ -1,0 +1,126 @@
+namespace loeb.elab
+
+priv fn tactic_ext_candidates(mut s: State, ty: u64) -> Vec<TacticIndexedRule> fails { ElabError } {
+    while s.tactics.ext_count < s.modules.extensions.attr_rules.len() {
+        let i = s.tactics.ext_count
+        let rule = s.modules.extensions.attr_rules[i]
+        if rule.attr == s.name("ext") {
+            let path = imported_instance_path(mut s,rule.keys)?
+            tactic_index_insert(mut s.tactics.ext,path,TacticIndexedRule { index: rule.name,scope: rule.scope,priority: rule.priority ?? 1000 })
+        }
+        s.tactics.ext_count += 1
+    }
+    tactic_own_rules(mut s)?
+    let path = instance_path(mut s,ty,0,false)?
+    let hits: Vec<TacticIndexedRule> = []
+    tactic_index_hits(s.tactics.ext,path,instance_ends(path),0,0,mut hits)
+    for i in 1..hits.len() {
+        let x = hits[i]
+        let j = i
+        while j > 0 && hits[j-1].priority > x.priority { hits[j] = hits[j-1]; j -= 1 }
+        hits[j] = x
+    }
+    hits.reverse()
+    hits
+}
+
+/// The `ext` and `refl` rules that the commands of this file added.
+priv fn tactic_own_rules(mut s: State) fails { ElabError } {
+    while s.tactics.own_count < s.tactics.own_rules.len() {
+        let (decl,attr,raw) = s.tactics.own_rules[s.tactics.own_count]
+        s.tactics.own_count += 1
+        if attr == s.name("congr") { continue }
+        let ext = attr == s.name("ext")
+        // The attribute of a structure adds the theorem that it generates.
+        let name = if ext && s.env.structures.contains(decl) { s.names.str(decl,"ext") } else { decl }
+        let .Some(id) = find_const(mut s,name)? else { continue }
+        let ctx = s.ctx
+        defer s.ctx = ctx
+        s.ctx = 0
+        let xs: Vec<u64> = []
+        let ty = tactic_open_metas(mut s,s.env.consts[id].ty,mut xs)?.0
+        let args = s.terms.args(ty)
+        if ext {
+            let .Some(eq) = tactic_eq_args(mut s,ty)? else { continue }
+            let prio = s.stx_arg(s.stx_arg(s.stx_arg(raw,1),3),0)
+            let priority = if prio == 0 { 1000u64 } else { command_simp_priority(s,prio)? }
+            let path = instance_path(mut s,eq[0],std.u64.MAX,true)?
+            tactic_index_insert(mut s.tactics.ext,path,TacticIndexedRule { index: name,scope: 0,priority })
+        } else if args.len() >= 2 {
+            let rel = s.terms.apps(s.terms.head(ty),args.slice(0,args.len()-2))
+            let path = instance_path(mut s,rel,std.u64.MAX,true)?
+            tactic_index_insert(mut s.tactics.refl,path,TacticIndexedRule { index: name,scope: 0,priority: 0 })
+        }
+    }
+}
+
+/// Ext.tryIntros: the patterns name what the theorem introduces; without one everything is introduced.
+priv fn tactic_ext_intros(mut s: State, mut f: TacticFrame, g: u64, pats: Vec<u64>, depth: u64, stx: u64) -> Vec<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let d = s.mvars[tactic_id(s,g)?]
+    s.ctx = d.ctx
+    if pats.is_empty() {
+        let tail = f.goals.clone()
+        f.goals = [g]
+        tactic_eval(mut s,mut f,s.stx_node(s.name("Lean.Parser.Tactic.intros"),[],0,0))?
+        let t = f.goals[0]
+        f.goals = move tail
+        return tactic_ext_walk(mut s,mut f,t,pats,depth,false,stx)?
+    }
+    if !(s.terms.at(whnf(mut s,d.ty,.SemiReducible)?) is .Pi) { return tactic_ext_walk(mut s,mut f,g,pats,depth,false,stx)? }
+    let out: Vec<u64> = []
+    for t in tactic_rintro(mut s,mut f,g,[pats[0]],stx)? {
+        out.append_move(tactic_ext_intros(mut s,mut f,t,pats.slice(1,pats.len()),depth,stx)?)
+    }
+    out
+}
+
+/// The check of applyExtTheoremAt under withNewMCtxDepth: the theorem must not assign a metavariable of
+/// the target. Otherwise funext applies to `(?a : ?b) = ?c` without an end.
+priv fn tactic_ext_matches(mut s: State, target: u64, name: u64, stx: u64) -> bool fails { ElabError } {
+    let point = save(mut s)?
+    let outer = meta_enter_depth(mut s,false)
+    defer meta_leave_depth(mut s,outer)
+    let found = try {
+        let t = infer_type(mut s,term_const(mut s,name,[],stx)?)?
+        loop {
+            if !(s.terms.at(t) is .Pi { .. }) { t = whnf(mut s,t,.SemiReducible)? }
+            let .Pi { ty,body, .. } = s.terms.at(t) else { break }
+            t = s.terms.instantiate(body,[mk_mvar(mut s,ty,.Natural,0)?])
+        }
+        is_def_eq(mut s,target,t,.SemiReducible)?
+    } catch { ElabError.Message { .. } => false, _ => ? }
+    restore(mut s,point)?
+    found
+}
+
+priv fn tactic_ext_walk(mut s: State, mut f: TacticFrame, g: u64, pats: Vec<u64>, depth: u64, required: bool, stx: u64) -> Vec<u64> fails { ElabError } {
+    if depth == 0 { return [g] }
+    let saved = s.ctx
+    defer s.ctx = saved
+    let d = s.mvars[tactic_id(s,g)?]
+    s.ctx = d.ctx
+    let eq = tactic_eq_args(mut s,d.ty)?
+    if eq is .Some(args) {
+        let open = s.terms.facts_of(instantiate_mvars(mut s,d.ty)?).mvar
+        for rule in tactic_ext_candidates(mut s,args[0])? {
+            if rule.scope != 0 && !s.scope.scoped.contains(rule.scope) { continue }
+            if open && !tactic_ext_matches(mut s,d.ty,rule.index,stx)? { continue }
+            let point = save(mut s)?
+            let e = term_const(mut s,rule.index,[],stx)?
+            let trial = try tactic_apply_config(mut s,g,e,stx,true)
+            if trial is .Err(err) {
+                if !(err is .Message { .. } | .Postpone) { fail err.clone() }
+                restore(mut s,point)?
+                continue
+            }
+            let .Ok(goals) = trial else { fail .Unsupported("ext application") }
+            let out: Vec<u64> = []
+            for sub in goals { out.append_move(tactic_ext_intros(mut s,mut f,sub,pats,depth-1,stx)?) }
+            return out
+        }
+    }
+    if required { fail tactic_err(s,stx,"no applicable extensionality theorem") }
+    [g]
+}

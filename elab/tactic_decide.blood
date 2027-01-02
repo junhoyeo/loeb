@@ -1,0 +1,118 @@
+namespace loeb.elab
+
+@derive(Copy)
+priv struct DecideConfig { kernel: bool = false, native: bool = false, revert: bool = false }
+
+priv fn tactic_decide_config(mut s: State, stx: u64) -> DecideConfig fails { ElabError } {
+    let cfg = DecideConfig {}
+    for wrap in command_args(s,s.stx_arg(stx,0)) {
+        let item = s.stx_arg(wrap,0)
+        let .Ident { name, .. } = s.stx[s.stx_arg(item,1)].node else { fail .Unsupported("decide configuration field") }
+        let value = match term_kind(s,item) {
+            "Lean.Parser.Tactic.posConfigItem" => true,
+            "Lean.Parser.Tactic.negConfigItem" => false,
+            "Lean.Parser.Tactic.valConfigItem" => {
+                let .Ident { name: lit, .. } = s.stx[s.stx_arg(item,3)].node else { fail .Unsupported("computed decide configuration") }
+                match s.names.show(tactic_case_name(s.names,lit)) { "true" => true, "false" => false, _ => fail .Unsupported("computed decide configuration") }
+            },
+            _ => fail .Unsupported("decide configuration syntax"),
+        }
+        match s.names.show(tactic_case_name(s.names,name)) {
+            "kernel" => cfg.kernel = value,
+            "native" => cfg.native = value,
+            "revert" => cfg.revert = value,
+            "zetaReduce" => (),
+            key => fail .Unsupported("decide configuration: $key"),
+        }
+    }
+    cfg
+}
+
+/// The goal after MVarId.cleanup and the revert of every variable that is left.
+priv fn tactic_decide_revert(mut s: State, goal: u64, stx: u64) -> u64 fails { ElabError } {
+    let d = s.mvars[tactic_id(s,goal)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    d.ctx = match_wf_cleanup(mut s,d.ty)?
+    let all: Vec<u64> = [s.terms.mk(.FVar { id }) for id in s.locals(d.ctx)]
+    let source = tactic_clear_dependent_aux(mut s,d,all)?
+    let xs: Vec<u64> = [s.terms.mk(.FVar { id }) for id in s.locals(source)]
+    if xs.is_empty() && d.ctx == old { return goal }
+    let ty = tactic_revert_type(mut s,xs,instantiate_mvars(mut s,d.ty)?)?
+    s.ctx = 0
+    let sub = mk_mvar(mut s,ty,.SyntheticOpaque,d.user)?
+    s.ctx = old
+    tactic_assign(mut s,goal,s.terms.apps(sub,tactic_revert_args(s,xs)),stx)?
+    sub
+}
+
+/// Whether the kernel takes the auxiliary lemma `id`. Its dependencies go to a kernel of their own.
+priv fn tactic_decide_admit(mut s: State, id: u64, stx: u64) fails { ElabError } {
+    let b = Bridge.new(loeb.DECLARATION_BUDGET)
+    let visiting: Set<u64> = Set.new()
+    match try command_admit_tree(mut b,mut s,id,mut visiting) {
+        .Ok(_) => (),
+        .Err(e) => { if rt_ill_typed(e) { fail tactic_err(s,stx,"the kernel does not accept the decision") }; fail e.clone() },
+    }
+}
+
+/// doKernel: the proof is an auxiliary lemma, which mkAuxLemma finds again by its statement.
+priv fn tactic_decide_kernel(mut s: State, p: u64, dec: u64, proof: u64, stx: u64) -> u64 fails { ElabError } {
+    let order = InductLevelOrder {}
+    induct_visit_levels(s.terms,p,mut order)
+    let params: Vec<u64> = [n for n in s.terms_elab.level_names if order.params.contains(n)]
+    let levels = s.terms.list([s.terms.level(.Param(n)) for n in params])
+    let (owner,private_key) = match_aux_owner(mut s)?
+    let key = command_proof_key(mut s,p)
+    let known = command_aux_known(s,key,private_key,params)
+    if known != 0 { return s.terms.mk(.Const { name: known,levels }) }
+    let r = whnf(mut s,dec,.Irreducible)?
+    if r == meta_const(mut s,"Bool.false") { fail tactic_err(s,stx,"decide proved that the proposition is false") }
+    let (name,index) = match_aux_name(mut s,owner,"_proof")?
+    let id = s.env.consts.len()
+    induct_add(mut s,ConstInfo { name,params: move params,ty: p,kind: .Theorem(proof) })?
+    if r != meta_const(mut s,"Bool.true") { tactic_decide_admit(mut s,id,stx)? }
+    // doKernel turns Elab.async off, so the name generator does not fork.
+    let async = s.name("Elab.async")
+    let old = s.scope.options.get_cloned(async)
+    s.scope.options.insert(async,"false")
+    match_aux_added(mut s,name,index,id,false)
+    if old is .Some(v) { s.scope.options.insert(async,v) } else { let _ = s.scope.options.remove(async) }
+    s.scope.proof_cache.insert((key,private_key),name)
+    s.terms.mk(.Const { name,levels })
+}
+
+/// evalDecide
+priv fn tactic_decide(mut s: State, mut f: TacticFrame, main: u64, stx: u64) fails { ElabError } {
+    let cfg = tactic_decide_config(mut s,s.stx_arg(stx,1))?
+    let old = s.ctx
+    defer s.ctx = old
+    let goal = if cfg.revert { tactic_decide_revert(mut s,main,stx)? } else { main }
+    let decl = s.mvars[tactic_id(s,goal)?]
+    s.ctx = decl.ctx
+    if cfg.kernel && cfg.native { fail tactic_err(s,stx,"cannot set both +kernel and +native") }
+    let p = instantiate_mvars(mut s,decl.ty)?
+    if s.terms.facts_of(p).fvar { p = command_zeta_delta(mut s,p)? }
+    if s.terms.facts_of(p).mvar || s.terms.facts_of(p).level_mvar { fail tactic_err(s,stx,"expected type must not contain metavariables") }
+    if s.terms.facts_of(p).fvar { fail tactic_err(s,stx,"expected type must not contain free variables") }
+    if cfg.native { fail .Unsupported("decide configuration: native") }
+    let .Some(inst) = synth_instance(mut s,tactic_constant_app(mut s,"Decidable",[],[p])?)? else {
+        fail tactic_err(s,stx,"instance synthesis failed")
+    }
+    let dec = tactic_constant_app(mut s,"Decidable.decide",[],[p,inst])?
+    let yes = meta_const(mut s,"Bool.true")
+    let eq = match_eq(mut s,meta_const(mut s,"Bool"),dec,.Some(yes))?
+    let refl = tactic_constant_app(mut s,"id",[0],[eq,tactic_mk_refl(mut s,yes)?])?
+    let proof = tactic_constant_app(mut s,"of_decide_eq_true",[],[p,inst,refl])?
+    if cfg.kernel {
+        tactic_assign(mut s,goal,tactic_decide_kernel(mut s,p,dec,proof,stx)?,stx)?
+        tactic_replace(mut f,[])
+        return
+    }
+    let r = whnf(mut s,dec,.SemiReducible)?
+    if r == meta_const(mut s,"Bool.false") { fail tactic_err(s,stx,"decide proved that the proposition is false") }
+    if r != yes { fail .Unsupported("decide: stuck instance") }
+    tactic_assign(mut s,goal,proof,stx)?
+    tactic_replace(mut f,[])
+}

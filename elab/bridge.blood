@@ -1,0 +1,545 @@
+namespace loeb.elab
+
+pub struct Bridge {
+    kernel: loeb.Kernel, admitted: Map<u64, u64>, budget: u64,
+    /// When true, imported safe `.Theorem` and `.Opaque` declarations (outside `known`) are
+    /// admitted by type only via `admit_trusted`, matching `module` mode and `replay/`.
+    trust_imports: bool = false,
+    /// Imported constant ids admitted by type only (never checked in full by the kernel).
+    trusted: Set<u64> = Set.new(),
+    /// How many entries of `KernelPrivate.originals` and `twins` the kernel has.
+    originals: u64 = 0,
+    /// Where the constant comes from that has a name in the kernel: see `bridge_name`.
+    names: Map<u64,u64> = Map.new(),
+    /// The module of the constant that the kernel got for a name in a declaration of a module.
+    used: Map<(u64,u64),u64> = Map.new(),
+}
+
+pub fn Bridge.new(budget: u64) -> Bridge { Bridge { kernel: loeb.Kernel.new(budget), admitted: Map.new(), budget } }
+
+priv struct Lowering {
+    /// The module that the term is from (see `bridge_const_id`).
+    home: u64 = 0,
+    ranked: Vec<u64>,
+    levels: Map<u64, u64>,
+    terms: Map<u64, u64>,
+}
+
+/// Compare root-to-leaf limbs as in Lean's name::cmp_core, including numeric limbs.
+priv fn command_name_cmp(ns: Names, a: u64, b: u64) -> std.Ordering {
+    let xs = command_limbs(ns, a)
+    let ys = command_limbs(ns, b)
+    for i in 0..std.num.min(xs.len(), ys.len()) {
+        if xs[i] == ys[i] { continue }
+        return match (ns.node(xs[i]), ns.node(ys[i])) {
+            (.Str { text: x, .. }, .Str { text: y, .. }) => ns.texts.keys_view()[x].cmp(ns.texts.keys_view()[y]),
+            (.Num { value: x, .. }, .Num { value: y, .. }) => x.cmp(y),
+            (.Num { .. }, _) => .Less,
+            _ => .Greater,
+        }
+    }
+    xs.len().cmp(ys.len())
+}
+
+priv fn command_limbs(ns: Names, name: u64) -> Vec<u64> {
+    let xs: Vec<u64> = []
+    let n = name
+    while n != 0 { xs.push(n); n = ns.parent(n) }
+    xs.reverse()
+    xs
+}
+
+priv fn bridge_ranked(ns: Names, params: Vec<u64>) -> Vec<u64> {
+    let xs = params.clone()
+    xs.sort_by { a, b => command_name_cmp(ns, a, b) }
+    xs
+}
+
+priv fn lower_level(mut b: Bridge, mut l: Lowering, s: State, id: u64) -> u64 fails { ElabError, loeb.Error } {
+    if l.levels.get_cloned(id) is .Some(k) { return k }
+    let k = match s.terms.level_at(id) {
+        .Zero => 0u64,
+        .MVar(_) => fail ElabError.Unsupported("unassigned universe metavariable"),
+        .Param(name) => {
+            let .Some(rank) = l.ranked.find_index { n => n == name } else { fail loeb.Error.BadLevel }
+            b.kernel.parameter(rank)
+        },
+        .Succ(x) => {
+            let v = lower_level(mut b, mut l, s, x)?
+            b.kernel.successor(v)?
+        },
+        .Max { a, b: z } | .IMax { a, b: z } => {
+            let x = lower_level(mut b, mut l, s, a)?
+            let y = lower_level(mut b, mut l, s, z)?
+            if s.terms.level_at(id) is .Max { .. } { b.kernel.maximum(x, y)? } else { b.kernel.imaximum(x, y)? }
+        },
+    }
+    l.levels.insert(id, k)
+    k
+}
+
+priv fn lower_term(mut b: Bridge, mut l: Lowering, s: State, id: u64) -> u64 fails { ElabError, loeb.Error } {
+    if l.terms.get_cloned(id) is .Some(k) { return k }
+    let k = match s.terms.at(id) {
+        .BVar(i) => b.kernel.term(.Var(i))?,
+        .FVar(_) => fail loeb.Error.UnboundVariable,
+        .MVar(_) => fail ElabError.Unsupported("unassigned metavariable"),
+        .Sort(u) => {
+            let v = lower_level(mut b, mut l, s, u)?
+            b.kernel.term(.Sort(v))?
+        },
+        .App { fun, arg } => {
+            let f = lower_term(mut b, mut l, s, fun)?
+            let x = lower_term(mut b, mut l, s, arg)?
+            b.kernel.term(.App { fun: f, arg: x })?
+        },
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } => {
+            let d = lower_term(mut b, mut l, s, ty)?
+            let t = lower_term(mut b, mut l, s, body)?
+            if s.terms.at(id) is .Pi { .. } { b.kernel.term(.Pi { domain: d, body: t })? }
+            else { b.kernel.term(.Lam { domain: d, body: t })? }
+        },
+        .Let { ty, value, body, .. } => {
+            let d = lower_term(mut b, mut l, s, ty)?
+            let v = lower_term(mut b, mut l, s, value)?
+            let t = lower_term(mut b, mut l, s, body)?
+            b.kernel.term(.Let { ty: d, value: v, body: t })?
+        },
+        .Const { name, levels } => {
+            let cid = bridge_named(mut b,s,name,l.home)?
+            let params = s.env.consts[cid].params
+            let us = s.terms.list_at(levels)
+            if us.len() != params.len() { fail loeb.Error.BadLevel }
+            let .Some(decl) = b.admitted.get_cloned(cid) else {
+                fail ElabError.Unsupported("kernel dependency: ${s.names.show(name)}")
+            }
+            let ranked = bridge_ranked(s.names, params)
+            let actual: Vec<u64> = []
+            for p in ranked {
+                let .Some(i) = params.find_index { n => n == p } else { fail loeb.Error.BadLevel }
+                actual.push(lower_level(mut b, mut l, s, us[i])?)
+            }
+            b.kernel.constant(decl, actual)?
+        },
+        .NatLit(i) => b.kernel.nat_literal(s.terms.nats.keys_view()[i])?,
+        .StrLit(i) => b.kernel.string_literal(s.terms.strs.keys_view()[i]),
+        .Proj { strukt, index, value } => {
+            let cid = bridge_named(mut b,s,strukt,l.home)?
+            let .Some(decl) = b.admitted.get_cloned(cid) else { fail ElabError.Unsupported("kernel projection dependency") }
+            let v = lower_term(mut b, mut l, s, value)?
+            b.kernel.term(.Proj { strukt: decl, index, value: v })?
+        },
+    }
+    l.terms.insert(id, k)
+    k
+}
+
+priv fn bridge_safety(safety: DeclSafety) -> loeb.Safety {
+    match safety { .Safe => .Safe, .Partial => .Partial, .Unsafe => .Unsafe }
+}
+
+priv fn bridge_kernel_error(e: loeb.Error, name: str) -> ElabError {
+    match e {
+        .Unsupported => .Unsupported("kernel admission"),
+        _ => .Kernel { error: e, name: name.clone() },
+    }
+}
+
+priv fn bridge_check(mut b: Bridge, s: State, c: ConstInfo, name: str) -> u64 fails { ElabError, loeb.Error } {
+    let ranked = bridge_ranked(s.names, c.params)
+    for i in 1..ranked.len() { if ranked[i] == ranked[i - 1] { fail loeb.Error.BadLevel } }
+    let l = Lowering { home: c.home, ranked: move ranked, levels: Map.new(), terms: Map.new() }
+    let ty = lower_term(mut b, mut l, s, c.ty)?
+    let safety = bridge_safety(c.safety)
+    match c.kind {
+        .Axiom => b.kernel.add_axiom(name, c.params.len(), ty, safety)?,
+        .Definition { value, height, abbreviation } => {
+            let v = lower_term(mut b, mut l, s, value)?
+            if abbreviation { b.kernel.add_definition(name, c.params.len(), ty, v, .Abbrev, safety)? }
+            else if c.opaque_hint { b.kernel.add_definition(name, c.params.len(), ty, v, .Opaque, safety)? }
+            else { b.kernel.add_definition(name, c.params.len(), ty, v, .Regular { height }, safety)? }
+        },
+        .Theorem(value) => {
+            if c.safety != .Safe { fail loeb.Error.BadDeclaration }
+            let v = lower_term(mut b, mut l, s, value)?
+            b.kernel.add_theorem(name, c.params.len(), ty, v)?
+        },
+        .Opaque(value) => {
+            let v = lower_term(mut b, mut l, s, value)?
+            b.kernel.add_opaque(name, c.params.len(), ty, v, safety)?
+        },
+        .Quot => fail ElabError.Unsupported("kernel quotient"),
+        _ => fail ElabError.Unsupported("kernel inductive block"),
+    }
+}
+
+/// Admit a block of `unsafe` or `partial` definitions (single or mutual, recursive or not).
+/// Every member must have the same non-safe safety and universe parameters.
+priv fn bridge_admit_def_block(mut b: Bridge, s: State, ids: Vec<u64>) fails { ElabError } {
+    if ids.is_empty() { fail .Unsupported("empty block of definitions") }
+    let first_full = s.modules.kernel_private.originals.get_cloned(ids[0]) ?? ids[0]
+    let label = s.names.show(s.env.consts[first_full].name)
+    let params = s.env.consts[first_full].params.clone()
+    let ranked = bridge_ranked(s.names, params)
+    for i in 1..ranked.len() { if ranked[i] == ranked[i - 1] { fail .Kernel { error: .BadLevel, name: label.clone() } } }
+    let specs: Vec<loeb.DefinitionSpec> = []
+    for constant in ids {
+        let id = s.modules.kernel_private.originals.get_cloned(constant) ?? constant
+        let c: ConstInfo = s.env.consts[id]
+        let .Definition { height, abbreviation, .. } = c.kind else { fail .Unsupported("block with a member that is no definition") }
+        if c.safety == .Safe || c.params != params { fail .Kernel { error: .BadDeclaration, name: s.names.show(c.name) } }
+        let l = Lowering { home: c.home, ranked: ranked.clone(), levels: Map.new(), terms: Map.new() }
+        let ty = bridge_lower(mut b, mut l, s, c.ty)?
+        specs.push(loeb.DefinitionSpec {
+            name: bridge_name(mut b, s, constant), ty, safety: bridge_safety(c.safety),
+            hint: if abbreviation { .Abbrev } else if c.opaque_hint { .Opaque } else { .Regular { height } },
+        })
+    }
+    let decls = match try b.kernel.begin_definitions(params.len(), specs) {
+        .Ok(v) => move v,
+        .Err(e) => fail bridge_kernel_error(e, label),
+    }
+    for i in 0..ids.len() { b.admitted.insert(ids[i], decls[i]) }
+    errdefer bridge_forget_types(mut b, ids)
+    let values: Vec<u64> = []
+    for constant in ids {
+        let id = s.modules.kernel_private.originals.get_cloned(constant) ?? constant
+        let c: ConstInfo = s.env.consts[id]
+        let .Definition { value, .. } = c.kind else { continue }
+        let l = Lowering { home: c.home, ranked: ranked.clone(), levels: Map.new(), terms: Map.new() }
+        values.push(bridge_lower(mut b, mut l, s, value)?)
+    }
+    if (try b.kernel.finish_definitions(values)) is .Err(e) { fail bridge_kernel_error(e, label) }
+}
+
+/// Only publish the kernel id after both type and value pass admission.
+pub fn Bridge.admit(mut b: Bridge, s: State, constant: u64) fails { ElabError } {
+    if b.admitted.contains(constant) { return }
+    let id = s.modules.kernel_private.originals.get_cloned(constant) ?? constant
+    if s.env.consts[id].safety != .Safe && s.env.consts[id].kind is .Definition { .. } {
+        bridge_admit_def_block(mut b, s, [constant])?
+        return
+    }
+    let name = bridge_name(mut b, s, constant)
+    let decl = try { bridge_check(mut b, s, s.env.consts[id], name)? } catch {
+        loeb.Error.BadTerm => fail ElabError.Kernel { error: .BadTerm, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.BadLevel => fail ElabError.Kernel { error: .BadLevel, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.UnknownConstant => fail ElabError.Kernel { error: .UnknownConstant, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.UnboundVariable => fail ElabError.Kernel { error: .UnboundVariable, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.ExpectedType => fail ElabError.Kernel { error: .ExpectedType, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.ExpectedFunction => fail ElabError.Kernel { error: .ExpectedFunction, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.TypeMismatch => fail ElabError.Kernel { error: .TypeMismatch, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.OutOfFuel => fail ElabError.Kernel { error: .OutOfFuel, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.BadDeclaration => fail ElabError.Kernel { error: .BadDeclaration, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.BadInductive => fail ElabError.Kernel { error: .BadInductive, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.NonPositive => fail ElabError.Kernel { error: .NonPositive, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.UniverseTooSmall => fail ElabError.Kernel { error: .UniverseTooSmall, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.BadProjection => fail ElabError.Kernel { error: .BadProjection, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.BadLiteral => fail ElabError.Kernel { error: .BadLiteral, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.BadQuot => fail ElabError.Kernel { error: .BadQuot, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.AxiomNotAllowed => fail ElabError.Kernel { error: .AxiomNotAllowed, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.PrimitiveMismatch => fail ElabError.Kernel { error: .PrimitiveMismatch, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.BadFormat => fail ElabError.Kernel { error: .BadFormat, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.UnsafeConstant => fail ElabError.Kernel { error: .UnsafeConstant, name: s.names.show(s.env.consts[id].name) },
+        loeb.Error.Unsupported => fail ElabError.Unsupported("kernel admission"),
+        _ => ?,
+    }
+    b.admitted.insert(constant, decl)
+}
+
+/// Give the kernel the declarations that `module_prepare_known` read, all of them checked, and
+/// take their values away again. They come first: what they are made of must still unfold while
+/// they are checked, and a constant that is in the kernel as an axiom cannot get its value later.
+pub fn Bridge.admit_known(mut b: Bridge, mut s: State) fails { ElabError } {
+    let count = bridge_known_count(s)
+    if b.originals == count { return }
+    if !b.admitted.is_empty() {
+        let trust = b.trust_imports
+        b = Bridge.new(b.budget)
+        b.trust_imports = trust
+    }
+    b.originals = count
+    errdefer { b.originals = 0 }
+    let ids = s.modules.kernel_private.originals.keys()
+    let visiting: Set<u64> = Set.new()
+    for id in ids { command_admit_tree(mut b, mut s, id, mut visiting)? }
+    for id in s.modules.kernel_private.twins.items_view().to_vec() { command_admit_tree(mut b, mut s, id, mut visiting)? }
+    for id in ids {
+        let .Some(decl) = b.admitted.get_cloned(id) else { fail .Unsupported("known name without a declaration") }
+        // An opaque constant never unfolds.
+        let full = s.modules.kernel_private.originals.get_cloned(id) ?? id
+        if s.env.consts[full].kind is .Opaque { .. } { continue }
+        if (try b.kernel.seal(decl)) is .Err(e) { fail .Kernel { error: e, name: s.names.show(s.env.consts[id].name) } }
+    }
+}
+
+priv fn bridge_known_count(s: State) -> u64 { s.modules.kernel_private.originals.len()+s.modules.kernel_private.twins.len() }
+
+/// Admit a theorem or an opaque declaration the way an import is trusted: the kernel gets an
+/// axiom of its type and never the value, so nothing unfolds. For the replay of `.olean` files,
+/// where imports are not checked; only `replay/` uses this.
+pub fn Bridge.admit_trusted(mut b: Bridge, s: State, id: u64) fails { ElabError } {
+    if b.admitted.contains(id) { return }
+    let c: ConstInfo = s.env.consts[id]
+    if c.safety != .Safe { fail ElabError.Kernel { error: .UnsafeConstant, name: s.names.show(c.name) } }
+    let ranked = bridge_ranked(s.names, c.params)
+    let l = Lowering { home: c.home, ranked: move ranked, levels: Map.new(), terms: Map.new() }
+    let ty = try { lower_term(mut b, mut l, s, c.ty)? } catch {
+        ElabError.Unsupported(w) => fail ElabError.Unsupported(w.clone()),
+        loeb.Error.BadLevel => fail ElabError.Kernel { error: .BadLevel, name: s.names.show(c.name) },
+        loeb.Error.UnknownConstant => fail ElabError.Kernel { error: .UnknownConstant, name: s.names.show(c.name) },
+        loeb.Error.UnboundVariable => fail ElabError.Kernel { error: .UnboundVariable, name: s.names.show(c.name) },
+        _ => fail ElabError.Unsupported("type lowering"),
+    }
+    let name = bridge_name(mut b, s, id)
+    let decl = try b.kernel.add_axiom(name, c.params.len(), ty)
+    match move decl {
+        .Err(e) => fail ElabError.Kernel { error: e, name: s.names.show(c.name) },
+        .Ok(d) => { b.admitted.insert(id, d); let _ = b.trusted.insert(id) },
+    }
+}
+
+priv fn bridge_trusts(b: Bridge, s: State, id: u64) -> bool {
+    if !b.trust_imports || !bridge_imported(s, id) { return false }
+    if s.env.consts[id].safety != .Safe { return false }
+    if s.modules.kernel_private.known.contains(id) { return false }
+    match s.env.consts[id].kind {
+        .Theorem { .. } | .Opaque { .. } => true,
+        _ => false,
+    }
+}
+
+priv struct BridgeSccFrame { id: u64, deps: Vec<u64> = [], next: u64 = 0 }
+
+/// Direct dependencies of an unsafe/partial definition that can share a mutual block with it:
+/// not yet admitted, same `safety`, same `home` module, and also a `.Definition`.
+priv fn bridge_block_edges(b: Bridge, mut s: State, id: u64, safety: DeclSafety, home: u64) -> Vec<u64> fails { ElabError } {
+    let full = s.modules.kernel_private.originals.get_cloned(id) ?? id
+    let use = CommandUses {}
+    command_uses(s.terms, mut use, s.env.consts[full].ty)?
+    if s.env.consts[full].kind is .Definition { value, .. } { command_uses(s.terms, mut use, value)? }
+    let out: Vec<u64> = []
+    for n in use.consts.items_view() {
+        let .Some(dep) = bridge_find_dep(mut s, n, id)? else { continue }
+        if b.admitted.contains(dep) { continue }
+        let dep_full = s.modules.kernel_private.originals.get_cloned(dep) ?? dep
+        let dc = s.env.consts[dep_full]
+        if dc.safety == safety && dc.home == home && dc.kind is .Definition { .. } && !out.contains(dep) {
+            out.push(dep)
+        }
+    }
+    out
+}
+
+/// The strongly connected component containing `root` among unadmitted definitions of the same
+/// non-safe safety and module.
+priv fn bridge_def_scc(b: Bridge, mut s: State, root: u64) -> Vec<u64> fails { ElabError } {
+    let full = s.modules.kernel_private.originals.get_cloned(root) ?? root
+    let safety = s.env.consts[full].safety
+    let home = s.env.consts[full].home
+    let index: Map<u64, u64> = Map.new()
+    let low: Map<u64, u64> = Map.new()
+    let open: Vec<u64> = []
+    let is_open: Set<u64> = Set.new()
+    let stack: Vec<BridgeSccFrame> = [BridgeSccFrame { id: root }]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let u = stack[last].id
+        if !index.contains(u) {
+            let idx = index.len()
+            index.insert(u, idx)
+            low.insert(u, idx)
+            open.push(u)
+            let _ = is_open.insert(u)
+            stack[last].deps = bridge_block_edges(b, mut s, u, safety, home)?
+        }
+        let next = stack[last].next
+        if next < stack[last].deps.len() {
+            let v = stack[last].deps[next]
+            let v_idx = index.get_cloned(v)
+            let .Some(vi) = v_idx else {
+                if stack.len() > 512 { fail .Unsupported("deep declaration dependency chain") }
+                stack.push(BridgeSccFrame { id: v })
+                continue
+            }
+            if is_open.contains(v) {
+                low.insert(u, std.num.min(low.get_cloned(u) ?? 0, vi))
+            }
+            stack[last].next += 1
+            continue
+        }
+        stack.truncate(last)
+        if !stack.is_empty() {
+            let parent = stack[stack.len() - 1].id
+            low.insert(parent, std.num.min(low.get_cloned(parent) ?? 0, low.get_cloned(u) ?? 0))
+            stack[stack.len() - 1].next += 1
+        }
+        if low.get_cloned(u) != index.get_cloned(u) { continue }
+        let comp: Vec<u64> = []
+        loop {
+            let m = open.pop() ?? u
+            let _ = is_open.remove(m)
+            comp.push(m)
+            if m == u { break }
+        }
+        if comp.contains(root) {
+            comp.sort()
+            return comp
+        }
+    }
+    [root]
+}
+
+priv fn bridge_admit_literals(mut b: Bridge, mut s: State, owner: u64, use: CommandUses, mut visiting: Set<u64>) fails { ElabError } {
+    // A literal names nothing. The kernel finds the type by Lean's own declaration, and expands a string
+    // to `String.ofList` of its characters when it has these.
+    let literal: Vec<str> = []
+    if use.nat { literal.push("Nat") }
+    if use.string { for part in ["String", "String.ofList", "List.nil", "List.cons", "Char.ofNat"] { literal.push(part.clone()) } }
+    for part in literal {
+        let n = s.name(part)
+        let needed = part == "Nat" || part == "String"
+        let found = bridge_find_dep(mut s, n, owner)?
+        if found is .Some(dep) { if needed || !visiting.contains(dep) { command_admit_tree(mut b, mut s, dep, mut visiting)? } }
+        else if needed { fail .Unsupported("unavailable kernel dependency: $part") }
+    }
+}
+
+priv fn bridge_unvisit(mut visiting: Set<u64>, ids: Vec<u64>) {
+    for m in ids { let _ = visiting.remove(m) }
+}
+
+priv fn bridge_admit_def_tree(mut b: Bridge, mut s: State, id: u64, mut visiting: Set<u64>) fails { ElabError } {
+    let block = bridge_def_scc(b, mut s, id)?
+    let inserted: Vec<u64> = []
+    for m in block {
+        if !visiting.insert(m) {
+            bridge_unvisit(mut visiting, inserted)
+            fail .Unsupported("cyclic declaration dependency")
+        }
+        inserted.push(m)
+        if !bridge_imported(s, m) && module_has(s, s.env.consts[m].name) {
+            bridge_unvisit(mut visiting, inserted)
+            fail .Message { text: "(kernel) constant has already been declared '${s.names.show(s.env.consts[m].name)}'", pos: 0 }
+        }
+    }
+    defer bridge_unvisit(mut visiting, block)
+    if visiting.len() > 512 { fail .Unsupported("deep declaration dependency chain") }
+    let use = CommandUses {}
+    for m in block {
+        let full = s.modules.kernel_private.originals.get_cloned(m) ?? m
+        command_uses(s.terms, mut use, s.env.consts[full].ty)?
+        if s.env.consts[full].kind is .Definition { value, .. } { command_uses(s.terms, mut use, value)? }
+    }
+    for n in use.consts.items_view() {
+        let .Some(dep) = bridge_find_dep(mut s, n, block[0])? else { fail .Unsupported("unavailable kernel dependency: ${s.names.show(n)}") }
+        if block.contains(dep) { continue }
+        command_admit_tree(mut b, mut s, dep, mut visiting)?
+    }
+    bridge_admit_literals(mut b, mut s, block[0], use, mut visiting)?
+    bridge_admit_def_block(mut b, s, block)?
+}
+
+/// Decode and admit dependencies before the referring declaration; never equate a name with a builtin.
+pub fn command_admit_tree(mut b: Bridge, mut s: State, id: u64, mut visiting: Set<u64>) fails { ElabError } {
+    if visiting.is_empty() { b.admit_known(mut s)? }
+    if b.admitted.contains(id) { return }
+    let full0 = s.modules.kernel_private.originals.get_cloned(id) ?? id
+    if s.env.consts[full0].safety != .Safe && s.env.consts[full0].kind is .Definition { .. } {
+        bridge_admit_def_tree(mut b, mut s, id, mut visiting)?
+        return
+    }
+    if !visiting.insert(id) { fail .Unsupported("cyclic declaration dependency") }
+    // The elaborator refuses such a name before this, as Lean's does. Here it is Lean's kernel that would.
+    if !bridge_imported(s, id) && module_has(s,s.env.consts[id].name) {
+        fail .Message { text:"(kernel) constant has already been declared '${s.names.show(s.env.consts[id].name)}'",pos:0 }
+    }
+    defer visiting.remove(id)
+    if visiting.len() > 512 { fail .Unsupported("deep declaration dependency chain") }
+    match s.env.consts[id].kind {
+        .Quot => {
+            let ns = ["Quot","Quot.mk","Quot.lift","Quot.ind"]
+            let qids: Vec<u64> = []
+            for i in 0..4 {
+                let cid = bridge_cid(mut s,s.name(ns[i]),id)?
+                if s.env.consts[cid].home != s.env.consts[id].home {
+                    fail .Unsupported("quotient member from another module: ${ns[i]}")
+                }
+                if !(s.env.consts[cid].kind is .Quot) { fail .Unsupported("invalid quotient group") }
+                qids.push(cid)
+            }
+            let .Some(eq) = bridge_find_dep(mut s, s.name("Eq"), id)? else { fail .Unsupported("quotient requires Eq") }
+            command_admit_tree(mut b, mut s, eq, mut visiting)?
+            let result = try b.kernel.add_quot()
+            let decls = match move result { .Ok(v) => move v, .Err(e) => fail .Kernel { error: e, name: "Quot" } }
+            for i in 0..4 { b.admitted.insert(qids[i],decls[i]) }
+            return
+        },
+        .Inductive { .. } => { bridge_inductive(mut b, mut s, id, mut visiting)?; return },
+        .Constructor { .. } | .Recursor { .. } => {
+            let owner = match s.env.consts[id].kind {
+                .Constructor { induct, .. } => induct,
+                .Recursor { all, .. } => if all.is_empty() { fail .Unsupported("recursor without inductive") } else { all[0] },
+                _ => fail .Unsupported("inductive owner"),
+            }
+            let cid = bridge_cid(mut s, owner, id)?
+            if s.env.consts[cid].home != s.env.consts[id].home {
+                fail .Unsupported("inductive block member from another module: ${s.names.show(owner)}")
+            }
+            command_admit_tree(mut b, mut s, cid, mut visiting)?
+            if !b.admitted.contains(id) { fail .Unsupported("additional generated kernel declaration") }
+            return
+        },
+        _ => (),
+    }
+    let use = CommandUses {}
+    let full = s.modules.kernel_private.originals.get_cloned(id) ?? id
+    let trusted = bridge_trusts(b, s, id)
+    command_uses(s.terms, mut use, s.env.consts[full].ty)?
+    if !trusted {
+        match s.env.consts[full].kind {
+            .Definition { value, .. } | .Theorem(value) | .Opaque(value) => command_uses(s.terms, mut use, value)?,
+            _ => (),
+        }
+    }
+    for n in use.consts.items_view() {
+        let .Some(dep) = bridge_find_dep(mut s,n,id)? else { fail .Unsupported("unavailable kernel dependency: ${s.names.show(n)}") }
+        command_admit_tree(mut b, mut s, dep, mut visiting)?
+    }
+    bridge_admit_literals(mut b, mut s, id, use, mut visiting)?
+    if trusted { b.admit_trusted(s, id)? } else { b.admit(s, id)? }
+}
+
+/// The constant `n` in a declaration of the module `home`, or of the source for 0. For an import it is
+/// what `index_refs` found, or the only declaration of that name in any module, when that module is at
+/// or below `home`. Otherwise `.None`: nothing is chosen here.
+priv fn bridge_const_id(s: State,n: u64,home: u64) -> Option<u64> {
+    let visible = s.env.by_name.get_cloned(n)
+    if home == 0 { return visible }
+    if s.modules.kernel_private.refs.get_cloned((home,n)) is .Some(id) { return .Some(id) }
+    let Option.Some(id) = visible else { return .None }
+    // A flat import knows every name that it met twice, also before `index_all`.
+    let once = if module_flat(s) { !s.modules.repeated.contains(n) } else { s.modules.listed && !s.modules.shared.contains(n) }
+    if bridge_imported(s,id) && once && s.modules.below.has(home,s.env.consts[id].home) { visible } else { .None }
+}
+
+/// The constant that the kernel takes for `n`. An import that names what it cannot see is not checked.
+priv fn bridge_named(mut b: Bridge,s: State,n: u64,home: u64) -> u64 fails { ElabError, loeb.Error } {
+    let .Some(id) = bridge_const_id(s,n,home) else {
+        if home == 0 { fail loeb.Error.UnknownConstant }
+        fail ElabError.Unsupported("unavailable kernel dependency: ${s.names.show(n)} in ${s.names.show(home)}")
+    }
+    if home != 0 { b.used.insert((home,n),s.env.consts[id].home) }
+    id
+}
+
+priv fn bridge_imported(s: State,id: u64) -> bool { s.env.consts[id].home != 0 }
+
+/// The name for the kernel, which has one name space for everything. The names that it knows come
+/// first (see `Bridge.admit_known`), so they stay as they are.
+priv fn bridge_name(mut b: Bridge,s: State,id: u64) -> str {
+    let (n,home) = (s.env.consts[id].name,s.env.consts[id].home)
+    let text = s.names.show(n)
+    let Option.Some(owner) = b.names.get_cloned(n) else { b.names.insert(n,home); return text }
+    if owner == home { text } else if home == 0 { "$text (source)" } else { "$text (${s.names.show(home)})" }
+}

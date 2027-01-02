@@ -1,0 +1,205 @@
+namespace loeb.env_check
+
+/// `loeb.env_check.main ROOTS FILE.lean [control]`: run the commands of a file in three sessions
+/// and compare them: with Lean's code alone, with the native functions and all delayed extension
+/// states forced at the end, and with some of them forced after each command. The comparison covers
+/// constants, module indices, the state of each extension and the registries that they refer to.
+/// With `control` all sessions use Lean's code alone.
+pub fn main() -> u8 {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let args = std.os.args()
+        let control = args.len() == 3 && args[2] == "control"
+        if args.len() != 2 && !control { std.sys.Stdio.eprintln("usage: ROOTS FILE.lean [control]"); return 2 }
+        let roots = args[0].split(":")
+        try {
+            let source = std.sys.Fs.read_text(args[1]) ?? (fail loeb.rt.RtError.Missing("cannot read ${args[1]}"))
+            let plain = loeb.elab.projects_session(roots,source,true,.None,std.time.Timestamp { ns:0 })?
+            let code = 0u8
+            for seed in [0u64,1,2] {
+                let other = loeb.elab.projects_session(roots,source,control,if seed == 0 { Option<u64>.None } else { Option.Some(seed) },std.sys.Clock.wall())?
+                let (Option.Some(a),Option.Some(b)) = (other.session,plain.session) else { fail loeb.rt.RtError.Panic }
+                let (objects,differences) = loeb.rt.projects_same(other.vm,a,plain.vm,b)?
+                std.sys.Stdio.eprintln("seed $seed: saved heap=${other.restored}; steps native=${other.vm.steps} lean=${plain.vm.steps}; objects compared=$objects")
+                for path in differences { std.sys.Stdio.eprintln("different at $path in ${loeb.rt.projects_root(other.vm,path)}") }
+                if differences.is_empty() { std.sys.Stdio.eprintln("equal") } else { code = 1 }
+            }
+            code
+        } catch {
+            loeb.elab.ElabError.Unsupported(w) => { std.sys.Stdio.eprintln(w); 1u8 },
+            loeb.elab.ElabError.Message { text,.. } => { std.sys.Stdio.eprintln(text); 1u8 },
+            loeb.rt.RtError.Missing(n) => { std.sys.Stdio.eprintln(n); 1u8 },
+            _ => { std.sys.Stdio.eprintln("the session failed"); 1u8 },
+        }
+    }
+}
+
+namespace loeb.elab
+
+/// The compiled session after the commands of `source`, with no delayed state left. With a seed,
+/// some of the delayed states are computed after the import and after each command.
+pub fn projects_session(roots: Vec<str>, source: str, plain: bool, seed: Option<u64>, started: std.time.Timestamp) -> FileRuntime
+    needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError,loeb.rt.RtError } {
+    let s = State.new()
+    s.parser.runtime.files.since = started
+    s.fuel = 1000000
+    s.scope.main_module = s.name("EnvCheck")
+    let (imports,at) = parse_header(mut s,source)?
+    let head = parser_space(source,0)?
+    s.scope.module_mode = parser_header_kw(mut s,source,head,"module")? != head
+    module_search_path(mut s,roots)
+    for name in imports { if s.scope.module_mode { import_module(mut s,roots,name)? } else { import_private_module(mut s,roots,name)? } }
+    parser_prepare_imports(mut s)?
+    let rt = file_runtime_new(s,source,"EnvCheck.lean",roots,imports)
+    rt.pure_vm = true
+    rt.vm.ir.plain = plain
+    let worker: Option<NativeWorker> = .None
+    defer worker_slot_close(move worker)
+    file_runtime_prepare(mut rt,mut worker,s)?
+    let forced = 0u64
+    let waiting = rt.vm.delayed
+    if seed is .Some(n) { forced += rt.vm.force_delayed(.Some(n))? }
+    let offset = at
+    let commands = 0u64
+    while parse_command(mut s,source,offset)? is .Some((cmd,next)) {
+        if s.stx_kind(cmd) == s.name("Lean.Parser.Command.eoi") { break }
+        s.fuel = 1000000
+        rt.vm.fuel = 1000000000
+        let .Some(old) = rt.session else { fail loeb.rt.RtError.Panic }
+        let input = fr_syntax(mut rt,s,cmd)?
+        // Lean elaborates the command: this compares two runs of the VM and needs no native result.
+        let after = try fr_io(mut rt.vm,"Loeb.FileRuntime.replay",[old,.Tagged(s.stx[cmd].start),input])
+        if after is .Err(e) {
+            let text = "no message"
+            if e is .Lean { value } { if (try rt_macro_text(rt.vm,rt.vm.field(value,0)?)) is .Ok(m) { text = m.clone() } }
+            if e is .Missing { name } { text = name.clone() }
+            fail loeb.rt.RtError.Missing("command at byte $offset: $text; broken: ${rt.vm.broken ?? "no"}")
+        }
+        rt.session = after.ok()
+        commands += 1
+        if seed is .Some(n) { forced += rt.vm.force_delayed(.Some(n*1000+offset))? }
+        offset = next
+    }
+    let left = rt.vm.delayed
+    while rt.vm.delayed != 0 { if rt.vm.force_delayed(.None)? == 0 { fail loeb.rt.RtError.Missing("a delayed state is not reachable") } }
+    std.sys.Stdio.eprintln("commands: $commands; delayed after the import: $waiting; forced on the way: $forced; at the end: $left")
+    rt
+}
+
+namespace loeb.rt
+
+/// Compare two object graphs up to the numbers of slots and functions. The result is the number
+/// of pairs seen and the paths of the first 20 differences.
+pub fn projects_same(a: Vm, x: Value, b: Vm, y: Value) -> (u64,Vec<str>) fails { RtError } {
+    // Each entry: the values, the entry that led here, and the index of the child.
+    let todo: Vec<(Value,Value,u64,u64)> = [(x,y,std.u64.MAX,0)]
+    // The global registries are references in evaluated constants. Child 1000000+i is the i-th
+    // constant of `a`; one that only one side has evaluated is not a difference. Lean seeds
+    // IO.stdGenRef from random bytes, so it differs between any two starts.
+    let named: Map<str,Value> = Map.new()
+    for g in b.constants.keys_view() { if b.constants.get_cloned(g) is .Some(w) { named.insert(b.ir.names.show(g),w) } }
+    for i in 0..a.constants.keys_view().len() {
+        let g = a.constants.keys_view()[i]
+        if a.ir.names.show(g) == "IO.stdGenRef" { continue }
+        if a.constants.get_cloned(g) is .Some(v) && named.get_cloned_str(a.ir.names.show(g)) is .Some(w) { todo.push((v,w,std.u64.MAX,1000000+i)) }
+    }
+    projects_walk(a,b,mut todo)?
+}
+
+priv fn projects_walk(a: Vm, b: Vm, mut todo: Vec<(Value,Value,u64,u64)>) -> (u64,Vec<str>) fails { RtError } {
+    let seen: Set<(u64,u64)> = Set.new()
+    let found: Vec<str> = []
+    let i = 0u64
+    while i < todo.len() && found.len() < 20 {
+        let (v,w,_,_) = todo[i]
+        i += 1
+        if !(v is .Ref { .. }) || !(w is .Ref { .. }) {
+            if v != w { found.push(projects_path(todo,i-1)) }
+            continue
+        }
+        if !seen.insert((a.object_id(v)?,b.object_id(w)?)) { continue }
+        let tag = a.tag(v)?
+        let before = todo.len()
+        let same = tag == b.tag(w)?
+        if same && tag == 246 {
+            let xs = a.items(v)?
+            let ys = b.items(w)?
+            same = xs.len() == ys.len()
+            if same { for j in 0..xs.len() { todo.push((xs[j],ys[j],i-1,j)) } }
+        } else if same && tag <= 243 {
+            let n = a.arity(v)?
+            same = n == b.arity(w)? && projects_bytes(a,v)? == projects_bytes(b,w)?
+            if same { for j in 0..n { todo.push((a.field(v,j)?,b.field(w,j)?,i-1,j)) } }
+        } else if same { same = projects_leaf(a,v,b,w,i-1,mut todo)? }
+        if !same { todo.truncate(before); found.push("${projects_path(todo,i-1)} (kind $tag, ${b.tag(w)?})") }
+    }
+    (seen.len(),move found)
+}
+
+priv fn projects_path(todo: Vec<(Value,Value,u64,u64)>, last: u64) -> str {
+    let steps: Vec<str> = []
+    let i = last
+    while i != std.u64.MAX { steps.push("${todo[i].3}"); i = todo[i].2 }
+    steps.reverse()
+    std.text.join(steps,".")
+}
+
+/// The constant that a path of `projects_same` starts at.
+pub fn projects_root(vm: Vm, path: str) -> str {
+    let head = path.split(".")[0].split(" ")[0].clone()
+    let i: Option<u64> = try std.num.parse_u64(head)
+    if i is .Some(n) && n >= 1000000 && n-1000000 < vm.constants.keys_view().len() { return vm.ir.names.show(vm.constants.keys_view()[n-1000000]) }
+    "the session"
+}
+
+/// The scalar area of a constructor. A mapped object can have padding that a new one lacks.
+priv fn projects_bytes(vm: Vm, v: Value) -> Vec<u8> fails { RtError } {
+    let out = vm.ctor_scalars(v)?
+    while !out.is_empty() && out[out.len()-1] == 0 { out.truncate(out.len()-1) }
+    out
+}
+
+priv fn projects_leaf(a: Vm, v: Value, b: Vm, w: Value, from_: u64, mut todo: Vec<(Value,Value,u64,u64)>) -> bool fails { RtError } {
+    match a.peek(v)? {
+        .String { .. } => a.text(v)? == b.text(w)?,
+        .Big { .. } => { let m = extern_integer(a,v)?; let n = extern_integer(b,w)?; m.neg == n.neg && m.mag == n.mag },
+        .ScalarArray { width,bytes } => {
+            let .ScalarArray { width:q,bytes:other } = b.peek(w)? else { return false }
+            width == q && bytes == other
+        },
+        .Closure { fun,captures } => {
+            let .Closure { fun:g,captures:others } = b.peek(w)? else { return false }
+            if a.ir.names.show(fun) != b.ir.names.show(g) || captures.len() != others.len() { return false }
+            for j in 0..captures.len() { todo.push((captures[j],others[j],from_,j)) }
+            true
+        },
+        .Thunk { value,forced } => {
+            let .Thunk { value:other,forced:done } = b.peek(w)? else { return false }
+            if forced != done { return false }
+            todo.push((value,other,from_,0)); true
+        },
+        .Task { result } => {
+            let .Task { result:other } = b.peek(w)? else { return false }
+            todo.push((result,other,from_,0)); true
+        },
+        .Reference { value } => {
+            let .Reference { value:other } = b.peek(w)? else { return false }
+            todo.push((value,other,from_,0)); true
+        },
+        .External { class,handle } => {
+            let .External { class:c,handle:h } = b.peek(w)? else { return false }
+            class == c && handle == h
+        },
+        .PendingTask => b.peek(w)? is .PendingTask,
+        .Promise { task } => {
+            let .Promise { task:other } = b.peek(w)? else { return false }
+            todo.push((task,other,from_,0)); true
+        },
+        .TaskMap { source,fnv,bind,io } => {
+            let .TaskMap { source:s2,fnv:f2,bind:b2,io:i2 } = b.peek(w)? else { return false }
+            todo.push((source,s2,from_,0)); todo.push((fnv,f2,from_,1))
+            bind == b2 && io == i2
+        },
+        .Delayed { .. } => fail .Missing { name:"comparison of a delayed state" },
+        _ => fail .Panic,
+    }
+}

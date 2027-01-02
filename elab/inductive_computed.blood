@@ -1,0 +1,132 @@
+namespace loeb.elab
+
+/// Build the safe auxiliary inductive and casesOn from ComputedFields.mkImplType.
+/// Its constructor fields retain references to the original datatype. Only
+/// non-scalar constructors carry the additional, cached field values.
+priv fn induct_computed(mut s: State,ind: ConstInfo,decl: u64,mut added: Set<u64>) fails { ElabError } {
+    let group = s.stx_arg(s.stx_arg(decl,5),0)
+    if group == 0 { return }
+    let fields = term_children(s,s.stx_arg(group,1))
+    let .Inductive { nparams,nindices,ctors,all,.. } = ind.kind else { fail .Unsupported("computed field target") }
+    if all.len()!=1 || ctors.len()<2 { fail .Message { text:"computed fields require a non-mutual type with at least two constructors",pos:s.stx[group].start } }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let old_ns = s.scope.curr_namespace
+    defer s.scope.curr_namespace = old_ns
+    s.scope.curr_namespace = s.names.parent(ind.name)
+    s.ctx = 0
+    let us = induct_levels(mut s.terms,ind.params)
+    let ps: Vec<u64> = []
+    let _ = induct_open(mut s,ind.ty,mut ps,nparams)
+    let cf: Vec<u64> = []
+    for field in fields {
+        let fn_ty = elab_type(mut s,s.stx_arg(field,3))?
+        let rest = induct_apply_pi(mut s.terms,fn_ty,ps)?
+        let inputs: Vec<u64> = []
+        let r = induct_open(mut s,rest,mut inputs,nindices+1)
+        if inputs.len() != nindices+1 || s.terms.abstract_over(r,inputs) != r { fail .Unsupported("dependent computed field result") }
+        let fname = term_id(s,s.stx_arg(field,1))?
+        cf.push(induct_local(mut s,fname,r,.Default))
+    }
+    let impl = s.names.str(ind.name,"_impl")
+    let impl_c = s.terms.mk(.Const { name:impl,levels:us })
+    let cs: Vec<InductCtor> = []
+    for ctor in ctors {
+        let f = s.terms.apps(s.terms.mk(.Const { name:ctor,levels:us }),ps)
+        let xs: Vec<u64> = []
+        let ret = induct_open(mut s,infer_type(mut s,f)?,mut xs,std.u64.MAX)
+        let bs = ps.clone()
+        if !xs.is_empty() { bs.append_copy(cf) }
+        bs.append_copy(xs)
+        let ty = mk_pi(mut s,bs,s.terms.apps(impl_c,s.terms.args(ret)))?
+        cs.push(InductCtor { name:s.names.str(ctor,"_impl"),ty })
+    }
+    let out = induct_recursors(mut s,[InductSpec { name:impl,ty:ind.ty,ctors:move cs }],ind.params,nparams)?
+    for c in out { induct_add(mut s,c.clone())?; let _ = added.insert(c.name) }
+    induct_aux_rec_mode(mut s,out[out.len()-1],out[0],true,true)?
+    let _ = added.insert(s.names.str(impl,"casesOn"))
+    s.ctx = 0
+    let option = s.name("bootstrap.genMatcherCode")
+    let old = s.scope.options.remove(option)
+    defer {
+        let _ = s.scope.options.remove(option)
+        if old is .Some(v) { s.scope.options.insert(option,v.clone()) }
+    }
+    s.scope.options.insert(option,"false")
+    let caches: Vec<InductProofCache> = []
+    for field in fields {
+        let n = s.names.append(ind.name,term_id(s,s.stx_arg(field,1))?)
+        let start = s.env.consts.len()
+        let cache = InductProofCache { owner:if s.scope.module_mode { command_private_name(mut s,n) } else { n } }
+        let result = try induct_computed_definition(mut s,n,field,ind.params,mut cache,mut added)
+        caches.push(move cache)
+        if result is .Err(e) {
+            // Keep the already complete public inductive; do not publish
+            // speculative matchers or a partially elaborated field function.
+            let temporary: Set<u64> = Set.new()
+            for j in start..s.env.consts.len() {
+                if !module_has(s,s.env.consts[j].name) { let _ = temporary.insert(s.env.consts[j].name) }
+            }
+            induct_restore_env(mut s,start,temporary)
+            s.scope.incomplete_aux = .Some("computed field ${s.names.show(n)}: ${command_status(e)}")
+            return
+        }
+        for j in start..s.env.consts.len() {
+            if !module_has(s,s.env.consts[j].name) {
+                let _ = added.insert(s.env.consts[j].name)
+            }
+        }
+    }
+    let cp = induct_checkpoint(s)
+    let expected: Vec<u64> = [s.names.str(s.names.str(ind.name,"casesOn"),"_override")]
+    for c in ctors { expected.push(s.names.str(c,"_override")) }
+    for f in cf { expected.push(s.names.str(s.names.append(ind.name,induct_decl(s,f)?.name),"_override")) }
+    let result = try induct_computed_overrides(mut s,ind,impl,ps,cf,fields,mut caches,mut added)
+    induct_finish_aux(mut s,cp,ind.name,"computed field overrides",expected,result,mut added)?
+}
+
+priv fn induct_computed_definition(mut s: State,n: u64,field: u64,params: Vec<u64>,mut cache: InductProofCache,mut added: Set<u64>) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let old = s.matching.decl_name
+    let save_private = s.matching.private_aux
+    defer s.matching.decl_name = old
+    defer s.matching.private_aux = save_private
+    s.matching.decl_name = n
+    s.matching.private_aux = s.scope.module_mode
+    let ty = elab_type(mut s,s.stx_arg(field,3))?
+    let kind = ConstInfo { name:n,params:params.clone(),ty,kind:.Axiom }
+    if (find_const(mut s,n)?).is_some() { fail .Message { text:"computed field already declared",pos:s.stx[field].start } }
+    // Field notation looks its method up globally; bind the same function
+    // locally for structural recursion, just as the predefinition pass does.
+    let id = s.add_const(move kind)
+    errdefer { let _ = s.env.by_name.remove(n) }
+    let f = induct_local(mut s,s.names.str(0,s.names.last(n)),ty,.Default)
+    let expr = s.stx_node(s.name("Lean.Parser.Term.fun"),[0,s.stx_arg(field,4)],s.stx[field].start,s.stx[field].end)
+    let v = elab_term_and_synthesize(mut s,expr,.Some(ty))?
+    let map = InductNested { ps:[],levels:0,roots:[n],specs:[] }
+    map.restore.insert(n,f)
+    let value = induct_nested_term(mut s,v,mut map,true)?
+    let compiled = if s.terms.abstract_over(value,[f]) != value {
+        compile_recursion(mut s,[n],[f],[ty],[value])?[0]
+    } else { value }
+    // Structural recursion has abstracted the nested proofs already.
+    loop {
+        let known = s.names.str(cache.owner,"_proof_${cache.next}")
+        let .Some(pid) = s.env.by_name.get_cloned(known) else { break }
+        cache.types.insert(s.env.consts[pid].ty,s.terms.mk(.Const { name:known,levels:0 }))
+        cache.next += 1
+    }
+    compiled = induct_computed_proofs(mut s,compiled,mut cache,mut added)?
+    if find_const(mut s,s.names.str(n,"_sunfold"))? is .Some(sid) {
+        let info = s.env.consts[sid].clone()
+        if info.kind is .Definition { value:sv,height,abbreviation } {
+            let folded = induct_computed_proofs(mut s,sv,mut cache,mut added)?
+            s.env.consts[sid].kind = .Definition { value:folded,height,abbreviation }
+        }
+    }
+    let facts = s.terms.facts_of(compiled)
+    if facts.fvar || facts.mvar || facts.loose != 0 || facts.level_mvar { fail .Unsupported("unclosed computed field") }
+    s.env.consts[id].kind = .Definition { value:compiled,height:command_height(mut s,compiled)?,abbreviation:false }
+    if s.scope.module_mode { let _ = s.scope.unexposed.insert(n) }
+}

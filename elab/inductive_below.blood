@@ -1,0 +1,280 @@
+namespace loeb.elab
+
+priv fn induct_builtin_app(mut s: State, name: str, levels: Vec<u64>, args: Vec<u64>) -> u64 fails { ElabError } {
+    let f = term_builtin(mut s, name, levels)?
+    s.terms.apps(f, args)
+}
+
+// Instantiating the universe parameters of PProd's type uses Level.updateMax!,
+// which contracts substituted duplicate levels before a surrounding pair sees them.
+priv fn induct_pair_level(mut ts: Terms, u: u64) -> u64 {
+    if ts.level_at(u) is .Max { a, b } {
+        let x = induct_pair_level(mut ts, a)
+        let y = induct_pair_level(mut ts, b)
+        return term_level_max(mut ts, x, y, false)
+    }
+    u
+}
+
+priv fn induct_pair(mut s: State, a: u64, b: u64, values: bool) -> u64 fails { ElabError } {
+    let x = if values { infer_type(mut s, a)? } else { a }
+    let y = if values { infer_type(mut s, b)? } else { b }
+    let u = term_type_level(mut s, x)?
+    let v = term_type_level(mut s, y)?
+    u = induct_pair_level(mut s.terms, u)
+    v = induct_pair_level(mut s.terms, v)
+    let us: Vec<u64> = if u == 0 && v == 0 { [] } else { [u, v] }
+    let prod = if us.is_empty() { if values { "And.intro" } else { "And" } }
+        else if values { "PProd.mk" } else { "PProd" }
+    let args: Vec<u64> = if values { [x, y, a, b] } else { [a,b] }
+    induct_builtin_app(mut s, prod, us, args)?
+}
+
+priv fn induct_pack(mut s: State, rlvl: u64, xs: Vec<u64>, values: bool) -> u64 fails { ElabError } {
+    if xs.is_empty() {
+        if rlvl == 0 { return term_builtin(mut s, if values { "True.intro" } else { "True" }, [])? }
+        return term_builtin(mut s, if values { "PUnit.unit" } else { "PUnit" }, [rlvl])?
+    }
+    let i = xs.len() - 1
+    let t = xs[i]
+    while i > 0 { i -= 1; t = induct_pair(mut s, xs[i], t, values)? }
+    t
+}
+
+priv fn induct_below_minor(mut s: State, minor: u64, motives: Vec<u64>, belows: Vec<u64>, fs: Vec<u64>, level: u64) -> u64 fails { ElabError } {
+    let minor_args: Vec<u64> = []
+    let minor_ty = induct_decl(s, minor)?.ty
+    let result = induct_open(mut s, minor_ty, mut minor_args, std.u64.MAX)
+    let xs: Vec<u64> = []
+    let prods: Vec<u64> = []
+    let go = !fs.is_empty()
+    let sort = s.terms.mk(.Sort(level))
+    for x in minor_args {
+        let d = induct_decl(s, x)?
+        let args: Vec<u64> = []
+        let t = induct_open(mut s, d.ty, mut args, std.u64.MAX)
+        let m = s.terms.head(t)
+        if (motives.find_index { f => f == m }) is .Some(i) {
+            let bty = if go {
+                let below = s.terms.apps(belows[i], s.terms.args(t))
+                induct_pair(mut s, t, below, false)?
+            } else { sort }
+            let ty = mk_pi(mut s, args, bty)?
+            let ih = induct_local(mut s, d.name, ty, .Default)
+            xs.push(ih)
+            if go { prods.push(ih) }
+            else {
+                let major = s.terms.apps(ih, args)
+                let pair = induct_pair(mut s, t, major, false)?
+                prods.push(mk_pi(mut s, args, pair)?)
+            }
+        } else { xs.push(x) }
+    }
+    let t = induct_pack(mut s, level, prods, go)?
+    if go {
+        let m = s.terms.head(result)
+        let .Some(i) = motives.find_index { f => f == m } else { fail .Unsupported("brecOn minor motive") }
+        let f = s.terms.apps(fs[i], s.terms.args(result))
+        let call = s.terms.apps(f, [t])
+        t = induct_pair(mut s, call, t, true)?
+    }
+    mk_lambda(mut s, xs, t)?
+}
+
+/// Lean.Meta.mkBelowFromRec / mkBRecOnFromRec. Every mutual below type must
+/// be available before inferring the products used in brecOn.go.
+priv fn induct_data_below(mut s: State, ind: ConstInfo, rec: ConstInfo, go: bool, mut added: Set<u64>, aux: u64 = 0) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let .Inductive { recursive, .. } = ind.kind else { return }
+    if !recursive { return }
+    let .Sort(ilvl) = s.terms.at(induct_pi_end(s.terms, ind.ty)) else { fail .Unsupported("below result universe") }
+    if ilvl == 0 { return }
+    let .Recursor { nparams, nmotives, nminors, all, .. } = rec.kind else { fail .Unsupported("below recursor") }
+    if rec.params.len() != ind.params.len()+1 { fail .Unsupported("restricted data recursor") }
+    let xs: Vec<u64> = []
+    let conclusion = induct_open(mut s, rec.ty, mut xs, std.u64.MAX)
+    let params = xs.slice(0, nparams)
+    let motives = xs.slice(nparams, nparams+nmotives)
+    let prefix = xs.slice(0, nparams+nmotives)
+    let end = nparams+nmotives+nminors
+    let majors = xs.slice(end, xs.len())
+    let us = induct_levels(mut s.terms, rec.params)
+    let levels = s.terms.list_at(us)
+    let lvl = levels[0]
+    let major_level = if aux == 0 { ilvl } else { term_type_level(mut s,induct_decl(s,majors[majors.len()-1])?.ty)? }
+    let rlvl = s.terms.level(.Max { a: major_level, b: lvl })
+    levels[0] = if go { rlvl } else { s.terms.level(.Succ(rlvl)) }
+    let rus = s.terms.list(move levels)
+    let r = s.terms.mk(.Const { name: rec.name, levels: rus })
+    let value = s.terms.apps(r, params)
+    let belows: Vec<u64> = []
+    let fs: Vec<u64> = []
+    for i in 0..motives.len() {
+        let args: Vec<u64> = []
+        let ty = induct_decl(s, motives[i])?.ty
+        let _ = induct_open(mut s, ty, mut args, std.u64.MAX)
+        let body = if go {
+            let name = if i < all.len() { s.names.str(all[i],"below") } else { s.names.str(all[0],"below_${i-all.len()+1}") }
+            let c = s.terms.mk(.Const { name, levels: us })
+            let pre = s.terms.apps(c, prefix)
+            belows.push(pre)
+            let below = s.terms.apps(pre, args)
+            let mot = s.terms.apps(motives[i], args)
+            let f_name = s.name("f")
+            let f = induct_local(mut s, f_name, below, .Default)
+            let f_args = args.clone()
+            f_args.push(f)
+            let f_ty = mk_pi(mut s, f_args, mot)?
+            let n = s.name("F_${i+1}")
+            fs.push(induct_local(mut s, n, f_ty, .Default))
+            induct_pair(mut s, mot, below, false)?
+        } else { s.terms.mk(.Sort(rlvl)) }
+        let m = mk_lambda(mut s, args, body)?
+        value = s.terms.apps(value, [m])
+    }
+    for j in nparams+nmotives..end {
+        let minor = induct_below_minor(mut s, xs[j], motives, belows, fs, rlvl)?
+        value = s.terms.apps(value, [minor])
+    }
+    value = s.terms.apps(value, majors)
+    let binders = prefix.clone()
+    binders.append_copy(majors)
+    binders.append_copy(fs)
+    let lam = mk_lambda(mut s, binders, value)?
+    if go {
+        let .Some(i) = motives.find_index { m => m == s.terms.head(conclusion) } else { fail .Unsupported("brecOn motive index") }
+        let below = s.terms.apps(belows[i], majors)
+        let pair = induct_pair(mut s, conclusion, below, false)?
+        let go_ty = mk_pi(mut s, binders, pair)?
+        let n = s.names.str(ind.name,if aux == 0 { "brecOn" } else { "brecOn_$aux" })
+        let g = s.names.str(n, "go")
+        induct_aux_def(mut s, g, rec.params, go_ty, lam)?
+        let _ = added.insert(g)
+        let _ = s.env.protected.insert(g)
+        let head = s.terms.mk(.Const { name: g, levels: us })
+        let call = s.terms.apps(head, binders)
+        let p = s.name("PProd")
+        let fst = s.terms.mk(.Proj { strukt: p, index: 0, value: call })
+        let val = mk_lambda(mut s, binders, fst)?
+        let ty = mk_pi(mut s, binders, conclusion)?
+        induct_aux_def(mut s, n, rec.params, ty, val)?
+        let _ = added.insert(n)
+        let _ = s.env.protected.insert(n)
+        let mt = induct_decl(s,majors[majors.len()-1])?.ty
+        let .Const { name:target,.. } = s.terms.at(s.terms.head(mt)) else { fail .Unsupported("nested major type") }
+        let .Some(ti) = find_const(mut s,target)? else { fail .Unsupported("nested major inductive") }
+        let actual = s.env.consts[ti].clone()
+        let .Inductive { nparams:np,.. } = actual.kind else { fail .Unsupported("nested major type") }
+        let mp = s.terms.args(mt).slice(0,np)
+        induct_brec_eq(mut s,actual,rec,mp,prefix,majors,fs,i,lvl,us,n,g,mut added)?
+    } else {
+        let sort = s.terms.mk(.Sort(rlvl))
+        let ty = mk_pi(mut s, binders, sort)?
+        let n = s.names.str(ind.name,if aux == 0 { "below" } else { "below_$aux" })
+        induct_aux_def(mut s, n, rec.params, ty, lam)?
+        let _ = added.insert(n)
+        let _ = s.env.protected.insert(n)
+    }
+}
+
+/// The equation is proved by cases on the major premise; each constructor
+/// branch is Eq.refl on the actual brecOn application after iota reduction.
+priv fn induct_brec_eq(mut s: State,ind: ConstInfo,rec: ConstInfo,ps: Vec<u64>,prefix: Vec<u64>,
+                       majors: Vec<u64>,fs: Vec<u64>,i: u64,lvl: u64,us: u64,n: u64,g: u64,
+                       mut added: Set<u64>) fails { ElabError } {
+    let .Inductive { ctors, .. } = ind.kind else { return }
+    let mt = induct_decl(s,majors[majors.len()-1])?.ty
+    let .Const { levels:uis,.. } = s.terms.at(s.terms.head(mt)) else { fail .Unsupported("brecOn.eq major") }
+    let params = s.terms.list_at(uis)
+    let lcases: Vec<u64> = [0]
+    lcases.append_copy(params)
+    let c = s.names.str(ind.name,"casesOn")
+    let cases = s.terms.mk(.Const { name:c,levels:s.terms.list(move lcases) })
+    let brec = s.terms.mk(.Const { name:n,levels:us })
+    let go = s.terms.mk(.Const { name:g,levels:us })
+    let bs = prefix.clone()
+    bs.append_copy(majors)
+    bs.append_copy(fs)
+    let goal = induct_brec_goal(mut s,brec,go,prefix,prefix.len()-fs.len()+i,majors,fs,i,lvl)?
+    if majors.len() > 1 {
+        let next = s.terms_elab.next_macro_scope
+        let m = mk_lambda(mut s,bs,induct_brec_cases(mut s,bs,majors[majors.len()-1],goal)?)?
+        // `cases` names every field, and for each constructor an equation for every index and two for
+        // the value: Cases.unifyEqs? turns its HEq into an Eq.
+        s.terms_elab.next_macro_scope = next + ctors.len() * (majors.len() + 1)
+        for ctor in ctors {
+            let .Some(id) = find_const(mut s,ctor)? else { continue }
+            if s.env.consts[id].kind is .Constructor { nfields, .. } { s.terms_elab.next_macro_scope += nfields }
+        }
+        induct_brec_add(mut s,s.names.str(n,"eq"),rec.params,mk_pi(mut s,bs,goal)?,m,mut added)?
+        return
+    }
+    let mv: Vec<u64> = []
+    for j in 0..majors.len() {
+        let d = induct_decl(s,majors[j])?
+        let prev = majors.slice(0,j)
+        let dt = s.terms.instantiate(s.terms.abstract_over(d.ty,prev),mv)
+        let name = if j+1 == majors.len() { s.name("x") } else { d.name }
+        mv.push(induct_local(mut s,name,dt,.Default))
+    }
+    let m = mk_lambda(mut s,mv,induct_brec_goal(mut s,brec,go,prefix,prefix.len()-fs.len()+i,mv,fs,i,lvl)?)?
+    let proof = s.terms.apps(s.terms.apps(cases,ps),[m])
+    proof = s.terms.apps(proof,majors)
+    for ctor in ctors {
+        let ctor_fn = s.terms.mk(.Const { name:ctor,levels:uis })
+        let start = s.terms.apps(ctor_fn,ps)
+        let fields: Vec<u64> = []
+        let ret = induct_open(mut s,infer_type(mut s,start)?,mut fields,std.u64.MAX)
+        // Lean proves this by `cases`, which gives every field a fresh name.
+        s.terms_elab.next_macro_scope += fields.len()
+        let args = s.terms.args(ret)
+        let indices = args.slice(ps.len(),args.len())
+        indices.push(s.terms.apps(start,fields))
+        let ma = s.terms.apps(prefix[prefix.len()-fs.len()+i],indices)
+        let ba = prefix.clone()
+        ba.append_copy(indices)
+        ba.append_copy(fs)
+        let lhs = s.terms.apps(brec,ba)
+        let refl = induct_builtin_app(mut s,"Eq.refl",[lvl],[ma,lhs])?
+        proof = s.terms.apps(proof,[induct_nc_minor(mut s,fields,refl)?])
+    }
+    let val = mk_lambda(mut s,bs,proof)?
+    induct_brec_add(mut s,s.names.str(n,"eq"),rec.params,mk_pi(mut s,bs,goal)?,val,mut added)?
+}
+
+priv fn induct_brec_add(mut s: State,name: u64,params: Vec<u64>,ty: u64,value: u64,mut added: Set<u64>) fails { ElabError } {
+    induct_add(mut s,ConstInfo { name,params:params.clone(),ty,kind:.Theorem(value) })?
+    let _ = added.insert(name)
+    let _ = s.env.protected.insert(name)
+}
+
+/// Lean proves the equation of an indexed family with `cases`, which unifies the indices, and
+/// closes each goal by reflexivity.
+priv fn induct_brec_cases(mut s: State,binders: Vec<u64>,major: u64,goal: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    command_restrict_ctx(mut s,[],binders)
+    let null = parser_mnode(mut s,"null",[])
+    let target = parser_mnode(mut s,"Lean.Parser.Tactic.elimTarget",[null,term_ref(mut s,0,major)])
+    let cases = parser_mnode(mut s,"Lean.Parser.Tactic.cases",[parser_matom(mut s,"cases",0),parser_mnode(mut s,"null",[target]),null,null])
+    let refl = parser_mid(mut s,s.name("Eq.refl"),"Eq.refl",[],0)
+    s.terms_elab.preresolved.insert(refl,s.name("Eq.refl"))
+    let hole = parser_mnode(mut s,"Lean.Parser.Term.hole",[parser_matom(mut s,"_",0)])
+    let exact = parser_mnode(mut s,"Lean.Parser.Tactic.exact",[parser_matom(mut s,"exact",0),parser_mapp(mut s,refl,[hole])])
+    let proof = mk_mvar(mut s,goal,.SyntheticOpaque,0)?
+    run_tactic(mut s,proof,parser_mnode(mut s,"Lean.Parser.Tactic.tactic_<;>_",[cases,parser_matom(mut s,"<;>",0),exact]))?
+    instantiate_mvars(mut s,proof)?
+}
+
+priv fn induct_brec_goal(mut s: State,brec: u64,go: u64,prefix: Vec<u64>,m: u64,majors: Vec<u64>,
+                         fs: Vec<u64>,i: u64,lvl: u64) -> u64 fails { ElabError } {
+    let bs = prefix.clone()
+    bs.append_copy(majors)
+    bs.append_copy(fs)
+    let lhs = s.terms.apps(brec,bs)
+    let call = s.terms.apps(go,bs)
+    let snd = s.terms.mk(.Proj { strukt:s.name("PProd"), index:1, value:call })
+    let rhs = s.terms.apps(s.terms.apps(fs[i],majors),[snd])
+    induct_builtin_app(mut s,"Eq",[lvl],[s.terms.apps(prefix[m],majors),lhs,rhs])?
+}

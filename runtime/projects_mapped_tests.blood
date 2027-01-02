@@ -1,0 +1,131 @@
+namespace loeb.rt
+
+test "a mapped module reads like its file and is copied only on demand" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let root = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        let vm = Vm {}
+        let path = "$root/Init/Core.olean"
+        let (value,_,_,_,first) = loeb.elab.rt_read_region(mut vm,path,[])?
+        // Constructors and arrays have no slot.
+        let id = vm.object_id(value)?
+        assert id >= MAPPED && !vm.exclusive(value)? && vm.tag(value)? == 0
+        assert (try vm.slot(value)).is_err()
+        let slots = vm.heap.len()
+        for v in vm.heap { assert !(v.obj is .Ctor { .. } | .Array { .. }) }
+        vm.inc(value,3)?
+        vm.dec(value,9)?
+        vm.persist(value)?
+        assert vm.heap.len() == slots
+
+        let names = vm.field(value,1)?
+        let n = vm.count(names)?
+        assert n > 100 && vm.items(names)?.len() == n && (try vm.item(names,n)).is_err()
+        for i in 0..n {
+            // The name in the table is the name in the declaration: ConstantInfo, its value, ConstantVal.
+            let info = vm.item(vm.field(value,2)?,i)?
+            let val = vm.field(vm.field(info,0)?,0)?
+            assert extern_name_eq(vm,vm.field(val,0)?,vm.item(names,i)?)?
+        }
+
+        // A copy keeps the identity of the value, and is made once.
+        let before = vm.object_id(names)?
+        let slot = vm.open(names)?
+        assert vm.open(names)? == slot && vm.object_id(names)? == before
+        let .Array { items } = vm.heap[slot].obj else { fail RtError.Panic }
+        assert items == vm.items(names)?
+
+        // The private part points into the public one.
+        let (_,_,_,_,second) = loeb.elab.rt_read_region(mut vm,"$path.server",[first])?
+        let (last,_,_,_,_) = loeb.elab.rt_read_region(mut vm,"$path.private",[first,second])?
+        assert vm.count(vm.field(last,1)?)? >= n
+        let outside = false
+        for v in vm.items(vm.field(last,1)?)? { if mapped_at(vm.object_id(v)?).0 == first { outside = true } }
+        assert outside
+    }
+}
+
+/// Read everything that `root` reaches in the files.
+pub fn mapped_walk(vm: Vm, root: Value) -> u64 fails { RtError } {
+    let todo: Vec<Value> = [root]
+    let seen: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let v = todo.pop() ?? (fail .Panic)
+        if !(v is .Ref { .. }) || !seen.insert(vm.object_id(v)?) { continue }
+        match vm.peek(v)? {
+            .Ctor { fields, .. } => todo.append_copy(fields), .Array { items } => todo.append_copy(items),
+            .Thunk { value, .. } | .Reference { value } => todo.push(value), .Task { result } => todo.push(result),
+            _ => {},
+        }
+    }
+    seen.len()
+}
+
+test "a file with any changed bit is read or refused, and a leaf keeps its identity" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let root = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        let good = std.sys.Fs.read("$root/Init/SizeOfLemmas.olean")?
+        let vm = Vm {}
+        let (value,_,_,_,_) = loeb.elab.rt_read_region(mut vm,"$root/Init/Core.olean",[])?
+        // Nothing has a slot before a function asks for one, and then the value stays the same.
+        assert vm.heap.is_empty() && mapped_walk(vm,value)? > 10000 && vm.heap.is_empty()
+        let name = vm.item(vm.field(value,1)?,0)?
+        let text = vm.field(name,1)?
+        let copy = vm.text(text)?
+        assert extern_dispatch(mut vm,2304,[text])? == Value.Tagged(copy.len()) && vm.heap.len() == 1
+        assert vm.field(name,1)? == text && extern_text(vm,text)? == copy && leaf_size(vm,text)? == copy.len()
+        provide { std.sys.MemFs } {
+            let refused = 0u64
+            let step = good.len()/400+1
+            for k in 0..400 {
+                let at = (96+k*step) % good.len()
+                let bad = good.clone()
+                bad[at] = bad[at]^(1u8 << (k%8).to_u8())
+                std.sys.Fs.write("Bad.olean",bad)?
+                let other = Vm {}
+                let walked: Option<u64> = try { let (v,_,_,_,_) = loeb.elab.rt_read_region(mut other,"./Bad.olean",[])?; mapped_walk(other,v)? }
+                if walked.is_none() { refused += 1 }
+            }
+            assert refused > 100
+        }
+    }
+}
+
+test "translated code reads a string of a file in place, and a copy of a pooled object is the object" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let root = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        let vm = Vm {}
+        let (value,_,_,_,_) = loeb.elab.rt_read_region(mut vm,"$root/Init/Core.olean",[])?
+        let leaf = vm.field(vm.item(vm.field(value,1)?,0)?,1)?
+        let text = vm.text(leaf)?
+        let w = aot_obj(leaf)?
+        let same = aot_obj(vm.alloc(.String { text:text.clone() }))?
+        assert mapped_is_leaf(leaf) && aot_string_eq(vm,w,same)? == 1 && aot_string_eq(vm,same,w)? == 1
+        assert aot_string_size(vm,w)? == aot_string_size(vm,same)? && aot_string_at_end(vm,w,text.len())? == 1
+        for i in 0..text.len() { assert aot_string_byte(vm,w,i)? == text.byte(i).to_u64() }
+        assert vm.text(aot_val(aot_string_append(mut vm,same,w)?))? == "$text$text"
+        assert vm.opened.is_empty()
+
+        let pair = vm.ctor(3,[leaf,.Tagged(5)],8)?
+        vm.put_scalar(pair,2,0,8,77)?
+        let .Ctor { tag,fields,scalars } = vm.peek(pair)? else { fail RtError.Panic }
+        assert tag == 3 && fields == [leaf,.Tagged(5)] && std.bytes.load_u64_le(scalars,0) == 77
+        let row = arr_alloc_val(mut vm,[aot_obj(leaf)?,aot_obj(pair)?])
+        let .Array { items } = vm.peek(row)? else { fail RtError.Panic }
+        assert items == [leaf,pair]
+    }
+}
+
+test "a value of a file that nobody has opened is equal to the file, and not to another one" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let root = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        let vm = Vm {}
+        let (value,_,_,_,_) = loeb.elab.rt_read_region(mut vm,"$root/Init/SizeOfLemmas.olean",[])?
+        assert loeb.elab.rt_compare_saved(vm,value,"$root/Init/SizeOfLemmas.olean")?
+        assert !loeb.elab.rt_compare_saved(vm,value,"$root/Init/Core.olean")?
+        assert vm.heap.is_empty() && vm.opened.is_empty()
+    }
+}

@@ -1,0 +1,292 @@
+namespace loeb.elab
+
+/// Compiled results of `simps` in one module: what `initialize_simps_projections` stored for a
+/// structure, and the lemmas of each declaration.
+priv struct SimpsExpected { structures: SimpsTable = SimpsTable {}, lemmas: Map<u64,Vec<u64>> = Map.new() }
+
+priv fn simps_expected(mut s: State, mut img: ModuleImage) -> SimpsExpected fails { ElabError } {
+    let out = SimpsExpected {}
+    let exts = module_array(img,module_child(img,module_root(img)?,4)?)?
+    for i in 0..module_count(img,exts) {
+        let pair = module_obj(img,module_item(img,exts,i)?)?
+        let name = module_named(mut img,mut s.names,pair,0)?
+        let entries = module_array(img,module_child(img,pair,1)?)?
+        simps_import(mut out.structures,mut s.names,mut img,0,name,entries)?
+        if name != s.name("simpsAttr") { continue }
+        for j in 0..module_count(img,entries) {
+            let entry = module_obj(img,module_item(img,entries,j)?)?
+            out.lemmas.insert(module_named(mut img,mut s.names,entry,0)?,module_name_array(mut img,mut s.names,module_child(img,entry,1)?)?)
+        }
+    }
+    out
+}
+
+/// Every `simps` attribute of a command, also those in `to_additive (attr := simps)`.
+priv fn simps_attributes(s: State, stx: u64, mut out: Vec<u64>) {
+    let kind = term_kind(s,stx)
+    if kind.starts_with("Lean.Parser.Attr.simps") || kind.starts_with("Lean.Parser.Attr.attrSimps") { out.push(stx); return }
+    for x in command_args(s,stx) { simps_attributes(s,x,mut out) }
+}
+
+/// A term in short form, for the diagnosis of a difference.
+priv fn simps_show(s: State, t: u64, depth: u64) -> str {
+    match s.terms.at(t) {
+        .BVar { index } => "#$index", .Const { name, levels } => "${s.names.show(name)}/$levels", .Sort { level } => "Sort$level",
+        .App { .. } => {
+            let parts: Vec<str> = [simps_show(s,s.terms.head(t),depth)]
+            for a in s.terms.args(t) { parts.push(if depth == 0 { "_" } else { simps_show(s,a,depth-1) }) }
+            "(${std.text.join(parts," ")})"
+        },
+        .Lam { ty, body, .. } => if depth == 0 { "fun" } else { "(fun ${simps_show(s,ty,depth-1)} => ${simps_show(s,body,depth-1)})" },
+        .Pi { ty, body, .. } => if depth == 0 { "pi" } else { "(${simps_show(s,ty,depth-1)} -> ${simps_show(s,body,depth-1)})" },
+        .Proj { index, value, .. } => "${simps_show(s,value,depth)}.$index",
+        .Let { .. } => "let", .NatLit { id } => s.terms.nats.keys_view()[id].clone(), _ => "?",
+    }
+}
+
+/// The first subterms that differ.
+priv fn simps_difference(s: State, a: u64, b: u64) -> str {
+    if a == b { return "" }
+    match (s.terms.at(a),s.terms.at(b)) {
+        (.App { .. },.App { .. }) => {
+            let xs = s.terms.args(a)
+            let ys = s.terms.args(b)
+            let (f,g) = (s.terms.head(a),s.terms.head(b))
+            if xs.len() == ys.len() {
+                if f == g { for i in 0..xs.len() { if xs[i] != ys[i] { return "${simps_show(s,f,1)}:$i ${simps_difference(s,xs[i],ys[i])}" } } }
+                else if s.terms.at(f) is .Lam { .. } { return simps_difference(s,f,g) }
+            }
+        },
+        (.Lam { ty: d, body: x, .. },.Lam { ty: e, body: y, .. }) | (.Pi { ty: d, body: x, .. },.Pi { ty: e, body: y, .. }) =>
+            return if d != e { simps_difference(s,d,e) } else if x != y { simps_difference(s,x,y) } else { "binder ${simps_info(s,a)} ${simps_info(s,b)} of ${simps_show(s,a,4)}" },
+        (.Let { ty: d, value: v, body: x, .. },.Let { ty: e, value: w, body: y, .. }) =>
+            return if d != e { simps_difference(s,d,e) } else if v != w { simps_difference(s,v,w) } else { simps_difference(s,x,y) },
+        _ => (),
+    }
+    "${simps_show(s,a,4)}  LEAN  ${simps_show(s,b,4)}"
+}
+
+priv fn simps_info(s: State, a: u64) -> str { let i = match s.terms.at(a) { .Lam { info,.. } | .Pi { info,.. } => info, _ => BinderInfo.Default }; if i == .Default { "default" } else if i == .StrictImplicit { "strict" } else { "other" } }
+
+priv fn simps_verdict(mut s: State, name: u64, compiled: u64) -> str fails { ElabError } {
+    let .Some(id) = find_const(mut s,name)? else { return "missing" }
+    let want = module_constant(mut s.modules.recovery.image,mut s.names,mut s.terms,compiled,name)?
+    let got = s.env.consts[id].clone()
+    let cache: Map<u64,u64> = Map.new()
+    let (x,y) = (induct_alpha(mut s.terms,got.ty,mut cache),induct_alpha(mut s.terms,want.ty,mut cache))
+    if got.params != want.params || x != y { return "type: ${simps_difference(s,x,y)}" }
+    let (.Some(a),.Some(b)) = (translate_value(got),translate_value(want)) else { return "kind" }
+    let (x,y) = (induct_alpha(mut s.terms,a,mut cache),induct_alpha(mut s.terms,b,mut cache))
+    if x != y { return "value: ${simps_difference(s,x,y)}" }
+    "match"
+}
+
+priv fn simps_reason(e: ElabError) -> str { command_status(e).replace("\n"," ") }
+
+priv fn simps_compare_structure(mut s: State, mut img: ModuleImage, at: u64, strukt: u64) -> str fails { ElabError } {
+    let want = simps_decode(mut s,mut img,at)?
+    let .Some(got) = s.modules.extensions.simps.structures.get_cloned(strukt) else { return "missing" }
+    let cache: Map<u64,u64> = Map.new()
+    if got.levels != want.levels || got.projections.len() != want.projections.len() { return "shape" }
+    for i in 0..got.projections.len() {
+        let a = got.projections[i].clone()
+        let b = want.projections[i].clone()
+        if a.name != b.name { return "name" }
+        if a.proj_nrs != b.proj_nrs || a.default != b.default || a.prefix != b.prefix { return "flags of ${s.names.show(a.name)}" }
+        let (x,y) = (induct_alpha(mut s.terms,a.expr,mut cache),induct_alpha(mut s.terms,b.expr,mut cache))
+        if x != y { return "expression of ${s.names.show(a.name)}: ${simps_difference(s,x,y)}" }
+    }
+    "match"
+}
+
+/// The commands that later ones need: everything else comes from the compiled module.
+priv fn simps_scope_command(s: State, cmd: u64) -> bool {
+    match term_kind(s,cmd) {
+        "Lean.Parser.Command.namespace" | "Lean.Parser.Command.section" | "Lean.Parser.Command.end" | "Lean.Parser.Command.open" |
+        "Lean.Parser.Command.set_option" | "Lean.Parser.Command.universe" => true,
+        "Lean.Parser.Command.notation" | "Lean.Parser.Command.mixfix" | "Mathlib.Notation3.notation3" | "Lean.Parser.Command.macro" | "Lean.Parser.Command.syntax" |
+        "Lean.Parser.Command.macro_rules" => true,
+        _ => false,
+    }
+}
+
+priv fn simps_next_paragraph(source: str, from: u64) -> u64 {
+    let i = from+1
+    while i+2 < source.len() { if source.byte(i) == 10 && source.byte(i+1) == 10 && source.byte(i+2) > 32 { return i+2 }; i += 1 }
+    source.len()
+}
+
+/// `attribute [local simp] …`, `attribute [-simp] …`, of which the compiled module has no trace, and `notation_class`.
+priv fn simps_local_attribute(s: State, cmd: u64) -> bool {
+    if term_kind(s,cmd) != "Lean.Parser.Command.attribute" { return false }
+    let todo: Vec<u64> = [cmd]
+    while !todo.is_empty() {
+        let at = todo.pop() ?? break
+        if term_kind(s,at) == "Lean.Parser.Term.local" || term_kind(s,at) == "Lean.Parser.Command.eraseAttr" || term_kind(s,at).ends_with("notation_class") { return true }
+        if s.stx[at].node is .Node { .. } { for a in command_args(s,at) { todo.push(a) } }
+    }
+    false
+}
+
+/// Enter the scopes of `set_option … in` and the like; the command inside is the result.
+/// `blocked` says why a scope is not the one of Lean.
+priv fn simps_enter(mut s: State, top: u64, mut blocked: str) -> u64 {
+    let cmd = top
+    while term_kind(s,cmd) == "Lean.Parser.Command.in" {
+        let modifier = s.stx_arg(cmd,0)
+        if simps_scope_command(s,modifier) || simps_local_attribute(s,modifier) {
+            if term_kind(s,modifier) == "Lean.Parser.Command.attribute" { command_push_scope(mut s,0,false) }
+            if (try elab_command(mut s,modifier)) is .Err(e) { blocked = simps_reason(e) }
+        }
+        cmd = s.stx_arg(cmd,2)
+    }
+    cmd
+}
+
+priv fn simps_corpus_command(mut s: State, mod: str, expected: SimpsExpected, mut done: Set<u64>, mut rows: Vec<str>, cmd: u64, blocked: str, first: u64, last: u64) needs { std.sys.Fs, std.sys.Stdio } fails { ElabError } {
+    let kind = term_kind(s,cmd)
+    if kind.contains("nitialize_simps_projections") {
+        let before = s.modules.extensions.simps.structures.len()
+        let result = try simps_initialize(mut s,cmd)
+        if s.modules.extensions.simps.structures.len() == before && result.is_ok() { return }
+        let parts = command_args(s,cmd)
+        let strukt = command_resolve_unique(mut s,s.stx_arg(parts[parts.len()-1],0))?
+        let .Some((_,at)) = expected.structures.imported.get_cloned(strukt) else { return }
+        let img = std.mem.replace(mut s.modules.recovery.image,ModuleImage {})
+        let verdict = if result is .Err(e) { simps_reason(e) } else { simps_compare_structure(mut s,mut img,at,strukt)? }
+        s.modules.extensions.simps.structures.insert(strukt,simps_decode(mut s,mut img,at)?)
+        s.modules.recovery.image = move img
+        rows.push("$mod\t$first\tstructure\t${s.names.show(strukt)}\t$verdict\n")
+        return
+    }
+    let attrs: Vec<u64> = []
+    simps_attributes(s,cmd,mut attrs)
+    // Lemmas that `simps` has to make are not recovered.
+    let owners: Vec<u64> = []
+    if !attrs.is_empty() {
+        for owner in expected.lemmas.keys_view() {
+            let names = expected.lemmas.get_cloned(owner) ?? []
+            if names.is_empty() || done.contains(owner) { continue }
+            let here = false
+            for line in first..last+1 {
+                if s.modules.recovery.lines.get_view(line) is .Some(group) && std.slice.any(names.view_of(),{ n => group.contains(n) }) { here = true }
+            }
+            if !here { continue }
+            owners.push(owner)
+            for n in names { let _ = s.modules.recovery.restored.insert(n) }
+        }
+    }
+    if simps_scope_command(s,cmd) || simps_local_attribute(s,cmd) {
+        if (try elab_command(mut s,cmd)) is .Err(e) { std.sys.Stdio.eprintln("$mod:$first: ${simps_reason(e)}") }
+    }
+    for id in recover_declarations(mut s,s.scope.main_module,first,last)? { command_recover_matcher(mut s,id) }
+    for owner in owners {
+        let _ = done.insert(owner)
+        let failure = blocked.clone()
+        let made: Vec<u64> = []
+        for attr in attrs {
+            if !blocked.is_empty() { continue }
+            let run = SimpsRun { parent: 0, params: [], pos: s.stx[attr].start }
+            s.fuel = 1000000
+            if (try simps_run(mut s,owner,attr,mut run)) is .Err(e) { failure = simps_reason(e) }
+            made.append_copy(run.made)
+        }
+        let names = expected.lemmas.get_cloned(owner) ?? []
+        for n in names {
+            let .Some(at) = s.modules.recovery.constants.get_cloned(n) else { continue }
+            let verdict = simps_verdict(mut s,n,at)?
+            // Later commands can use the lemma, so the compiled one takes its place.
+            if verdict == "missing" { verdict = "missing: $failure"; let _ = s.modules.recovery.restored.remove(n) }
+            rows.push("$mod\t$first\tlemma\t${s.names.show(n)}\t$verdict\n")
+        }
+        for id in recover_declarations(mut s,s.scope.main_module,first,last)? { command_recover_matcher(mut s,id) }
+        for n in made { if !s.modules.recovery.constants.contains(n) { rows.push("$mod\t$first\tlemma\t${s.names.show(n)}\textra\n") } }
+    }
+}
+
+/// Run every `simps` and `initialize_simps_projections` of a source file, or every `to_dual` or
+/// `to_additive`, or a lemma attribute like `elementwise`, as `kind` says. All other declarations come from the compiled module, one
+/// command at a time, so that this measures the attribute alone.
+pub fn simps_corpus(root: str, search: Vec<str>, mod: str, kind: str) needs { std.sys.Fs, std.sys.Stdio } fails { ElabError, std.sys.IoError, std.Malformed } {
+    let source = std.sys.Fs.read_text("$root/${mod.replace(".","/")}.lean")?
+    let s = State.new()
+    s.fuel = 1000000
+    s.scope.main_module = s.name(mod)
+    for o in [("autoImplicit","false"),("maxSynthPendingDepth","3")] { s.scope.options.insert(s.name(o.0),o.1.clone()) }
+    let (imports,at) = parse_header(mut s,source)?
+    s.scope.module_mode = parser_header_kw(mut s,source,parser_space(source,0)?,"module")? != parser_space(source,0)?
+    module_search_path(mut s,search)
+    s.modules.check_on_read = true
+    for name in imports { if s.scope.module_mode { import_module(mut s,search,name)? } else { import_private_module(mut s,search,name)? } }
+    parser_prepare_imports(mut s)?
+    let main = s.scope.main_module
+    module_prepare_recovery(mut s,main)?
+    let img = std.mem.replace(mut s.modules.recovery.image,ModuleImage {})
+    let expected = simps_expected(mut s,mut img)?
+    // The other kinds make no translation: they need the numbered ones from the compiled module.
+    let translations = if kind == "to_dual" || kind == "to_additive" { translate_expected(mut s,mut img,kind == "to_dual")? }
+        else { TranslateExpected { dual: false,table: TranslateTable { dual: false } } }
+    s.modules.recovery.image = move img
+    let lines: Vec<u64> = [0]
+    for i in 0..source.len() { if source.byte(i) == 10 { lines.push(i+1) } }
+    let related = kind == "elementwise" || kind == "map" || kind == "reassoc"
+    let done: Set<u64> = Set.new()
+    let offset = at
+    while offset < source.len() {
+        s.fuel = 1000000
+        let parsed = try parse_command(mut s,source,offset)
+        let (cmd,next) = match move parsed {
+            .Ok(.Some(p)) => p,
+            .Ok(.None) => break,
+            .Err(e) => {
+                let to = simps_next_paragraph(source,offset)
+                let first = command_line(lines,offset)
+                std.sys.Stdio.eprintln("$mod:$first: not parsed: ${simps_reason(e)}")
+                if (try recover_declarations(mut s,main,first,command_line(lines,to)-1)) is .Err(lost) {
+                    std.sys.Stdio.eprintln("$mod:$first: not recovered: ${simps_reason(lost)}")
+                }
+                offset = to
+                continue
+            },
+        }
+        if term_kind(s,cmd) == "Lean.Parser.Command.eoi" || next <= offset { break }
+        let first = command_line(lines,s.stx[cmd].start)
+        let last = command_line(lines,std.num.max(s.stx[cmd].start+1,s.stx[cmd].end)-1)
+        let rows: Vec<str> = []
+        let outer = s.scope.clone()
+        let blocked = ""
+        let inner = simps_enter(mut s,cmd,mut blocked)
+        let structures = kind != "simps" && term_kind(s,inner).contains("nitialize_simps_projections")
+        let ran = if kind == "simps" || structures { try simps_corpus_command(mut s,mod,expected,mut done,mut rows,inner,blocked,first,last) }
+            else if related { try related_corpus_command(mut s,mod,kind,mut rows,inner,blocked,first,last) }
+            else { try translate_corpus_command(mut s,mod,mut translations,mut rows,inner,blocked,first,last) }
+        if inner != cmd { s.scope = outer; end_local_instances(mut s) }
+        if ran is .Err(e) { std.sys.Stdio.eprintln("$mod:$first: ${simps_reason(e)}") }
+        if structures { rows.clear() }
+        for row in rows { std.sys.Stdio.write_out(row)? }
+        offset = next
+    }
+    if related { return }
+    if kind != "simps" {
+        for name in translations.table.rules.keys_view() {
+            if !translations.done.contains(name) { std.sys.Stdio.write_out("$mod\t0\trule\t${s.names.show(name)}\tnot reached\n")? }
+        }
+        return
+    }
+    for (owner,names) in expected.lemmas.entries() {
+        if names.is_empty() || done.contains(owner) { continue }
+        for n in names { std.sys.Stdio.write_out("$mod\t0\tlemma\t${s.names.show(n)}\tnot reached\n")? }
+    }
+}
+
+namespace loeb.attribute_corpus
+
+/// blood build loeb.attribute_corpus.main --release -o OUT
+/// OUT simps|to_additive|to_dual MATHLIB_SOURCE_ROOT SEARCH_PATH MODULE...
+pub fn main() fails { loeb.elab.ElabError, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 4 { fail .Message { text: "expected ATTRIBUTE SOURCE_ROOT SEARCH_PATH MODULE...", pos: 0 } }
+        for i in 3..args.len() { loeb.elab.simps_corpus(args[1],args[2].split(":"),args[i],args[0])? }
+    }
+}

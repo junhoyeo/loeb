@@ -1,0 +1,137 @@
+namespace loeb.elab
+
+/// Any command can call a compiled tactic, also through the default value of an argument. Most never
+/// do, and need no copy of the state. A failure is undone. When it is the call of a compiled tactic,
+/// the attempts with a copy start again, so that the requests of all of them see the same names.
+priv fn command_runs_natively(mut s: State,cmd: u64) -> bool fails {ElabError} {
+    let mark = command_mark(mut s)
+    let term_state = s.terms_elab.clone()
+    let fuel = s.fuel
+    let scope = s.parser.registry.scope
+    let contexts = s.parser.registry.used_contexts.len()
+    compiled_begin_command(mut s,cmd)?
+    compiled_begin_attempt(mut s,cmd)?
+    let result = try elab_command(mut s,cmd)
+    let asks = if result is .Err(e) { compiled_needs_service(s,e) } else { false }
+    if result is .Ok(_) { compiled_finish_attempt(s,cmd)?; compiled_end_command(mut s)?; return true }
+    compiled_end_command(mut s)?
+    if !asks { match_lose(mut s,mark.by_value) }
+    command_undo(mut s,mark)?
+    s.terms_elab = move term_state
+    s.fuel = fuel
+    s.parser.registry.scope = scope
+    command_set_cut(mut s.parser.registry.used_contexts,contexts)
+    if !asks && result is .Err(e) { fail e.clone() }
+    // The next attempt starts with new limits: the arenas keep the entries of this one.
+    s.command_limit(COMMAND_HEARTBEATS)
+    false
+}
+
+/// The constants of the command start at the returned index. Those of an undone attempt stay before it.
+priv fn command_replay_tactics(mut s: State,mut b: Bridge,mut rt: FileRuntime,mut worker: Option<NativeWorker>,cmd: u64) -> u64
+    needs {std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {ElabError} {
+    let first = s.env.consts.len()
+    if rt.blocked is .Some(why) {
+        let result = try elab_command(mut s,cmd)
+        // Without the runtime a tactic is refused by its name, which hides the command that stopped it.
+        if result is .Err(.Unsupported(what)) && why.starts_with("file runtime") && (compiled_builtin_tactic(what) || s.modules.extensions.tactic_handlers.contains(s.name(what))) { fail .Unsupported("$why ($what)") }
+        result?
+        return first
+    }
+    if command_runs_natively(mut s,cmd)? { return first }
+    first = s.env.consts.len()
+    let matchers = s.matching.by_value.len()
+    let baseline = module_snapshot(mut s)
+    let result = try command_replay_attempts(mut s,mut b,mut rt,mut worker,cmd,baseline)
+    let cleanup = try compiled_release_transcript(mut s,mut rt.vm)
+    if rt.restored && (rt.vm.heap_fault || cleanup is .Err(_) || (rt.vm.broken.is_some() && rt.vm.refused.is_none())) {
+        // A saved heap that passed format checks can still hold altered content that causes a VM
+        // fault. Evict it, rebuild from `.ir` once, and replay this command from `baseline`.
+        s.tactics.compiled = CompiledTranscript {}
+        module_continue(mut s,baseline.clone())?
+        if file_runtime_recover_heap(mut rt,baseline) {
+            result = try command_replay_attempts(mut s,mut b,mut rt,mut worker,cmd,baseline)
+            cleanup = try compiled_release_transcript(mut s,mut rt.vm)
+        } else {
+            result = .Err(.Unsupported(rt.blocked.clone() ?? "file runtime: rebuild after saved heap fault failed"))
+            cleanup = .Ok(())
+        }
+    }
+    file_runtime_release(mut rt)
+    if rt.blocked.is_some() {
+        let prev = std.mem.replace(mut worker, .None)
+        file_runtime_shutdown(mut rt, move prev)
+    }
+    if cleanup is .Err(_) {
+        command_replay_undo(mut s,move baseline,matchers)?
+        file_runtime_unavailable(mut rt,"compiled tactic transcript release")
+        fail .Unsupported("compiled tactic transcript release")
+    }
+    compiled_end_command(mut s)?
+    if result is .Err(e) {
+        let timeout = s.timeout.clone()
+        command_replay_undo(mut s,move baseline,matchers)?
+        s.timeout = move timeout
+        fail e.clone()
+    }
+    first
+}
+
+/// The state before the attempts, which made the matchers after the first `matchers`. What the failed
+/// command made in Lean stays on record.
+priv fn command_replay_undo(mut s: State,move baseline: State,matchers: u64) fails {ElabError} {
+    match_lose(mut s,matchers)
+    match_carry_lost(s,mut baseline)
+    module_continue(mut s,move baseline)?
+}
+
+priv fn command_replay_attempts(mut s: State,mut b: Bridge,mut rt: FileRuntime,mut worker: Option<NativeWorker>,cmd: u64,baseline: State)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {ElabError} {
+    let token = cmd
+    compiled_begin_command(mut s,token)?
+    let proofs = 0u64
+    loop {
+        compiled_begin_attempt(mut s,token)?
+        if proofs != 0 { compiled_prepare_replay(mut s,rt.vm,token)? }
+        let attempt = try elab_command(mut s,cmd)
+        match move attempt {
+            .Ok(_) => { compiled_finish_attempt(s,token)?; return },
+            .Err(e) => { if !compiled_needs_service(s,e) { fail move e } },
+        }
+        if proofs >= 64 { fail .Unsupported("compiled tactic retry limit") }
+        // The baseline has no imported tables, so the files come from the current state.
+        if rt.session.is_none() && rt.blocked.is_none() { rt_share_files(mut rt.vm,mut s) }
+        file_runtime_prepare(mut rt,mut worker,baseline)?
+        // A replayed proof may depend on a current command auxiliary. Do not publish
+        // speculative kernel ids across rollback of its native State.
+        let trial_kernel = b.clone()
+        let served = if std.mem.replace(mut worker, .None) is .Some(w) {
+            let r = try compiled_service_worker_request(mut s, mut w, mut trial_kernel, token)
+            if !w.active {
+                worker_close(move w)
+                rt.worker_active = false
+                file_runtime_unavailable(mut rt, "native worker disconnected")
+            } else {
+                match std.mem.replace(mut worker, .Some(move w)) {
+                    .Some(old) => worker_close(move old),
+                    .None => {},
+                }
+                rt.worker_active = true
+            }
+            move r
+        } else {
+            let r = try compiled_service_request(mut s,mut rt.vm,rt.env,mut trial_kernel,token)
+            if rt.vm.broken is .Some(why) {
+                let reason = "file runtime: $why"
+                file_runtime_unavailable(mut rt,reason)
+                fail .Unsupported(move reason)
+            }
+            move r
+        }
+        served?
+        let cache = std.mem.replace(mut s.tactics.compiled,CompiledTranscript {})
+        module_continue(mut s,baseline.clone())?
+        s.tactics.compiled = move cache
+        proofs += 1
+    }
+}

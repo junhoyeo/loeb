@@ -1,0 +1,199 @@
+namespace loeb.elab
+
+priv fn induct_modifiers(s: State, stx: u64, allow_protected: bool = false, allow_private: bool = false) fails { ElabError } {
+    let mods = term_children(s, stx)
+    // A docstring has no bearing on the declaration's term.
+    for i in 1..mods.len() {
+        if i == 3 && allow_protected { continue }
+        if i == 2 && allow_private && term_atom(s,s.stx_arg(s.stx_arg(mods[i],0),0)) == "private" { continue }
+        if s.stx_arg(mods[i], 0) != 0 { fail .Unsupported("inductive declaration modifier") }
+    }
+}
+
+priv fn induct_unwrap(s: State, stx: u64) -> u64 fails { ElabError } {
+    if term_kind(s, stx) == "Lean.Parser.Command.declaration" {
+        let mods = s.stx_arg(stx, 0)
+        let list = s.stx_arg(s.stx_arg(s.stx_arg(mods,1),0),1)
+        for entry in command_args(s,list) {
+            if command_atom(s,entry) == "," { continue }
+            if term_kind(s,entry) != "Lean.Parser.Term.attrInstance" || command_present(s,s.stx_arg(s.stx_arg(entry,0),0)) {
+                fail .Unsupported("scoped inductive attribute")
+            }
+            let a = s.stx_arg(entry,1)
+            let k = s.stx_arg(a,0)
+            let tag = if s.stx[k].node is .Ident { name,.. } { s.names.show(name) } else { command_atom(s,k) }
+            let opt = s.stx_arg(a,1)
+            if tag == "suggest_for" && s.stx[s.stx_arg(opt,0)].node is .Ident { .. } && command_args(s,opt).len() == 1 { continue }
+            // These extensions consume an already checked declaration. Retain
+            // the declaration and report the pending extension separately.
+            if induct_deferred_attr(s,a) != "" || tag == "univ_out_params" { continue }
+            if tag == "expose" || tag == "no_expose" { fail command_fail(s,entry,"Cannot add attribute `[$tag]`: This attribute can only be added when declaring a `def`") }
+            if (tag == "pp_using_anonymous_constructor" || tag == "unbox" || tag == "pp_with_univ") && !command_present(s,opt) { continue }
+            fail .Unsupported("inductive attribute $tag")
+        }
+        for i in [4u64, 6] {
+            let word = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, i), 0), 0))
+            if word == "noncomputable" || word == "partial" { fail command_fail(s, stx, "Invalid modifier: Inductive declarations cannot be marked as `$word`") }
+            if command_present(s, s.stx_arg(mods, i)) { fail .Unsupported("inductive attribute or modifier") }
+        }
+        return s.stx_arg(stx, 1)
+    }
+    stx
+}
+
+priv fn induct_sig_type(s: State, sig: u64) -> u64 {
+    s.stx_arg(s.stx_arg(s.stx_arg(sig, 1), 0), 1)
+}
+
+/// Lean's elabParamInfoUpdates strips a prefix of typeless parameter binders.
+/// Overrides are indexed from the end of the header to allow section variables.
+priv fn induct_binder_syntax(mut s: State, bs: Vec<u64>, ps: Vec<u64>, mut changes: Map<u64, BinderInfo>) -> Vec<u64> fails { ElabError } {
+    let i: u64 = 0
+    while i < bs.len() {
+        let group = term_binder_group(s, bs[i], 0)?
+        let ids = group.ids.clone()
+        if group.info == .InstImplicit && ids.len() == 1 && ids[0] == 0 { ids = [group.ty] }
+        else if group.ty != 0 || group.default_value != 0 { break }
+        let positions: Vec<u64> = []
+        for id in ids {
+            if !(s.stx[id].node is .Ident { .. }) { break }
+            let n = term_id(s, id)?
+            let .Some(x) = term_local(mut s, n) else { break }
+            let .Some(pos) = ps.find_index { p => p == x } else { break }
+            positions.push(ps.len() - 1 - pos)
+        }
+        if positions.len() != ids.len() || positions.is_empty() { break }
+        for pos in positions { changes.insert(pos, group.info) }
+        i += 1
+    }
+    bs.slice(i, bs.len())
+}
+
+priv fn induct_overrides(mut ts: Terms, t: u64, nparams: u64, map: Map<u64, BinderInfo>) -> u64 {
+    if nparams == 0 || map.is_empty() { return t }
+    let .Pi { name, info, ty, body } = ts.at(t) else { return t }
+    let b = induct_overrides(mut ts, body, nparams-1, map)
+    ts.mk(.Pi { name, info: map.get_cloned(nparams-1) ?? info, ty, body: b })
+}
+
+priv fn induct_bind_ctor(mut s: State, params: Vec<u64>, t: u64) -> u64 fails { ElabError } {
+    let ty = mk_pi(mut s, params, t)?
+    induct_ctor_infos(mut s.terms, ty, params.len())
+}
+
+priv fn induct_ctor_infos(mut ts: Terms, t: u64, count: u64) -> u64 {
+    if count == 0 { return t }
+    let .Pi { name, info, ty, body } = ts.at(t) else { return t }
+    let b = induct_ctor_infos(mut ts, body, count-1)
+    ts.mk(.Pi { name, info: if info == .Default { .Implicit } else { info }, ty, body: b })
+}
+
+priv fn induct_restore_env(mut s: State, start: u64, added: Set<u64>) {
+    let keep: Vec<ConstInfo> = []
+    // The theorems of compiled tactics are known by their index, which changes here.
+    let made = [(p.0,if p.0 < s.env.consts.len() { s.env.consts[p.0].name } else { 0u64 },p.1) for p in s.tactics.compiled.made]
+    for i in start..s.env.consts.len() {
+        let n = s.env.consts[i].name
+        if !added.contains(n) { keep.push(s.env.consts[i].clone()); continue }
+        let _ = s.env.by_name.remove(n)
+        let _ = s.env.reducibility.remove(n)
+        let _ = s.env.protected.remove(n)
+        let _ = s.env.projections.remove(n)
+        let _ = s.env.copied_parents.remove(n)
+    }
+    s.env.consts.truncate(start)
+    for info in move keep { let _ = s.add_import(move info) }
+    s.tactics.compiled.made.clear()
+    for (id,n,reuse) in made {
+        if id < start { s.tactics.compiled.made.push((id,reuse)) }
+        else if n != 0 && !added.contains(n) && s.env.by_name.get_cloned(n) is .Some(now) { s.tactics.compiled.made.push((now,reuse)) }
+    }
+}
+
+priv fn induct_outparams(mut s: State, ty: u64) -> Vec<u64> fails { ElabError } {
+    let out: Vec<u64> = []
+    let arity: u64 = 0
+    let marker = s.name("outParam")
+    let t = ty
+    while s.terms.at(t) is .Pi { ty: d, info, body, .. } {
+        let explicit_out = s.terms.at(s.terms.head(d)) is .Const { name, .. } && name == marker && s.terms.args(d).len() == 1
+        let used = Vec.filled(arity, false)
+        let seen: Set<(u64, u64)> = Set.new()
+        induct_mark_vars(s.terms, d, 0, mut seen, mut used)
+        let dep = for i in out { if used[i] { break true } } else { false }
+        if explicit_out || (dep && info == .InstImplicit) { out.push(arity) }
+        else if dep { fail .Message { text: "parameter depends on an outParam", pos: 0 } }
+        arity += 1
+        t = body
+    }
+    out
+}
+
+/// expandCtor: the name of the constructor.
+priv fn induct_struct_ctor_name(mut s: State, name: u64, node: u64, private_struct: bool, force_private: bool) -> u64 fails { ElabError } {
+    let ctor = s.names.join(name, "mk")
+    let hidden = force_private
+    if node != 0 {
+        induct_modifiers(s, s.stx_arg(node, 0), true, true)?
+        let private_ctor = term_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(s.stx_arg(node, 0), 2), 0), 0)) == "private"
+        let protected_ctor = command_present(s, s.stx_arg(s.stx_arg(node, 0), 3))
+        if private_struct && (private_ctor || protected_ctor) { fail command_fail(s, node, "the constructor of a private structure cannot be private or protected") }
+        if force_private && !private_ctor { fail command_fail(s, node, "constructor must be private when a field is private") }
+        ctor = s.names.append(name, term_id(s, s.stx_arg(node, 1))?)
+        hidden = private_ctor
+        if protected_ctor { let _ = s.env.protected.insert(ctor) }
+    }
+    if hidden { command_private_name(mut s, ctor) } else { ctor }
+}
+
+/// The declarations of a structure after the inductive type and its recursor.
+priv fn induct_structure_decls(mut s: State, b: InductFields, c: InductClosing, ind: ConstInfo, ctor: ConstInfo) fails { ElabError } {
+    let own = [f.clone() for f in b.fields if induct_kind_ctor(f.kind)]
+    induct_projections(mut s, ind, ctor, own, b.class)?
+    induct_register(mut s, b)
+    induct_flat_ctor(mut s, b, c, ctor)?
+    induct_add_defaults(mut s, b, c)?
+    induct_parent_projs(mut s, b, c)?
+}
+
+priv fn induct_deferred_attr(s: State,a: u64) -> str {
+    let tag = command_atom(s,s.stx_arg(a,0))
+    if tag == "wikidata" || tag == "stacks" || tag == "fun_prop" || tag == "to_dual_dont_translate" { return tag }
+    let kind = s.names.last(s.stx_kind(a))
+    if kind == "wikidataTag" { return "wikidata" }
+    if kind == "stacksTag" { return "stacks" }
+    ""
+}
+
+priv fn induct_source_attrs(mut s: State,mods: u64,ind: ConstInfo,class: bool) fails { ElabError } {
+    let list = s.stx_arg(s.stx_arg(s.stx_arg(mods,1),0),1)
+    for entry in command_args(s,list) {
+        let extension = induct_deferred_attr(s,s.stx_arg(entry,1))
+        if !extension.is_empty() {
+            let why = "unsupported: attribute $extension"
+            s.scope.missing_generated.push(CommandMissing { declaration:s.names.show(ind.name),attribute:extension.clone(),name:.None,status:why.clone() })
+            s.scope.incomplete_aux = .Some("attribute $extension")
+            continue
+        }
+        let tag = command_attr_name(s,entry)
+        if tag == "unbox" { command_check_tag(mut s,ind.name,tag)? }
+        if tag == "univ_out_params" {
+            if !class { fail command_fail(s,entry,"univ_out_params requires a class") }
+            let raw = s.stx_arg(entry,1)
+            let chosen: Set<u64> = Set.new()
+            for id in command_args(s,s.stx_arg(raw,1)) {
+                let n = term_id(s,id)?
+                if !ind.params.contains(n) { fail command_fail(s,id,"unknown class universe parameter") }
+                let _ = chosen.insert(n)
+            }
+            let indices: Vec<u64> = []
+            for i in 0..ind.params.len() { if chosen.contains(ind.params[i]) { indices.push(i) } }
+            s.classes.out_levels.insert(ind.name,move indices)
+        }
+        if tag == "unbox" || tag == "pp_with_univ" || tag == "univ_out_params" {
+            command_record_attr(mut s,ind.name,s.name(tag),entry)
+            let attr = s.name(tag)
+            if !(s.env.attributes.get_view(attr) is .Some(xs) && xs.contains(ind.name)) { command_attribute_add(mut s,attr,ind.name) }
+        }
+    }
+}

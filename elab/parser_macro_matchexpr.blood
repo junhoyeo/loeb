@@ -1,0 +1,122 @@
+namespace loeb.elab
+
+// Lean.Elab.Term.MatchExpr.generate: consume pvars from right to left while
+// peeling the expression's application spine, retaining only named arguments.
+priv struct ParserExprAlt { var: u64, fun: u64, pvars: Vec<u64>, rhs: u64, jump: u64, actuals: Vec<u64> = [] }
+
+priv fn parser_qid(mut s: State, text: str) -> u64 {
+    parser_macro_ident(mut s,s.name(text),text,0)
+}
+
+/// An identifier of a quotation with the constant that it resolves to there, for example through `export`.
+priv fn parser_qconst(mut s: State, text: str, target: str) -> u64 {
+    let id = parser_qid(mut s,text)
+    parser_record_resolutions(mut s,id,[.Decl {name:s.name(target),fields:[]}])
+    id
+}
+
+priv fn parser_qlet(mut s: State, delayed: bool, id: u64, move bs: Vec<u64>, val: u64, body: u64) -> u64 {
+    let e = parser_mnode(mut s,"null",[])
+    let nm = parser_mnode(mut s,"Lean.Parser.Term.letId",[id])
+    let d = parser_mnode(mut s,"Lean.Parser.Term.letIdDecl",[nm,parser_mnode(mut s,"null",move bs),e,parser_matom(mut s,":=",0),val])
+    let decl = parser_mnode(mut s,"Lean.Parser.Term.letDecl",[d]); let semi = parser_matom(mut s,";",0)
+    if delayed { return parser_mnode(mut s,"Lean.Parser.Term.let_delayed",[parser_matom(mut s,"let_delayed",0),decl,semi,body]) }
+    parser_mnode(mut s,"Lean.Parser.Term.let",[parser_matom(mut s,"let",0),parser_mnode(mut s,"Lean.Parser.Term.letConfig",[e]),decl,semi,body])
+}
+
+priv fn parser_qunit(mut s: State) -> u64 {
+    let h = parser_mnode(mut s,"hygieneInfo",[parser_macro_ident(mut s,0,"",0)])
+    let l = parser_mnode(mut s,"Lean.Parser.Term.hygienicLParen",[parser_matom(mut s,"(",0),h])
+    parser_mnode(mut s,"Lean.Parser.Term.tuple",[l,parser_mnode(mut s,"null",[]),parser_matom(mut s,")",0)])
+}
+
+priv fn parser_qproj(mut s: State, base: u64, field: str) -> u64 {
+    parser_mnode(mut s,"Lean.Parser.Term.proj",[parser_macro_paren(mut s,base),parser_matom(mut s,".",0),parser_qid(mut s,field)])
+}
+
+priv fn parser_expr_branch(mut s: State, x: u64, alts: Vec<ParserExprAlt>, otherwise: u64, counter: u64) -> u64 fails { ElabError } {
+    if counter > 128 { fail .Unsupported("deep match_expr pattern") }
+    let scope = s.parser.registry.scope
+    s.parser.registry.scope += 1
+    let here = s.parser.registry.scope
+    let more: Vec<ParserExprAlt> = []
+    let save = false
+    for alt in alts {
+        let n = alt.pvars.len()
+        if n > 0 && s.stx[alt.pvars[n-1]].node is .Ident {..} { save = true }
+    }
+    let a = parser_qid(mut s,"a")
+    for alt in alts {
+        if alt.pvars.is_empty() { continue }
+        let next = alt.clone()
+        let i = next.pvars.len()-1
+        if s.stx[next.pvars[i]].node is .Ident {..} { next.actuals.push(a) }
+        next.pvars.truncate(i); more.push(move next)
+    }
+    let fallback = parser_mapp(mut s,otherwise,[parser_qunit(mut s)])
+    let out = fallback
+    let used = here
+    if !more.is_empty() {
+        let y = parser_qid(mut s,"__discr")
+        let h = parser_qid(mut s,"h")
+        let tail = parser_expr_branch(mut s,y,more,otherwise,counter+1)?
+        used = s.parser.registry.scope
+        s.parser.registry.scope = here
+        let head_fn = parser_mapp(mut s,parser_qconst(mut s,"Expr.appFnCleanup","Lean.Expr.appFnCleanup"),[x,h])
+        let body = parser_qlet(mut s,false,y,[],head_fn,tail)
+        if save { body = parser_qlet(mut s,false,a,[],parser_mapp(mut s,parser_qconst(mut s,"Expr.appArg","Lean.Expr.appArg"),[x,h]),body) }
+        let binder = parser_mnode(mut s,"Lean.binderIdent",[h])
+        out = parser_mnode(mut s,"termDepIfThenElse",[parser_matom(mut s,"if",0),binder,parser_matom(mut s,":",0),parser_qproj(mut s,x,"isApp"),parser_matom(mut s,"then",0),body,parser_matom(mut s,"else",0),fallback])
+    }
+    let seen: Set<u64> = Set.new()
+    for alt in alts {
+        if !alt.pvars.is_empty() { continue }
+        let name = parser_ident_id(s,alt.fun)?
+        if !seen.insert(name) { continue }
+        let tick = parser_matom(mut s,"`",0)
+        let q = parser_mnode(mut s,"Lean.Parser.Term.doubleQuotedName",[tick,tick,alt.fun])
+        let cond = parser_mapp(mut s,parser_qproj(mut s,x,"isConstOf"),[q])
+        let actuals = alt.actuals.clone()
+        if alt.var != 0 { actuals.push(x) }
+        actuals.reverse(); if actuals.is_empty() { actuals.push(parser_qunit(mut s)) }
+        let reply = parser_mapp(mut s,alt.jump,move actuals)
+        out = parser_mnode(mut s,"termIfThenElse",[parser_matom(mut s,"if",0),cond,parser_matom(mut s,"then",0),reply,parser_matom(mut s,"else",0),out])
+    }
+    s.parser.registry.scope = std.num.max(used,scope)
+    out
+}
+
+priv fn parser_match_expr_macro(mut s: State, stx: u64) -> u64 fails { ElabError } {
+    let a = parser_args(s,stx)
+    if a.len() != 4 { fail .Unsupported("match_expr shape") }
+    let outer = s.parser.registry.scope
+    let alts: Vec<ParserExprAlt> = []
+    for branch in parser_args(s,s.stx_arg(a[3],0)) {
+        let p = s.stx_arg(branch,1)
+        s.parser.registry.scope += 1
+        let jump = parser_qid(mut s,"__do_jp")
+        alts.push(ParserExprAlt {var:s.stx_arg(s.stx_arg(p,0),0),fun:s.stx_arg(p,1),pvars:parser_args(s,s.stx_arg(p,2)),rhs:s.stx_arg(branch,3),jump})
+    }
+    let used = s.parser.registry.scope
+    s.parser.registry.scope = outer
+    let x = parser_qid(mut s,"__discr")
+    let fallback = parser_qid(mut s,"__do_jp")
+    s.parser.registry.scope = used
+    let out = parser_expr_branch(mut s,x,alts,fallback,0)?
+    let last = s.parser.registry.scope
+    s.parser.registry.scope = outer
+    defer s.parser.registry.scope = last
+    let clean = parser_mapp(mut s,parser_qconst(mut s,"Expr.cleanupAnnotations","Lean.Expr.cleanupAnnotations"),[a[1]])
+    out = parser_qlet(mut s,false,x,[],clean,out)
+    let hole = parser_mnode(mut s,"Lean.Parser.Term.hole",[parser_matom(mut s,"_",0)])
+    let unit = parser_explicit_binder(mut s,hole,parser_qconst(mut s,"Unit","Unit"))
+    out = parser_qlet(mut s,true,fallback,[unit],s.stx_arg(s.stx_arg(a[3],1),3),out)
+    for alt in alts {
+        let bs: Vec<u64> = []
+        if alt.var != 0 { bs.push(parser_explicit_binder(mut s,alt.var,parser_qconst(mut s,"Expr","Lean.Expr"))) }
+        for p in alt.pvars { if s.stx[p].node is .Ident {..} { bs.push(parser_explicit_binder(mut s,p,parser_qconst(mut s,"Expr","Lean.Expr"))) } }
+        if bs.is_empty() { bs.push(unit) }
+        out = parser_qlet(mut s,true,alt.jump,move bs,alt.rhs,out)
+    }
+    out
+}

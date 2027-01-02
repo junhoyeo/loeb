@@ -1,0 +1,204 @@
+namespace loeb.elab
+
+// An open metavariable depends on every variable of its context, as in dependsOn.
+priv fn tactic_depends(mut s: State, term: u64, xs: Vec<u64>) -> bool fails { ElabError } {
+    if xs.is_empty() { return false }
+    meta_depends_on(mut s, term, xs)?
+}
+
+priv fn tactic_clear_revert(mut s: State, goal: u64, stx: u64, revert: bool) -> u64 fails { ElabError } {
+    let d = s.mvars[tactic_id(s, goal)?]
+    let vars = s.stx_arg(stx, 1)
+    let requested: Set<u64> = Set.new()
+    for i in 0..tactic_arity(s, vars) {
+        let arg = s.stx_arg(vars, i)
+        let e = if s.stx[arg].node is .Ident { .. } { term_head(mut s, arg)? }
+            else { elab_term_and_synthesize(mut s, arg, .None)? }
+        let .FVar { id } = s.terms.at(e) else { fail tactic_err(s, arg, "expected local variable") }
+        if !requested.insert(id) { fail .Unsupported("duplicate context change argument") }
+    }
+    let xs: Vec<u64> = []
+    let explicit: Vec<u64> = []
+    let new_ctx = 0u64
+    let inputs: Vec<u64> = []
+    for id in requested.items_view() {
+        if revert && tactic_is_aux(s,id) { fail tactic_err(s,stx,"cannot revert a recursive reference") }
+        inputs.push(s.terms.mk(.FVar {id}))
+    }
+    let source = if revert { tactic_clear_dependent_aux(mut s,d,inputs)? } else { d.ctx }
+    for id in s.locals(source) {
+        let local = s.fvars[id]
+        let remove = requested.contains(id)
+        if !remove && tactic_local_depends(mut s, id, xs)? {
+            if !revert { fail tactic_err(s, stx, "dependent local declaration") }
+            remove = true
+        }
+        if remove {
+            if local.hidden { fail .Unsupported("reverting an implementation detail") }
+            let x = s.terms.mk(.FVar { id })
+            xs.push(x)
+            if local.value.is_none() || local.nondep { explicit.push(x) }
+        } else {
+            s.contexts.push(Context { parent: new_ctx, fvar: id })
+            new_ctx = s.contexts.len() - 1
+        }
+    }
+    let ty = if revert { tactic_revert_type(mut s, xs, instantiate_mvars(mut s, d.ty)?)? } else {
+        if tactic_depends(mut s, d.ty, xs)? { fail tactic_err(s, stx, "dependent target") }
+        d.ty
+    }
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = new_ctx
+    let sub = mk_mvar(mut s, ty, .SyntheticOpaque, d.user)?
+    s.ctx = old
+    let v = if revert { s.terms.apps(sub, explicit) } else { sub }
+    tactic_assign(mut s, goal, v, stx)?
+    sub
+}
+
+/// elabChange
+priv fn tactic_change_term(mut s: State, e: u64, pattern: u64, stx: u64) -> u64 fails { ElabError } {
+    let start = s.terms_elab.pending.len()
+    let named = s.terms_elab.named_holes.len()
+    defer s.terms_elab.pending.truncate(start)
+    defer s.terms_elab.named_holes.truncate(named)
+    let p = term_checked(mut s,pattern,.Some(infer_type(mut s,e)?))?
+    if !is_def_eq(mut s,p,e,.SemiReducible)? {
+        term_synth(mut s,start,.Partial)?
+        let _ = is_def_eq(mut s,p,e,.SemiReducible)?
+    }
+    term_synthesize(mut s,start)?
+    let opaque = s.meta.assign_opaque
+    s.meta.assign_opaque = true
+    let same = try is_def_eq(mut s,p,e,.SemiReducible)
+    s.meta.assign_opaque = opaque
+    if !same? { fail tactic_err(s,stx,"target does not match") }
+    let t = instantiate_mvars(mut s,p)?
+    if s.terms.facts_of(t).mvar { fail .Unsupported("target change with remaining holes") }
+    t
+}
+
+priv fn tactic_change(mut s: State, goal: u64, pattern: u64, stx: u64) -> u64 fails { ElabError } {
+    let d = s.mvars[tactic_id(s, goal)?]
+    let t = tactic_change_term(mut s,d.ty,pattern,stx)?
+    if t == instantiate_mvars(mut s, d.ty)? { return goal }
+    let sub = mk_mvar(mut s, t, .SyntheticOpaque, d.user)?
+    let hint = term_builtin(mut s, "id", [term_type_level(mut s, d.ty)?])?
+    tactic_assign(mut s, goal, s.terms.apps(hint, [d.ty, sub]), stx)?
+    sub
+}
+
+/// `change` below `with_reducible`, see tactic_elab_apply_mode.
+priv fn tactic_change_mode(mut s: State, goal: u64, pattern: u64, stx: u64, mode: Reducibility) -> u64 fails { ElabError } {
+    if mode == .SemiReducible { return tactic_change(mut s, goal, pattern, stx)? }
+    let point = save(mut s)?
+    let old = s.meta.ambient
+    s.meta.ambient = mode
+    let result = try tactic_change(mut s, goal, pattern, stx)
+    s.meta.ambient = old
+    if !(result is .Err(ElabError.Message {..})) { return result? }
+    restore(mut s, point)?
+    if (try tactic_change(mut s, goal, pattern, stx)) is .Ok(_) { fail .Unsupported("with_reducible change at default transparency") }
+    result?
+}
+
+priv fn tactic_tag_suffix(ns: Names, tag: u64, goal: u64) -> bool {
+    let a = tag
+    let b = goal
+    while a != 0 {
+        match (ns.node(a), ns.node(b)) {
+            (.Str { parent: p, text: x }, .Str { parent: q, text: y }) if x == y => { a = p; b = q },
+            (.Num { parent: p, value: x }, .Num { parent: q, value: y }) if x == y => { a = p; b = q },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn tactic_case_name(ns: Names,n: u64) -> u64 {
+    let p = n
+    while ns.node(p) is .Num {parent,..} { p = parent }
+    if ns.last(p) != "_hyg" { return n }
+    while p != 0 && ns.last(p) != "_@" { p = ns.parent(p) }
+    ns.parent(p)
+}
+
+// Name.modifyBase appends the binder to the tag before restoring its hygiene suffix.
+priv fn tactic_append_tag(mut ns: Names, parent: u64, suffix: u64) -> u64 {
+    let base = tactic_case_name(ns,parent)
+    let limbs: Vec<u64> = []
+    let p = parent
+    while p != base { limbs.push(p); p = ns.parent(p) }
+    let n = ns.append(base,tactic_case_name(ns,suffix))
+    limbs.reverse()
+    for limb in limbs { n = parser_name_limb(mut ns,n,limb) }
+    n
+}
+
+/// `case`, and with `open` the tactic `case'`, which leaves the goals that it does not solve in front.
+priv fn tactic_case(mut s: State, mut f: TacticFrame, stx: u64, open: bool) fails { ElabError } {
+    let alts = s.stx_arg(stx, 1)
+    let left: Vec<u64> = []
+    let i = 0u64
+    while i < tactic_arity(s, alts) {
+        let alt = s.stx_arg(alts, i)
+        let tag_stx = s.stx_arg(s.stx_arg(alt, 0), 0)
+        let tag = if s.stx[tag_stx].node is .Ident { name, .. } {
+            tactic_case_name(s.names,name)
+        } else if s.names.show(s.stx_kind(tag_stx)) == "Lean.Parser.Term.hole" { 0u64 }
+        else { fail .Unsupported("case tag syntax") }
+        let found = f.goals.len()
+        for pass in 0..3u64 {
+            for j in 0..f.goals.len() {
+                let gtag = tactic_case_name(s.names,s.mvars[tactic_id(s, f.goals[j])?].user)
+                let matches = if pass == 0 { tag == 0 || tag == gtag } else if pass == 1 {
+                    tactic_tag_suffix(s.names, tag, gtag)
+                } else {
+                    let p = gtag
+                    while p != 0 && p != tag { p = s.names.parent(p) }
+                    p == tag
+                }
+                if matches { found = j; break }
+            }
+            if found != f.goals.len() { break }
+        }
+        if found == f.goals.len() { fail tactic_err(s, stx, "case tag not found") }
+        let rest: Vec<u64> = []
+        for j in 0..f.goals.len() { if j != found { rest.push(f.goals[j]) } }
+        let g = tactic_rename_vars(mut s,f.goals[found],s.stx_arg(alt,1),stx,mut f)?
+        let id = tactic_id(s, g)?
+        let old_tag = s.mvars[id].user
+        defer s.mvars[id].user = old_tag
+        if !open { s.mvars[id].user = 0 }
+        f.goals = [g]
+        tactic_eval(mut s, mut f, s.stx_arg(stx, 3))?
+        tactic_prune(s, mut f)?
+        if !open { tactic_done(s, f, stx)? }
+        if f.goals.len() == 1 { s.mvars[tactic_id(s, f.goals[0])?].user = old_tag }
+        left.append_copy(f.goals)
+        f.goals = move rest
+        tactic_prune(s, mut f)?
+        i += 2
+    }
+    left.append_copy(f.goals)
+    f.goals = move left
+    tactic_prune(s, mut f)?
+}
+
+// Resolved namespace names in quoted tactic syntax precede use-site lookup.
+priv fn tactic_open_namespaces(mut s: State, stx: u64) fails { ElabError } {
+    let decl = s.stx_arg(stx,1)
+    let k = term_kind(s,decl)
+    if k != "Lean.Parser.Command.openSimple" && k != "Lean.Parser.Command.openScoped" { return command_open(mut s,stx)? }
+    let scoped = k == "Lean.Parser.Command.openScoped"
+    for arg in command_args(s,s.stx_arg(decl,if scoped {1u64} else {0u64})) {
+        let ns: Vec<u64> = []
+        for r in parser_ident_resolutions(s,arg) { if r is .Namespace {name} { ns.push(name) } }
+        if ns.is_empty() { ns = command_namespaces(mut s,arg)? }
+        for n in ns {
+            command_activate(mut s,n)
+            if !scoped { s.scope.opens.push(.Simple {ns: n,hiding: []}) }
+        }
+    }
+}

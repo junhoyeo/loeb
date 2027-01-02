@@ -1,0 +1,114 @@
+namespace loeb.elab
+
+/// What a `State` got from its imports, apart from the `State` that reads it. No command changes it,
+/// and it is most of the memory of a `State`. A copy of a `State` for a rollback is made without it,
+/// and `module_continue` gives it to the state that goes on.
+///
+/// Three things grow during a command, only at their end, so a mark is enough to undo it: what an
+/// image decoded, the simp entries, and the compiled code of the macros. That code only gets what a
+/// macro decoded from a file, so no command can see a difference, and it stays. Its declarations
+/// refer to C symbols by their position in `externs`: the two stay together.
+pub struct ModuleBytes {
+    images: Vec<ModuleImage> = [],
+    code: loeb.rt.IrStore = loeb.rt.IrStore {}, externs: Map<str,u64> = Map.new(),
+    constants: ModuleConstants = ModuleConstants {}, owners: Map<u64,u64> = Map.new(), below: ModuleBelow = ModuleBelow {}, files: Vec<str> = [],
+    loaded: Set<u64> = Set.new(), import_all: Set<u64> = Set.new(), hidden_bodies: Set<u64> = Set.new(),
+    simp: Vec<(u64,ModuleSimp)> = [], simp_saved: Vec<(u64,u64,u64)> = [], simp_ready: u64 = 0,
+    simp_bucketed: u64 = 0, simp_head_buckets: Map<u64,Vec<(u64,u64,u64)>> = Map.new(), simp_decoded: Vec<u64> = [],
+    attr_rules: Vec<ModuleAttrRule> = [],
+    synth_order: Map<u64,Vec<u64>> = Map.new(), instance_keys: Map<u64,Vec<ModuleKey>> = Map.new(),
+    class_levels: Map<u64,Vec<u64>> = Map.new(), implicit_reducible: Set<u64> = Set.new(),
+    parsers: Vec<(u64,ModuleParserEntry)> = [], macros: Vec<(u64,u64,u64)> = [],
+    term_handlers: Map<u64,Vec<(u64,u64)>> = Map.new(), tactic_handlers: Set<u64> = Set.new(),
+}
+
+/// The sizes of the tables of one image.
+@derive(Copy)
+pub struct ModuleMark { parts: u64, names: u64, levels: u64, exprs: u64, indexed: bool }
+
+/// The place of a snapshot in the tables that it does not have.
+pub struct ModuleMarks { images: Vec<ModuleMark> = [], simp: u64 = 0, simp_ready: u64 = 0, simp_decoded: u64 = 0 }
+
+/// Exchange the imported tables of `s` with those in `held`.
+priv fn module_swap(mut s: State, mut held: ModuleBytes) {
+    std.mem.swap(mut s.modules.images,mut held.images)
+    std.mem.swap(mut s.parser.runtime,mut held.code)
+    std.mem.swap(mut s.parser.runtime_externs,mut held.externs)
+    std.mem.swap(mut s.modules.constants,mut held.constants)
+    std.mem.swap(mut s.modules.owners,mut held.owners)
+    std.mem.swap(mut s.modules.below,mut held.below)
+    std.mem.swap(mut s.modules.files,mut held.files)
+    std.mem.swap(mut s.modules.loaded,mut held.loaded)
+    std.mem.swap(mut s.modules.import_all,mut held.import_all)
+    std.mem.swap(mut s.modules.hidden_bodies,mut held.hidden_bodies)
+    std.mem.swap(mut s.modules.extensions.simp,mut held.simp)
+    std.mem.swap(mut s.modules.extensions.simp_saved,mut held.simp_saved)
+    std.mem.swap(mut s.modules.extensions.simp_ready,mut held.simp_ready)
+    std.mem.swap(mut s.modules.extensions.simp_bucketed,mut held.simp_bucketed)
+    std.mem.swap(mut s.modules.extensions.simp_head_buckets,mut held.simp_head_buckets)
+    std.mem.swap(mut s.modules.extensions.simp_decoded,mut held.simp_decoded)
+    std.mem.swap(mut s.modules.extensions.attr_rules,mut held.attr_rules)
+    std.mem.swap(mut s.modules.extensions.synth_order,mut held.synth_order)
+    std.mem.swap(mut s.modules.extensions.instance_keys,mut held.instance_keys)
+    std.mem.swap(mut s.modules.extensions.class_levels,mut held.class_levels)
+    std.mem.swap(mut s.modules.extensions.implicit_reducible,mut held.implicit_reducible)
+    std.mem.swap(mut s.modules.extensions.parsers,mut held.parsers)
+    std.mem.swap(mut s.modules.extensions.macros,mut held.macros)
+    std.mem.swap(mut s.modules.extensions.term_handlers,mut held.term_handlers)
+    std.mem.swap(mut s.modules.extensions.tactic_handlers,mut held.tactic_handlers)
+}
+
+priv fn module_cut(mut m: Map<u64,u64>, size: u64) fails { ElabError } {
+    if m.len() < size { fail module_error("lost the contents of an imported module") }
+    // The last entry leaves no hole, so the others keep their order.
+    while m.len() > size { let _ = m.remove(m.keys_view()[m.len()-1]) }
+}
+
+/// Undo what an image decoded after the mark: the ids can be from arenas that are gone.
+priv fn module_rewind(mut img: ModuleImage, mark: ModuleMark) fails { ElabError } {
+    if img.parts.len() < mark.parts { fail module_error("lost a part of an imported module") }
+    img.parts.truncate(mark.parts)
+    module_cut(mut img.names,mark.names)?
+    module_cut(mut img.levels,mark.levels)?
+    module_cut(mut img.exprs,mark.exprs)?
+    if img.indexed_private_values && !mark.indexed { img.private_values = Map.new(); img.indexed_private_values = false }
+}
+
+/// A copy of `s` without its imported tables. It cannot look up an import or run a compiled macro
+/// before `module_continue` makes it the current state.
+pub fn module_snapshot(mut s: State) -> State {
+    let marks = ModuleMarks { simp: s.modules.extensions.simp.len(),simp_ready: s.modules.extensions.simp_ready,
+        simp_decoded: s.modules.extensions.simp_decoded.len() }
+    for img in s.modules.images {
+        marks.images.push(ModuleMark { parts: img.parts.len(),names: img.names.len(),levels: img.levels.len(),
+            exprs: img.exprs.len(),indexed: img.indexed_private_values })
+    }
+    let held = ModuleBytes {}
+    module_swap(mut s,mut held)
+    let copy = s.clone()
+    module_swap(mut s,mut held)
+    copy.modules.marks = .Some(move marks)
+    copy
+}
+
+/// Replace `s` by `next`, a snapshot of it, which takes over the imported tables.
+pub fn module_continue(mut s: State, move next: State) fails { ElabError } {
+    let .Some(marks) = std.mem.replace(mut next.modules.marks,.None) else { fail module_error("continued from a state that is not a snapshot") }
+    if marks.images.len() != s.modules.images.len() || s.modules.extensions.simp.len() < marks.simp {
+        fail module_error("continued from a snapshot of another state")
+    }
+    let held = ModuleBytes {}
+    module_swap(mut s,mut held)
+    s = move next
+    module_swap(mut s,mut held)
+    s.modules.extensions.simp.truncate(marks.simp)
+    // What was decoded after the mark has terms that are gone.
+    while s.modules.extensions.simp_decoded.len() > marks.simp_decoded {
+        let last = s.modules.extensions.simp_decoded.len() - 1
+        let index = s.modules.extensions.simp_decoded[last]
+        s.modules.extensions.simp_decoded.truncate(last)
+        s.modules.extensions.simp[index].1 = ModuleSimp.Saved
+    }
+    s.modules.extensions.simp_ready = marks.simp_ready
+    for i in 0..marks.images.len() { module_rewind(mut s.modules.images[i],marks.images[i])? }
+}

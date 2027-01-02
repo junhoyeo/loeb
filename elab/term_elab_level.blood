@@ -1,0 +1,159 @@
+namespace loeb.elab
+
+priv fn term_children(s: State, stx: u64) -> Vec<u64> {
+    if s.stx[stx].node is .Node { args, .. } { args.clone() } else { [] }
+}
+
+priv fn term_atom(s: State, stx: u64) -> str {
+    if s.stx[stx].node is .Atom { text } { text.clone() } else { "" }
+}
+
+/// Lean's Name.eraseMacroScopes.
+priv fn term_erase_scopes(ns: Names, name: u64) -> u64 {
+    let p = name
+    while p != 0 { if ns.last(p) == "_@" { return ns.parent(p) }; p = ns.parent(p) }
+    name
+}
+
+/// The last limb of a declaration name, with its macro scopes.
+priv fn term_short_name(mut ns: Names, name: u64) -> u64 {
+    let base = term_erase_scopes(ns, name)
+    let limb = ns.str(0, ns.last(base))
+    ns.append(limb, command_replace_prefix(mut ns, name, base, 0) ?? 0)
+}
+
+priv fn term_id(s: State, stx: u64) -> u64 fails { ElabError } {
+    if s.stx[stx].node is .Ident { name, scopes, .. } {
+        if !scopes.is_empty() {
+            if s.terms_elab.preresolved.get_cloned(stx) is .Some(target) { return target }
+            fail .Unsupported("unresolved macro-scoped identifier: ${s.names.show(name)}")
+        }
+        return name
+    }
+    fail .Unsupported("expected identifier")
+}
+
+/// The name that a binder introduces. A macro scope is part of it.
+priv fn term_binder_id(s: State, stx: u64) -> u64 fails { ElabError } {
+    if s.stx[stx].node is .Ident { name, .. } { return name }
+    fail .Unsupported("expected binder identifier")
+}
+
+priv fn level_offset(ts: Terms, l: u64) -> (u64, u64) {
+    let base = l
+    let offset = 0u64
+    while ts.level_at(base) is .Succ { of } {
+        base = of
+        offset += 1
+    }
+    (base, offset)
+}
+
+priv fn term_level_subsumes(ts: Terms, l: u64, other: u64) -> bool {
+    let (base, n) = level_offset(ts, l)
+    let (other_base, m) = level_offset(ts, other)
+    if (base == other_base || other_base == 0) && n >= m { return true }
+    if ts.level_at(l) is .Max { a, b } { return a == other || b == other }
+    false
+}
+
+priv fn term_level_positive(ts: Terms, l: u64) -> bool {
+    match ts.level_at(l) {
+        .Succ { .. } => true,
+        .Max { a, b } => term_level_positive(ts, a) || term_level_positive(ts, b),
+        .IMax { b, .. } => term_level_positive(ts, b),
+        _ => false,
+    }
+}
+
+priv fn term_level_max(mut ts: Terms, a: u64, b: u64, imax: bool) -> u64 {
+    if a == b || a == 0 { return b }
+    if imax && !term_level_positive(ts, b) {
+        if b == 0 { return 0 }
+        return ts.level(.IMax { a, b })
+    }
+    if term_level_subsumes(ts, a, b) { return a }
+    if term_level_subsumes(ts, b, a) { return b }
+    ts.level(.Max { a, b })
+}
+
+priv fn term_add_offset(mut s: State, base: u64, lit: u64) -> u64 fails { ElabError } {
+    let digits = term_nat_digits(s, lit)?
+    let n = std.num.parse_u64(digits) ?? std.u64.MAX
+    let limit = if s.scope.options.get_view(s.name("maxUniverseOffset")) is .Some(raw) {
+        std.num.parse_u64(raw) ?? (fail .Unsupported("invalid maxUniverseOffset option"))
+    } else { s.terms_elab.max_universe_offset }
+    if n > limit {
+        fail .Message { text: "universe offset exceeds maximum", pos: s.stx[lit].start }
+    }
+    let l = base
+    for _ in 0..n { l = s.terms.level(.Succ { of: l }) }
+    l
+}
+
+/// Lean.Elab.Level.elabLevel. Declaration scopes supply their universe names here.
+pub fn elab_level(mut s: State, stx: u64) -> u64 fails { ElabError } {
+    if s.stx[stx].node is .Ident { .. } {
+        let name = term_id(s, stx)?
+        if !s.terms_elab.level_names.contains(name) {
+            if !s.terms_elab.auto_bound_levels || s.names.parent(name) != 0 {
+                fail .Message { text: "unknown universe level", pos: s.stx[stx].start }
+            }
+            if s.scope.options.get_cloned(s.name("relaxedAutoImplicit")) == Option.Some("false") {
+                let text = s.names.last(name)
+                if text.is_empty() || text.byte(0) < 97 || text.byte(0) > 122 || !term_auto_name(s, name, false) {
+                    fail .Message { text: "universe name cannot be automatically bound", pos: s.stx[stx].start }
+                }
+            }
+            s.terms_elab.level_names.push(name)
+        }
+        return s.terms.level(.Param { name })
+    }
+    let kind = s.names.show(s.stx_kind(stx))
+    if kind == "num" { return term_add_offset(mut s, 0, stx)? }
+    if kind == "Lean.Parser.Level.hole" { return mk_level_mvar(mut s)? }
+    if kind == "Lean.Parser.Level.paren" { return elab_level(mut s, s.stx_arg(stx, 1))? }
+    if kind == "Lean.Parser.Level.addLit" {
+        let base = elab_level(mut s, s.stx_arg(stx, 0))?
+        return term_add_offset(mut s, base, s.stx_arg(stx, 2))?
+    }
+    if kind == "Lean.Parser.Level.max" || kind == "Lean.Parser.Level.imax" {
+        let args = term_children(s, s.stx_arg(stx, 1))
+        let i = args.len()
+        if i == 0 { fail .Unsupported("empty universe maximum") }
+        i -= 1
+        let l = elab_level(mut s, args[i])?
+        while i > 0 {
+            i -= 1
+            let a = elab_level(mut s, args[i])?
+            l = term_level_max(mut s.terms, a, l, kind == "Lean.Parser.Level.imax")
+        }
+        return l
+    }
+    fail .Unsupported(kind)
+}
+
+priv fn term_sort(mut s: State, stx: u64, kind: str) -> u64 fails { ElabError } {
+    let opt = s.stx_arg(s.stx_arg(stx, 1), 0)
+    let l = if opt == 0 { 0 } else { elab_level(mut s, opt)? }
+    if kind == "Lean.Parser.Term.type" { l = s.terms.level(.Succ { of: l }) }
+    s.terms.mk(.Sort { level: l })
+}
+
+
+// instantiate_mvars.cpp uses kernel/level.cpp's update_max, not the more
+// aggressive mkLevelMax' used by source-level universe elaboration.
+priv fn term_update_level(mut ts: Terms, a: u64, b: u64, imax: bool) -> u64 {
+    if a == b || a == 0 { return b }
+    if imax && !term_level_positive(ts,b) {
+        if b == 0 || ts.level_at(a) is .Succ { of: 0 } { return b }
+        return ts.level(.IMax { a,b })
+    }
+    if b == 0 { return a }
+    if ts.level_at(a) is .Max { a: l,b:r } && (l == b || r == b) { return a }
+    if ts.level_at(b) is .Max { a: l,b:r } && (l == a || r == a) { return b }
+    let x = level_offset(ts,a)
+    let y = level_offset(ts,b)
+    if x.0 == y.0 { return if x.1 >= y.1 { a } else { b } }
+    ts.level(.Max { a,b })
+}

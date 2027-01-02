@@ -1,0 +1,152 @@
+namespace loeb.elab
+
+// Simp sets of other attributes than `simp`, which `registerSimpAttr` makes. Lean keeps each one as a
+// tree of its own, and rewrites with it after the sets before it.
+
+/// The rules of one set, read from `sources`, the image and the entries of each module, at its first use.
+priv struct TacticNamedSet {
+    sources: Vec<(u64,u64)> = [], read: u64 = 0,
+    rules: Vec<(u64,ModuleSimp)> = [], pre: TacticRuleTrie = TacticRuleTrie {}, post: TacticRuleTrie = TacticRuleTrie {},
+}
+
+/// The attribute of the set that an extension of a module stores. Lean itself registers the first ones.
+priv fn tactic_named_attr(mut s: State, ext: u64) -> Option<u64> {
+    if s.modules.extensions.simp_attrs.get_cloned(ext) is .Some(attr) { return .Some(attr) }
+    let attr = match module_extension_spelling(s.names,ext) ?? "" {
+        "Lean.Elab.WF.wfPreprocessSimpExtension" => "wf_preprocess",
+        "Lean.Meta.NormCast.pushCastExt" => "push_cast",
+        "Lean.bool_to_prop" => "bool_to_prop",
+        "Lean.Elab.Tactic.Omega.bitvec_to_nat" => "bitvec_to_nat",
+        "Lean.Elab.Tactic.Do.SpecAttr.mvcgenSimpExt" => "mvcgen_simp",
+        "Std.Internal.treeTacExt" => "Std.Internal.tree_tac",
+        _ => return .None,
+    }
+    .Some(s.name(attr))
+}
+
+/// registerSimpAttr and registerSimprocAttr in the initializers of an imported module. The body of an
+/// initializer is private, so this is only read where the type shows that it makes a set.
+priv fn module_simp_sets(mut s: State, image: u64) needs { std.sys.Fs } fails { ElabError } {
+    let key = s.name("Lean.regularInitAttr")
+    let .Some(entry) = s.modules.images[image].extensions.find({ e => e.0 == key }) else { return }
+    let img = std.mem.replace(mut s.modules.images[image],ModuleImage {})
+    let read = try module_name_pairs(mut img,mut s.names,entry.1)
+    s.modules.images[image] = move img
+    for (decl,init) in read? {
+        let .Some(id) = find_const(mut s,decl)? else { continue }
+        let ty = s.env.consts[id].ty
+        if ty != meta_const(mut s,"Lean.Meta.SimpExtension") && ty != meta_const(mut s,"Lean.Meta.Simp.SimprocExtension") { continue }
+        let known = if find_const(mut s,init)? is .Some(id) { Option.Some(s.env.consts[id].clone()) } else { module_private_info(mut s,image,init)? }
+        let .Some(body) = known else { continue }
+        let .Definition { value, .. } = body.kind else { continue }
+        let args = s.terms.args(value)
+        let .Const { name, .. } = s.terms.at(s.terms.head(value)) else { continue }
+        if args.len() < 3 || (name != s.name("Lean.Meta.registerSimpAttr") && name != s.name("Lean.Meta.Simp.registerSimprocAttr")) { continue }
+        let attr = module_descr_name(mut s,args[0],0)?
+        let ext = module_descr_name(mut s,args[args.len()-1],0)?
+        // A set of simprocs has the name `attr.0`, so that its entries are never read as theorems.
+        s.modules.extensions.simp_attrs.insert(ext,if name == s.name("Lean.Meta.registerSimpAttr") { attr } else { s.names.num(attr,0) })
+    }
+}
+
+priv fn module_name_pairs(mut img: ModuleImage, mut ns: Names, list: u64) -> Vec<(u64,u64)> fails { ElabError } {
+    let a = module_array(img,list)?
+    let out: Vec<(u64,u64)> = []
+    for i in 0..module_count(img,a) {
+        let o = module_obj(img,module_item(img,a,i)?)?
+        out.push((module_named(mut img,mut ns,o,0)?,module_named(mut img,mut ns,o,1)?))
+    }
+    out
+}
+
+/// Adds the set of the attribute `attr` behind the sets that a simp call has. False if no imported
+/// module registers one.
+priv fn tactic_simp_add_set(mut s: State, attr: u64, mut set: TacticSimpSet) -> bool fails { ElabError } {
+    tactic_simp_index(mut s)?
+    // getSimprocExtension?
+    let suffixed = s.names.str(s.names.parent(attr),"${s.names.last(attr)}_proc")
+    let procs: Vec<u64> = [s.names.num(attr,0),s.names.num(suffixed,0)]
+    let known = s.tactics.simp.named.contains(attr) || s.modules.extensions.simp_attrs.values_view().any({ a => a == attr || procs.contains(a) })
+    if !known { return false }
+    // Only the entries of imported modules are read. `norm_cast` also adds to `push_cast`.
+    if s.env.attributes.contains(attr) || (s.names.show(attr) == "push_cast" && s.env.attributes.contains(s.name("norm_cast"))) {
+        fail .Unsupported("simp set with lemmas of this file: ${s.names.show(attr)}")
+    }
+    for set_name in procs {
+        let .Some(p) = s.tactics.simp.named.get_view(set_name) else { continue }
+        for (image,list) in p.sources.clone() {
+            let img = s.modules.images[image]
+            if module_count(img,module_array(img,list)?) != 0 { fail .Unsupported("simprocs of the simp set ${s.names.show(attr)}") }
+        }
+    }
+    tactic_named_read(mut s,attr)?
+    if s.tactics.simp.named.get_view(attr) is .Some(named) {
+        for (scope,rule) in named.rules {
+            if scope != 0 && !s.scope.scoped.contains(scope) { continue }
+            match rule { .Unfold { name } | .UnfoldThms { name, .. } => { let _ = set.unfold.insert(name) }, _ => {} }
+        }
+    }
+    set.named.push(attr)
+    true
+}
+
+priv fn tactic_named_read(mut s: State, attr: u64) fails { ElabError } {
+    let .Some(named) = s.tactics.simp.named.remove(attr) else { return }
+    defer s.tactics.simp.named.insert(attr,move named)
+    while named.read < named.sources.len() {
+        let (image,list) = named.sources[named.read]
+        let img = std.mem.replace(mut s.modules.images[image],ModuleImage {})
+        let result = try tactic_named_entries(mut s,mut img,list,mut named)
+        s.modules.images[image] = move img
+        if result is .Err(e) { fail module_blame(s.modules.images[image].file,e) }
+        named.read += 1
+    }
+}
+
+priv fn tactic_named_entries(mut s: State, mut img: ModuleImage, list: u64, mut named: TacticNamedSet) fails { ElabError } {
+    let a = module_array(img,list)?
+    for i in 0..module_count(img,a) {
+        let (scope,o) = module_scoped(mut img,mut s.names,module_item(img,a,i)?)?
+        let (_,rule) = module_simp_entry(mut s,mut img,o)?
+        if rule is .Theorem { keys,priority,post, .. } {
+            let path = imported_instance_path(mut s,keys)?
+            let hit = TacticIndexedRule { index: named.rules.len(),scope,priority }
+            if post { tactic_index_insert(mut named.post,path,hit) } else { tactic_index_insert(mut named.pre,path,hit) }
+        }
+        named.rules.push((scope,move rule))
+    }
+}
+
+/// rewrite? with one of the later sets.
+priv fn tactic_named_rewrite(mut s: State, e: u64, attr: u64, mut set: TacticSimpSet, post: bool) -> Option<TacticSimpStep> fails { ElabError } {
+    let hits: Vec<(TacticIndexedRule,u64)> = []
+    let t = e
+    let extra = 0u64
+    let empty = TacticRuleTrie {}
+    loop {
+        let path = instance_path(mut s,t,std.u64.MAX,false)?
+        let .Some(named) = s.tactics.simp.named.get_view(attr) else { return .None }
+        let trie: view TacticRuleTrie = if post { named.post } else { named.pre }
+        let found: Vec<TacticIndexedRule> = []
+        tactic_index_hits(trie,path,instance_ends(path),0,0,mut found)
+        for hit in found { if hit.scope == 0 || s.scope.scoped.contains(hit.scope) { hits.push((hit,extra)) } }
+        if extra == 0 && !path.is_empty() && !tactic_simp_prefix(trie,empty,path[0]) { break }
+        let .App { fun, .. } = s.terms.at(t) else { break }
+        t = fun
+        extra += 1
+    }
+    for i in 1..hits.len() {
+        let hit = hits[i]
+        let j = i
+        while j > 0 && hits[j-1].0.priority < hit.0.priority { hits[j] = hits[j-1]; j -= 1 }
+        hits[j] = hit
+    }
+    for (hit,n) in hits {
+        let .Some(named) = s.tactics.simp.named.get_view(attr) else { return .None }
+        let .Theorem { proof,levels,perm,rfl,backward_rfl, .. } = named.rules[hit.index].1.clone() else { continue }
+        let thm = TacticSimpThm { proof,params: move levels,perm,rfl: rfl || (backward_rfl && tactic_use_backward(mut s)) }
+        if set.defeq && !thm.rfl { continue }
+        if tactic_simp_apply(mut s,e,thm,n,mut set)? is .Some(r) { return .Some(r) }
+    }
+    .None
+}

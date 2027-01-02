@@ -1,0 +1,236 @@
+namespace loeb.elab
+
+test "match recursion preserves nonrecursive bodies and closes forward references" {
+    let s = State.new()
+    let nat = s.terms.mk(.Const { name: s.name("Nat"), levels: 0 })
+    let x = s.terms.mk(.BVar { index: 0 })
+    let first = s.name("first")
+    let next = s.name("next")
+    let succ = s.terms.mk(.Const { name: s.name("Nat.succ"), levels: 0 })
+    let f = s.terms.mk(.FVar { id: 0 })
+    let g = s.terms.mk(.FVar { id: 1 })
+    let ty = s.terms.mk(.Pi { name: 0, info: .Default, ty: nat, body: nat })
+    let first_val = s.terms.mk(.Lam { name: 0, info: .Default, ty: nat, body: s.terms.apps(succ, [x]) })
+    let next_val = s.terms.mk(.Lam { name: 0, info: .Default, ty: nat, body: s.terms.apps(f, [x]) })
+    let closed = s.terms.mk(.Const { name: first, levels: 0 })
+    let want = s.terms.mk(.Lam { name: 0, info: .Default, ty: nat, body: s.terms.apps(closed, [x]) })
+    let result = compile_recursion(mut s, [next, first], [g, f], [ty, ty], [next_val, first_val])?
+    assert result[0] == want && result[1] == first_val
+    assert (try compile_recursion(mut s, [next, first], [g, f], [ty, ty], [next_val, g])) is .Err(_)
+}
+
+test "match tries the recursive arguments in order and rewrites calls below any matcher" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_private_module(mut s, [path.clone()], s.name("Init.Prelude"))?
+        s.fuel = 4000000
+        let sources = [
+            // The matcher is below `dite`, and the first varying argument is not the recursive one.
+            ("search", "Nat.brecOn", "def search (acc : Nat) (n : Nat) : Nat := dite (LT.lt n acc) (fun _ => acc) (fun _ => match n with | .zero => acc | .succ k => search (Nat.succ acc) k)"),
+            ("", "", "inductive Tr where | leaf : Tr | node : (Nat → Tr) → Tr"),
+            ("depth", "Tr.brecOn", "def depth : Tr → Nat | .leaf => Nat.zero | .node f => Nat.succ (depth (f Nat.zero))"),
+            ("", "", "inductive Vect (α : Type) : Nat → Type where | nil : Vect α Nat.zero | cons {n : Nat} : α → Vect α n → Vect α (Nat.succ n)"),
+            ("size", "Vect.brecOn", "def size {α : Type} : {n : Nat} → Vect α n → Nat | _, .nil => Nat.zero | _, .cons _ v => Nat.succ (size v)"),
+        ]
+        for (name, recursor, src) in sources {
+            let .Some((cmd, _)) = parse_command(mut s, src, 0)? else { assert false; return }
+            elab_command(mut s, cmd)?
+            if name == "" { continue }
+            let .Some(id) = find_const(mut s, s.name(name))? else { assert false; return }
+            let .Definition { value, .. } = s.env.consts[id].kind else { assert false; return }
+            let uses = CommandUses {}
+            command_uses(s.terms, mut uses, value)?
+            assert uses.consts.contains(s.name(recursor)) && uses.consts.contains(s.name("$name._f"))
+            assert find_const(mut s, s.name("$name._unsafe_rec"))?.is_some()
+            let bridge = Bridge.new(1000000)
+            let visited: Set<u64> = Set.new()
+            command_admit_tree(mut bridge, mut s, id, mut visited)?
+        }
+    }
+}
+
+test "match introduces the implicit binders after the patterns outside of the matcher" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_private_module(mut s, [path.clone()], s.name("Init.Prelude"))?
+        s.fuel = 4000000
+        // `ys` does not change in the recursive call, so the functional takes it before the list.
+        let src = "theorem app2 {α : Type} : ∀ {xs ys : List α}, And (Eq ys ys) (Eq xs xs) | .nil => ⟨rfl, rfl⟩ | .cons _ xs => ⟨(app2 (xs := xs)).left, rfl⟩"
+        let .Some((cmd, _)) = parse_command(mut s, src, 0)? else { assert false; return }
+        elab_command(mut s, cmd)?
+        let .Some(id) = find_const(mut s, s.name("app2._f"))? else { assert false; return }
+        let below = s.name("List.below")
+        let t = s.env.consts[id].ty
+        let binders = 0u64
+        while s.terms.at(t) is .Pi { ty, body, .. } {
+            if s.terms.at(s.terms.head(ty)) is .Const { name, .. } && name == below { assert binders == 3 && !(s.terms.at(body) is .Pi { .. }) }
+            t = body
+            binders += 1
+        }
+        assert binders == 4
+        let .Some(main) = find_const(mut s, s.name("app2"))? else { assert false; return }
+        let bridge = Bridge.new(1000000)
+        let visited: Set<u64> = Set.new()
+        command_admit_tree(mut bridge, mut s, main, mut visited)?
+    }
+}
+
+test "match gives recursion on a predicate its induction hypotheses in any column" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_private_module(mut s, [path.clone()], s.name("Init.Prelude"))?
+        s.fuel = 8000000
+        let sources = [
+            "inductive F2 {α β : Type} (R : α → β → Prop) : List α → List β → Prop where | nil : F2 R .nil .nil | cons {a b l₁ l₂} : R a b → F2 R l₁ l₂ → F2 R (.cons a l₁) (.cons b l₂)",
+            // More patterns follow the recursive argument.
+            "theorem app {α β : Type} {R : α → β → Prop} : ∀ (l₁ : List α) (l₂ : List β), F2 R l₁ l₂ → ∀ (k₁ : List α) (k₂ : List β), F2 R k₁ k₂ → F2 R (List.append l₁ k₁) (List.append l₂ k₂) | _, _, .nil, _, _, hl => hl | _, _, .cons h₁ h₂, _, _, hl => .cons h₁ (app _ _ h₂ _ _ hl)",
+            // The fields of the proof are bound by earlier patterns, so the function type stays a `let`.
+            "theorem flp {α β : Type} {R : α → β → Prop} : ∀ {a : List α} {b : List β}, F2 (fun b a => R a b) b a → F2 R a b | _, _, .nil => .nil | .cons _ _, .cons _ _, .cons h₁ h₂ => .cons h₁ (flp h₂)",
+        ]
+        for src in sources {
+            let .Some((cmd, _)) = parse_command(mut s, src, 0)? else { assert false; return }
+            elab_command(mut s, cmd)?
+        }
+        for (name, lets) in [("app", false), ("flp", true)] {
+            let .Some(id) = find_const(mut s, s.name(name))? else { assert false; return }
+            let .Theorem { value } = s.env.consts[id].kind else { assert false; return }
+            let uses = CommandUses {}
+            command_uses(s.terms, mut uses, value)?
+            assert uses.consts.contains(s.name("F2.brecOn")) && !uses.consts.contains(s.name("List.brecOn"))
+            let found = for n in uses.consts.items_view() {
+                if !s.matching.rec_info.contains(n) { continue }
+                let .Some(m) = find_const(mut s, n)? else { continue }
+                let t = s.env.consts[m].ty
+                while s.terms.at(t) is .Pi { body, .. } { t = body }
+                if s.terms.at(t) is .Let { .. } { break true }
+            } else { false }
+            assert found == lets
+            let bridge = Bridge.new(1000000)
+            let visited: Set<u64> = Set.new()
+            command_admit_tree(mut bridge, mut s, id, mut visited)?
+        }
+    }
+}
+
+test "match proves the equations of a recursive function that reflexivity does not prove" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_private_module(mut s, [path.clone()], s.name("Init.Core"))?
+        s.fuel = 8000000
+        let src = "def dbl (n m : Nat) : Nat := match n with | .zero => m | .succ k => Nat.succ (dbl k m)"
+        let .Some((cmd, _)) = parse_command(mut s, src, 0)? else { assert false; return }
+        elab_command(mut s, cmd)?
+        let dbl = s.name("dbl")
+        for i in 0..3 {
+            let thm = s.name(if i == 0 { "dbl.eq_def" } else { "dbl.eq_$i" })
+            let id = match_equation(mut s, dbl, thm, i)?
+            let bridge = Bridge.new(1000000)
+            let visited: Set<u64> = Set.new()
+            command_admit_tree(mut bridge, mut s, id, mut visited)?
+        }
+        assert (try match_equation(mut s, dbl, s.name("dbl.eq_3"), 3)) is .Err(_)
+    }
+}
+
+test "match cleans the lets around the recursive calls of a smart unfolding helper" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("def f : List Nat → List Nat → List Nat\n  | [], r => r\n  | x :: xs, r => let r := x :: r; f xs r\ntheorem f_eq : f [1, 2] [] = [2, 1] := rfl\nmutual\ndef g : Nat → Nat → Nat\n  | 0, n => n\n  | k + 1, n => let m := n + 1; h k m\ndef h : Nat → Nat → Nat\n  | 0, n => n\n  | k + 1, n => let m := n + 2; g k m\nend\ntheorem g_eq : g 3 0 = 4 := rfl\n")?
+    }
+}
+
+test "match reduces an offset to a successor and tags rfl theorems" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_private_module(mut s, [path.clone()], s.name("Init.Core"))?
+        s.fuel = 8000000
+        let sources = [
+            "def dbk (n m : Nat) : Nat := match n with | .zero => m | .succ k => Nat.succ (dbk k m)",
+            "def sq (n : Nat) : Nat := Nat.mul n n",
+            "theorem sq_def (n : Nat) : Eq (sq n) (Nat.mul n n) := rfl",
+            "theorem sq_eq (n : Nat) : Eq (sq n) (Nat.mul n n) := (rfl)",
+        ]
+        for src in sources {
+            let .Some((cmd, _)) = parse_command(mut s, src, 0)? else { assert false; return }
+            elab_command(mut s, cmd)?
+        }
+        assert tactic_is_defeq(mut s, s.name("sq_def")) && !tactic_is_defeq(mut s, s.name("sq_eq"))
+        let dbk = s.name("dbk")
+        let k = match_local(mut s, s.name("k"), match_const(mut s, s.name("Nat"), 0))
+        let next = match_nat_add(mut s, k, 1)?
+        let call = s.terms.apps(match_const(mut s, dbk, 0), [k, k])
+        assert match_smart_unfold(mut s, dbk, 0, [next, k], .Reducible)? == .Some(s.terms.apps(match_const(mut s, s.name("Nat.succ"), 0), [call]))
+    }
+}
+
+test "match names the matchers of postponed terms after the declaration around a helper" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_private_module(mut s, [path.clone()], s.name("Init.Core"))?
+        s.fuel = 8000000
+        let sources = [
+            "def firsts (xs : List (Prod Nat Nat)) : List Nat := go xs\nwhere\n  go (ys : List (Prod Nat Nat)) : List Nat := List.map (fun | Prod.mk a _ => a) ys",
+            "def second (p : Prod Nat Bool) : Bool := go p\nwhere\n  go (q : Prod Nat Bool) : Bool := match q with | Prod.mk _ b => b",
+        ]
+        for src in sources {
+            let .Some((cmd, _)) = parse_command(mut s, src, 0)? else { assert false; return }
+            elab_command(mut s, cmd)?
+        }
+        assert find_const(mut s, s.name("firsts.match_1"))?.is_some() && find_const(mut s, s.name("firsts.go.match_1"))?.is_none()
+        assert find_const(mut s, s.name("second.go.match_1"))?.is_some()
+    }
+}
+
+test "match leaves the fields that a structure pattern omits as variables" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_private_module(mut s, [path.clone()], s.name("Init.Core"))?
+        s.fuel = 8000000
+        let sources = [
+            "structure Opt where\n  size : Nat\n  extra : Nat := Nat.zero",
+            "def Opt.get : Opt -> Nat\n  | { size, .. } => size",
+            "theorem get_mk (n k : Nat) : Eq (Opt.get (Opt.mk n k)) n := rfl",
+        ]
+        for src in sources {
+            let .Some((cmd, _)) = parse_command(mut s, src, 0)? else { assert false; return }
+            elab_command(mut s, cmd)?
+        }
+    }
+}
+
+test "match compiles a helper that calls its declaration together with it" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_private_module(mut s, [path.clone()], s.name("Init.Core"))?
+        s.fuel = 8000000
+        let sources = [
+            "def ev (n : Nat) : Bool := match n with | .zero => true | .succ k => od k\nwhere\n  od (m : Nat) : Bool := match m with | .zero => false | .succ k => ev k",
+            "theorem ev_two : Eq (ev (.succ (.succ .zero))) true := rfl",
+            "partial def up (f : Nat -> Nat) (n : Nat) : Nat := next n\nwhere\n  next (k : Nat) : Nat := up f (f k)",
+        ]
+        for src in sources {
+            let .Some((cmd, _)) = parse_command(mut s, src, 0)? else { assert false; return }
+            elab_command(mut s, cmd)?
+        }
+        for (n, safe) in [("ev", true), ("ev.od", true), ("up", false), ("up.next", false)] {
+            let .Some(id) = find_const(mut s, s.name(n))? else { assert false; return }
+            assert (s.env.consts[id].kind is .Definition { .. }) == safe && (s.env.consts[id].kind is .Opaque(_)) == !safe
+            assert find_const(mut s, s.name("$n._unsafe_rec"))?.is_some()
+        }
+    }
+}

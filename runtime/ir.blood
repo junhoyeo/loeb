@@ -1,0 +1,108 @@
+namespace loeb.rt
+
+pub struct IrStore {
+    names: loeb.elab.Names = loeb.elab.Names.new(),
+    /// The open files of the `State` or the VM that has this store.
+    files: loeb.elab.ModuleFiles = loeb.elab.ModuleFiles {},
+    images: Vec<loeb.elab.ModuleImage> = [],
+    /// The files of macros whose code is not decoded before a macro needs it.
+    mapped: Map<u64,loeb.elab.IrFiles> = Map.new(),
+    /// The modules of `mapped` that the current file can use. Other files in the same process
+    /// share `mapped`, `images` and `tables`; `rt_next_file` resets the per-file lookup tables.
+    visible: Set<u64> = Set.new(), tables: Map<u64,IrTable> = Map.new(),
+    loaded: Set<u64> = Set.new(),
+    /// The functions of the images by Lean's hash of the name, which the files have: most of them
+    /// never run, so their names are not decoded. `clashes` has the ones whose hash was taken.
+    hashed: Map<u64,(u64,u64)> = Map.new(), clashes: Vec<(u64,u64)> = [],
+    /// The functions of the first images when they come from a saved heap, see projects_index.blood.
+    index: Vec<u8> = [],
+    /// Functions that were looked up, and names that no image has.
+    locs: Map<u64,(u64,u64)> = Map.new(), absent: Set<u64> = Set.new(),
+    decls: Map<u64,IrDecl> = Map.new(), code: Vec<Step> = [],
+    decoded: Map<(u64,u64),u64> = Map.new(),
+    /// For each step in `code`, one more than the id of the step at its `next`, or 0 when unknown.
+    linked: Vec<u64> = [],
+    /// The last steps that were looked up in `decoded`: image, place and id.
+    recent: Vec<(u64,u64,u64)> = [],
+    exports: Map<str,u64> = Map.new(),
+    init_parts: Vec<IrInitPart> = [],
+    /// Functions of the file being elaborated: the name to the slot of Lean's `IR.Decl`.
+    heap_decls: Map<u64,u64> = Map.new(),
+    /// Run Lean's code also for the functions of projects_native.blood, to compare the two.
+    plain: bool = false,
+}
+
+/// The indexed functions, init entries and C exports of one decoded IR module.
+pub struct IrTable {
+    image: u64,
+    hashes: Vec<(u64,u64)> = [],
+    init_part: Option<IrInitPart> = .None,
+    exports: Map<str,u64> = Map.new(),
+}
+
+pub struct IrInitPart { module: u64, file: str, regular: Vec<(u64,u64)> }
+
+pub struct IrDecl { params: Vec<u64>, types: Vec<u64>, result: u64, body: u64, image: u64, ext: Option<u64>, symbol: Option<str> = .None }
+
+@derive(Copy)
+pub struct Ctor { tag: u64, fields: u64, words: u64, bytes: u64 }
+
+pub enum Op {
+    Make { ctor: Ctor, args: Vec<u64> }, Reset { count: u64, x: u64 },
+    Reuse { x: u64, ctor: Ctor, tag: bool, args: Vec<u64> },
+    Proj { i: u64, x: u64 }, Scalar { i: u64, offset: u64, x: u64, ty: u64 },
+    Call { name: u64, args: Vec<u64> }, Pap { name: u64, args: Vec<u64> }, Apply { x: u64, args: Vec<u64> },
+    Boxed { ty: u64, x: u64 }, Unbox { ty: u64, x: u64 }, Num { digits: str }, String { text: str }, Shared { x: u64 },
+}
+
+pub enum Step {
+    Let { x: u64, ty: u64, op: Op, next: u64, tail: bool },
+    Join { j: u64, params: Vec<u64>, body: u64, next: u64 },
+    Set { x: u64, i: u64, y: u64, next: u64 }, SetTag { x: u64, tag: u64, next: u64 },
+    ScalarSet { x: u64, i: u64, offset: u64, y: u64, ty: u64, next: u64 },
+    Rc { x: u64, n: u64, inc: bool, next: u64 }, Del { x: u64, next: u64 },
+    Case { x: u64, alts: Vec<(u64,u64)> }, Ret { x: u64 }, Jump { j: u64, args: Vec<u64> }, Unreachable,
+}
+
+pub fn Vm.import_ir(mut vm: Vm, roots: Vec<str>, name: str) needs { std.sys.Fs } fails { RtError } {
+    let mod = vm.ir.names.of(name)
+    let visiting: Set<u64> = Set.new()
+    try { loeb.elab.rt_import(mut vm.ir,roots,mod,mut visiting)? }
+    catch { loeb.elab.ElabError.Message { text, .. } => fail .Missing { name: text.clone() }, _ => fail .Panic }
+}
+
+/// The boxed entry point of a function, or the function when it needs none.
+priv fn ir_boxed(mut vm: Vm,name: u64) -> u64 fails { RtError } {
+    let wrapper = vm.ir.names.str(name,"_boxed")
+    if loeb.elab.rt_find(mut vm.ir,wrapper)?.is_some() || vm.ir.heap_decls.contains(wrapper) { wrapper } else { name }
+}
+
+/// The error for compiled code that cannot be read. Its text names the file.
+pub fn ir_damaged(e: loeb.elab.ElabError) -> RtError {
+    match e { .Message { text, .. } => .Missing { name:text.clone() }, .Unsupported(what) => .Missing { name:what.clone() }, _ => .Panic }
+}
+
+priv fn ir_decl(mut vm: Vm, name: u64) fails { RtError } {
+    if vm.ir.decls.get_view(name) is .Some(_) { return }
+    let .Some(loc) = loeb.elab.rt_find(mut vm.ir,name)? else { fail .Missing { name: vm.ir.names.show(name) } }
+    let (d,ext) = try { loeb.elab.rt_decl(mut vm.ir.images[loc.0],mut vm.ir.names,loc.0,loc.1)? } catch { e => fail ir_damaged(e) }
+    if ext is .Some(symbol) { d.ext = .Some(lean_opcode(symbol) ?? resolve_extern(mut vm,symbol)); d.symbol = .Some(symbol.clone()) }
+    native_bind(mut vm,name,mut d)
+    aot_bind(mut vm,name,mut d)
+    vm.ir.decls.insert(name,move d)
+}
+
+priv fn ir_step(mut vm: Vm, image: u64, p: u64) -> u64 fails { RtError } {
+    if vm.ir.recent.is_empty() { vm.ir.recent = Vec.filled(16384,(std.u64.MAX,0u64,0u64)) }
+    let k = ((p >> 3) ^ (image << 5)) & 16383
+    let seen = vm.ir.recent[k]
+    if seen.0 == image && seen.1 == p { return seen.2 }
+    if vm.ir.decoded.get_cloned((image,p)) is .Some(id) { vm.ir.recent[k] = (image,p,id); return id }
+    let op = if image == HEAP_IMAGE { heap_step(mut vm,p)? }
+        else { try { loeb.elab.rt_step(mut vm.ir.images[image],mut vm.ir.names,p)? } catch { e => fail ir_damaged(e) } }
+    let id = vm.ir.code.len()
+    vm.ir.code.push(move op)
+    vm.ir.linked.push(0)
+    vm.ir.decoded.insert((image,p),id)
+    id
+}

@@ -1,0 +1,118 @@
+namespace loeb.elab
+
+test "a mapped module file reads like a copy of it" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let lib = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        let path = "$lib/Init/Core.olean"
+        let bytes = std.sys.Fs.read(path)?
+        let img = ModuleImage {}
+        let files = ModuleFiles {}
+        module_map_part(mut img,mut files,path)?
+        let copy = ModuleImage {}
+        copy.add_part(bytes.clone())?
+        let a = img.parts[0]
+        let b = copy.parts[0]
+        assert a.data is .Mapped { .. } && b.data is .Owned { .. }
+        assert a.starts == b.starts && a.base == b.base && a.root == b.root && a.gmp == b.gmp
+        let n = bytes.len()
+        assert a.data.len() == n && a.data.copy_range(0,n) == bytes
+        let same = true
+        let at = 0u64
+        while at < n {
+            same = same && a.data.word(at) == b.data.word(at) && a.data.half(at) == b.data.half(at) && a.data.byte(at+7) == b.data.byte(at+7)
+            at += 8
+        }
+        assert same
+        assert a.data.text(0,5)? == "olean" && b.data.text(0,5)? == "olean"
+        // A copy of a mapped part shares the mapping and can be added again.
+        let again = ModuleImage {}
+        again.add_data(a.data)?
+        assert again.parts[0].starts == b.starts
+    }
+}
+
+test "a damaged module file is refused in both forms" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let lib = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        let bytes = std.sys.Fs.read("$lib/Init/Core.olean")?
+        bytes[96+7] = 245
+        let dir = std.r#test.TempDir.with_prefix("loeb-module")?
+        defer dir.close()?
+        let bad = dir.join("Bad.olean")?
+        let none = dir.join("None.olean")?
+        std.sys.Fs.write(bad,bytes)?
+        let img = ModuleImage {}
+        let files = ModuleFiles {}
+        let mapped = try module_map_part(mut img,mut files,bad)
+        let owned = try img.add_part(move bytes)
+        let missing = try module_map_part(mut img,mut files,none)
+        assert mapped is .Err(.Message { text,.. }) && text == "malformed compacted Lean object"
+        assert owned is .Err(.Message { text,.. }) && text == "malformed compacted Lean object"
+        assert missing is .Err(.Message { text,.. }) && text.starts_with("cannot read")
+        assert img.parts.is_empty()
+    }
+}
+
+/// Import a changed fixture as the default mode does and read its only constant.
+priv fn on_read_fixture(b: Vec<u8>) -> (Result<(),ElabError>,State) fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("Fixture.olean",b)?
+        let s = State.new()
+        s.modules.check_on_read = true
+        let out = try {
+            import_private_module(mut s,["."],s.name("Fixture"))?
+            let _ = find_const(mut s,s.name("Carrier"))?
+        }
+        (move out,move s)
+    }
+}
+
+test "a file that is checked on read ends in an error or a constant, whatever is damaged" {
+    let good = module_fixture()?
+    let (out,s) = on_read_fixture(good)?
+    out?
+    assert s.modules.images[0].parts[0].starts.is_empty() && s.env.consts.len() == 1
+    let refused = 0u64
+    let named = 0u64
+    for i in 0..good.len() {
+        for bit in 0..8 {
+            let b = good.clone()
+            b[i] = b[i] ^ (1u8 << bit.to_u8())
+            let (out,_) = on_read_fixture(b)?
+            if out is .Err(e) {
+                refused += 1
+                if e is .Message { text,.. } | .Unsupported { what: text } && text.contains("Fixture.olean") { named += 1 }
+            }
+        }
+    }
+    for n in 0..good.len() {
+        let (out,_) = on_read_fixture(good.slice(0,n))?
+        assert out is .Err(_)
+    }
+    assert refused > good.len() && named == refused
+}
+
+test "the VM refuses a damaged object when it reads it, also when the importer did not see it" {
+    let good = module_fixture()?
+    let img = ModuleImage {}
+    img.add_part(good.clone())?
+    let unread = 0u64
+    for at in 0..good.len()/8 {
+        if img.parts[0].starts[at/8] & (1u8 << (at%8).to_u8()) == 0 { continue }
+        let b = good.clone()
+        b[8*at+7] = 245
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("Fixture.olean",b)?
+            let s = State.new()
+            s.modules.check_on_read = true
+            if (try import_private_module(mut s,["."],s.name("Fixture"))) is .Ok(_) { unread += 1 }
+            let vm = loeb.rt.Vm {}
+            rt_share_files(mut vm,mut s)
+            let walked: Option<u64> = try { let (root,_,_,_,_) = rt_read_region(mut vm,"./Fixture.olean",[])?; loeb.rt.mapped_walk(vm,root)? }
+            assert walked.is_none()
+        }
+    }
+    assert unread > 0
+}

@@ -1,0 +1,117 @@
+namespace loeb.rt_probe
+
+/// Smoke tests for the boundary between elaboration and interpreted Lean. The macro
+/// receives the exact arity and context/state layouts defined in Init.Prelude.
+pub fn main() fails { loeb.rt.RtError } {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let args = std.os.args()
+        if args.len() < 3 { fail .Panic }
+        let vm = loeb.rt.Vm {}
+        vm.import_ir(args[0].split(":"),args[1])?
+        vm.fuel = 1000000000
+        let result = try probe(mut vm,args)
+        match move result {
+            .Ok(v) => {
+                if args.len() == 6 || args.len() == 4 {
+                    let same = try { loeb.elab.rt_compare_saved(vm,v,args[args.len()-1])? } catch { _ => fail loeb.rt.RtError.Panic }
+                    if !same { std.sys.Stdio.eprintln("Lean object mismatch"); fail loeb.rt.RtError.Panic }
+                    std.sys.Stdio.eprintln("matches Lean object graph")
+                }
+                std.sys.Stdio.eprintln("result tag: ${vm.tag(v)?}; dispatches: ${vm.steps}")
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("completed initializers: ${vm.initialized.len()}; modules: ${vm.initialized_modules}/${vm.ir.init_parts.len()}; dispatches: ${vm.steps}")
+                match e {
+                    .Missing { name } => std.sys.Stdio.eprintln("missing: $name"),
+                    .Panic => std.sys.Stdio.eprintln("panic: ${vm.ir.names.show(vm.last_function)} at ${vm.last_pc}"),
+                    .Lean { .. } => std.sys.Stdio.eprintln("Lean exception"),
+                    .Timeout => std.sys.Stdio.eprintln("timeout: ${vm.ir.names.show(vm.last_function)} at ${vm.last_pc}; ${vm.fuel} fuel"),
+                }
+                fail move e
+            },
+        }
+    }
+}
+
+priv fn probe(mut vm: loeb.rt.Vm, args: Vec<str>) -> loeb.rt.Value needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { loeb.rt.RtError } {
+    if args.len() == 3 && args[2] == "grind" {
+        vm.initialize()?
+        setup_roots(mut vm,args[0])?
+        let names = loeb.elab.Names.new()
+        let mod = vm.lean_name(names,names.of("Init"))?
+        let import_fn = vm.ir.names.of("vmGrindImport")
+        let io = vm.call_boxed_io(import_fn,[mod,.Tagged(0)])?
+        if vm.tag(io)? != 0 { fail .Lean { value:vm.field(io,0)? } }
+        let env = vm.field(io,0)?
+        let state = loeb.elab.State.new()
+        state.fuel = 1000000
+        let init = state.name("Init")
+        let roots = args[0].split(":")
+        try { loeb.elab.import_module(mut state,roots,init)? } catch { _ => fail loeb.rt.RtError.Missing { name:"native Init environment" } }
+        let prop = state.terms.mk(.Sort {level:0})
+        let p = state.push_local(loeb.elab.LocalDecl {name:state.name("P"),info:.Default,ty:prop})
+        let _ = state.push_local(loeb.elab.LocalDecl {name:state.name("h"),info:.Default,ty:p})
+        let mvar = try { loeb.elab.mk_mvar(mut state,p,.SyntheticOpaque,0)? } catch { _ => fail loeb.rt.RtError.Panic }
+        try { loeb.rt.grind_native_goal(mut vm,mut state,mvar,env)? }
+        catch { loeb.rt.RtError.Missing { name } => fail loeb.rt.RtError.Missing { name:name.clone() }, loeb.rt.RtError.Timeout => fail loeb.rt.RtError.Timeout,
+            loeb.rt.RtError.Lean { value } => {
+                let err_id = vm.ir.names.of("IO.Error.toString")
+                let msg = vm.call_boxed(err_id,[value])?
+                let .String {text} = vm.heap[vm.slot(msg)?].obj else { fail .Panic }
+                fail loeb.rt.RtError.Missing {name:"grind: $text"}
+            },
+            loeb.elab.ElabError.Unsupported {what} => fail loeb.rt.RtError.Missing {name:what.clone()},
+            loeb.elab.ElabError.Message {text,..} => fail loeb.rt.RtError.Missing {name:text.clone()},
+            _ => fail loeb.rt.RtError.Panic }
+        let .MVar {id} = state.terms.at(mvar) else { fail .Panic }
+        if state.mvars[id].value.is_none() { fail .Panic }
+        return .Tagged(1)
+    }
+    let f = vm.ir.names.of(args[2])
+    if args.len() == 3 || args.len() == 4 {
+        vm.initialize()?
+        // Supply the same ordered search roots to the interpreted frontend and IR
+        // reader. Lean's standalone main normally initializes this IO.Ref itself.
+        setup_roots(mut vm,args[0])?
+        let r = vm.call_boxed_io(f,[.Tagged(0),.Tagged(0)])?
+        if vm.tag(r)? != 0 { fail .Lean { value: vm.field(r,0)? } }
+        let value = vm.field(r,0)?
+        // VmFrontendProbe returns the declaration type and proof.
+        if vm.tag(value)? != 0 { fail .Panic }
+        return value
+    }
+    if args.len() != 5 && args.len() != 6 { fail .Panic }
+    let names = loeb.elab.Names.new()
+    let n = names.of(args[3])
+    let kind = vm.lean_name(names,n)?
+    let token = vm.alloc(.String { text: args[4].clone() })
+    let atom = vm.ctor(2,[.Tagged(2),token],0)?
+    let raw_text = vm.alloc(.String { text:"f" })
+    let raw = vm.ctor(0,[raw_text,.Tagged(0),.Tagged(1)],0)?
+    let operand_name = vm.lean_name(names,names.of("f"))?
+    let operand = vm.ctor(3,[.Tagged(2),raw,operand_name,.Tagged(0)],0)?
+    let children = vm.alloc(.Array { items: [atom,operand] })
+    let syntax = vm.ctor(1,[.Tagged(2),kind,children],0)?
+    let methods = vm.call_boxed(vm.ir.names.of("Lean.Macro.instInhabitedMethodsRef"),[])?
+    vm.inc(syntax,1)?
+    let ctx = vm.ctor(0,[methods,.Tagged(0),.Tagged(1024),.Tagged(0),.Tagged(1024),syntax],0)?
+    let state = vm.call_boxed(vm.ir.names.of("Lean.Macro.instInhabitedState"),[])?
+    let (out,_) = vm.run_macro(f,syntax,ctx,state)?
+    out
+}
+
+pub fn setup_roots(mut vm: loeb.rt.Vm, search: str) fails { loeb.rt.RtError } {
+    let roots = search.split(":")
+    roots.reverse()
+    let paths: loeb.rt.Value = .Tagged(0)
+    for root in roots {
+        let path = vm.alloc(.String { text:root.clone() })
+        paths = vm.ctor(1,[path,paths],0)?
+    }
+    let key = vm.ir.names.of("Lean.searchPathRef")
+    let .Some(ref) = vm.constants.get_cloned(key) else { fail .Missing { name:"Lean.searchPathRef" } }
+    let slot = vm.object_id(ref)?
+    let .Reference { value:old } = vm.heap[slot].obj else { fail .Panic }
+    vm.heap[slot].obj = .Reference { value:paths }
+    vm.dec(old,1)?
+}

@@ -1,0 +1,745 @@
+namespace loeb.elab
+
+/// The constants of an accepted command are `ids[first..last]` of the runtime. `scope` is the first
+/// macro scope for the names of new section variables. `whole` is the command in the source: `cmd`
+/// itself, or the macro call that `cmd` comes from.
+@derive(Copy)
+priv struct FileCommand { cmd:u64, whole:u64, first:u64, last:u64, partial:bool = false, scope:u64 }
+
+/// As Lean's `maxHeartbeats`, this limit is for one command: for its replay, and for one tactic call in it.
+/// The largest valid command seen so far needs 778 million steps (`bracket_leibniz_lie` in Mathlib's
+/// Algebra.Lie.BaseChange).
+priv const FILE_STEPS: u64 = 4000000000
+
+pub struct FileRuntime {
+    vm:loeb.rt.Vm = loeb.rt.Vm {}, env:loeb.rt.Value = .Tagged(0),
+    session:Option<loeb.rt.Value> = .None, source_value:loeb.rt.Value = .Tagged(0),
+    source:str, file:str, search:Vec<str>, imports:Vec<u64>, main_module:u64,
+    /// See `known_modules`.
+    known:Option<Vec<str>> = .None,
+    journal:Vec<FileCommand> = [], ids:Vec<u64> = [], applied:u64 = 0, blocked:Option<str> = .None,
+    /// See `ModuleFiles`.
+    bundle:str = "",
+    /// The time before the first module file was opened, and whether the VM started from a saved heap.
+    started:std.time.Timestamp = std.time.Timestamp {ns:0}, restored:bool = false,
+    initialized_ns:u64 = 0, synchronized_ns:u64 = 0, ir_ns:u64 = 0, init_ns:u64 = 0, header_ns:u64 = 0,
+    /// When true, force the pure-Blood VM instead of the OS-sandboxed native Lean worker.
+    pure_vm:bool = false,
+    worker_active:bool = false,
+    /// Pending undo decisions (`true` = keep, `false` = restore) flushed lazily before next worker RPC.
+    worker_undo_ops:Vec<bool> = [],
+    worker_in_undo:bool = false,
+}
+
+pub fn file_runtime_new(s:State,source:str,file:str,search:Vec<str>,imports:Vec<u64>) -> FileRuntime {
+    FileRuntime {source:source.clone(),file:file.clone(),search:search.clone(),imports:imports.clone(),main_module:s.scope.main_module,known:known_modules(s),
+        started:s.parser.runtime.files.since,bundle:s.parser.runtime.files.bundle.clone()}
+}
+
+/// The mirror takes these constants without another check, so `b` must have accepted them.
+pub fn file_runtime_accept(mut rt:FileRuntime,s:State,b:Bridge,cmd:u64,ids:Vec<u64>) { file_runtime_accept_parts(mut rt,s,b,cmd,[(cmd,ids.clone())]) }
+
+/// The same for a macro call `whole`, with the commands of its expansion and the constants of each one.
+/// Either all of them go into the journal or none.
+pub fn file_runtime_accept_parts(mut rt:FileRuntime,s:State,b:Bridge,whole:u64,parts:Vec<(u64,Vec<u64>)>) {
+    if rt.blocked.is_some() { return }
+    if whole >= s.stx.len() || s.scope.main_module != rt.main_module { file_runtime_unavailable(mut rt,"foreign command journal"); return }
+    for part in parts {
+        if part.0 >= s.stx.len() { file_runtime_unavailable(mut rt,"foreign command journal"); return }
+        for id in part.1 {
+            if s.env.consts[id].safety == .Safe && !b.admitted.contains(id) {
+                file_runtime_unavailable(mut rt,"not accepted by the kernel: ${s.names.show(s.env.consts[id].name)}")
+                return
+            }
+        }
+    }
+    if rt.worker_active {
+        if rt.worker_in_undo { rt.worker_undo_ops.push(true); rt.worker_in_undo = false }
+    } else if (try rt.vm.undo_keep()).is_err() { file_runtime_unavailable(mut rt,"invalid undo log"); return }
+    for part in parts {
+        let first = rt.ids.len()
+        rt.ids.append_copy(part.1)
+        rt.journal.push(FileCommand {cmd:part.0,whole,first,last:rt.ids.len(),scope:uid_first_scope(s)})
+    }
+}
+
+/// The command is accepted, but Lean generates more declarations than the native side did. The
+/// mirror has them all; an answer that uses one of them is refused when the kernel looks it up.
+pub fn file_runtime_accept_partial(mut rt:FileRuntime,s:State,b:Bridge,cmd:u64,ids:Vec<u64>) {
+    file_runtime_accept(mut rt,s,b,cmd,ids)
+    if rt.blocked.is_none() { rt.journal[rt.journal.len()-1].partial = true }
+}
+
+/// The command failed and left nothing in the native state. Undo what its requests did here, so
+/// that the two states agree and the next command can use them.
+pub fn file_runtime_discard(mut rt:FileRuntime) {
+    if rt.blocked.is_some() { return }
+    if rt.worker_active {
+        if rt.worker_in_undo { rt.worker_undo_ops.push(false); rt.worker_in_undo = false }
+        return
+    }
+    if (try rt.vm.undo_restore()) is .Err(e) {
+        let why = match e { .Missing {name} => name.clone(), _ => "invalid undo log" }
+        file_runtime_unavailable(mut rt,"cannot undo a failed command: $why")
+    }
+}
+
+pub fn file_runtime_shutdown(mut rt:FileRuntime, move worker:Option<NativeWorker>) needs { std.sys.Process } {
+    worker_slot_close(move worker)
+    rt.worker_active = false
+    rt.worker_undo_ops.clear()
+    rt.worker_in_undo = false
+}
+
+pub fn file_runtime_unavailable(mut rt:FileRuntime,reason:str) {
+    if rt.blocked.is_none() { rt.blocked = .Some(reason.clone()) }
+}
+
+/// A blocked runtime never runs again. Free its heap, which can have several gigabytes. Call it
+/// after the answers of the last command are released: they live in this heap.
+pub fn file_runtime_release(mut rt:FileRuntime) {
+    if rt.blocked.is_none() || rt.vm.heap.is_empty() { return }
+    let files = std.mem.replace(mut rt.vm.ir.files,ModuleFiles {})
+    rt.vm = loeb.rt.Vm {}
+    rt.vm.ir.files = move files
+    rt.session = .None
+    rt.env = .Tagged(0)
+    rt.source_value = .Tagged(0)
+}
+
+priv fn fr_owned(mut vm:loeb.rt.Vm,v:loeb.rt.Value) -> loeb.rt.Value fails {loeb.rt.RtError} {
+    vm.inc(v,1)?
+    v
+}
+
+priv fn fr_io(mut vm:loeb.rt.Vm,fun:str,move xs:Vec<loeb.rt.Value>) -> loeb.rt.Value
+    needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
+    xs.push(.Tagged(0))
+    let r = vm.call_boxed_io(vm.ir.names.of(fun),move xs)?
+    let v = fr_owned(mut vm,vm.field(r,0)?)?
+    let tag = vm.tag(r)?
+    vm.dec(r,1)?
+    if tag == 1 { fail .Lean(v) }
+    if tag != 0 { fail .Panic }
+    v
+}
+
+/// The Lean side of the bridge belongs to the program: it is never taken from the folder of the
+/// project that is checked. `runtime/compiled` is beside the program or beside its build folder.
+priv fn fr_bundle() -> str needs {std.sys.Fs,std.sys.Env,std.os.Libc} fails {loeb.rt.RtError} {
+    if std.sys.Env.var("LOEB_RUNTIME_DIR") is .Some(dir) { return dir }
+    let path = try { std.sys.Fs.resolve(std.os.self_path()?)? } catch { _ => fail .Missing("the path of this program is unknown; set LOEB_RUNTIME_DIR") }
+    let dir = std.path.parent(path) ?? "."
+    for d in [dir.clone(),std.path.parent(dir) ?? "."] {
+        if (try std.sys.Fs.exists("$d/runtime/compiled/FileRuntime.olean")) is .Ok(true) { return "$d/runtime/compiled" }
+    }
+    fail .Missing("no runtime/compiled beside the program in $dir; set LOEB_RUNTIME_DIR")
+}
+
+priv fn fr_roots(rt:FileRuntime) -> Vec<str> needs {std.sys.Fs,std.sys.Env,std.os.Libc} fails {loeb.rt.RtError} {
+    let bundle = if rt.bundle == "" { fr_bundle()? } else { rt.bundle.clone() }
+    let roots:Vec<str> = [bundle]
+    roots.append_cloned(rt.search)
+    roots
+}
+
+priv fn fr_reset_vm(mut rt:FileRuntime) {
+    let files = std.mem.replace(mut rt.vm.ir.files,ModuleFiles {})
+    rt.vm = loeb.rt.Vm {}
+    rt.vm.ir.files = move files
+    rt.session = .None
+    rt.env = .Tagged(0)
+    rt.source_value = .Tagged(0)
+    rt.applied = 0
+    rt.restored = false
+}
+
+priv fn fr_error_reason(vm:loeb.rt.Vm,e:loeb.rt.RtError) -> str {
+    match e {
+        .Missing {name} => "file runtime: $name", .Timeout => "file runtime: step limit",
+        .Lean {value} => {
+            if (try vm.field(value,0)) is .Ok(msg) && (try rt_macro_text(vm,msg)) is .Ok(t) { "file runtime: $t" }
+            else { "file runtime Lean exception" }
+        },
+        .Panic => "file runtime VM panic: ${vm.ir.names.show(vm.last_function)}",
+    }
+}
+
+priv fn fr_start(mut rt:FileRuntime,s:State,use_saved:bool = true)
+    needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
+    // Bundled code is loaded from a separate search root. The module under
+    // elaboration is never added to the interpreted environment.
+    let roots = fr_roots(rt)?
+    let bundle = roots[0].clone()
+    let ir_start = std.time.Timer.start()
+    rt.vm.stdout_taken = true
+    rt.vm.fuel = FILE_STEPS
+    rt.vm.aot_stack()
+    if std.sys.Env.var("LOEB_AOT") is .Some(n) { rt.vm.aot.limit = std.num.parse_u64(n) ?? rt.vm.aot.limit; rt.vm.aot.off = rt.vm.aot.limit == 0 }
+    rt.restored = use_saved && rt.vm.load_saved(roots,rt.started)
+    if !rt.restored { rt.vm.import_ir(roots,"FileRuntime")? }
+    let own = rt.vm.ir.init_parts.len()
+    for mod in rt.imports {
+        let name = loeb.rt.vm_module_name(mut rt.vm.ir.names,s.names,mod)?
+        let visiting:Set<u64> = Set.new()
+        try { rt_import(mut rt.vm.ir,rt.search,name,mut visiting)? } catch {
+            ElabError.Message {text,..} => fail loeb.rt.RtError.Missing(text.clone()), _ => fail loeb.rt.RtError.Panic,
+        }
+    }
+    rt.ir_ns = ir_start.elapsed_ns()
+    let init_start = std.time.Timer.start()
+    if rt.restored { loeb.rt.heap_seed(mut rt.vm)? }
+    else { rt.vm.initialize_first(own)?; rt.vm.save_initialized(own,roots,rt.started) }
+    rt.vm.initialize()?
+    rt.init_ns = init_start.elapsed_ns()
+    if rt.known is .Some(modules) {
+        let known = try known_kernel(mut rt.vm.ir.files,modules,rt.search,rt.vm.fuel)
+        match move known {
+            .Ok(k) => rt.vm.kernel = .Some(move k),
+            .Err(e) => fail loeb.rt.RtError.Missing("kernel names: ${command_status(e)}"),
+        }
+    }
+    let header_start = std.time.Timer.start()
+    loeb.rt_probe.setup_roots(mut rt.vm,std.text.join(rt.search,":"))?
+    rt.source_value = rt.vm.alloc(.String {text:rt.source.clone()})
+    let path = rt.vm.alloc(.String {text:rt.file.clone()})
+    let name = rt.vm.lean_name(s.names,rt.main_module)?
+    let src = fr_owned(mut rt.vm,rt.source_value)?
+    let files = projects_artifacts(mut rt.vm,bundle)?
+    let sess = fr_io(mut rt.vm,"Loeb.FileRuntime.beginFile",[src,path,name,files])?
+    rt.env = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.environment"),[fr_owned(mut rt.vm,sess)?])?
+    rt.session = .Some(sess)
+    rt.header_ns = header_start.elapsed_ns()
+}
+
+priv fn fr_names(mut vm:loeb.rt.Vm,s:State,ns:Vec<u64>) -> loeb.rt.Value fails {loeb.rt.RtError} {
+    let out:loeb.rt.Value = .Tagged(0)
+    let i = ns.len()
+    while i != 0 { i -= 1; let n = vm.lean_name(s.names,ns[i])?; out = vm.ctor(1,[n,out],0)? }
+    out
+}
+
+priv fn fr_fields(mut vm:loeb.rt.Vm,s:State,id:u64) -> Vec<loeb.rt.Value> fails {loeb.rt.RtError} {
+    let c = s.env.consts[id]
+    let n = vm.lean_name(s.names,c.name)?
+    let us = fr_names(mut vm,s,c.params)?
+    let ty = loeb.rt.expr_to_vm(mut vm,s,c.ty)?
+    let k = match c.kind { .Axiom=>0u64,.Definition {..}=>1,.Theorem {..}=>2,.Opaque {..}=>3,.Quot=>4,.Inductive {..}=>5,.Constructor {..}=>6,.Recursor {..}=>7 }
+    let sf = match c.safety { .Safe=>0u64,.Unsafe=>1,.Partial=>2 }
+    let v:loeb.rt.Value = .Tagged(0)
+    if c.kind is .Definition {value,..} | .Theorem {value} | .Opaque {value} {
+        let e = loeb.rt.expr_to_vm(mut vm,s,value)?
+        v = vm.ctor(1,[e],0)?
+    }
+    [n,us,ty,.Tagged(k),.Tagged(sf),v]
+}
+
+priv fn fr_matches(mut vm:loeb.rt.Vm,s:State,session:loeb.rt.Value,id:u64) -> bool fails {loeb.rt.RtError} {
+    let c = s.env.consts[id]
+    let n = vm.lean_name(s.names,c.name)?
+    let found = vm.call_boxed(vm.ir.names.of("Loeb.FileRuntime.findDecl"),[fr_owned(mut vm,session)?,n])?
+    if found == .Tagged(0) { return false }
+    let same = loeb.rt.fr_same_decl(vm,s,c,vm.field(found,0)?)?
+    vm.dec(found,1)?
+    same
+}
+
+priv fn fr_direct_decl(mut vm:loeb.rt.Vm,s:State,id:u64) -> loeb.rt.Value fails {loeb.rt.RtError} {
+    let c = s.env.consts[id]
+    if c.safety != .Safe { fail .Missing("unsafe source declaration synchronization") }
+    let xs = fr_fields(mut vm,s,id)?
+    let height:u64 = 0
+    let hint:u64 = 0
+    if c.kind is .Definition {height:h,abbreviation,..} { height=h; hint=if abbreviation {1u64} else if c.opaque_hint {2u64} else {0u64} }
+    let maybe = vm.call_boxed(vm.ir.names.of("Loeb.FileRuntime.makeDecl"),[xs[0],xs[1],xs[2],xs[3],xs[5],.Tagged(height),.Tagged(hint)])?
+    if maybe == .Tagged(0) { fail .Missing("unsupported direct declaration kind") }
+    let decl = fr_owned(mut vm,vm.field(maybe,0)?)?
+    vm.dec(maybe,1)?
+    decl
+}
+
+priv fn fr_commit(mut rt:FileRuntime,s:State,row:FileCommand,direct:u64)
+    needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
+    let .Some(old) = rt.session else {fail .Panic}
+    let saved = fr_owned(mut rt.vm,old)?
+    let pos:loeb.rt.Value = .Tagged(s.stx[row.whole].start)
+    let ids = rt.ids.slice(row.first,row.last)
+    let candidate = if direct != 0 {
+        let ds:Vec<loeb.rt.Value> = []
+        let reused:Vec<loeb.rt.Value> = []
+        let rules:Vec<loeb.rt.Value> = []
+        for i in 0..direct {
+            ds.push(fr_direct_decl(mut rt.vm,s,ids[i])?)
+            let n = s.env.consts[ids[i]].name
+            if (s.scope.proof_cache.values_view().any { v => v == n }) { reused.push(rt.vm.lean_name(s.names,n)?) }
+            if s.tactics.rule_lemmas.contains(n) { rules.push(rt.vm.lean_name(s.names,n)?) }
+        }
+        let cached = rt.vm.alloc(.Array {items:move reused})
+        let marked = rt.vm.alloc(.Array {items:move rules})
+        let arr = rt.vm.alloc(.Array {items:move ds})
+        let sets:Vec<u64> = []
+        let cmd = fr_command(s,row.cmd,mut sets)
+        let mods = s.stx_arg(cmd,0)
+        let main = rt.vm.lean_name(s.names,s.env.consts[ids[direct-1]].name)?
+        let attrs = fr_syntax(mut rt,s,s.stx_arg(s.stx_arg(mods,1),0))?
+        let prot:loeb.rt.Value = .Tagged(if command_present(s,s.stx_arg(mods,3)) {1u64} else {0u64})
+        let d = s.stx_arg(cmd,1)
+        let instance = s.names.show(s.stx_kind(d)) == "Lean.Parser.Command.instance"
+        let inst = fr_syntax(mut rt,s,0)?
+        if instance {
+            rt.vm.dec(inst,1)?
+            let parts = rt.vm.alloc(.Array {items:[fr_syntax(mut rt,s,s.stx_arg(d,0))?,fr_syntax(mut rt,s,s.stx_arg(d,2))?]})
+            inst = rt.vm.call_boxed(rt.vm.ir.names.of("Lean.mkNullNode"),[parts])?
+        }
+        let rfl:loeb.rt.Value = .Tagged(if fr_is_rfl(s,s.stx_arg(d,if instance {5} else {3})) {1u64} else {0u64})
+        let mode:loeb.rt.Value = .Tagged(0)
+        if fr_is_definition(s,d) {
+            let abbreviation = s.names.show(s.stx_kind(d)) == "Lean.Parser.Command.abbrev"
+            let hidden = s.scope.unexposed.contains(s.env.consts[ids[direct-1]].name)
+            let row_mode = rt.vm.ctor(0,[fr_flag(abbreviation),fr_flag(command_present(s,s.stx_arg(mods,4))),fr_flag(hidden)],0)?
+            mode = rt.vm.ctor(1,[row_mode],0)?
+        }
+        let options:Vec<loeb.rt.Value> = []
+        for x in sets { options.push(fr_syntax(mut rt,s,x)?) }
+        let under = rt.vm.alloc(.Array {items:move options})
+        fr_io(mut rt.vm,"Loeb.FileRuntime.add",[saved,pos,arr,main,cached,marked,prot,attrs,inst,rfl,mode,under])?
+    } else if fr_direct_variables(s,row.cmd) {
+        let input = fr_syntax(mut rt,s,row.cmd)?
+        fr_io(mut rt.vm,"Loeb.FileRuntime.addVariables",[saved,pos,input,.Tagged(row.scope)])?
+    } else {
+        let input = fr_syntax(mut rt,s,row.cmd)?
+        fr_io(mut rt.vm,"Loeb.FileRuntime.replay",[saved,pos,input])?
+    }
+    let ns:Vec<loeb.rt.Value> = []
+    for id in ids {
+        if !fr_matches(mut rt.vm,s,candidate,id)? {fail .Missing("declaration mismatch: ${s.names.show(s.env.consts[id].name)}")}
+        ns.push(rt.vm.lean_name(s.names,s.env.consts[id].name)?)
+    }
+    let arr = rt.vm.alloc(.Array {items:move ns})
+    let odd = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.difference"),[fr_owned(mut rt.vm,old)?,fr_owned(mut rt.vm,candidate)?,arr,
+        .Tagged(if row.partial {2u64} else if fr_is_syntax(s,row.cmd) {1u64} else {0u64})])?
+    if odd != .Tagged(0) {
+        let names = s.names.clone()
+        let n = loeb.rt.name_from_vm(rt.vm,mut names,rt.vm.field(odd,0)?)?
+        let axiom = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.isAxiom"),[fr_owned(mut rt.vm,candidate)?,fr_owned(mut rt.vm,rt.vm.field(odd,0)?)?])?
+        fail .Missing(if axiom != .Tagged(0) { "a command adds the axiom ${names.show(n)}" } else { "compiled command added a different declaration set: ${names.show(n)}" })
+    }
+    let env = rt.vm.call_boxed(rt.vm.ir.names.of("Loeb.FileRuntime.environment"),[fr_owned(mut rt.vm,candidate)?])?
+    rt.vm.dec(rt.env,1)?
+    rt.vm.dec(old,1)?
+    rt.env = env
+    rt.session = .Some(candidate)
+}
+
+priv fn fr_is_syntax(s:State,stx:u64) -> bool {
+    let cmd = stx
+    while s.names.show(s.stx_kind(cmd)) == "Lean.Parser.Command.in" {cmd = s.stx_arg(cmd,2)}
+    match s.names.show(s.stx_kind(cmd)) {
+        "Lean.Parser.Command.notation" | "Lean.Parser.Command.mixfix" | "Lean.Parser.Command.syntax" |
+        "Lean.Parser.Command.macro" | "Lean.Parser.Command.macro_rules" => true,
+        _ => false,
+    }
+}
+
+priv fn fr_syntax(mut rt:FileRuntime,s:State,stx:u64) -> loeb.rt.Value fails {loeb.rt.RtError} {
+    let known:Map<u64,u64> = Map.new()
+    let input = rt_macro_input(mut rt.vm,s,stx,rt.source_value,mut known,0)?
+    for k in known.keys_view() {rt.vm.dec(.Ref(k),1)?}
+    input
+}
+
+/// The command after `variable ... in`, which matters only for the elaboration, and after
+/// `set_option ... in`. The latter go to `sets`, the outer one first.
+priv fn fr_command(s:State,stx:u64,mut sets:Vec<u64>) -> u64 {
+    let cmd = stx
+    while s.names.show(s.stx_kind(cmd)) == "Lean.Parser.Command.in" {
+        match s.names.show(s.stx_kind(s.stx_arg(cmd,0))) {
+            "Lean.Parser.Command.variable" => {},
+            "Lean.Parser.Command.set_option" => sets.push(s.stx_arg(cmd,0)),
+            _ => break,
+        }
+        cmd = s.stx_arg(cmd,2)
+    }
+    cmd
+}
+
+/// A `variable` command whose binders all have types, which the native side has checked. A tactic
+/// in a type could make a declaration.
+priv fn fr_direct_variables(s:State,cmd:u64) -> bool {
+    if s.names.show(s.stx_kind(cmd)) != "Lean.Parser.Command.variable" {return false}
+    for binder in command_args(s,s.stx_arg(cmd,1)) {
+        let typed = match s.names.show(s.stx_kind(binder)) {
+            "Lean.Parser.Term.explicitBinder" | "Lean.Parser.Term.implicitBinder" | "Lean.Parser.Term.strictImplicitBinder" => command_present(s,s.stx_arg(binder,2)),
+            "Lean.Parser.Term.instBinder" => command_present(s,s.stx_arg(binder,1)) || !(s.stx[s.stx_arg(binder,2)].node is .Ident {..}),
+            _ => false,
+        }
+        if !typed {return false}
+    }
+    let todo:Vec<u64> = [cmd]
+    while !todo.is_empty() {
+        let id = todo.pop() ?? 0
+        if s.names.show(s.stx_kind(id)) == "Lean.Parser.Term.byTactic" {return false}
+        if s.stx[id].node is .Node {args,..} {todo.append_copy(args)}
+    }
+    true
+}
+
+priv fn fr_flag(b:bool) -> loeb.rt.Value { .Tagged(if b {1u64} else {0u64}) }
+
+priv fn fr_is_definition(s:State,stx:u64) -> bool {
+    let kind = s.names.show(s.stx_kind(stx))
+    kind == "Lean.Parser.Command.definition" || kind == "Lean.Parser.Command.abbrev"
+}
+
+/// `:= e` without hints for termination and without `where`.
+priv fn fr_is_plain(s:State,stx:u64) -> bool {
+    if s.names.show(s.stx_kind(stx)) != "Lean.Parser.Command.declValSimple" || command_present(s,s.stx_arg(stx,3)) {return false}
+    for part in command_args(s,s.stx_arg(stx,2)) {if command_present(s,part) {return false}}
+    true
+}
+
+/// As `fr_direct`, for the definition `d`. Lean keeps more about a recursive definition than its
+/// constants; the accepted value of such a one calls a recursor for it or a fixed point.
+priv fn fr_plain_definition(s:State,mods:u64,d:u64,name:u64,ids:Vec<u64>) -> u64 {
+    let value = s.stx_arg(d,3)
+    let fields = s.names.show(s.stx_kind(value)) == "Lean.Parser.Command.whereStructInst" && !command_present(s,s.stx_arg(value,2))
+    if (!fields && !fr_is_plain(s,value)) || command_present(s,s.stx_arg(d,4)) {return 0}
+    if command_present(s,s.stx_arg(mods,4)) && command_atom(s,s.stx_arg(s.stx_arg(s.stx_arg(mods,4),0),0)) != "noncomputable" {return 0}
+    for i in 5..7 {if command_present(s,s.stx_arg(mods,i)) {return 0}}
+    for stx in command_args(s,s.stx_arg(s.stx_arg(s.stx_arg(mods,1),0),1)) {
+        if command_atom(s,stx) == "," {continue}
+        let first = s.stx_arg(s.stx_arg(stx,1),0)
+        let attr = if s.stx[first].node is .Ident {name:n,..} {s.names.show(n)} else {command_atom(s,first)}
+        if attr == "expose" || attr == "no_expose" {return 0}
+    }
+    let last = s.names.last(name)
+    for i in 0..ids.len() {
+        let info = s.env.consts[ids[i]]
+        if info.safety != .Safe {return 0}
+        if info.kind is .Theorem {..} {continue}
+        let .Definition {value,..} = info.kind else {return 0}
+        if s.names.last(info.name) != last {return 0}
+        let use = CommandUses {}
+        if (try command_uses(s.terms,mut use,value)).is_err() {return 0}
+        for n in use.consts.items_view() {
+            let short = s.names.last(n)
+            if short.starts_with("brecOn") || short.starts_with("binductionOn") || short.starts_with("fix") {return 0}
+        }
+        return i+1
+    }
+    0
+}
+
+/// The value `:= rfl`.
+priv fn fr_is_rfl(s:State,stx:u64) -> bool {
+    if !fr_is_plain(s,stx) {return false}
+    s.stx[s.stx_arg(stx,1)].node is .Ident {name,..} && s.names.show(name) == "rfl"
+}
+
+/// How many constants of a row go in directly: a theorem, a proof of an instance or a plain
+/// definition with its auxiliaries before it, or one axiom. Lean's `addDecl`, the compiled code of a
+/// definition and the attributes are the whole effect of such a command, and the terms are those
+/// that the native kernel accepted. The rest comes from the attributes. Zero means that Lean
+/// elaborates the command again.
+/// The matchers in a proof have no use outside of it: Lean drops their cache with the branch of the
+/// proof, and nothing calls their code. A statement or an attribute could look at one.
+priv fn fr_direct(s:State,row:FileCommand,ids:Vec<u64>) -> u64 {
+    let sets:Vec<u64> = []
+    let cmd = fr_command(s,row.cmd,mut sets)
+    let kind = s.names.show(s.stx_kind(cmd))
+    let d = s.stx_arg(cmd,1)
+    if kind != "lemma" {
+        if kind != "Lean.Parser.Command.declaration" {return 0}
+        kind = s.names.show(s.stx_kind(d))
+        if kind != "Lean.Parser.Command.axiom" && kind != "Lean.Parser.Command.theorem" && kind != "Lean.Parser.Command.instance" && !fr_is_definition(s,d) {return 0}
+    }
+    let mods = s.stx_arg(cmd,0)
+    if fr_is_definition(s,d) {
+        let .Ident {name,..} = s.stx[s.stx_arg(s.stx_arg(d,1),0)].node else {return 0}
+        return fr_plain_definition(s,mods,d,name,ids)
+    }
+    for i in 4..7 {if command_present(s,s.stx_arg(mods,i)) {return 0}}
+    if kind == "Lean.Parser.Command.instance" {
+        for i in 0..ids.len() {
+            let info = s.env.consts[ids[i]]
+            if info.safety != .Safe || !(info.kind is .Theorem {..}) {return 0}
+            if (s.env.instances.any { e => e.name == info.name }) {return i+1}
+        }
+        return 0
+    }
+    let id = s.stx_arg(s.stx_arg(d,1),0)
+    let .Ident {name,..} = s.stx[id].node else {return 0}
+    let defs:Set<u64> = Set.new()
+    for i in 0..ids.len() {
+        let info = s.env.consts[ids[i]]
+        if info.safety != .Safe {return 0}
+        if info.kind is .Definition {..} && kind != "Lean.Parser.Command.axiom" {let _ = defs.insert(info.name); continue}
+        let main = s.names.last(info.name) == s.names.last(name)
+        if info.kind is .Axiom {return if main && kind == "Lean.Parser.Command.axiom" {i+1} else {0}}
+        if !(info.kind is .Theorem {..}) {return 0}
+        if main {return if defs.is_empty() || (!fr_mentions(s,info.ty,defs) && fr_reads_statement(s,s.stx_arg(mods,1))) {i+1} else {0}}
+    }
+    0
+}
+
+priv fn fr_mentions(s:State,t:u64,names:Set<u64>) -> bool {
+    let use = CommandUses {}
+    if (try command_uses(s.terms,mut use,t)).is_err() {return true}
+    for n in use.consts.items_view() {if names.contains(n) {return true}}
+    false
+}
+
+/// Whether every attribute works on the statement of a theorem and not on the parts of its proof,
+/// as `to_additive` does.
+priv fn fr_reads_statement(s:State,attrs:u64) -> bool {
+    let known = ["simp","grind","ext","congr","gcongr","norm_cast","refl","symm","trans","deprecated","inherit_doc"]
+    for stx in command_args(s,s.stx_arg(s.stx_arg(attrs,0),1)) {
+        if command_atom(s,stx) == "," {continue}
+        let first = s.stx_arg(s.stx_arg(stx,1),0)
+        let name = if s.stx[first].node is .Ident {name:n,..} {s.names.show(n)} else {command_atom(s,first)}
+        let found = for k in known {if k == name {break true}} else {false}
+        if !found {return false}
+    }
+    true
+}
+
+priv fn fr_update(mut rt:FileRuntime,s:State,use_saved:bool = true)
+    needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {loeb.rt.RtError} {
+    if rt.session.is_none() {
+        let start = std.time.Timer.start()
+        fr_start(mut rt,s,use_saved)?
+        rt.initialized_ns = start.elapsed_ns()
+    }
+    while rt.applied < rt.journal.len() {
+        let row = rt.journal[rt.applied]
+        let start = std.time.Timer.start()
+        rt.vm.fuel = FILE_STEPS
+        let count = fr_direct(s,row,rt.ids.slice(row.first,row.last))
+        fr_commit(mut rt,s,row,count)?
+        rt.synchronized_ns += start.elapsed_ns()
+        rt.applied += 1
+    }
+}
+
+/// Evict the saved heap file and rebuild `rt` cleanly from `.ir` once when a restored VM faults.
+pub fn file_runtime_recover_heap(mut rt:FileRuntime,s:State) -> bool
+    needs {std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} {
+    if !rt.restored { return false }
+    if (try fr_roots(rt)) is .Ok(roots) { loeb.rt.heap_remove(roots) }
+    fr_reset_vm(mut rt)
+    rt.blocked = .None
+    let rebuilt = try fr_update(mut rt,s,false)
+    rt.vm.fuel = FILE_STEPS
+    if rebuilt is .Err(e) {
+        let reason = fr_error_reason(rt.vm,e)
+        file_runtime_unavailable(mut rt,reason)
+        return false
+    }
+    true
+}
+
+priv fn fr_worker_flush_undo(mut w:NativeWorker,mut rt:FileRuntime) needs { std.sys.Process } fails { ElabError } {
+    let ops = std.mem.replace(mut rt.worker_undo_ops, [])
+    for keep in ops {
+        worker_rpc_ok(mut w, if keep { WORKER_OP_UNDO_KEEP } else { WORKER_OP_UNDO_RESTORE })?
+    }
+}
+
+priv fn fr_worker_start(mut rt:FileRuntime, mut worker:Option<NativeWorker>, s:State, bin:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.os.Libc } fails { ElabError } {
+    let bundle = if rt.bundle == "" {
+        fr_bundle() catch { _ => fail .Unsupported("missing runtime/compiled bundle") }
+    } else { rt.bundle.clone() }
+    let w = worker_spawn(bin)?
+    let req = WireWrite {}
+    ww_u8(mut req, WORKER_OP_BEGIN_FILE)
+    ww_str(mut req, rt.source)
+    ww_str(mut req, rt.file)
+    ww_name(mut req, s.names, rt.main_module)
+    let roots: Vec<str> = [bundle]
+    roots.append_cloned(rt.search)
+    ww_u32(mut req, roots.len().to_u32())
+    for root in roots { ww_str(mut req, root) }
+    let reply = try worker_rpc(mut w, req.buf)
+    let .Ok(bytes) = reply else {
+        worker_close(move w)
+        if reply is .Err(e) { fail e.clone() }
+        fail .Unsupported("native worker beginFile failed")
+    }
+    let r = WireRead { data: bytes.clone() }
+    let tag = try wr_u8(mut r)
+    match tag {
+        .Ok(0) => {
+            match std.mem.replace(mut worker, .Some(move w)) {
+                .Some(old) => worker_close(move old),
+                .None => {},
+            }
+            rt.worker_active = true
+        },
+        .Ok(1) => {
+            let _ = try wr_u8(mut r)
+            let msg = match try wr_str(mut r) { .Ok(text) => text, .Err(_) => "worker beginFile error" }
+            worker_close(move w)
+            fail .Unsupported("file runtime: $msg")
+        },
+        _ => {
+            worker_close(move w)
+            fail .Unsupported("file runtime: invalid worker beginFile reply")
+        },
+    }
+}
+
+priv fn fr_worker_commit(mut w:NativeWorker,s:State,row:FileCommand,direct:u64,ids:Vec<u64>) needs { std.sys.Process } fails { ElabError } {
+    let pos = s.stx[row.whole].start
+    let diff_kind: u8 = if row.partial { 2 } else if fr_is_syntax(s, row.cmd) { 1 } else { 0 }
+    let req = WireWrite {}
+    if direct != 0 {
+        let sets: Vec<u64> = []
+        let cmd = fr_command(s, row.cmd, mut sets)
+        let mods = s.stx_arg(cmd, 0)
+        let d = s.stx_arg(cmd, 1)
+        let instance = s.names.show(s.stx_kind(d)) == "Lean.Parser.Command.instance"
+        ww_u8(mut req, WORKER_OP_COMMIT_DIRECT)
+        ww_u64(mut req, pos)
+        ww_u32(mut req, direct.to_u32())
+        for i in 0..direct { ww_decl(mut req, s, ids[i])? }
+        ww_name(mut req, s.names, s.env.consts[ids[direct - 1]].name)
+        let cached: Vec<u64> = []
+        let rules: Vec<u64> = []
+        for i in 0..direct {
+            let n = s.env.consts[ids[i]].name
+            if (s.scope.proof_cache.values_view().any { v => v == n }) { cached.push(n) }
+            if s.tactics.rule_lemmas.contains(n) { rules.push(n) }
+        }
+        ww_u32(mut req, cached.len().to_u32())
+        for n in cached { ww_name(mut req, s.names, n) }
+        ww_u32(mut req, rules.len().to_u32())
+        for n in rules { ww_name(mut req, s.names, n) }
+        ww_u8(mut req, if command_present(s, s.stx_arg(mods, 3)) { 1 } else { 0 })
+        ww_syntax(mut req, s, s.stx_arg(s.stx_arg(mods, 1), 0), 0)?
+        if instance {
+            // Raw `Syntax.node .none `null #[d[0], d[2]]` without cloning `s`.
+            ww_u8(mut req, 3)
+            ww_u64(mut req, 0)
+            ww_u64(mut req, 0)
+            ww_u32(mut req, 1)
+            ww_u8(mut req, 0)
+            ww_str(mut req, "null")
+            ww_u32(mut req, 2)
+            ww_syntax(mut req, s, s.stx_arg(d, 0), 0)?
+            ww_syntax(mut req, s, s.stx_arg(d, 2), 0)?
+        } else {
+            ww_u8(mut req, 0) // missing inst
+        }
+        ww_u8(mut req, if fr_is_rfl(s, s.stx_arg(d, if instance { 5 } else { 3 })) { 1 } else { 0 })
+        if fr_is_definition(s, d) {
+            ww_u8(mut req, 1)
+            let abbreviation = s.names.show(s.stx_kind(d)) == "Lean.Parser.Command.abbrev"
+            let hidden = s.scope.unexposed.contains(s.env.consts[ids[direct - 1]].name)
+            ww_u64(mut req, if abbreviation { 1 } else { 0 })
+            ww_u64(mut req, if command_present(s, s.stx_arg(mods, 4)) { 1 } else { 0 })
+            ww_u64(mut req, if hidden { 1 } else { 0 })
+        } else {
+            ww_u8(mut req, 0)
+        }
+        ww_u32(mut req, sets.len().to_u32())
+        for x in sets { ww_syntax(mut req, s, x, 0)? }
+        ww_u32(mut req, ids.len().to_u32())
+        for id in ids { ww_name(mut req, s.names, s.env.consts[id].name) }
+        ww_u8(mut req, diff_kind)
+    } else if fr_direct_variables(s, row.cmd) {
+        ww_u8(mut req, WORKER_OP_COMMIT_VARS)
+        ww_u64(mut req, pos)
+        ww_syntax(mut req, s, row.cmd, 0)?
+        ww_u64(mut req, row.scope)
+        ww_u32(mut req, ids.len().to_u32())
+        for id in ids { ww_name(mut req, s.names, s.env.consts[id].name) }
+        ww_u8(mut req, diff_kind)
+    } else {
+        ww_u8(mut req, WORKER_OP_COMMIT_REPLAY)
+        ww_u64(mut req, pos)
+        ww_syntax(mut req, s, row.cmd, 0)?
+        ww_u32(mut req, ids.len().to_u32())
+        for id in ids { ww_name(mut req, s.names, s.env.consts[id].name) }
+        ww_u8(mut req, diff_kind)
+    }
+    let reply = worker_rpc(mut w, req.buf)?
+    let r = WireRead { data: move reply }
+    let tag = wr_u8(mut r)?
+    if tag == 1 {
+        let _ = wr_u8(mut r)?
+        let msg = wr_str(mut r)?
+        fail .Unsupported("file runtime: $msg")
+    }
+    if tag != 0 { fail .Unsupported("file runtime: invalid worker commit reply") }
+    if direct == 0 && !fr_direct_variables(s, row.cmd) {
+        let nf = wr_u32(mut r)?.to_u64()
+        if nf != ids.len() { fail .Unsupported("file runtime: found count mismatch") }
+        if !ids.is_empty() {
+            let chk_names = s.names.clone()
+            let chk_terms = s.terms.clone()
+            for id in ids {
+                if !wr_check_found(mut r, mut chk_names, mut chk_terms, s.env.consts[id])? {
+                    fail .Unsupported("file runtime: declaration mismatch: ${s.names.show(s.env.consts[id].name)}")
+                }
+            }
+        }
+    }
+}
+
+pub fn file_runtime_prepare(mut rt:FileRuntime, mut worker:Option<NativeWorker>, s:State)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId} fails {ElabError} {
+    if rt.blocked is .Some(reason) {fail .Unsupported(reason.clone())}
+    if worker.is_none() && rt.session.is_none() && !rt.pure_vm {
+        if worker_find_binary(rt.bundle) is .Some(bin) {
+            let start = std.time.Timer.start()
+            let started = try fr_worker_start(mut rt, mut worker, s, bin)
+            if started is .Err(e) {
+                file_runtime_unavailable(mut rt, command_status(e))
+                fail e.clone()
+            }
+            rt.initialized_ns = start.elapsed_ns()
+        }
+    }
+    if std.mem.replace(mut worker, .None) is .Some(w) {
+        let res = try {
+            fr_worker_flush_undo(mut w, mut rt)?
+            while rt.applied < rt.journal.len() {
+                let row = rt.journal[rt.applied]
+                let start = std.time.Timer.start()
+                let ids = rt.ids.slice(row.first, row.last)
+                let count = fr_direct(s, row, ids)
+                fr_worker_commit(mut w, s, row, count, ids)?
+                rt.synchronized_ns += start.elapsed_ns()
+                rt.applied += 1
+            }
+            if !rt.worker_in_undo {
+                worker_rpc_ok(mut w, WORKER_OP_UNDO_BEGIN)?
+                rt.worker_in_undo = true
+            }
+        }
+        if res is .Err(e) {
+            worker_close(move w)
+            rt.worker_active = false
+            file_runtime_unavailable(mut rt, command_status(e))
+            fail e.clone()
+        }
+        match std.mem.replace(mut worker, .Some(move w)) {
+            .Some(old) => worker_close(move old),
+            .None => {},
+        }
+        rt.worker_active = true
+        return
+    }
+    let result = try { fr_update(mut rt,s,true)?; rt.vm.undo_begin()? }
+    if result is .Err(_) && rt.restored {
+        if (try fr_roots(rt)) is .Ok(roots) { loeb.rt.heap_remove(roots) }
+        fr_reset_vm(mut rt)
+        result = try { fr_update(mut rt,s,false)?; rt.vm.undo_begin()? }
+    }
+    rt.vm.fuel = FILE_STEPS
+    if result is .Err(e) {
+        let reason = fr_error_reason(rt.vm,e)
+        file_runtime_unavailable(mut rt,reason)
+        fail .Unsupported(move reason)
+    }
+}

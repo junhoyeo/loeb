@@ -1,0 +1,101 @@
+namespace loeb.elab
+
+// Native Blood implementation of Mathlib's `set` tactic (`Mathlib.Tactic.setTactic`).
+// Introduces `let x : ty := val`, optionally adds `h : x = val` (or `val = x` with `←`),
+// and abstracts `val` to `x` across the target and non-dependent `Prop` hypotheses via
+// shadowing `nondep` `let`-bindings so existing proofs and dependencies remain 100% valid.
+
+priv fn native_set_tactic_run(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    if tactic_arity(s, s.stx_arg(stx, 1)) != 0 {
+        fail .Unsupported("native set: set!")
+    }
+    let g = tactic_main(s, f, stx)?
+    let d = s.mvars[tactic_id(s, g)?]
+    let old_ctx = s.ctx
+    defer s.ctx = old_ctx
+    s.ctx = d.ctx
+
+    let rest = s.stx_arg(stx, 2)
+    let ident = s.stx_arg(s.stx_arg(rest, 0), 0)
+    let x_name = if term_kind(s, ident) == "Lean.Parser.Term.hole" {
+        term_fresh_binder_name(mut s, "x")
+    } else {
+        term_binder_id(s, ident)?
+    }
+    let ann_node = s.stx_arg(rest, 1)
+    let start = s.terms_elab.pending.len()
+    let ty = if tactic_arity(s, ann_node) >= 2 {
+        elab_type(mut s, s.stx_arg(ann_node, 1))?
+    } else {
+        term_fresh_type(mut s)?
+    }
+    term_synth(mut s, start, .Partial)?
+    let first = s.mvars.len()
+    let val = tactic_elab_holes(mut s, s.stx_arg(rest, 3), ty, false)?
+    let pending: Vec<u64> = []
+    for id in tactic_holes(s, val, first) {
+        if s.mvars[id].kind == .Natural { fail tactic_err(s, stx, "unassigned term hole") }
+        pending.push(s.terms.mk(.MVar { id }))
+    }
+    ty = instantiate_mvars(mut s, ty)?
+    val = instantiate_mvars(mut s, val)?
+
+    let has_with = false
+    let rev = false
+    let h_name = 0u64
+    let with_node = s.stx_arg(rest, 4)
+    if tactic_arity(s, with_node) >= 3 {
+        has_with = true
+        rev = tactic_arity(s, s.stx_arg(with_node, 1)) != 0
+        let h_ident = s.stx_arg(s.stx_arg(with_node, 2), 0)
+        h_name = if term_kind(s, h_ident) == "Lean.Parser.Term.hole" {
+            term_fresh_binder_name(mut s, "h")
+        } else {
+            term_binder_id(s, h_ident)?
+        }
+    }
+
+    s.ctx = d.ctx
+    let prior_ids = s.locals(d.ctx)
+    let x = s.push_local(LocalDecl { name: x_name, info: .Default, ty, value: .Some(val), nondep: false })
+    let tgt0 = instantiate_mvars(mut s, d.ty)?
+    let new_tgt = s.terms.instantiate(kabstract(mut s, tgt0, val, .Reducible)?, [x])
+    let sub1 = mk_mvar(mut s, new_tgt, .SyntheticOpaque, d.user)?
+    let _ = s.tactics.lifted_goals.insert(sub1)
+    f.binders.push(TacticBinder { goal: g, body: sub1, locals: [x], keep_let: true, let_value: .Some(val) })
+    let cur_goal = sub1
+
+    if has_with {
+        let eq_u = term_type_level(mut s, ty)?
+        let lhs = if rev { val } else { x }
+        let rhs = if rev { x } else { val }
+        let eq_ty = tactic_constant_app(mut s, "Eq", [eq_u], [ty, lhs, rhs])?
+        let eq_pf = tactic_constant_app(mut s, "Eq.refl", [eq_u], [ty, x])?
+        let h = s.push_local(LocalDecl { name: h_name, info: .Default, ty: eq_ty, nondep: true })
+        let sub2 = mk_mvar(mut s, new_tgt, .SyntheticOpaque, d.user)?
+        let _ = s.tactics.lifted_goals.insert(sub2)
+        f.binders.push(TacticBinder { goal: cur_goal, body: sub2, locals: [h], keep_let: true, let_value: .Some(eq_pf) })
+        cur_goal = sub2
+    }
+
+    // Shadow non-dependent Prop hypotheses mentioning `val` with rewritten copies backed by `FVar id`.
+    for id in prior_ids {
+        let l = s.fvars[id]
+        if l.value.is_some() || l.hidden || tactic_is_aux(s, id) { continue }
+        if !((try term_type_level(mut s, l.ty)) is .Ok(0)) { continue }
+        let hty = instantiate_mvars(mut s, l.ty)?
+        let abs = kabstract(mut s, hty, val, .Reducible)?
+        if s.terms.facts_of(abs).loose == 0 { continue }
+        let new_hty = s.terms.instantiate(abs, [x])
+        let orig_fv = s.terms.mk(.FVar { id })
+        let nh = s.push_local(LocalDecl { name: l.name, info: .Default, ty: new_hty, nondep: true })
+        let sub = mk_mvar(mut s, new_tgt, .SyntheticOpaque, d.user)?
+        let _ = s.tactics.lifted_goals.insert(sub)
+        f.binders.push(TacticBinder { goal: cur_goal, body: sub, locals: [nh], keep_let: true, let_value: .Some(orig_fv) })
+        cur_goal = sub
+    }
+
+    let goals: Vec<u64> = [cur_goal]
+    goals.append_move(move pending)
+    tactic_replace(mut f, move goals)
+}

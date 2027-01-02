@@ -1,0 +1,431 @@
+namespace loeb.elab
+
+// Shared infrastructure for native Blood arithmetic and algebraic tactics:
+//   norm_num, omega, linarith, nlinarith, ring, positivity, field_simp, bound.
+//
+// Every native tactic runs transactionally inside `native_arith_tactic`: if it proves the goal
+// (producing a kernel-checkable proof term), the compiled Lean VM is never started; if it hits
+// an unsupported shape while compiled tactics are enabled, State and TacticFrame roll back
+// cleanly and execution falls through to the compiled Lean runtime with zero regressions.
+
+/// Exact normalized rational number (`den > 0`, `gcd(|num|, den) == 1`).
+priv struct NativeRat { num: std.bigint.BigInt, den: std.bigint.BigInt }
+
+priv fn nbi_zero() -> std.bigint.BigInt { std.bigint.BigInt.zero() }
+priv fn nbi_one() -> std.bigint.BigInt { std.bigint.BigInt.one() }
+priv fn nbi_u64(n: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(n) }
+priv fn nbi_neg(x: std.bigint.BigInt) -> std.bigint.BigInt { std.bigint.BigInt.zero().sub(x) }
+priv fn nbi_abs(x: std.bigint.BigInt) -> std.bigint.BigInt { if x < std.bigint.BigInt.zero() { nbi_neg(x) } else { x.clone() } }
+priv fn nbi_is_neg(x: std.bigint.BigInt) -> bool { x < std.bigint.BigInt.zero() }
+priv fn nbi_is_pos(x: std.bigint.BigInt) -> bool { x > std.bigint.BigInt.zero() }
+
+priv fn nbi_gcd(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    let x = nbi_abs(a)
+    let y = nbi_abs(b)
+    while !y.is_zero() {
+        let r = x.rem(y) ?? std.bigint.BigInt.zero()
+        x = move y
+        y = move r
+    }
+    x
+}
+
+/// Ceiling division matching `Int.Linear.cdiv a b = -((-a) / b)` for `b > 0`.
+priv fn nbi_cdiv(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    if a.is_zero() { return nbi_zero() }
+    if nbi_is_pos(a) {
+        a.add(b).sub(nbi_one()).div(b) ?? nbi_zero()
+    } else {
+        nbi_neg(nbi_neg(a).div(b) ?? nbi_zero())
+    }
+}
+
+priv fn nrat_zero() -> NativeRat { NativeRat { num: nbi_zero(), den: nbi_one() } }
+priv fn nrat_one() -> NativeRat { NativeRat { num: nbi_one(), den: nbi_one() } }
+priv fn nrat_int(z: std.bigint.BigInt) -> NativeRat { NativeRat { num: z.clone(), den: nbi_one() } }
+
+priv fn nrat_mk(num: std.bigint.BigInt, den: std.bigint.BigInt) -> Option<NativeRat> {
+    if den.is_zero() { return .None }
+    let n = num.clone()
+    let d = den.clone()
+    if nbi_is_neg(d) { n = nbi_neg(n); d = nbi_neg(d) }
+    if n.is_zero() { return .Some(nrat_zero()) }
+    let g = nbi_gcd(n, d)
+    if g > nbi_one() {
+        n = n.div(g) ?? n.clone()
+        d = d.div(g) ?? d.clone()
+    }
+    .Some(NativeRat { num: move n, den: move d })
+}
+
+priv fn nrat_neg(a: NativeRat) -> NativeRat { NativeRat { num: nbi_neg(a.num), den: a.den.clone() } }
+priv fn nrat_is_int(a: NativeRat) -> bool { a.den == nbi_one() }
+priv fn nrat_is_nat(a: NativeRat) -> bool { a.den == nbi_one() && !nbi_is_neg(a.num) }
+
+priv fn nrat_add(a: NativeRat, b: NativeRat) -> NativeRat {
+    let num = a.num.mul(b.den).add(b.num.mul(a.den))
+    let den = a.den.mul(b.den)
+    nrat_mk(num, den) ?? nrat_zero()
+}
+
+priv fn nrat_sub(a: NativeRat, b: NativeRat) -> NativeRat {
+    let num = a.num.mul(b.den).sub(b.num.mul(a.den))
+    let den = a.den.mul(b.den)
+    nrat_mk(num, den) ?? nrat_zero()
+}
+
+priv fn nrat_mul(a: NativeRat, b: NativeRat) -> NativeRat {
+    nrat_mk(a.num.mul(b.num), a.den.mul(b.den)) ?? nrat_zero()
+}
+
+priv fn nrat_inv(a: NativeRat) -> Option<NativeRat> {
+    if a.num.is_zero() { return .None }
+    nrat_mk(a.den, a.num)
+}
+
+priv fn nrat_div(a: NativeRat, b: NativeRat) -> Option<NativeRat> {
+    if b.num.is_zero() { return .None }
+    nrat_mk(a.num.mul(b.den), a.den.mul(b.num))
+}
+
+priv fn nrat_cmp(a: NativeRat, b: NativeRat) -> std.Ordering {
+    a.num.mul(b.den).cmp(b.num.mul(a.den))
+}
+
+priv fn nrat_eq(a: NativeRat, b: NativeRat) -> bool {
+    a.num == b.num && a.den == b.den
+}
+
+// ------------------------------------------------------------ term & proof helpers
+
+priv fn native_has_const(mut s: State, name: str) -> bool fails { ElabError } {
+    find_const(mut s, s.name(name))?.is_some()
+}
+
+priv fn native_raw_nat(mut s: State, n: std.bigint.BigInt) -> u64 {
+    s.terms.nat(n.to_str())
+}
+
+/// Raw `Int` term as expected by `Mathlib.Meta.NormNum.IsInt` (`Int.ofNat` / `Int.negOfNat`).
+priv fn native_raw_int(mut s: State, z: std.bigint.BigInt) -> u64 fails { ElabError } {
+    if nbi_is_neg(z) {
+        let mag = native_raw_nat(mut s, nbi_neg(z))
+        tactic_constant_app(mut s, "Int.negOfNat", [], [mag])?
+    } else {
+        let mag = native_raw_nat(mut s, z)
+        tactic_constant_app(mut s, "Int.ofNat", [], [mag])?
+    }
+}
+
+/// Kernel-canonical `Int` constructor term (`Int.ofNat n` for `z >= 0`, `Int.negSucc (|z|-1)` for `z < 0`).
+priv fn native_ctor_int(mut s: State, z: std.bigint.BigInt) -> u64 fails { ElabError } {
+    if nbi_is_neg(z) {
+        let pred = native_raw_nat(mut s, nbi_neg(z).sub(nbi_one()))
+        tactic_constant_app(mut s, "Int.negSucc", [], [pred])?
+    } else {
+        let mag = native_raw_nat(mut s, z)
+        tactic_constant_app(mut s, "Int.ofNat", [], [mag])?
+    }
+}
+
+/// Extract universe level `u` from `ty : Type u` (`Sort (u + 1)`).
+priv fn native_type_u(mut s: State, ty: u64) -> u64 fails { ElabError } {
+    let lvl = term_type_level(mut s, ty)?
+    if s.terms.level_at(lvl) is .Succ { of } { return of }
+    fail .Unsupported("native expected Type u, not Prop")
+}
+
+priv fn native_eq_refl(mut s: State, val: u64) -> u64 fails { ElabError } {
+    let ty = infer_type(mut s, val)?
+    let u = term_type_level(mut s, ty)?
+    tactic_constant_app(mut s, "Eq.refl", [u], [ty, val])?
+}
+
+priv fn native_bool_refl(mut s: State, b: bool) -> u64 fails { ElabError } {
+    let one = s.terms.level(.Succ { of: 0 })
+    let bool_ty = meta_const(mut s, "Bool")
+    let v = meta_const(mut s, if b { "Bool.true" } else { "Bool.false" })
+    tactic_constant_app(mut s, "Eq.refl", [one], [bool_ty, v])?
+}
+
+/// True if `ctx` contains any local `let`-binding (`value.is_some()`).
+priv fn native_ctx_has_let(s: State, ctx: u64) -> bool {
+    let c = ctx
+    while c != 0 {
+        if s.fvars[s.contexts[c].fvar].value.is_some() { return true }
+        c = s.contexts[c].parent
+    }
+    false
+}
+
+/// Fast structural guard: returns `false` immediately if `e` cannot possibly evaluate to a
+/// numeric constant in `nn_eval` (eliminates wasted `infer_type`/`whnf` calls on symbolic terms).
+priv fn nn_looks_numeric(s: State, e: u64) -> bool {
+    let f = s.terms.facts_of(e)
+    if f.mvar { return true }
+    if f.fvar {
+        if s.terms.at(e) is .FVar { id } { return s.fvars[id].value.is_some() }
+        if !native_ctx_has_let(s, s.ctx) { return false }
+    }
+    if s.terms.at(e) is .NatLit { .. } { return true }
+    let head = s.terms.head(e)
+    let .Const { name, .. } = s.terms.at(head) else { return false }
+    match s.names.show(name) {
+        "Nat.zero" | "Zero.zero" | "One.one" | "OfNat.ofNat" | "Nat.succ"
+        | "Int.ofNat" | "Int.negOfNat" | "Int.negSucc"
+        | "Nat.cast" | "Int.cast" | "Rat.cast"
+        | "OfScientific.ofScientific"
+        | "Neg.neg" | "Int.neg" | "Inv.inv" | "Int.natAbs"
+        | "HAdd.hAdd" | "Add.add" | "Nat.add" | "Int.add"
+        | "HSub.hSub" | "Sub.sub" | "Nat.sub" | "Int.sub"
+        | "HMul.hMul" | "Mul.mul" | "Nat.mul" | "Int.mul"
+        | "HDiv.hDiv" | "Div.div" | "Nat.div"
+        | "HMod.hMod" | "Mod.mod" | "Nat.mod"
+        | "HPow.hPow" | "Pow.pow" | "Nat.pow" | "Int.pow" => true,
+        _ => {
+            if s.env.by_name.get_cloned(name) is .Some(ci) {
+                if s.env.consts[ci].kind is .Definition { abbreviation: true, .. } { return true }
+            }
+            false
+        },
+    }
+}
+
+/// Synthesize a closed typeclass instance with a local per-tactic cache keyed by term id
+/// (caches both hits and misses using `std.u64.MAX` as the miss sentinel).
+priv fn native_synth_cached(mut s: State, mut cache: Map<u64, u64>, ty: u64) -> Option<u64> fails { ElabError } {
+    s.tick()?
+    if cache.get_cloned(ty) is .Some(v) {
+        return if v == std.u64.MAX { .None } else { .Some(v) }
+    }
+    let syn = try synth_instance(mut s, ty)
+    if syn is .Ok(.Some(v)) {
+        cache.insert(ty, v)
+        return .Some(v)
+    }
+    cache.insert(ty, std.u64.MAX)
+    .None
+}
+
+/// Build an application of `name`, filling named implicit arguments from `named`, synthesizing
+/// `[InstImplicit]` arguments eagerly using `cache`, and unifying explicit arguments by type.
+/// Passing `0` in `explicit` synthesizes `Eq.refl rhs` when the expected type reduces to
+/// `Eq lhs rhs` with `lhs ≡ rhs`.
+priv fn native_mk_app_cached(mut s: State, mut cache: Map<u64, u64>, name: str, named: Vec<(str, u64)>, explicit: Vec<u64>, stx: u64) -> u64 fails { ElabError } {
+    s.tick()?
+    let cname = s.name(name)
+    let .Some(ci) = find_const(mut s, cname)? else { fail .Unsupported("native missing constant: $name") }
+    let us = mk_level_mvars(mut s, s.env.consts[ci].params.len())?
+    let head = s.terms.mk(.Const { name: cname, levels: s.terms.list(move us) })
+    let ty = infer_type(mut s, head)?
+    let args: Vec<u64> = []
+    let insts: Vec<u64> = []
+    let idx = 0u64
+    while true {
+        let w = whnf(mut s, ty, .SemiReducible)?
+        let .Pi { name: bname, info, ty: dom, body } = s.terms.at(w) else {
+            if idx < explicit.len() { fail .Unsupported("native app too many args: $name") }
+            break
+        }
+        if info is .Default {
+            if idx >= explicit.len() { break }
+            let arg = explicit[idx]
+            idx += 1
+            if arg == 0 {
+                if !insts.is_empty() {
+                    let pending: Vec<u64> = []
+                    for m in insts {
+                        let id = tactic_id(s, m)?
+                        if s.mvars[id].value.is_some() { continue }
+                        let mty = instantiate_mvars(mut s, s.mvars[id].ty)?
+                        if !s.terms.facts_of(mty).mvar {
+                            if native_synth_cached(mut s, mut cache, mty)? is .Some(v) {
+                                if !assign(mut s, m, v)? { fail .Unsupported("native app inst mismatch: $name") }
+                                continue
+                            }
+                        }
+                        pending.push(m)
+                    }
+                    insts = move pending
+                }
+                let eq_dom = whnf(mut s, instantiate_mvars(mut s, dom)?, .SemiReducible)?
+                let .Some(eq_args) = tactic_app_of(mut s, eq_dom, "Eq", 3) else {
+                    fail .Unsupported("native app expected Eq for refl: $name")
+                }
+                let lhs = instantiate_mvars(mut s, eq_args[1])?
+                let rhs = instantiate_mvars(mut s, eq_args[2])?
+                if !is_def_eq(mut s, lhs, rhs, .SemiReducible)? {
+                    fail .Unsupported("native app refl check failed: $name")
+                }
+                let eq_ty = instantiate_mvars(mut s, eq_args[0])?
+                let u = term_type_level(mut s, eq_ty)?
+                arg = tactic_constant_app(mut s, "Eq.refl", [u], [eq_ty, rhs])?
+            } else {
+                let arg_ty = infer_type(mut s, arg)?
+                if !is_def_eq(mut s, arg_ty, dom, .SemiReducible)? {
+                    fail .Unsupported("native app arg mismatch: $name")
+                }
+            }
+            args.push(arg)
+            ty = s.terms.instantiate(body, [arg])
+        } else {
+            let bstr = s.names.show(bname)
+            let given = for pair in named { if pair.0 == bstr { break Option.Some(pair.1) } } else { Option.None }
+            if given is .Some(v) {
+                let vty = infer_type(mut s, v)?
+                if !is_def_eq(mut s, vty, dom, .SemiReducible)? {
+                    fail .Unsupported("native app named arg mismatch: $name.$bstr")
+                }
+                args.push(v)
+                ty = s.terms.instantiate(body, [v])
+            } else if info is .InstImplicit {
+                let d_inst = instantiate_mvars(mut s, dom)?
+                if !s.terms.facts_of(d_inst).mvar {
+                    if native_synth_cached(mut s, mut cache, d_inst)? is .Some(v) {
+                        args.push(v)
+                        ty = s.terms.instantiate(body, [v])
+                        continue
+                    }
+                }
+                let m = mk_mvar(mut s, dom, .Natural, bname)?
+                args.push(m)
+                insts.push(m)
+                ty = s.terms.instantiate(body, [m])
+            } else {
+                let m = mk_mvar(mut s, dom, .Natural, bname)?
+                args.push(m)
+                ty = s.terms.instantiate(body, [m])
+            }
+        }
+    }
+    if idx != explicit.len() { fail .Unsupported("native app unused args: $name") }
+    if !insts.is_empty() {
+        // Resolve every closed instance metavariable through `cache` first before falling back to
+        // `tactic_synth_arguments` (critical when implicit type args came after `[InstImplicit]`
+        // or were inferred from explicit proof args).
+        let pending: Vec<u64> = []
+        for m in insts {
+            let id = tactic_id(s, m)?
+            if s.mvars[id].value.is_some() { continue }
+            let mty = instantiate_mvars(mut s, s.mvars[id].ty)?
+            if !s.terms.facts_of(mty).mvar {
+                if native_synth_cached(mut s, mut cache, mty)? is .Some(v) {
+                    if !assign(mut s, m, v)? { fail .Unsupported("native app inst mismatch: $name") }
+                    continue
+                }
+            }
+            pending.push(m)
+        }
+        if !pending.is_empty() {
+            let syn = try tactic_synth_arguments(mut s, move pending, true, stx, .SemiReducible)
+            if syn is .Err(_) { fail .Unsupported("native app synth failed: $name") }
+        }
+    }
+    let result = instantiate_mvars(mut s, s.terms.apps(head, args))?
+    if s.terms.facts_of(result).mvar { fail .Unsupported("native app open mvar: $name") }
+    result
+}
+
+priv fn native_mk_app_named(mut s: State, name: str, named: Vec<(str, u64)>, explicit: Vec<u64>, stx: u64) -> u64 fails { ElabError } {
+    let cache: Map<u64, u64> = Map.new()
+    native_mk_app_cached(mut s, mut cache, name, named, explicit, stx)?
+}
+
+priv fn native_mk_app(mut s: State, name: str, explicit: Vec<u64>, stx: u64) -> u64 fails { ElabError } {
+    let cache: Map<u64, u64> = Map.new()
+    native_mk_app_cached(mut s, mut cache, name, [], explicit, stx)?
+}
+
+/// Apply a proof term to the main goal only if its type is defeq to the goal target.
+priv fn native_close_goal(mut s: State, mut f: TacticFrame, goal: u64, proof: u64, stx: u64) fails { ElabError } {
+    let target = instantiate_mvars(mut s, s.mvars[tactic_id(s, goal)?].ty)?
+    let pty = infer_type(mut s, proof)?
+    if !is_def_eq(mut s, pty, target, .SemiReducible)? {
+        fail .Unsupported("native tactic proof type mismatch")
+    }
+    if !assign(mut s, goal, proof)? { fail .Unsupported("native tactic goal assignment failed") }
+    tactic_prune(s, mut f)?
+}
+
+// ------------------------------------------------------------ transactional dispatch
+
+/// Try a native Blood implementation of an arithmetic/algebraic tactic before invoking the
+/// compiled Lean VM. Returns `true` if handled natively, `false` to fall back to compiled code.
+priv fn native_arith_tactic(mut s: State, mut f: TacticFrame, stx: u64, kind: str) -> bool fails { ElabError } {
+    let handled = match kind {
+        "Mathlib.Tactic.normNum" | "Mathlib.Tactic.normNum1"
+        | "Lean.Parser.Tactic.omega"
+        | "Mathlib.Tactic.RingNF.ring" | "Mathlib.Tactic.RingNF.ring!"
+        | "Mathlib.Tactic.Ring.ring1" | "Mathlib.Tactic.Ring.ring1!"
+        | "Mathlib.Tactic.RingNF.ringNF" | "Mathlib.Tactic.RingNF.ringNF!"
+        | "Mathlib.Tactic.RingNF.tacticRing_nf!__"
+        | "Mathlib.Tactic.RingNF.ringNFConv" | "Mathlib.Tactic.RingNF.ring1NF"
+        | "Mathlib.Tactic.linarith" | "Mathlib.Tactic.nlinarith"
+        | "Mathlib.Tactic.Linarith.linarith" | "Mathlib.Tactic.Linarith.nlinarith"
+        | "Mathlib.Tactic.Positivity.positivity" | "Mathlib.Meta.Positivity.positivity"
+        | "tacticBound[_]"
+        | "Mathlib.Tactic.GCongr.gcongr"
+        | "Mathlib.Tactic.convert" | "Mathlib.Tactic.convert!"
+        | "Mathlib.Tactic.convertTo" | "Mathlib.Tactic.convert_to!"
+        | "Mathlib.Tactic.FieldSimp.fieldSimp"
+        | "Mathlib.Tactic.Push.push_neg"
+        | "Mathlib.Tactic.Push.pushStx"
+        | "Mathlib.Tactic.ByContra.byContra!"
+        | "Lean.Parser.Tactic.pushCast"
+        | "Lean.Parser.Tactic.tacticNorm_cast__"
+        | "Lean.Parser.Tactic.tacticExact_mod_cast_"
+        | "Lean.Parser.Tactic.Conv.normCast"
+        | "Mathlib.Tactic.setTactic" => true,
+        "Lean.Parser.Tactic.simp" => native_simp_has_field_arg(s, stx),
+        _ => false,
+    }
+    if !handled { return false }
+    // When the compiled runtime is active, only run native tactics inside `theorem`/`example`
+    // proof bodies (never in declaration types or `def` bodies), so exported and named `_proof_N`
+    // auxiliaries match Lean exactly.
+    if s.tactics.compiled.enabled && (s.scope.proof_owner != 0 || !s.tactics.compiled.in_theorem_body) { return false }
+    let point = mathlib_mark(mut s, f)?
+    let ctx = s.ctx
+    let outcome = try native_arith_run(mut s, mut f, stx, kind)
+    let .Err(err) = outcome else { return true }
+    if !(err is .Unsupported { .. }) || s.tactics.compiled.pending.is_some() { fail err.clone() }
+    s.ctx = ctx
+    mathlib_undo(mut s, mut f, move point)?
+    false
+}
+
+priv fn native_arith_run(mut s: State, mut f: TacticFrame, stx: u64, kind: str) fails { ElabError } {
+    match kind {
+        "Mathlib.Tactic.normNum" | "Mathlib.Tactic.normNum1" => native_norm_num_run(mut s, mut f, stx, kind == "Mathlib.Tactic.normNum1")?,
+        "Lean.Parser.Tactic.omega" => native_omega_run(mut s, mut f, stx)?,
+        "Mathlib.Tactic.RingNF.ring" => native_ring_run(mut s, mut f, stx, false)?,
+        "Mathlib.Tactic.RingNF.ring!" => native_ring_run(mut s, mut f, stx, true)?,
+        "Mathlib.Tactic.Ring.ring1" => {
+            let bang = tactic_arity(s, stx) > 1 && tactic_arity(s, s.stx_arg(stx, 1)) != 0
+            native_ring_run(mut s, mut f, stx, bang)?
+        },
+        "Mathlib.Tactic.Ring.ring1!" => native_ring_run(mut s, mut f, stx, true)?,
+        "Mathlib.Tactic.RingNF.ringNF" | "Mathlib.Tactic.RingNF.ringNF!"
+        | "Mathlib.Tactic.RingNF.tacticRing_nf!__"
+        | "Mathlib.Tactic.RingNF.ringNFConv" | "Mathlib.Tactic.RingNF.ring1NF" => native_ring_nf_run(mut s, mut f, stx, kind)?,
+        "Mathlib.Tactic.linarith" | "Mathlib.Tactic.Linarith.linarith" => native_linarith_run(mut s, mut f, stx, false)?,
+        "Mathlib.Tactic.nlinarith" | "Mathlib.Tactic.Linarith.nlinarith" => native_linarith_run(mut s, mut f, stx, true)?,
+        "Mathlib.Tactic.Positivity.positivity" | "Mathlib.Meta.Positivity.positivity" => native_positivity_run(mut s, mut f, stx)?,
+        "tacticBound[_]" => native_bound_run(mut s, mut f, stx)?,
+        "Mathlib.Tactic.GCongr.gcongr" => native_gcongr_run(mut s, mut f, stx)?,
+        "Mathlib.Tactic.convert" => native_convert_run(mut s, mut f, stx, false)?,
+        "Mathlib.Tactic.convert!" => native_convert_run(mut s, mut f, stx, true)?,
+        "Mathlib.Tactic.convertTo" => native_convert_to_run(mut s, mut f, stx, false)?,
+        "Mathlib.Tactic.convert_to!" => native_convert_to_run(mut s, mut f, stx, true)?,
+        "Mathlib.Tactic.FieldSimp.fieldSimp" => native_field_simp_run(mut s, mut f, stx)?,
+        "Lean.Parser.Tactic.simp" => native_simp_field_run(mut s, mut f, stx)?,
+        "Mathlib.Tactic.Push.push_neg" | "Mathlib.Tactic.Push.pushStx" => native_push_neg_run(mut s, mut f, stx, kind)?,
+        "Mathlib.Tactic.ByContra.byContra!" => native_by_contra_bang_run(mut s, mut f, stx)?,
+        "Lean.Parser.Tactic.pushCast" => native_push_cast_run(mut s, mut f, stx)?,
+        "Lean.Parser.Tactic.tacticNorm_cast__" => native_norm_cast_run(mut s, mut f, stx)?,
+        "Lean.Parser.Tactic.tacticExact_mod_cast_" => native_exact_mod_cast_run(mut s, mut f, stx)?,
+        "Lean.Parser.Tactic.Conv.normCast" => native_conv_norm_cast_run(mut s, mut f, stx)?,
+        "Mathlib.Tactic.setTactic" => native_set_tactic_run(mut s, mut f, stx)?,
+        _ => fail .Unsupported("native arith: $kind"),
+    }
+}

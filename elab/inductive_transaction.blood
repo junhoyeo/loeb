@@ -1,0 +1,166 @@
+namespace loeb.elab
+
+@derive(Copy)
+priv struct InductCheckpoint { first: u64, meta: u64, ctx: u64, instances: u64, simp: u64, pending: u64, holes: u64 }
+
+priv fn induct_checkpoint(s: State) -> InductCheckpoint {
+    InductCheckpoint { first:s.env.consts.len(),meta:s.meta.trail.len(),ctx:s.ctx,instances:s.env.instances.len(),
+        simp:s.modules.extensions.simp.len(),pending:s.terms_elab.pending.len(),holes:s.terms_elab.named_holes.len() }
+}
+
+priv fn induct_absent(mut s: State,owner: u64,generator: str,n: u64,e: ElabError) {
+    let reason = command_status(e)
+    let status = if reason.starts_with("unsupported:") { reason } else { "unsupported: $reason" }
+    s.scope.missing_generated.push(CommandMissing { declaration:s.names.show(owner),attribute:generator.clone(),
+        name:.Some(s.names.show(n)),status })
+}
+
+/// Each generator commits closed declarations via induct_add. Keep any such
+/// prefix, but remove speculative matchers and failed instance/simp registrations.
+/// A rejection in another generator cannot unpublish this generator's results.
+priv fn induct_finish_aux(mut s: State,cp: InductCheckpoint,owner: u64,generator: str,expected: Vec<u64>,
+                          res: Result<(),ElabError>,mut added: Set<u64>) fails { ElabError } {
+    let err: Option<ElabError> = match res { .Err(e) => .Some(e.clone()), .Ok(_) => .None }
+    if err is .Some(e) {
+        // Lean refuses the command when a name that it generates is taken.
+        if e is .Message { text, .. } && text.starts_with("declaration already exists") { fail e.clone() }
+        restore(mut s,cp.meta)?
+        s.ctx = cp.ctx
+        s.terms_elab.pending.truncate(cp.pending)
+        s.terms_elab.named_holes.truncate(cp.holes)
+        let discard: Set<u64> = Set.new()
+        for i in cp.first..s.env.consts.len() {
+            let n = s.env.consts[i].name
+            if !module_has(s,n) && !added.contains(n) { let _ = discard.insert(n) }
+        }
+        // On failure in a one-declaration generator, an addition is not
+        // complete until registration is done. Group builders mark completed
+        // members in added individually.
+        if !discard.is_empty() { induct_restore_env(mut s,cp.first,discard) }
+        if expected.len() == 1 && !added.contains(expected[0]) {
+            truncate_instances(mut s,cp.instances)
+            s.modules.extensions.simp.truncate(cp.simp)
+        }
+        for n in expected {
+            let label = s.names.show(n)
+            let reported = for m in s.scope.missing_generated { if m.name is .Some(old) && old == label { break true } } else { false }
+            if !reported && (find_const(mut s,n)?).is_none() { induct_absent(mut s,owner,generator,n,e) }
+        }
+    } else {
+        for i in cp.first..s.env.consts.len() {
+            let n = s.env.consts[i].name
+            if !module_has(s,n) { let _ = added.insert(n) }
+        }
+    }
+}
+
+/// mkAuxConstructions, mkSizeOfInstances, IndPredBelow.mkBelow and mkInjectiveTheorems for a
+/// block. `recs` has the recursors of the types and then those of the nested occurrences.
+priv fn induct_block_aux(mut s: State,inds: Vec<ConstInfo>,recs: Vec<ConstInfo>,has_unit: bool,class: bool,mut added: Set<u64>) fails { ElabError } {
+    let prop = s.terms.at(induct_pi_end(s.terms,inds[0].ty)) is .Sort(0)
+    let large = recs[0].params.len() > inds[0].params.len()
+    let .Inductive { recursive,.. } = inds[0].kind else { fail .Unsupported("expected an inductive block") }
+    for i in 0..inds.len() { induct_components(mut s,inds[i],recs[i],has_unit,prop,large,mut added)? }
+    if has_unit && !prop && recursive && (find_const(mut s,s.name("Prod"))?).is_some() {
+        for go in [false,true] { for i in 0..inds.len() {
+            let nested = if i == 0 { recs.len()-inds.len() } else { 0 }
+            for j in 0..=nested {
+                let suffix = if go { "brecOn" } else { "below" }
+                let name = s.names.str(inds[i].name,if j == 0 { suffix } else { "${suffix}_${j}" })
+                let expected: Vec<u64> = [name]
+                if go { expected.push(s.names.str(name,"go")); expected.push(s.names.str(name,"eq")) }
+                let cp = induct_checkpoint(s)
+                let r = if j == 0 { i } else { inds.len()+j-1 }
+                let res = try induct_data_below(mut s,inds[i],recs[r],go,mut added,j)
+                induct_finish_aux(mut s,cp,inds[i].name,suffix,expected,res,mut added)?
+            }
+        } }
+    }
+    // Unsafe types get no SizeOf instance, no `below` for predicates and no injectivity theorems.
+    if class || s.inductives.is_unsafe { return }
+    if !prop && large && (find_const(mut s,s.name("SizeOf"))?).is_some() &&
+        (s.scope.options.get_cloned(s.name("genSizeOf")) ?? "true") != "false" {
+        let expected: Vec<u64> = []
+        for j in 0..recs.len() { expected.push(s.names.join(inds[0].name, "_sizeOf_${j+1}")) }
+        for ind in inds {
+            expected.push(s.names.join(ind.name, "_sizeOf_inst"))
+            let .Inductive { ctors,.. } = ind.kind else { continue }
+            if (s.scope.options.get_cloned(s.name("genSizeOfSpec")) ?? "true") != "false" {
+                for c in ctors { expected.push(s.names.join(c, "sizeOf_spec")) }
+            }
+        }
+        let cp = induct_checkpoint(s)
+        let res = try induct_sizeof(mut s,inds,recs,mut added)
+        induct_finish_aux(mut s,cp,inds[0].name,"SizeOf",expected,res,mut added)?
+    }
+    if prop && recursive {
+        let expected: Vec<u64> = []
+        for ind in inds {
+            let below = s.names.str(ind.name,"below")
+            for x in [below,s.names.str(below,"rec"),s.names.str(below,"casesOn"),s.names.str(ind.name,"brecOn")] { expected.push(x) }
+            let .Inductive { ctors,.. } = ind.kind else { continue }
+            for c in ctors { expected.push(s.names.append(below,induct_suffix(mut s.names,ind.name,c)?)) }
+        }
+        let cp = induct_checkpoint(s)
+        let res = try induct_pred_below(mut s,inds,recs,mut added)
+        induct_finish_aux(mut s,cp,inds[0].name,"predicate below",expected,res,mut added)?
+    }
+    if prop || (find_const(mut s,s.name("Eq.propIntro"))?).is_none() || (s.scope.options.get_cloned(s.name("genInjectivity")) ?? "true") == "false" { return }
+    for ind in inds {
+        let .Inductive { ctors,.. } = ind.kind else { continue }
+        for c in ctors {
+            let .Some(id) = find_const(mut s,c)? else { fail .Unsupported("missing constructor") }
+            let ctor = s.env.consts[id].clone()
+            if ctor.kind is .Constructor { nfields,.. } && nfields != 0 {
+                let cp = induct_checkpoint(s)
+                let res = try induct_make_inj(mut s,ind,ctor,mut added)
+                induct_finish_aux(mut s,cp,ind.name,"injectivity",[s.names.join(c, "inj"),s.names.join(c, "injEq")],res,mut added)?
+            }
+        }
+    }
+}
+
+priv fn induct_components(mut s: State,ind: ConstInfo,rec: ConstInfo,has_unit: bool,prop: bool,large: bool,mut added: Set<u64>) fails { ElabError } {
+    let n = ind.name
+    let .Inductive { ctors,.. } = ind.kind else { fail .Unsupported("expected an inductive block") }
+    if has_unit {
+        let cp = induct_checkpoint(s)
+        let res = try induct_aux_rec_mode(mut s,rec,ind,true,true)
+        induct_finish_aux(mut s,cp,n,"casesOn",[s.names.str(n,"casesOn")],res,mut added)?
+    }
+    let cp = induct_checkpoint(s)
+    let res = try induct_aux_rec_mode(mut s,rec,ind,has_unit,false,true)
+    induct_finish_aux(mut s,cp,n,"recOn",[s.names.str(n,"recOn")],res,mut added)?
+    if has_unit && (find_const(mut s,s.name("Nat"))?).is_some() && !prop && large &&
+        (s.scope.options.get_cloned(s.name("genCtorIdx")) ?? "true") != "false" {
+        let idx = s.names.str(n,"ctorIdx")
+        let cp1 = induct_checkpoint(s)
+        let res1 = try induct_ctor_idx(mut s,n)
+        induct_finish_aux(mut s,cp1,n,"ctorIdx",[idx],res1,mut added)?
+        if ctors.len()>1 {
+            let expected: Vec<u64> = [s.names.str(n,"ctorElimType"),s.names.str(n,"ctorElim")]
+            for c in ctors { expected.push(induct_elim_name(mut s,n,c)) }
+            let cp2 = induct_checkpoint(s)
+            let res2: Result<(),ElabError> = if (find_const(mut s,idx)?).is_some() { try induct_ctor_elims(mut s,ind,mut added) }
+                else { .Err(ElabError.Unsupported("ctorElim requires ctorIdx")) }
+            induct_finish_aux(mut s,cp2,n,"ctorElim",expected,res2,mut added)?
+        }
+    }
+    if has_unit && !prop && large && (find_const(mut s,s.name("Eq"))?).is_some() && (find_const(mut s,s.name("HEq"))?).is_some() {
+        let expected: Vec<u64> = [s.names.str(n,"noConfusionType"),s.names.str(n,"noConfusion")]
+        for c in ctors {
+            let .Some(id) = find_const(mut s,c)? else { fail .Unsupported("missing constructor") }
+            if s.env.consts[id].kind is .Constructor { nfields,.. } && nfields != 0 { expected.push(s.names.str(c,"noConfusion")) }
+        }
+        let cp3 = induct_checkpoint(s)
+        let res3 = try {
+            induct_enum_no_confusion(mut s,ind,rec,mut added)?
+            if !added.contains(expected[0]) { induct_family_nc(mut s,ind,rec,mut added)? }
+            for x in expected {
+                if (find_const(mut s,x)?).is_none() { fail ElabError.Unsupported("missing prerequisite for noConfusion") }
+            }
+            ()
+        }
+        induct_finish_aux(mut s,cp3,n,"noConfusion",expected,res3,mut added)?
+    }
+}

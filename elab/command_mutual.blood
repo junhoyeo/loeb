@@ -1,0 +1,441 @@
+namespace loeb.elab
+
+/// One element of a `mutual` block of definitions (DefView and DefViewElabHeader).
+priv struct MutualMember {
+    mods: u64, d: u64, kind: str, sig: u64, name: u64 = 0,
+    /// The name without the prefix of a private declaration, and the name that the bodies see.
+    public_name: u64 = 0, short: u64 = 0,
+    /// The name in the source, without the namespace.
+    ident: u64 = 0,
+    attrs: Vec<u64> = [], universes: u64 = 0,
+    is_unsafe: bool = false, partial: bool = false, noncomputable: bool = false, meta: bool = false, protected: bool = false, is_private: bool = false,
+    /// The closed type, and how many binders the header has before the colon.
+    ty: u64 = 0, untyped: bool = false, binders: u64 = 0, levels: Vec<u64> = [], hint: MatchHint = MatchHint {},
+}
+
+/// Lean.Elab.Command.elabMutual.
+priv fn command_mutual(mut s: State, stx: u64) fails { ElabError } {
+    let cmds = command_args(s, s.stx_arg(stx, 1))
+    if cmds.is_empty() { fail command_fail(s, stx, "empty mutual block") }
+    let kinds = [term_kind(s, s.stx_arg(c, 1)) for c in cmds]
+    if kinds.all({ k => command_def_kind(k) }) || term_kind(s, cmds[0]) != "Lean.Parser.Command.declaration" {
+        // expandMutualPreamble and expandMutualNamespace
+        if parser_mutual_macro(mut s, stx)? is .Some(next) { elab_command(mut s, next)?; return }
+    }
+    if kinds.all({ k => command_def_kind(k) }) {
+        // A block of one element is that declaration.
+        if cmds.len() == 1 { command_def_like(mut s, s.stx_arg(cmds[0], 0), s.stx_arg(cmds[0], 1))? }
+        else { command_mutual_defs(mut s, cmds)? }
+        return
+    }
+    if !kinds.all({ k => k == "Lean.Parser.Command.inductive" || k == "Lean.Parser.Command.classInductive" || k == "Lean.Parser.Command.structure" || k == "Lean.Parser.Command.coinductive" }) {
+        fail command_fail(s, stx, "invalid mutual block: either all elements of the block must be inductive/structure declarations, or they must all be definitions/theorems/abbrevs")
+    }
+    elab_inductive(mut s, stx)?
+}
+
+priv fn command_def_kind(kind: str) -> bool {
+    kind == "Lean.Parser.Command.definition" || kind == "Lean.Parser.Command.abbrev" || kind == "Lean.Parser.Command.theorem" ||
+        kind == "Lean.Parser.Command.instance" || kind == "Lean.Parser.Command.opaque" || kind == "Lean.Parser.Command.example"
+}
+
+/// Lean.Elab.Term.elabMutualDef: every header, then every body, then one group of functions that
+/// call each other after the other.
+priv fn command_mutual_defs(mut s: State, cmds: Vec<u64>) fails { ElabError } {
+    let outer = s.ctx
+    let scope_count = s.scope.universes.len()
+    let old_forbidden = s.terms_elab.auto_forbidden.clone()
+    let old_levels = s.terms_elab.level_names.clone()
+    let old_header_levels = s.terms_elab.header_levels.clone()
+    let old_auto = s.terms_elab.auto_bound_levels
+    let old_aux_owner = s.terms_elab.aux_owner
+    let old_rec = s.terms_elab.rec_name
+    let old_owner = s.scope.proof_owner
+    let old_in_thm = s.tactics.compiled.in_theorem_body
+    let old_index = s.scope.proof_index
+    s.tactics.compiled.in_theorem_body = false
+    let old_code = s.scope.no_code
+    let old_partial = s.scope.partial_def
+    let old_unsafe = s.scope.unsafe_def
+    let old_match = s.matching.decl_name
+    let old_private = s.matching.private_aux
+    let old_indices = s.matching.parent_indices.clone()
+    let old_header = s.matching.header
+    let old_unnamed = s.scope.export_unnamed
+    let quotation = parser_quot_context(s)
+    defer {
+        parser_leave_quot_context(mut s, quotation)
+        s.ctx = outer
+        s.scope.universes.truncate(scope_count)
+        s.terms_elab.auto_forbidden = old_forbidden
+        s.terms_elab.level_names = old_levels
+        s.terms_elab.header_levels = old_header_levels
+        s.terms_elab.auto_bound_levels = old_auto
+        s.terms_elab.aux_owner = old_aux_owner
+        s.terms_elab.rec_name = old_rec
+        s.scope.proof_owner = old_owner
+        s.tactics.compiled.in_theorem_body = old_in_thm
+        s.scope.proof_index = old_index
+        s.scope.no_code = old_code
+        s.scope.partial_def = old_partial
+        s.scope.unsafe_def = old_unsafe
+        s.matching.decl_name = old_match
+        s.matching.private_aux = old_private
+        s.matching.parent_indices = old_indices
+        s.matching.header = old_header
+        s.scope.export_unnamed = old_unnamed
+    }
+    let ms: Vec<MutualMember> = []
+    for c in cmds { ms.push(command_mutual_view(mut s, c)?) }
+    let _ = parser_enter_definitions(mut s, [m.ident for m in ms])
+    let is_unsafe = ms[0].is_unsafe
+    let partial = ms[0].partial
+    let theorem = ms[0].kind == "theorem"
+    for m in ms {
+        command_mutual_check(s, ms[0], m)?
+        if m.kind == "theorem" || m.kind == "axiom" { command_check_expose(mut s, m.attrs, s.stx[m.d].start)? }
+    }
+    command_add_universes(mut s, ms[0].universes)?
+    for i in 0..ms.len() { for j in 0..i {
+        if ms[i].name != 0 && ms[i].public_name == ms[j].public_name {
+            fail command_fail(s, ms[i].d, "`mutual` block contains two declarations of the same name `${s.names.show(ms[i].public_name)}`")
+        }
+    } }
+    let exporting = s.scope.module_mode && ms.any({ m => !m.is_private })
+    s.terms_elab.auto_forbidden = [m.short for m in ms if m.short != 0]
+    let renamed_stars = term_section_stars(mut s, scope_count)
+    defer term_restore_stars(mut s, renamed_stars)
+    term_explicit_levels(mut s, s.scope.universes.slice(scope_count, s.scope.universes.len()), s.stx[ms[0].d].start)?
+    let level_names = s.terms_elab.level_names.clone()
+    for i in 0..ms.len() {
+        s.ctx = outer
+        s.terms_elab.level_names = level_names.clone()
+        ms[i] = command_mutual_header(mut s, ms[i], exporting)?
+        if ms[i].levels != ms[0].levels { fail command_mutual_mismatch(s, ms[i], "universe parameters mismatch") }
+    }
+    for i in 0..ms.len() {
+        s.ctx = outer
+        if theorem || induct_is_prop(mut s, ms[i].ty)? {
+            s.terms_elab.level_names = ms[i].levels.clone()
+            ms[i].ty = command_generalize(mut s, ms[i].ty)?
+            ms[i].levels = s.terms_elab.level_names.clone()
+        }
+        ms[i].ty = instantiate_mvars(mut s, ms[i].ty)?
+    }
+    // The name of an instance follows from its type.
+    if ms.any({ m => m.ident == 0 }) {
+        let _ = parser_enter_definitions(mut s, [if m.ident != 0 { m.ident } else { command_replace_prefix(mut s.names, m.public_name, s.scope.curr_namespace, 0) ?? m.public_name } for m in ms])
+    }
+    let exposed = false
+    for m in ms { if command_mutual_exposed(mut s, m)? { exposed = true } }
+    s.matching.private_aux = s.scope.module_mode && !exposed
+    s.matching.header = false
+    s.scope.export_unnamed = false
+    s.terms_elab.auto_bound_levels = false
+    s.scope.partial_def = partial
+    s.scope.unsafe_def = is_unsafe
+    let helper_count = s.scope.local_helpers.len()
+    let letrecs = std.mem.replace(mut s.scope.letrecs, [])
+    let joint = std.mem.replace(mut s.scope.joint, [])
+    defer { s.scope.letrecs = move letrecs; s.scope.joint = move joint }
+    errdefer s.scope.local_helpers.truncate(helper_count)
+    let first_fun = s.fvars.len()
+    let funs: Vec<u64> = []
+    for m in ms { funs.push(term_family_local(mut s, m.short, m.public_name, m.ty)) }
+    defer { for i in 0..ms.len() { let _ = s.terms_elab.family_names.remove(first_fun + i) } }
+    let values: Vec<u64> = []
+    for i in 0..ms.len() {
+        s.terms_elab.rec_name = .Some((ms[i].public_name, funs[i]))
+        s.terms_elab.level_names = ms[i].levels.clone()
+        let m_exposed = command_mutual_exposed(mut s, ms[i])?
+        s.scope.proof_owner = if exporting && m_exposed && !theorem { ms[i].name } else { 0u64 }
+        s.tactics.compiled.in_theorem_body = false
+        let (value, suffix) = command_mutual_value(mut s, ms[i], outer, funs)?
+        if s.scope.module_mode && !ms[i].is_private && m_exposed && !theorem && !scope_private_in_public(mut s) {
+            for j in 0..ms.len() {
+                if ms[j].is_private && s.terms.abstract_over(value, [funs[j]]) != value {
+                    fail command_fail(s, ms[i].d, "Unknown constant `${s.names.show(ms[j].name)}`: private declaration accessed from exposed mutual definition")
+                }
+            }
+        }
+        if match_hint(s, suffix)? is .Some(h) { ms[i].hint = match_hint_extra(s.terms, h, ms[i].binders, value) }
+        values.push(value)
+    }
+    s.tactics.compiled.in_theorem_body = false
+    s.terms_elab.rec_name = old_rec
+    s.ctx = outer
+    let types: Vec<u64> = []
+    for i in 0..ms.len() {
+        values[i] = instantiate_mvars(mut s, values[i])?
+        types.push(instantiate_mvars(mut s, ms[i].ty)?)
+        s.fvars[first_fun + i].ty = types[i]
+        if s.terms.facts_of(types[i]).mvar { fail command_fail(s, ms[i].d, "failed to infer the type of `${s.names.show(ms[i].public_name)}`") }
+    }
+    let all_types = s.terms.apps(types[0], types)
+    let vars = command_section_vars(mut s, outer, all_types, if theorem { .None } else { .Some(s.terms.apps(values[0], values)) }, theorem)?
+    s.terms_elab.level_names = ms[0].levels.clone()
+    s.terms_elab.header_levels = ms[0].levels.clone()
+    let open: Vec<u64> = []
+    for i in 0..ms.len() {
+        types[i] = command_generalize(mut s, meta_section_pi(mut s, vars, types[i])?)?
+        open.push(match_local(mut s, ms[i].name, types[i]))
+    }
+    s.ctx = outer
+    let calls = [s.terms.apps(g, vars) for g in open]
+    for i in 0..ms.len() { values[i] = mk_lambda(mut s, vars, match_replace_vars(mut s, values[i], funs, calls))? }
+    if !meta_process_postponed(mut s, true)? { fail .Unsupported("unresolved declaration constraints") }
+    for i in 0..ms.len() { values[i] = instantiate_mvars(mut s, values[i])? }
+    let params = command_params(s, scope_count, s.terms.apps(types[0], types), .Some(s.terms.apps(values[0], values)), ms[0].levels)?
+    command_check_helpers(mut s, helper_count, params)?
+    command_mutual_groups(mut s, ms, open, types, values, params)?
+    for m in ms {
+        let clause = s.stx_arg(m.d, m.sig + 2)
+        if m.kind == "definition" && command_present(s, clause) { derive_def_clause(mut s, m.name, clause)? }
+    }
+}
+
+/// mkDefView and expandDeclId.
+priv fn command_mutual_view(mut s: State, cmd: u64) -> MutualMember fails { ElabError } {
+    let mods = s.stx_arg(cmd, 0)
+    let d = s.stx_arg(cmd, 1)
+    let kind = s.names.last(s.stx_kind(d))
+    // Every example has the same name.
+    if kind == "example" { fail command_fail(s, d, "`mutual` block contains two declarations of the same name `_example`") }
+    let rec_mode = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 6), 0), 0))
+    if rec_mode == "nonrec" { fail command_fail(s, d, "invalid use of 'nonrec' modifier in 'mutual' block") }
+    let mode = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 4), 0), 0))
+    let vis = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 2), 0), 0))
+    let instance = kind == "instance"
+    let is_meta = mode == "meta" || (s.scope.meta_scope && kind != "theorem" && kind != "axiom" && kind != "example")
+    let m = MutualMember {
+        mods, d, kind, sig: if instance { 4 } else { 2 },
+        attrs: command_attrs(mut s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 1), 0), 1))?,
+        is_unsafe: command_present(s, s.stx_arg(mods, 5)), partial: rec_mode == "partial",
+        noncomputable: mode == "noncomputable", meta: is_meta, protected: command_present(s, s.stx_arg(mods, 3)),
+        is_private: vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public"),
+    }
+    let decl_id = if instance { s.stx_arg(s.stx_arg(d, 3), 0) } else { s.stx_arg(d, 1) }
+    if decl_id == 0 { return m }
+    m.universes = s.stx_arg(s.stx_arg(decl_id, 1), 1)
+    let ident = command_decl_ident(s, s.stx_arg(decl_id, 0))?
+    m.ident = ident
+    let absolute = command_replace_prefix(mut s.names, ident, s.name("_root_"), 0)
+    m.public_name = absolute ?? s.names.append(s.scope.curr_namespace, ident)
+    command_check_name(mut s, ident, m.public_name, s.stx[decl_id].start)?
+    m.short = if absolute.is_some() { s.names.str(0, s.names.last(ident)) } else { ident }
+    if m.protected {
+        let ns = if absolute.is_some() { s.names.parent(m.public_name) } else { s.scope.curr_namespace }
+        if ns != 0 { m.short = s.names.append(s.names.str(0, s.names.last(ns)), m.short) }
+        else if s.names.parent(m.short) == 0 { fail command_fail(s, d, "protected declarations must be in a namespace") }
+    }
+    m.name = if m.is_private { command_private_name(mut s, m.public_name) } else { m.public_name }
+    command_check_new(mut s, m.name, decl_id)?
+    m
+}
+
+/// The `check` of a header against the first one of the block.
+priv fn command_mutual_check(s: State, first: MutualMember, m: MutualMember) fails { ElabError } {
+    if m.kind == "theorem" {
+        if m.is_unsafe { fail command_fail(s, m.d, "'unsafe' theorems are not allowed") }
+        if m.partial { fail command_fail(s, m.d, "'partial' theorems are not allowed, 'partial' is a code generation directive") }
+        if m.meta { fail command_fail(s, m.d, "'meta' theorems are not allowed, 'meta' is a code generation directive") }
+        if m.noncomputable { fail command_fail(s, m.d, "'theorem' subsumes 'noncomputable', code is not generated for theorems") }
+    }
+    if m.noncomputable && m.partial { fail command_fail(s, m.d, "'noncomputable partial' is not allowed") }
+    if m.partial && m.is_unsafe { fail command_fail(s, m.d, "'unsafe' subsumes 'partial'") }
+    if command_mutual_universes(s, m)? != command_mutual_universes(s, first)? { fail command_mutual_mismatch(s, m, "universe parameters mismatch") }
+    if m.is_unsafe != first.is_unsafe { fail command_mutual_mismatch(s, m, "cannot mix unsafe and safe definitions") }
+    if m.noncomputable != first.noncomputable { fail command_mutual_mismatch(s, m, "cannot mix computable and non-computable definitions") }
+    if m.partial != first.partial { fail command_mutual_mismatch(s, m, "cannot mix partial and non-partial definitions") }
+    if (m.kind == "theorem") != (first.kind == "theorem") { fail command_mutual_mismatch(s, m, "cannot mix theorems and definitions") }
+}
+
+priv fn command_mutual_universes(s: State, m: MutualMember) -> Vec<u64> fails { ElabError } {
+    [command_ident(s, u)? for u in command_args(s, m.universes) if command_atom(s, u) != ","]
+}
+
+priv fn command_mutual_mismatch(s: State, m: MutualMember, text: str) -> ElabError {
+    command_fail(s, m.d, "invalid mutually recursive definitions, $text")
+}
+
+/// elabHeaders for one element, in the context of the section variables.
+priv fn command_mutual_header(mut s: State, m: MutualMember, exporting: bool) -> MutualMember fails { ElabError } {
+    let out = m.clone()
+    s.terms_elab.aux_owner = m.name
+    s.scope.proof_owner = if exporting { m.name } else { 0u64 }
+    s.scope.proof_index = 1
+    if m.name != 0 { s.matching.decl_name = m.name }
+    s.scope.export_unnamed = exporting && m.name == 0
+    s.matching.private_aux = s.scope.module_mode && !exporting
+    s.matching.parent_indices = []
+    s.matching.header = true
+    let sig = s.stx_arg(m.d, m.sig)
+    let spec = s.stx_arg(sig, 1)
+    if term_kind(s, sig) == "Lean.Parser.Command.optDeclSig" { spec = s.stx_arg(spec, 0) }
+    let auto = (s.scope.options.get_cloned(s.name("autoImplicit")) ?? "true") == "true"
+    s.terms_elab.auto_bound_levels = auto
+    let (xs, declared) = elab_term_header(mut s, command_args(s, s.stx_arg(sig, 0)), s.stx_arg(spec, 1), auto)?
+    // An omitted type is a hole, which the body assigns.
+    let ty = declared ?? term_fresh_type(mut s)?
+    out.ty = instantiate_mvars(mut s, mk_pi(mut s, xs, instantiate_mvars(mut s, ty)?)?)?
+    out.untyped = declared.is_none()
+    out.binders = xs.len()
+    out.levels = s.terms_elab.level_names.clone()
+    if m.name == 0 {
+        out.public_name = command_instance_name(mut s, out.ty)?
+        s.scope.pending_instance = out.public_name
+        out.short = s.names.str(0, s.names.last(out.public_name))
+        out.name = if m.is_private { command_private_name(mut s, out.public_name) } else { out.public_name }
+    }
+    out
+}
+
+/// Whether the other modules can see the body of this element.
+priv fn command_mutual_exposed(mut s: State, m: MutualMember) -> bool fails { ElabError } {
+    if m.attrs.contains(s.name("no_expose")) { return false }
+    if m.attrs.contains(s.name("expose")) || m.kind == "abbrev" { return true }
+    if m.kind == "definition" { return s.scope.expose && (!m.meta || s.scope.meta_scope) }
+    m.kind == "instance" && !induct_is_prop(mut s, m.ty)?
+}
+
+/// elabFunValues for one element. The result abstracts the binders of the header, and comes with
+/// the syntax of the termination hints.
+priv fn command_mutual_value(mut s: State, m: MutualMember, outer: u64, funs: Vec<u64>) -> (u64, u64) fails { ElabError } {
+    s.terms_elab.aux_owner = m.name
+    s.matching.decl_name = m.name
+    s.matching.parent_indices = []
+    s.scope.proof_index = 1
+    s.scope.no_code = m.noncomputable
+    s.ctx = outer
+    if m.kind == "theorem" { command_restrict_ctx(mut s, command_section_vars(mut s, outer, m.ty, .None, true)?, []) }
+    for f in funs {
+        if s.terms.at(f) is .FVar { id } {
+            s.contexts.push(Context { parent: s.ctx, fvar: id })
+            s.ctx = s.contexts.len() - 1
+        }
+    }
+    let xs: Vec<u64> = []
+    let expected = induct_open(mut s, m.ty, mut xs, m.binders)
+    let clean = term_clean_locals(mut s)
+    defer term_restore_locals(mut s, clean)
+    if m.kind == "opaque" && s.stx_arg(s.stx_arg(m.d, m.sig + 1), 0) == 0 { return (mk_lambda(mut s, xs, command_default(mut s, expected)?)?, 0) }
+    let rhs = s.stx_arg(m.d, m.sig + 1)
+    if command_finally(s, if m.kind == "opaque" { s.stx_arg(rhs, 0) } else { rhs }) != 0 { fail .Unsupported("where finally in a mutual block") }
+    let (body, suffix) = command_mutual_body(mut s, m)?
+    let value = elab_term_and_synthesize(mut s, body, .Some(expected))?
+    value = instantiate_mvars(mut s, term_letrec_finish(mut s, value, .None)?)?
+    (mk_lambda(mut s, xs, value)?, suffix)
+}
+
+/// declValToTerm, with the syntax of the termination hints.
+priv fn command_mutual_body(mut s: State, m: MutualMember) -> (u64, u64) fails { ElabError } {
+    let rhs = s.stx_arg(m.d, m.sig + 1)
+    if m.kind == "opaque" { rhs = s.stx_arg(rhs, 0) }
+    match term_kind(s, rhs) {
+        "Lean.Parser.Command.declValSimple" => (command_where(mut s, s.stx_arg(rhs, 3), s.stx_arg(rhs, 1))?, s.stx_arg(rhs, 2)),
+        "Lean.Parser.Command.declValEqns" => {
+            let eqns = s.stx_arg(rhs, 0)
+            let body = s.stx_node(s.name("Lean.Parser.Term.fun"), [0, s.stx_arg(eqns, 0)], s.stx[rhs].start, s.stx[rhs].end)
+            (command_where(mut s, s.stx_arg(eqns, 2), body)?, s.stx_arg(eqns, 1))
+        },
+        "Lean.Parser.Command.whereStructInst" => (command_where(mut s, s.stx_arg(rhs, 2), command_struct_inst(mut s, rhs))?, 0),
+        _ => fail .Unsupported("mutual definition body"),
+    }
+}
+
+/// addPreDefinitions. The variables `funs` stand for the elements in the closed `values`.
+priv fn command_mutual_groups(mut s: State, ms: Vec<MutualMember>, funs: Vec<u64>, types: Vec<u64>, values: Vec<u64>, params: Vec<u64>) fails { ElabError } {
+    let index: Map<u64, u64> = Map.new()
+    for i in 0..ms.len() { index.insert(funs[i], i) }
+    let edges: Vec<Vec<u64>> = []
+    for v in values { edges.push(match_dependencies(s.terms, v, index)?) }
+    let c = MatchComponents { edges: move edges, discovery: [0u64 for _ in ms], low: [0u64 for _ in ms] }
+    for i in 0..ms.len() { if c.discovery[i] == 0 { match_component(mut c, i) } }
+    let us = s.terms.list([s.terms.level(.Param(n)) for n in params])
+    let consts = [s.terms.mk(.Const { name: m.name, levels: us }) for m in ms]
+    for g in c.groups {
+        let rest = [j for j in 0..ms.len() if !g.contains(j)]
+        let from = [funs[j] for j in rest]
+        let to = [consts[j] for j in rest]
+        let sources = [match_replace_vars(mut s, values[i], from, to) for i in g]
+        let recursive = g.len() > 1 || c.edges[g[0]].contains(g[0])
+        command_mutual_group(mut s, [ms[i].clone() for i in g], [funs[i] for i in g], [consts[i] for i in g], [types[i] for i in g], sources, params, recursive)?
+    }
+}
+
+priv fn command_mutual_group(mut s: State, ms: Vec<MutualMember>, funs: Vec<u64>, consts: Vec<u64>, types: Vec<u64>, sources: Vec<u64>, params: Vec<u64>, recursive: bool) fails { ElabError } {
+    let names = [m.name for m in ms]
+    let raw = recursive && (ms[0].is_unsafe || ms[0].partial)
+    if recursive { for m in ms {
+        if raw && m.partial && m.kind == "abbrev" { fail command_fail(s, m.d, "failed to set reducibility status, `${s.names.show(m.name)}` is not a definition") }
+        if !raw && (m.kind == "opaque" || m.kind == "abbrev") { fail .Unsupported("recursive mutual ${m.kind}") }
+        if m.untyped { fail .Unsupported("recursion without a declared type") }
+    } }
+    let values = sources.clone()
+    if raw && ms[0].partial {
+        for i in 0..ms.len() {
+            if !(s.terms.at(whnf(mut s, types[i], .SemiReducible)?) is .Pi { .. }) { fail command_fail(s, ms[i].d, "invalid use of `partial`, `${s.names.show(ms[i].public_name)}` is not a function") }
+            values[i] = command_partial_witness(mut s, types[i])?
+        }
+    } else if raw { values = [match_replace_vars(mut s, v, funs, consts) for v in sources] }
+    else {
+        if recursive {
+            values = compile_recursion(mut s, names, funs, types, sources, [m.hint for m in ms], .Some(params.clone()))?
+        } else { command_reserve_equations(mut s, names[0])? }
+    }
+    for m in ms { if m.meta { let _ = s.scope.meta_decls.insert(m.name) } }
+    for i in 0..ms.len() { command_mutual_add(mut s, ms[i], types[i], instantiate_mvars(mut s, values[i])?, params, recursive, raw)? }
+    if recursive && !ms[0].is_unsafe && ms[0].kind != "theorem" && !ms[0].noncomputable { command_add_unsafe_rec(mut s, names, funs, types, sources, params)? }
+    for m in ms { command_mutual_attrs(mut s, m)? }
+}
+
+/// addNonRec, or one element of addAndCompileUnsafe.
+priv fn command_mutual_add(mut s: State, m: MutualMember, closed: u64, compiled: u64, params: Vec<u64>, recursive: bool, raw: bool) fails { ElabError } {
+    let ty = closed
+    let value = compiled
+    s.matching.decl_name = m.name
+    s.scope.proof_owner = 0
+    s.scope.proof_index = 1
+    let level = term_type_level(mut s, ty)?
+    let theorem = m.kind == "theorem"
+    if theorem && level != 0 { fail command_fail(s, m.d, "type of theorem is not a proposition") }
+    let proof = theorem || (m.kind == "instance" && level == 0)
+    if !proof && !raw && !meta_is_proof(mut s, value)? {
+        let owner = if s.matching.private_aux && !m.is_private { command_private_name(mut s, m.name) } else { m.name }
+        let memo: Map<u64, u64> = Map.new()
+        value = command_proof_visit(mut s, owner, value, mut memo)?
+    }
+    if !(raw && m.is_unsafe) { ty = command_cleanup_lets(mut s, ty)? }
+    if !proof && !recursive && m.kind != "opaque" && level != 0 { value = command_cleanup_lets(mut s, value)? }
+    let abbreviation = m.kind == "abbrev"
+    let kind: ConstKind = if raw && m.partial || m.kind == "opaque" && !raw { .Opaque(value) } else if proof { .Theorem(value) }
+        else { .Definition { value, abbreviation, height: if abbreviation || raw { 0 } else { command_height(mut s, value)? } } }
+    let id = s.add_const(ConstInfo { name: m.name, params: params.clone(), ty, kind: move kind, safety: if m.is_unsafe { .Unsafe } else { .Safe }, opaque_hint: raw && m.is_unsafe })
+    if m.meta { let _ = s.scope.meta_decls.insert(m.name) }
+    let noncomp = m.noncomputable || (!m.meta && (s.scope.noncomputable || s.scope.suppress_compilation))
+    if s.scope.strict_check && (!(raw && m.partial) || noncomp) { command_check_computable(mut s, id, noncomp)? }
+    if s.scope.strict_check && !proof { scope_check_meta_phase(mut s, id, m.meta, m.is_private, noncomp)? }
+}
+
+priv fn command_mutual_attrs(mut s: State, m: MutualMember) fails { ElabError } {
+    if m.kind == "instance" {
+        let prio = s.stx_arg(s.stx_arg(m.d, 2), 0)
+        let p = if prio == 0 { 1000u64 } else { command_simp_priority(s, s.stx_arg(prio, 3))? }
+        let attr_kind = s.stx_arg(s.stx_arg(m.d, 0), 0)
+        if !command_present(s, attr_kind) { add_instance(mut s, m.name, p)? }
+        else if term_kind(s, s.stx_arg(attr_kind, 0)) == "Lean.Parser.Term.scoped" {
+            if s.scope.curr_namespace == 0 { fail command_fail(s, attr_kind, "scoped instances require a namespace") }
+            add_scoped_instance(mut s, s.scope.curr_namespace, m.name, p)?
+        } else { add_local_instance(mut s, m.name, p)? }
+        if !induct_is_prop(mut s, m.ty)? { s.env.reducibility.insert(m.name, .Instances) }
+    }
+    if s.matching.private_aux && !m.is_private { let _ = s.scope.unexposed.insert(m.name) }
+    if command_rfl_value(s, s.stx_arg(m.d, m.sig + 1)) { command_mark_defeq(mut s, m.name, s.scope.module_mode && !m.is_private)? }
+    if command_by_rfl(s, s.stx_arg(m.d, m.sig + 1)) && !tactic_is_defeq(mut s, m.name) { tactic_tag(mut s, "defeq", m.name) }
+    if m.protected { let _ = s.env.protected.insert(m.name) }
+    command_apply_attrs(mut s, m.name, m.attrs)?
+    command_collect_raw(mut s, m.name, s.stx_arg(s.stx_arg(s.stx_arg(m.mods, 1), 0), 1))?
+    if m.kind == "abbrev" { s.env.reducibility.insert(m.name, .Reducible) }
+    let ns = s.names.parent(m.public_name)
+    while ns != 0 { let _ = s.env.namespaces.insert(ns); ns = s.names.parent(ns) }
+}

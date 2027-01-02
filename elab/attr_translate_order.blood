@@ -1,0 +1,206 @@
+namespace loeb.elab
+
+/// Mathlib's ArgReorder: disjoint cycles of arguments, and orders for the arguments of arguments.
+pub struct TranslateOrder { cycles: Vec<Vec<u64>> = [], inner: Vec<(u64,TranslateOrder)> = [] }
+
+priv fn translate_order_empty(o: TranslateOrder) -> bool { o.cycles.is_empty() && o.inner.is_empty() }
+
+/// The number of arguments that the order needs.
+priv fn translate_order_range(o: TranslateOrder) -> u64 {
+    let n = 0u64
+    for cycle in o.cycles { for i in cycle { n = std.num.max(n,i+1) } }
+    for (i,_) in o.inner { n = std.num.max(n,i+1) }
+    n
+}
+
+priv fn translate_reverse_cycles(cycles: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let out = cycles.clone()
+    for c in mut out { c.reverse() }
+    out
+}
+
+priv fn translate_reverse(o: TranslateOrder) -> TranslateOrder {
+    let inner: Vec<(u64,TranslateOrder)> = []
+    for (i,sub) in o.inner {
+        let to = i
+        for c in o.cycles { for k in 0..c.len() { if c[k] == i { to = c[(k+1)%c.len()] } } }
+        inner.push((to,translate_reverse(sub)))
+    }
+    TranslateOrder { cycles: translate_reverse_cycles(o.cycles), inner: move inner }
+}
+
+/// The element at one index of a cycle goes to the next index.
+priv fn translate_permute<T>(mut values: Vec<T>, cycles: Vec<Vec<u64>>) fails { ElabError } {
+    for cycle in cycles {
+        let i = cycle.len()
+        while i > 1 {
+            i -= 1
+            if cycle[i] >= values.len() || cycle[i-1] >= values.len() { fail .Unsupported("translated arguments outside the telescope") }
+            values.swap(cycle[i],cycle[i-1])
+        }
+    }
+}
+
+/// reorderForall, and reorderLambda if `lambda`: Mathlib assigns metavariables, here the locals
+/// of changed arguments are replaced.
+priv fn translate_reorder(mut s: State, o: TranslateOrder, e: u64, lambda: bool) -> u64 fails { ElabError } {
+    if translate_order_empty(o) { return e }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let ty = if lambda { infer_type(mut s,e)? } else { e }
+    let xs: Vec<u64> = []
+    let decls: Vec<LocalDecl> = []
+    for _ in 0..translate_order_range(o) {
+        if !(s.terms.at(ty) is .Pi { .. }) { ty = whnf(mut s,ty,.SemiReducible)? }
+        let .Pi { name,info,ty: domain,body } = s.terms.at(ty) else { fail .Message { text: "the permutation of the reorder option is out of bounds", pos: 0 } }
+        let d = LocalDecl { name,info,ty: domain }
+        let x = s.push_local(d)
+        decls.push(d)
+        xs.push(x)
+        ty = s.terms.instantiate(body,[x])
+    }
+    let body = if lambda { meta_beta_apps(mut s.terms,e,xs) } else { ty }
+    let olds: Vec<u64> = []
+    let news: Vec<u64> = []
+    let ys = xs.clone()
+    for (i,sub) in o.inner {
+        let d = decls[i]
+        let old_ty = translate_replace(mut s.terms,d.ty,olds,news)
+        d.ty = translate_reorder(mut s,sub,old_ty,false)?
+        let y = s.push_local(d)
+        olds.push(xs[i])
+        news.push(translate_reorder(mut s,translate_reverse(sub),y,true)?)
+        decls[i] = d
+        ys[i] = y
+    }
+    let infos = [d.info for d in decls]
+    translate_permute(mut infos,o.cycles)?
+    translate_permute(mut decls,o.cycles)?
+    translate_permute(mut ys,o.cycles)?
+    let result = translate_replace(mut s.terms,body,olds,news)
+    let i = ys.len()
+    while i > 0 {
+        i -= 1
+        let body = s.terms.abstract_over(result,[ys[i]])
+        let replaced = translate_replace(mut s.terms,decls[i].ty,olds,news)
+        let (name,info) = (decls[i].name,infos[i])
+        let ty = match_head_beta(mut s.terms,replaced)
+        result = s.terms.mk(if lambda { .Lam { name,info,ty,body } } else { .Pi { name,info,ty,body } })
+    }
+    for y in ys { if s.terms.abstract_over(result,[y]) != result { fail .Unsupported("reorder of dependent arguments") } }
+    result
+}
+
+/// Later values can mention earlier replaced locals only through their types.
+priv fn translate_replace(mut ts: Terms, e: u64, olds: Vec<u64>, news: Vec<u64>) -> u64 {
+    if olds.is_empty() { return e }
+    let body = ts.abstract_over(e,olds)
+    meta_instantiate_beta(mut ts,body,news)
+}
+
+/// decomposePerm. A map that is no permutation gives no cycles.
+priv fn translate_cycles(move map: Vec<Option<u64>>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for i in 0..map.len() {
+        let .Some(j) = map[i] else { continue }
+        if i == j { continue }
+        let cycle: Vec<u64> = [i,j]
+        while true {
+            let .Some(next) = map[j] else { return [] }
+            map[j] = .None
+            if next == i { break }
+            j = next
+            cycle.push(j)
+        }
+        out.push(move cycle)
+    }
+    out.reverse()
+    out
+}
+
+/// The cycles that send `source` to `target`, if one is a permutation of the other.
+priv fn translate_permutation(source: Vec<u64>, target: Vec<u64>) -> Option<Vec<Vec<u64>>> {
+    if source.len() != target.len() { return .None }
+    let map: Vec<Option<u64>> = []
+    for n in source {
+        let at = target.find_index({ t => t == n })
+        if at.is_none() { return .None }
+        map.push(at)
+    }
+    .Some(translate_cycles(move map))
+}
+
+/// depForallDepth: how many binders to open for a conclusion that depends on none.
+priv fn translate_depth(mut ts: Terms, e: u64) -> u64 {
+    let .Pi { body,.. } = ts.at(e) else { return 0 }
+    let d = translate_depth(mut ts,body)
+    if d > 0 { return d+1 }
+    let (a,b) = (ts.mk(.FVar { id: std.u64.MAX }),ts.mk(.FVar { id: std.u64.MAX-1 }))
+    if ts.instantiate(body,[a]) == ts.instantiate(body,[b]) { 0 } else { 1 }
+}
+
+/// guessReorder: which variable of `source` stands where a variable of `target` stands.
+priv fn translate_order_guess(mut s: State, source: u64, target: u64) -> TranslateOrder fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let a = whnf(mut s,source,.Reducible)?
+    let b = whnf(mut s,target,.Reducible)?
+    let depth = translate_depth(mut s.terms,a)
+    if depth != translate_depth(mut s.terms,b) { return TranslateOrder {} }
+    let xs: Vec<u64> = []
+    let ys: Vec<u64> = []
+    let inner: Vec<(u64,TranslateOrder)> = []
+    let kinds: Vec<(u64,u64)> = []
+    for _ in 0..depth {
+        let (.Pi { name,info,ty,body },.Pi { name: n2,info: i2,ty: t2,body: b2 }) = (s.terms.at(a),s.terms.at(b)) else { return TranslateOrder {} }
+        kinds.push((ty,t2))
+        let x = s.push_local(LocalDecl { name,info,ty })
+        let y = s.push_local(LocalDecl { name: n2,info: i2,ty: t2 })
+        xs.push(x)
+        ys.push(y)
+        a = s.terms.instantiate(body,[x])
+        b = s.terms.instantiate(b2,[y])
+    }
+    let map: Vec<Option<u64>> = [Option.None for _ in 0..depth]
+    let seen: Set<(u64,u64)> = Set.new()
+    let cycles = if translate_match(s.terms,a,b,xs,ys,mut map,mut seen) { translate_cycles(move map) } else { [] }
+    for i in 0..depth {
+        let sub = translate_order_guess(mut s,kinds[i].0,kinds[i].1)?
+        if !translate_order_empty(sub) { inner.push((i,move sub)) }
+    }
+    let n = depth
+    while s.terms.at(a) is .Pi { ty,body,.. } {
+        let .Pi { ty: t2,body: b2,.. } = s.terms.at(b) else { break }
+        let sub = translate_order_guess(mut s,ty,t2)?
+        if !translate_order_empty(sub) { inner.push((n,move sub)) }
+        a = body
+        b = b2
+        n += 1
+    }
+    TranslateOrder { cycles: move cycles, inner: move inner }
+}
+
+/// Compare the shapes. False: they differ, or a variable would go to two places.
+priv fn translate_match(ts: Terms, a: u64, b: u64, xs: Vec<u64>, ys: Vec<u64>, mut map: Vec<Option<u64>>, mut seen: Set<(u64,u64)>) -> bool {
+    if seen.contains((a,b)) { return true }
+    let same = match (ts.at(a),ts.at(b)) {
+        (.App { fun,arg },.App { fun: f2,arg: a2 }) =>
+            translate_match(ts,fun,f2,xs,ys,mut map,mut seen) && translate_match(ts,arg,a2,xs,ys,mut map,mut seen),
+        (.Pi { ty,body,.. },.Pi { ty: t2,body: b2,.. }) | (.Lam { ty,body,.. },.Lam { ty: t2,body: b2,.. }) =>
+            translate_match(ts,ty,t2,xs,ys,mut map,mut seen) && translate_match(ts,body,b2,xs,ys,mut map,mut seen),
+        (.Let { ty,value,body,.. },.Let { ty: t2,value: v2,body: b2,.. }) =>
+            translate_match(ts,ty,t2,xs,ys,mut map,mut seen) && translate_match(ts,value,v2,xs,ys,mut map,mut seen) &&
+                translate_match(ts,body,b2,xs,ys,mut map,mut seen),
+        (.Proj { value,.. },.Proj { value: v2,.. }) => translate_match(ts,value,v2,xs,ys,mut map,mut seen),
+        (.FVar { .. },.FVar { .. }) => {
+            if xs.find_index({ x => x == a }) is .Some(i) && ys.find_index({ y => y == b }) is .Some(j) {
+                if map[i] is .Some(old) { old == j } else { map[i] = .Some(j); true }
+            } else { true }
+        },
+        (.NatLit { .. } | .StrLit { .. },.NatLit { .. } | .StrLit { .. }) | (.BVar { .. },.BVar { .. }) |
+        (.Sort { .. },.Sort { .. }) | (.Const { .. },.Const { .. }) => true,
+        _ => false,
+    }
+    if same { let _ = seen.insert((a,b)) }
+    same
+}

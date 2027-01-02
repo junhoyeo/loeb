@@ -1,0 +1,96 @@
+namespace loeb.elab
+
+// Lean.Elab.Do, section NestedActions: `f (← e)` becomes `let x ← e; f x`.
+
+priv struct DoLift { base: u64, items: Vec<u64> = [] }
+
+/// `liftNestedActionDelimiter`.
+priv fn do_lift_stops(kind: str) -> bool {
+    match kind {
+        "Lean.Parser.Term.do" | "Lean.Parser.Term.doSeqIndent" | "Lean.Parser.Term.doSeqBracketed" | "Lean.Parser.Term.termReturn" |
+        "Lean.Parser.Term.termUnless" | "Lean.Parser.Term.termTry" | "Lean.Parser.Term.termFor" => true,
+        _ => false,
+    }
+}
+
+/// `hasNestedActionsToLift`.
+priv fn do_lifts(s: State, stx: u64) -> bool {
+    let .Node { args, .. } = s.stx[stx].node else { return false }
+    if args.is_empty() { return false }
+    let kind = term_kind(s, stx)
+    if do_lift_stops(kind) { return false }
+    if kind == "Lean.Parser.Term.nestedAction" { return true }
+    if kind == "termDepIfThenElse" || kind == "termIfThenElse" { return args.len() >= 2 && do_lifts(s, args[1]) }
+    for a in args { if do_lifts(s, a) { return true } }
+    false
+}
+
+/// `nestedActionForbiddenBinder`.
+priv fn do_lift_binder(s: State, stx: u64, kind: str) -> bool {
+    match kind {
+        "Lean.Parser.Term.fun" | "Lean.Parser.Term.matchAlts" | "Lean.Parser.Term.doLetRec" | "Lean.Parser.Term.letrec" => true,
+        "Lean.Parser.Term.letDecl" => {
+            let decl = s.stx_arg(stx, 0)
+            let form = term_kind(s, decl)
+            form == "Lean.Parser.Term.letEqnsDecl" || (form == "Lean.Parser.Term.letIdDecl" && s.stx_arg(s.stx_arg(decl, 1), 0) != 0)
+        },
+        _ => false,
+    }
+}
+
+/// `expandNestedActionsAux`.
+priv fn do_lift_at(mut s: State, stx: u64, quoted: bool, binder: bool, mut out: DoLift) -> u64 fails { ElabError } {
+    let .Node { kind: id, .. } = s.stx[stx].node else { return stx }
+    let args = term_children(s, stx)
+    let kind = term_kind(s, stx)
+    if kind == "choice" {
+        let before = out.items.len()
+        let first: Vec<u64> = []
+        for i in 0..args.len() {
+            let alt = DoLift { base: out.base, items: [] }
+            args[i] = do_lift_at(mut s, args[i], quoted, binder, mut alt)?
+            if i == 0 { first = alt.items.clone() }
+            else if alt.items.len() != first.len() { fail .Message { text: "Cannot lift nested action over inconsistent syntax variants.", pos: s.stx[stx].start } }
+        }
+        if before != 0 && !first.is_empty() { fail .Unsupported("nested action in overloaded syntax") }
+        out.items.append_move(move first)
+        return s.stx_node(id, move args, s.stx[stx].start, s.stx[stx].end)
+    }
+    if do_lift_stops(kind) { return stx }
+    let last = s.names.last(id)
+    let is_quot = last == "quot" || kind == "Lean.Parser.Term.dynamicQuot"
+    let antiquot = last == "antiquot" && s.stx_arg(s.stx_arg(stx, 1), 0) == 0
+    let inside = (quoted && !antiquot) || is_quot
+    if (kind == "termDepIfThenElse" || kind == "termIfThenElse") && args.len() >= 2 {
+        args[1] = do_lift_at(mut s, args[1], inside, binder, mut out)?
+        return s.stx_node(id, move args, s.stx[stx].start, s.stx[stx].end)
+    }
+    if kind == "Lean.Parser.Term.nestedAction" && !quoted {
+        if binder {
+            fail .Message { text: "Cannot lift nested action over a binder.\nThis error usually happens when you are trying to lift a method nested in a `fun`, `let`, or `match`-alternative, and it can often be fixed by adding a missing `do`.", pos: s.stx[stx].start }
+        }
+        let action = do_lift_at(mut s, args[1], quoted, binder, mut out)?
+        let x = match_name_syntax(mut s, s.names.num(out.base, out.items.len()), stx, false)
+        out.items.push(do_let_arrow_syntax(mut s, x, action, stx))
+        return x
+    }
+    let under = binder || (!quoted && do_lift_binder(s, stx, kind))
+    for a in mut args { a = do_lift_at(mut s, a, inside, under, mut out)? }
+    s.stx_node(id, move args, s.stx[stx].start, s.stx[stx].end)
+}
+
+/// `let x ← action`.
+priv fn do_let_arrow_syntax(mut s: State, x: u64, action: u64, at: u64) -> u64 {
+    let empty = match_syntax(mut s, "null", [], at)
+    let decl = match_syntax(mut s, "Lean.Parser.Term.doIdDecl", [x, empty, parser_matom(mut s, "←", at), action], at)
+    let config = match_syntax(mut s, "Lean.Parser.Term.letConfig", [empty], at)
+    match_syntax(mut s, "Lean.Parser.Term.doLetArrow", [parser_matom(mut s, "let", at), empty, config, decl], at)
+}
+
+/// `expandNestedActions`: the lifted elements and the element without its nested actions.
+priv fn do_lift(mut s: State, elem: u64) -> (Vec<u64>, u64) fails { ElabError } {
+    if !do_lifts(s, elem) { return ([], elem) }
+    let out = DoLift { base: term_fresh_binder_name(mut s, "__do_lift") }
+    let rest = do_lift_at(mut s, elem, false, false, mut out)?
+    (out.items.clone(), rest)
+}

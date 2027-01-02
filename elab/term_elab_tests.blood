@@ -1,0 +1,618 @@
+namespace loeb.elab
+
+test "term elaborator reads Lean universe syntax and simplifies imax" {
+    let s = State.new()
+    let dump = "ident 0 1 u u\natom 2 6 imax\nident 7 8 u u\natom 9 10 0\nnode 9 10 num 1\nnode 7 10 null 2\nnode 2 10 Lean.Parser.Level.imax 2\nnode 0 10 null 2\ncommand"
+    let root = read_syntax_dump(mut s, dump)?[0]
+    let id = s.stx_arg(root, 0)
+    assert (try elab_level(mut s, id)) is .Err(.Message { .. })
+    let u = s.name("u")
+    s.terms_elab.level_names.push(u)
+    assert s.terms.level_at(elab_level(mut s, id)?) == Level.Param { name: u }
+    assert elab_level(mut s, s.stx_arg(root, 1))? == 0
+}
+
+test "term elaborator reads the Init Prelude lcErased type" {
+    let s = State.new()
+    let dump = "atom 0 4 Type\nnode 0 0 null 0\nnode 0 4 Lean.Parser.Term.type 2\ncommand"
+    let root = read_syntax_dump(mut s, dump)?[0]
+    let one = s.terms.level(.Succ { of: 0 })
+    let got = elab_term(mut s, root, .None)?
+    assert s.terms.at(got) == Term.Sort { level: one }
+}
+
+
+test "term elaborator matches the declarations of Init.Prelude.id and Init.Core.eagerReduce" {
+    let s = State.new()
+    s.fuel = 10000
+    let u = s.name("u")
+    s.terms_elab.level_names.push(u)
+    // Both declarations have the same binders, result type and value in Lean 4.35.
+    let fixture = "atom 97 98 {\nident 98 100 α α\nnode 98 100 null 1\natom 101 102 :\natom 103 107 Sort\nident 108 109 u u\nnode 108 109 null 1\nnode 103 109 Lean.Parser.Term.sort 2\nnode 101 109 null 2\natom 109 110 }\nnode 97 110 Lean.Parser.Term.implicitBinder 4\natom 111 112 (\nident 112 113 a a\nnode 112 113 null 1\natom 114 115 :\nident 116 118 α α\nnode 114 118 null 2\nnode 0 0 null 0\natom 118 119 )\nnode 111 119 Lean.Parser.Term.explicitBinder 5\nnode 97 119 null 2\natom 120 121 :\nident 122 124 α α\nnode 120 124 Lean.Parser.Term.typeSpec 2\nnode 120 124 null 1\nnode 97 124 Lean.Parser.Command.optDeclSig 2\natom 125 127 :=\nident 128 129 a a\nnode 97 129 null 3\ncommand"
+    let root = read_syntax_dump(mut s, fixture)?[0]
+    let sig = s.stx_arg(root, 0)
+    let xs = elab_binders(mut s, term_children(s, s.stx_arg(sig, 0)))?
+    let ann = s.stx_arg(s.stx_arg(s.stx_arg(sig, 1), 0), 1)
+    let ty = elab_type(mut s, ann)?
+    let value = elab_term_and_synthesize(mut s, s.stx_arg(root, 2), .Some(ty))?
+    let type_closed = mk_pi(mut s, xs, ty)?
+    let value_closed = mk_lambda(mut s, xs, value)?
+    let zero = s.terms.mk(.BVar { index: 0 })
+    let one = s.terms.mk(.BVar { index: 1 })
+    let sort = s.terms.mk(.Sort { level: s.terms.level(.Param { name: u }) })
+    let a = s.name("a")
+    let alpha = s.name("α")
+    let inner_ty = s.terms.mk(.Pi { name: a, info: .Default, ty: zero, body: one })
+    let inner_val = s.terms.mk(.Lam { name: a, info: .Default, ty: zero, body: zero })
+    assert s.terms.at(type_closed) == Term.Pi { name: alpha, info: .Implicit, ty: sort, body: inner_ty }
+    assert s.terms.at(value_closed) == Term.Lam { name: alpha, info: .Implicit, ty: sort, body: inner_val }
+}
+
+test "term elaborator preserves unicode and arbitrary precision literal payloads" {
+    let s = State.new()
+    let dump = r#"atom 0 14 "A\\u03bb\\n"
+node 0 14 str 1
+atom 15 16 #
+atom 16 36 0x1_00000000_00000000
+node 16 36 num 1
+node 15 36 Lean.Parser.Term.rawNatLit 2
+node 0 36 null 2
+command"#
+    let root = read_syntax_dump(mut s, dump)?[0]
+    let a = elab_term(mut s, s.stx_arg(root, 0), .None)?
+    let b = elab_term(mut s, s.stx_arg(root, 1), .None)?
+    assert a == s.terms.string("Aλ\n")
+    assert b == s.terms.nat("18446744073709551616")
+}
+
+test "term elaborator infers dependent arguments and eta expands a later named argument" {
+    let s = State.new()
+    s.fuel = 20000
+    let sort = s.terms.mk(.Sort { level: 0 })
+    let a = s.push_local(LocalDecl { name: s.name("a"), info: .Default, ty: sort })
+    let x = s.name("x")
+    let y = s.name("y")
+    let dom = s.terms.mk(.Pi { name: y, ty: sort, body: sort, info: .Default })
+    let fn_ty = s.terms.mk(.Pi { name: x, ty: sort, body: dom, info: .Default })
+    let f = s.push_local(LocalDecl { name: s.name("f"), ty: fn_ty, info: .Default })
+    let src = read_syntax_dump(mut s, "ident 67 68 f f\natom 69 70 (\nident 70 71 y y\natom 72 74 :=\nident 75 76 a a\natom 76 77 )\nnode 69 77 Lean.Parser.Term.namedArgument 5\nnode 69 77 null 1\nnode 67 77 Lean.Parser.Term.app 2\ncommand")?[0]
+    let ctx = s.ctx
+    let result = elab_term_and_synthesize(mut s, src, .None)?
+    let body = s.terms.apps(f, [s.terms.mk(.BVar { index: 0 }), a])
+    assert s.terms.at(result) == Term.Lam { name: x, info: .Default, ty: sort, body }
+    assert s.ctx == ctx
+
+    let d = s.terms.mk(.BVar { index: 0 })
+    let b = s.terms.mk(.BVar { index: 1 })
+    let arrow = s.terms.mk(.Pi { name: x, ty: d, body: b, info: .Default })
+    let poly_ty = s.terms.mk(.Pi { name: s.name("p"), ty: sort, body: arrow, info: .Implicit })
+    let poly = s.push_local(LocalDecl { name: s.name("f"), ty: poly_ty, info: .Default })
+    let h = s.push_local(LocalDecl { name: s.name("h"), ty: a, info: .Default })
+    let call = read_syntax_dump(mut s, "ident 143 144 f f\nident 145 146 h h\nnode 145 146 null 1\nnode 143 146 Lean.Parser.Term.app 2\ncommand")?[0]
+    assert elab_term_and_synthesize(mut s, call, .None)? == s.terms.apps(poly, [a, h])
+    let tac = read_syntax_dump(mut s, "atom 189 191 by\natom 192 197 exact\nident 198 199 h h\nnode 192 199 Lean.Parser.Tactic.exact 2\nnode 192 199 null 1\nnode 192 199 Lean.Parser.Tactic.tacticSeq1Indented 1\nnode 192 199 Lean.Parser.Tactic.tacticSeq 1\nnode 189 199 Lean.Parser.Term.byTactic 2\ncommand")?[0]
+    assert elab_term_and_synthesize(mut s, tac, .Some(a))? == h
+}
+
+priv fn term_oracle_case(mut s: State, name: str, fixture: str, rhs_index: u64) fails { ElabError } {
+    let .Some(index) = find_const(mut s, s.name(name))? else { fail .Unsupported("missing oracle declaration") }
+    let root = read_syntax_dump(mut s, fixture)?[0]
+    let sig = s.stx_arg(root, 0)
+    let original = s.ctx
+    defer s.ctx = original
+    let xs = elab_binders(mut s, term_children(s, s.stx_arg(sig, 0)))?
+    let ann = s.stx_arg(s.stx_arg(s.stx_arg(sig, 1), 0), 1)
+    let ty = elab_type(mut s, ann)?
+    let val = elab_term_and_synthesize(mut s, s.stx_arg(root, rhs_index), .Some(ty))?
+    let ct = mk_pi(mut s, xs, ty)?
+    let cv = mk_lambda(mut s, xs, val)?
+    let .Definition { value, .. } = s.env.consts[index].kind else { fail .Unsupported("oracle value not exposed") }
+    if ct != s.env.consts[index].ty || cv != value { fail .Message { text: "declaration differs from Lean: $name", pos: 0 } }
+}
+
+test "term olean oracle checks real Init.Prelude and Init.Core declarations" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 100000
+        import_module(mut s, [path], s.name("Init.Core"))?
+        for level in ["u", "v", "w"] { s.terms_elab.level_names.push(s.name(level)) }
+        term_oracle_case(mut s, "Function.comp", "atom 87 88 {\nident 88 90 α α\nnode 88 90 null 1\natom 91 92 :\natom 93 97 Sort\nident 98 99 u u\nnode 98 99 null 1\nnode 93 99 Lean.Parser.Term.sort 2\nnode 91 99 null 2\natom 99 100 }\nnode 87 100 Lean.Parser.Term.implicitBinder 4\natom 101 102 {\nident 102 104 β β\nnode 102 104 null 1\natom 105 106 :\natom 107 111 Sort\nident 112 113 v v\nnode 112 113 null 1\nnode 107 113 Lean.Parser.Term.sort 2\nnode 105 113 null 2\natom 113 114 }\nnode 101 114 Lean.Parser.Term.implicitBinder 4\natom 115 116 {\nident 116 118 δ δ\nnode 116 118 null 1\natom 119 120 :\natom 121 125 Sort\nident 126 127 w w\nnode 126 127 null 1\nnode 121 127 Lean.Parser.Term.sort 2\nnode 119 127 null 2\natom 127 128 }\nnode 115 128 Lean.Parser.Term.implicitBinder 4\natom 129 130 (\nident 130 131 f f\nnode 130 131 null 1\natom 132 133 :\nident 134 136 β β\natom 137 140 →\nident 141 143 δ δ\nnode 134 143 Lean.Parser.Term.arrow 3\nnode 132 143 null 2\nnode 0 0 null 0\natom 143 144 )\nnode 129 144 Lean.Parser.Term.explicitBinder 5\natom 145 146 (\nident 146 147 g g\nnode 146 147 null 1\natom 148 149 :\nident 150 152 α α\natom 153 156 →\nident 157 159 β β\nnode 150 159 Lean.Parser.Term.arrow 3\nnode 148 159 null 2\nnode 0 0 null 0\natom 159 160 )\nnode 145 160 Lean.Parser.Term.explicitBinder 5\nnode 87 160 null 5\natom 161 162 :\nident 163 165 α α\natom 166 169 →\nident 170 172 δ δ\nnode 163 172 Lean.Parser.Term.arrow 3\nnode 161 172 Lean.Parser.Term.typeSpec 2\nnode 161 172 null 1\nnode 87 172 Lean.Parser.Command.optDeclSig 2\natom 178 181 fun\nident 182 183 x x\nnode 182 183 null 1\nnode 0 0 null 0\natom 184 186 =>\nident 187 188 f f\natom 189 190 (\nident 190 190 [anonymous] \\e\nnode 190 190 hygieneInfo 1\nnode 189 190 Lean.Parser.Term.hygienicLParen 2\nident 190 191 g g\nident 192 193 x x\nnode 192 193 null 1\nnode 190 193 Lean.Parser.Term.app 2\natom 193 194 )\nnode 189 194 Lean.Parser.Term.paren 3\nnode 189 194 null 1\nnode 187 194 Lean.Parser.Term.app 2\nnode 182 194 Lean.Parser.Term.basicFun 4\nnode 178 194 Lean.Parser.Term.fun 2\nnode 87 194 null 2\ncommand", 1)?
+        term_oracle_case(mut s, "eagerReduce", "atom 1804 1805 {\nident 1805 1807 α α\nnode 1805 1807 null 1\natom 1808 1809 :\natom 1810 1814 Sort\nident 1815 1816 u u\nnode 1815 1816 null 1\nnode 1810 1816 Lean.Parser.Term.sort 2\nnode 1808 1816 null 2\natom 1816 1817 }\nnode 1804 1817 Lean.Parser.Term.implicitBinder 4\natom 1818 1819 (\nident 1819 1820 a a\nnode 1819 1820 null 1\natom 1821 1822 :\nident 1823 1825 α α\nnode 1821 1825 null 2\nnode 0 0 null 0\natom 1825 1826 )\nnode 1818 1826 Lean.Parser.Term.explicitBinder 5\nnode 1804 1826 null 2\natom 1827 1828 :\nident 1829 1831 α α\nnode 1827 1831 Lean.Parser.Term.typeSpec 2\nnode 1827 1831 null 1\nnode 1804 1831 Lean.Parser.Command.optDeclSig 2\natom 1832 1834 :=\nident 1835 1836 a a\nnode 0 0 null 3\ncommand", 2)?
+        s.scope.curr_namespace = s.name("Task.Priority")
+        term_oracle_case(mut s, "Task.Priority.default", "node 0 0 null 0\natom 26602 26603 :\nident 26604 26612 Priority Priority\nnode 26602 26612 Lean.Parser.Term.typeSpec 2\nnode 26602 26612 null 1\nnode 26602 26612 Lean.Parser.Command.optDeclSig 2\natom 26613 26615 :=\natom 26616 26617 0\nnode 26616 26617 num 1\nnode 26602 26617 null 3\ncommand", 2)?
+        let literal_stx = read_syntax_dump(mut s, "atom 0 1 8\nnode 0 1 num 1\ncommand")?[0]
+        let literal = elab_term_and_synthesize(mut s, literal_stx, .None)?
+        let ty = term_builtin(mut s, "Nat", [])?
+        let n = s.terms.nat("8")
+        let inst = s.terms.apps(term_builtin(mut s, "instOfNatNat", [])?, [n])
+        let ofnat = term_builtin(mut s, "OfNat.ofNat", [0])?
+        assert literal == s.terms.apps(ofnat, [ty, n, inst])
+        let unqualified = read_syntax_dump(mut s, "atom 0 5 `a.«b.c»\nnode 0 5 name 1\nnode 0 5 Lean.Parser.Term.quotedName 1\ncommand")?[0]
+        let quoted = elab_term_and_synthesize(mut s, unqualified, .None)?
+        let mk = term_builtin(mut s, "Lean.Name.mkStr2", [])?
+        assert quoted == s.terms.apps(mk, [s.terms.string("a"), s.terms.string("b.c")])
+        let local_ctx = s.ctx
+        let binder = read_syntax_dump(mut s, "atom 0 1 [\nnode 0 0 null 0\nident 1 10 Inhabited Inhabited\nident 11 15 Bool Bool\nnode 11 15 null 1\nnode 1 15 Lean.Parser.Term.app 2\natom 15 16 ]\nnode 0 16 Lean.Parser.Term.instBinder 4\ncommand")?[0]
+        let xs = elab_binders(mut s, [binder])?
+        let inst_ty = infer_type(mut s, xs[0])?
+        assert synth_instance(mut s, inst_ty)? == Option.Some(xs[0])
+        s.ctx = local_ctx
+        // Bool.or x y elaborates Bool.rec y true x with a constant motive.
+        let bt = term_builtin(mut s, "Bool", [])?
+        let x = s.push_local(LocalDecl { name: s.name("x"), info: .Default, ty: bt })
+        let y = s.push_local(LocalDecl { name: s.name("y"), info: .Default, ty: bt })
+        let src = "ident 0 8 Bool.rec Bool.rec\nident 9 10 y y\nident 11 15 true true\nident 16 17 x x\nnode 9 17 null 3\nnode 0 17 Lean.Parser.Term.app 2\ncommand"
+        let stx = read_syntax_dump(mut s, src)?[0]
+        let val = elab_term_and_synthesize(mut s, stx, .Some(bt))?
+        let args = s.terms.args(val)
+        assert args.len() == 4
+        let .Lam { ty: d, body: b, .. } = s.terms.at(args[0]) else { assert false; return }
+        assert d == bt && b == bt
+        assert args[1] == y && args[3] == x
+        assert args[2] == term_builtin(mut s, "Bool.true", [])?
+        let rec = term_builtin(mut s, "Bool.rec", [s.terms.level(.Succ { of: 0 })])?
+        assert s.terms.head(val) == rec
+    }
+}
+
+test "term elaborator restarts the whole header when the result introduces an implicit" {
+    let s = State.new()
+    s.fuel = 5000
+    let dump = "atom 0 1 (\nident 1 2 x x\nnode 1 2 null 1\natom 3 4 :\nident 5 7 α α\nnode 3 7 null 2\nnode 0 0 null 0\natom 7 8 )\nnode 0 8 Lean.Parser.Term.explicitBinder 5\nident 11 13 β β\nnode 0 13 null 2\ncommand"
+    let root = read_syntax_dump(mut s, dump)?[0]
+    let (xs, ty) = elab_term_header(mut s, [s.stx_arg(root, 0)], s.stx_arg(root, 1), true)?
+    assert xs.len() == 3
+    assert ty == Option.Some(xs[1])
+    let ctx = s.locals(s.ctx)
+    assert s.fvars[ctx[0]].name == s.name("α")
+    assert s.fvars[ctx[1]].name == s.name("β")
+    assert s.fvars[ctx[2]].name == s.name("x")
+    assert s.fvars[ctx[2]].ty == xs[0]
+}
+
+priv fn term_test_quote(mut s: State, quoted: u64, raw: u64, name: u64, resolutions: u64) -> u64 fails { ElabError } {
+    let node = s.terms.apps(quoted,[s.terms.mk(.BVar { index:2 }),raw,name,resolutions])
+    parser_quoted_value(mut s,node,[],0,0)?
+}
+
+test "term elaborator preserves the scoped occurrence and resolves only a unique global without fields" {
+    let s = State.new()
+    s.fuel = 10000
+    let ctx = s.name("QuoteSite")
+    parser_set_quot_context(mut s,ctx,22)
+    let x = s.name("x")
+    let occurrence = parser_scoped_name(mut s.names,ctx,x,21)
+    let target = s.name("A.x")
+    let ty = s.terms.mk(.Sort { level:0 })
+    let _ = s.add_const(ConstInfo { name:target,ty,params:[],kind:.Axiom })
+    let scoped_local = s.push_local(LocalDecl { name:occurrence,ty,info:.Default })
+    let _ = s.push_local(LocalDecl { name:target,ty,info:.Default })
+
+    let quoted = meta_const(mut s,"Lean.Syntax.ident")
+    let text = s.terms.string("x")
+    let raw = s.terms.apps(meta_const(mut s,"String.toRawSubstring'"),[text])
+    let name = s.terms.apps(meta_const(mut s,"Lean.Name.mkStr1"),[text])
+    let scoped = s.terms.apps(meta_const(mut s,"Lean.addMacroScope"),[s.terms.mk(.BVar(0)),name,s.terms.mk(.BVar(1))])
+    let global = s.terms.apps(meta_const(mut s,"Lean.Name.mkStr2"),[s.terms.string("A"),text])
+    let string = meta_const(mut s,"String")
+    let pre = meta_const(mut s,"Lean.Syntax.Preresolved")
+    let nil = meta_const(mut s,"List.nil")
+    let cons = meta_const(mut s,"List.cons")
+    let decl = meta_const(mut s,"Lean.Syntax.Preresolved.decl")
+    let fields = s.terms.apps(nil,[string])
+    let empty = s.terms.apps(nil,[pre])
+    let exact = s.terms.apps(decl,[global,fields])
+    let one = s.terms.apps(cons,[pre,exact,empty])
+    let stx = term_test_quote(mut s,quoted,raw,scoped,one)?
+    assert s.stx[stx].node is .Ident { name,raw: spelling,scopes } && name == occurrence && spelling == "x" && scopes == [21]
+    assert s.terms_elab.preresolved.get_cloned(stx) == Option.Some(target)
+    assert s.terms.at(elab_term(mut s,stx,.None)?) == Term.Const { name:target,levels:0 }
+
+    let suffix = s.terms.apps(cons,[string,s.terms.string("field"),fields])
+    let field = s.terms.apps(decl,[global,suffix])
+    let projections = s.terms.apps(cons,[pre,field,empty])
+    let ambiguous = s.terms.apps(cons,[pre,exact,one])
+    for list in [empty,projections,ambiguous] {
+        let id = term_test_quote(mut s,quoted,raw,scoped,list)?
+        assert !s.terms_elab.preresolved.contains(id)
+        if list == empty { assert elab_term(mut s,id,.None)? == scoped_local }
+        assert parser_ident_resolutions(s,id).len() == (if list == empty { 0u64 } else if list == projections { 1u64 } else { 2u64 })
+    }
+}
+
+test "term elaborator retains one explicit bound in repeated universe maxima" {
+    let s = State.new()
+    let u = s.terms.level(.Param { name:s.name("u") })
+    let su = s.terms.level(.Succ { of:u })
+    let one = s.terms.level(.Succ { of:0 })
+    let x = mk_level_mvar(mut s)?
+    let .MVar { id } = s.terms.level_at(x) else { assert false; return }
+    meta_set_level(mut s,id,su)
+    let inner = s.terms.level(.Max { a:one,b:x })
+    let outer = s.terms.level(.Max { a:inner,b:x })
+    let v = instantiate_mvars(mut s,s.terms.mk(.Sort { level:outer }))?
+    let bound = s.terms.level(.Max { a:one,b:su })
+    assert s.terms.at(v) == Term.Sort { level:bound }
+}
+
+test "term olean oracle inserts the Nat to Int coercion at the operand" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 100000
+        import_module(mut s,[path],s.name("Init.Data.Int.Basic"))?
+        let nat = term_builtin(mut s,"Nat",[])?
+        let int = term_builtin(mut s,"Int",[])?
+        let a = s.push_local(LocalDecl { name:s.name("a"),info:.Default,ty:nat })
+        let b = s.push_local(LocalDecl { name:s.name("b"),info:.Default,ty:int })
+        let dump = "atom 0 6 binop%\nident 7 16 HAdd.hAdd HAdd.hAdd\nident 17 18 a a\nident 19 20 b b\nnode 0 20 Lean.Parser.Term.binop 4\ncommand"
+        let stx = read_syntax_dump(mut s,dump)?[0]
+        let got = elab_term_and_synthesize(mut s,stx,.Some(int))?
+        let h = term_builtin(mut s,"HAdd.hAdd",[0,0,0])?
+        let inst = s.terms.apps(term_builtin(mut s,"instHAdd",[0])?,[int,term_builtin(mut s,"Int.instAdd",[])?])
+        let cast = s.terms.apps(term_builtin(mut s,"Nat.cast",[0])?,[int,term_builtin(mut s,"instNatCastInt",[])?,a])
+        assert got == s.terms.apps(h,[int,int,int,inst,cast,b])
+    }
+}
+
+test "term elaborator TypeStar skips occupied names and allocates per occurrence" {
+    let s = State.new()
+    s.scope.universes.push(s.name("u_1"))
+    let a = term_star_sort(mut s,false)
+    let b = term_star_sort(mut s,true)
+    let u2 = s.terms.level(.Param { name:s.name("u_2") })
+    let u3 = s.terms.level(.Param { name:s.name("u_3") })
+    assert a == s.terms.mk(.Sort { level:u2 })
+    assert b == s.terms.mk(.Sort { level:s.terms.level(.Succ { of:u3 }) })
+    assert s.terms_elab.level_names == [s.name("u_2"),s.name("u_3")]
+}
+
+test "term olean oracle resolves an instance determined by the expected equality" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 100000
+        import_module(mut s,[path],s.name("Init.Core"))?
+        let u = s.terms.level(.Succ { of:0 })
+        let a = s.push_local(LocalDecl { name:s.name("A"), info:.Default, ty:s.terms.mk(.Sort { level:u }) })
+        let cls = s.terms.apps(term_builtin(mut s,"Subsingleton",[u])?,[a])
+        let inst = s.push_local(LocalDecl { name:s.name("inst"), info:.InstImplicit, ty:cls })
+        let x = s.push_local(LocalDecl { name:s.name("x"), info:.Default, ty:a })
+        let y = s.push_local(LocalDecl { name:s.name("y"), info:.Default, ty:a })
+        let expected = s.terms.apps(term_builtin(mut s,"Eq",[u])?,[a,x,y])
+        let dump = "ident 0 17 Subsingleton.elim Subsingleton.elim\natom 18 19 _\nnode 18 19 Lean.Parser.Term.hole 1\natom 20 21 _\nnode 20 21 Lean.Parser.Term.hole 1\nnode 18 21 null 2\nnode 0 21 Lean.Parser.Term.app 2\ncommand"
+        let stx = read_syntax_dump(mut s,dump)?[0]
+        // Inspect before top-level synthesis: a surrounding lambda can close this context next.
+        let v = elab_term(mut s,stx,.Some(expected))?
+        assert instantiate_mvars(mut s,v)? == s.terms.apps(term_builtin(mut s,"Subsingleton.elim",[u])?,[a,inst,x,y])
+    }
+}
+
+test "term elaborator prefers a nearer method on a later parent of a diamond" {
+    let s = State.new()
+    let root = s.name("Root")
+    let left = s.name("Left")
+    let right = s.name("Right")
+    let child = s.name("Child")
+    let meth = s.name("method")
+    let near = s.names.append(right,meth)
+    let edge = s.name("Child.toRight")
+    let si = StructInfo { fields:[],parents:[left,right],class:false }
+    si.parent_projections.insert(right,edge)
+    s.env.structures.insert(child,si)
+    for parent in [left,right] {
+        s.env.structures.insert(parent,StructInfo { fields:[],parents:[root],class:false })
+    }
+    let ty = s.terms.mk(.Sort { level:0 })
+    for n in [s.names.append(root,meth),near] {
+        let _ = s.add_const(ConstInfo { name:n,params:[],ty,kind:.Axiom })
+    }
+    assert term_find_method(mut s,child,meth,0)? == .Some(([edge],right,near))
+}
+
+
+test "term olean oracle specializes a partially applied empty recursor" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 100000
+        import_module(mut s,[path],s.name("Init.Core"))?
+        let .Some(i) = find_const(mut s,s.name("Empty.elim"))? else { assert false; return }
+        let .Definition {value:oracle,..} = s.env.consts[i].kind else { assert false; return }
+        let .Pi {name,info,ty,body} = s.terms.at(s.env.consts[i].ty) else { assert false; return }
+        let c = s.push_local(LocalDecl {name,info,ty})
+        let expected = s.terms.instantiate(body,[c])
+        let stx = read_syntax_dump(mut s,"ident 0 9 Empty.rec Empty.rec\ncommand")?[0]
+        let result = elab_term_and_synthesize(mut s,stx,.Some(expected))?
+        assert s.terms.at(result) is .Lam
+        let closed = mk_lambda(mut s,[c],result)?
+        assert is_def_eq(mut s,closed,oracle,.SemiReducible)?
+    }
+}
+
+test "term olean oracle closes the captured parameters of local recursion" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 200000
+        import_module(mut s,[path],s.name("Init.Prelude"))?
+        let source = "def iter (base n : Nat) : Nat :=\n  let rec go (i : Nat) : Nat :=\n    match i with\n    | Nat.zero => base\n    | Nat.succ k => Nat.succ (go k)\n    termination_by structural i\n  go n"
+        let .Some((cmd,_)) = parse_command(mut s,source,0)? else { assert false; return }
+        elab_command(mut s,cmd)?
+        let .Some(i) = find_const(mut s,s.name("iter.go"))? else { assert false; return }
+        assert s.terms.at(s.env.consts[i].ty) is .Pi {body,..} && s.terms.at(body) is .Pi
+        let .Some(j) = find_const(mut s,s.name("iter"))? else { assert false; return }
+        let .Definition {value,..} = s.env.consts[j].kind else { assert false; return }
+        let v = s.terms.apps(value,[s.terms.nat("2"),s.terms.nat("3")])
+        assert is_def_eq(mut s,v,s.terms.nat("5"),.SemiReducible)?
+    }
+}
+
+test "term elaborator resolves qualified globals past an auxiliary recursive prefix" {
+    let s = State.new()
+    let ty = s.terms.mk(.Sort {level:0})
+    let n = s.name("loop")
+    let child = s.name("loop.aux")
+    let _ = s.add_const(ConstInfo {name:child,ty,params:[],kind:.Axiom})
+    let f = s.push_local(LocalDecl {name:n,info:.Default,ty,hidden:true})
+    s.terms_elab.rec_name = .Some((s.name("Scope.loop"),f))
+    let id = read_syntax_dump(mut s,"ident 0 8 loop.aux loop.aux\ncommand")?[0]
+    let e = elab_term(mut s,id,.None)?
+    assert s.terms.at(e) == Term.Const {name:child,levels:0}
+    assert term_local(mut s,n) == .Some(f)
+    let x = s.push_local(LocalDecl {name:n,info:.Default,ty})
+    assert term_local_name(mut s,n,true) == .Some(x)
+    assert (try elab_term(mut s,id,.None)) is .Err
+}
+
+test "term elaborator nests a unary operator inside another operator" {
+    let s = State.new()
+    let prop = s.terms.mk(.Sort {level:0})
+    let n = s.name("b")
+    let t = s.terms.mk(.Pi {name:n,info:.Default,ty:prop,body:prop})
+    let f = s.push_local(LocalDecl {name:s.name("f"),info:.Default,ty:t})
+    let x = s.push_local(LocalDecl {name:s.name("x"),info:.Default,ty:prop})
+    let src = "atom 0 5 unop%\nident 6 7 f f\natom 8 13 unop%\nident 14 15 f f\nident 16 17 x x\nnode 8 17 Lean.Parser.Term.unop 3\nnode 0 17 Lean.Parser.Term.unop 3\ncommand"
+    let stx = read_syntax_dump(mut s,src)?[0]
+    assert elab_term_and_synthesize(mut s,stx,.Some(prop))? == s.terms.apps(f,[s.terms.apps(f,[x])])
+}
+
+test "term elaborator retains the opaque value of a have local" {
+    let s = State.new()
+    let sort = s.terms.mk(.Sort {level:0})
+    let p = s.push_local(LocalDecl {name:s.name("P"),info:.Default,ty:sort})
+    let witness = s.push_local(LocalDecl {name:s.name("hp"),info:.Default,ty:p})
+    s.fuel = 10000
+    let rhs = read_syntax_dump(mut s,"atom 42 46 have\nnode 0 0 null 0\nnode 0 0 Lean.Parser.Term.letConfig 1\nident 47 48 h h\nnode 47 48 Lean.Parser.Term.letId 1\nnode 0 0 null 0\natom 49 50 :\nident 51 52 P P\nnode 49 52 Lean.Parser.Term.typeSpec 2\nnode 49 52 null 1\natom 53 55 :=\nident 56 58 hp hp\nnode 47 58 Lean.Parser.Term.letIdDecl 5\nnode 47 58 Lean.Parser.Term.letDecl 1\natom 58 59 ;\nident 60 61 h h\nnode 42 61 Lean.Parser.Term.have 5\ncommand")?[0]
+    let first = s.fvars.len()
+    let expr = elab_term_and_synthesize(mut s,rhs,.Some(p))?
+    assert s.terms.at(expr) is .Let {nondep:true,..}
+    let id = s.fvars.len()-1
+    assert id >= first && s.fvars[id].nondep && s.fvars[id].value == .Some(witness)
+    let h = s.terms.mk(.FVar {id})
+    assert whnf(mut s,h,.SemiReducible)? == h
+    for k in ["Lean.Parser.Term.haveI","Lean.Parser.Term.letI"] {
+        let inline = s.stx_node(s.name(k),term_children(s,rhs),0,0)
+        assert elab_term_and_synthesize(mut s,inline,.Some(p))? == witness
+    }
+}
+
+test "term olean oracle postpones an anonymous constructor until the other operand has a type" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 200000
+        import_module(mut s,[path],s.name("Init.Core"))?
+        parser_prepare_imports(mut s)?
+        let source = "theorem left (p : PProd Nat Nat) : ⟨p.1, p.2⟩ = p := rfl"
+        let .Some((cmd,_)) = parse_command(mut s,source,0)? else { assert false; return }
+        elab_command(mut s,cmd)?
+        let .Some(i) = find_const(mut s,s.name("left"))? else { assert false; return }
+        let .Pi {ty,body,..} = s.terms.at(s.env.consts[i].ty) else { assert false; return }
+        let args = s.terms.args(body)
+        assert args.len() == 3 && args[0] == ty
+        assert s.terms.at(s.terms.head(args[1])) is .Const {name,..} && name == s.name("PProd.mk")
+        assert s.terms_elab.pending.is_empty()
+    }
+}
+
+test "term olean oracle substitutes in a goal whose type was assigned after its creation" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 200000
+        import_module(mut s,[path],s.name("Init.Core"))?
+        parser_prepare_imports(mut s)?
+        let source = "def same (b d : Nat) : Decidable (b = d) :=\n  if h : b = d then by subst h; exact isTrue rfl else isFalse (fun n => h n)"
+        let .Some((cmd,_)) = parse_command(mut s,source,0)? else { assert false; return }
+        elab_command(mut s,cmd)?
+        assert find_const(mut s,s.name("same"))?.is_some()
+    }
+}
+
+test "term olean oracle repeats the operand of a cast while a universe is open" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 400000
+        import_module(mut s,[path],s.name("Init.Core"))?
+        parser_prepare_imports(mut s)?
+        let sig = "{s t : α → Prop} (h : s = t) (f : Sbt (In s) → Nat) (i : Sbt (In t)) : Nat := f ⟨i.val, h ▸ i.prop⟩"
+        for source in ["structure Sbt {α : Sort u} (p : α → Prop) where\n  val : α\n  prop : p val",
+            "def In {α : Type u} (s : α → Prop) (a : α) : Prop := s a","def closed {α : Type u} $sig"] {
+            let .Some((cmd,_)) = parse_command(mut s,source,0)? else { assert false; return }
+            elab_command(mut s,cmd)?
+        }
+        // Lean names the operand in `closed`, where every universe is known.
+        assert term_proof_head(mut s,"closed._proof_1")? is .Lam
+        s.scope.proof_cache = Map.new()
+        let .Some((cmd,_)) = parse_command(mut s,"def pending {α} $sig",0)? else { assert false; return }
+        elab_command(mut s,cmd)?
+        assert term_proof_head(mut s,"pending._proof_1")? is .Const {name,..} && name == s.name("Eq.ndrec")
+    }
+}
+
+test "term olean oracle simplifies a universe maximum only when a parameter is made" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 400000
+        import_module(mut s,[path],s.name("Init.Core"))?
+        parser_prepare_imports(mut s)?
+        // The omitted type is a hole that keeps `max 1 (u+2)` of Subtype, as in Lean's NonemptyType.
+        // The open universe of `made` is assigned after `Eqv`'s levels: levelMVarToParam gives `u_1+1`.
+        for source in ["def kept.{u} := Subtype fun α : Type u => Nonempty α",
+            "structure Eqv (α : Sort u) (β : Sort v) where\n  to : α → β",
+            "def made {α} (p : α → Prop) (x : Eqv { a // p a } Nat) (y : List α) : Nat := 0"] {
+            let .Some((cmd,_)) = parse_command(mut s,source,0)? else { assert false; return }
+            elab_command(mut s,cmd)?
+        }
+        let .Some(k) = find_const(mut s,s.name("kept"))? else { assert false; return }
+        let .Sort {level} = s.terms.at(s.env.consts[k].ty) else { assert false; return }
+        assert s.terms.level_at(level) is .Max
+        let .Some(m) = find_const(mut s,s.name("made"))? else { assert false; return }
+        let .Pi {body:rest,..} = s.terms.at(s.env.consts[m].ty) else { assert false; return }
+        let .Pi {body:tail,..} = s.terms.at(rest) else { assert false; return }
+        let .Pi {ty,..} = s.terms.at(tail) else { assert false; return }
+        let .Const {levels,..} = s.terms.at(s.terms.head(ty)) else { assert false; return }
+        assert s.terms.level_at(s.terms.list_at(levels)[0]) is .Succ
+    }
+}
+
+test "term olean oracle closes a goal with a refl rule of the same file" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 400000
+        import_module(mut s,[path],s.name("Init.Core"))?
+        parser_prepare_imports(mut s)?
+        let use = "{α : Type} {r : α → α → Prop} (a : α) : RT r a a := by rfl"
+        for source in ["inductive RT {α : Type} (r : α → α → Prop) (a : α) : α → Prop\n  | refl : RT r a a",
+            "theorem before $use","attribute [refl] RT.refl","theorem after $use"] {
+            let .Some((cmd,_)) = parse_command(mut s,source,0)? else { assert false; return }
+            let done = try elab_command(mut s,cmd)
+            // Without the attribute there is no rule for the relation.
+            if source.starts_with("theorem before") { assert done is .Err(ElabError.Message {..}) } else { done? }
+        }
+        assert find_const(mut s,s.name("after"))?.is_some()
+    }
+}
+
+test "term olean oracle states and proves the ext theorems of a structure" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 4000000
+        import_module(mut s,[path],s.name("Init"))?
+        parser_prepare_imports(mut s)?
+        let fields = "(h : x.a = y.a ∧ x.c = y.c) : x = y"
+        for source in ["structure A (α : Type) where\n  a : Nat\n  b : a = a","structure B (α : Type) extends A α where\n  c : α"] {
+            let .Some((cmd,_)) = parse_command(mut s,source,0)? else { assert false; return }
+            elab_command(mut s,cmd)?
+        }
+        let strukt = s.name("B")
+        let ext = s.name("B.ext")
+        term_ext_theorem(mut s,strukt,ext,true,0)?
+        term_ext_iff(mut s,ext,s.name("B.ext_iff"),0)?
+        // The proof field `b` gives no hypothesis, and the inherited `a` does.
+        let .Some((cmd,_)) = parse_command(mut s,"theorem use {α : Type} (x y : B α) $fields := B.ext_iff.2 h",0)? else { assert false; return }
+        elab_command(mut s,cmd)?
+        assert find_const(mut s,s.name("use"))?.is_some() && s.env.protected.contains(ext)
+    }
+}
+
+test "term olean oracle synthesizes the instance behind a parent that has no subobject" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 400000
+        import_module(mut s,[path],s.name("Init.Core"))?
+        parser_prepare_imports(mut s)?
+        // `Mx` copies `Bo`, so `Mx.toBo` is a function and no projection. Lean solves the instance of
+        // `same` by search, which finds the way through `Mb`, not the one in the statement.
+        for source in ["class Ze (α : Type) where\n  zero : α","class On (α : Type) where\n  one : α",
+            "class Bo (α : Type) extends Ze α, On α where","class Zp (α : Type) extends Ze α where\n  p : Nat",
+            "class Mx (α : Type) extends Zp α, Bo α where\n  q : Nat","class Ma (α : Type) extends Mx α where",
+            "class Mb (α : Type) extends Mx α where\n  k : Nat","class Rr (α : Type) extends Ma α where",
+            "instance (priority := 2000) Rr.toMb {α : Type} [r : Rr α] : Mb α := { r with k := 0 }",
+            "abbrev viaA (α : Type) [Rr α] : Bo α := Mx.toBo (α := α) (self := Ma.toMx (α := α) (self := Rr.toMa))",
+            "theorem same {α : Type} [Mx α] : @Bo.toOn α _ = @Bo.toOn α _ := rfl",
+            "theorem use {α : Type} [Rr α] : @Bo.toOn α (viaA α) = @Bo.toOn α (viaA α) := same"] {
+            let .Some((cmd,_)) = parse_command(mut s,source,0)? else { assert false; return }
+            elab_command(mut s,cmd)?
+        }
+        let .Some(i) = find_const(mut s,s.name("use"))? else { assert false; return }
+        let .Theorem {value} = s.env.consts[i].kind else { assert false; return }
+        let use = CommandUses {}
+        command_uses(s.terms,mut use,value)?
+        assert use.consts.contains(s.name("Mb.toMx")) && !use.consts.contains(s.name("Ma.toMx"))
+    }
+}
+
+priv fn term_proof_head(mut s: State, name: str) -> Term fails { ElabError } {
+    let .Some(i) = find_const(mut s,s.name(name))? else { fail .Unsupported("missing $name") }
+    let .Theorem {value} = s.env.consts[i].kind else { fail .Unsupported("not a theorem: $name") }
+    let t = value
+    while s.terms.at(t) is .Lam {body,..} { t = body }
+    s.terms.at(s.terms.head(t))
+}
+
+test "term olean oracle unifies an addition whose instance is still unknown" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 200000
+        import_module(mut s,[path],s.name("Init.Core"))?
+        parser_prepare_imports(mut s)?
+        let source = "theorem f2 (n : Nat) (P : Nat → Prop) (h : ∀ (i : HAdd Nat Nat Nat), P (@HAdd.hAdd Nat Nat Nat i n 1)) : P (n + 1) := h _"
+        let .Some((cmd,_)) = parse_command(mut s,source,0)? else { assert false; return }
+        elab_command(mut s,cmd)?
+        assert find_const(mut s,s.name("f2"))?.is_some()
+    }
+}
+
+test "term_dsimp_percent reduces values and proof types and rejects no-op" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        s.fuel = 200000
+        import_module(mut s,[path],s.name("Init.Core"))?
+        parser_prepare_imports(mut s)?
+        let nat = s.terms.mk(.Const { name: s.name("Nat"), levels: 0 })
+        let x = s.push_local(LocalDecl { name: s.name("x"), info: .Default, ty: nat })
+        let u1 = s.terms.level(.Succ { of: 0 })
+        let id_c = s.terms.mk(.Const { name: s.name("id"), levels: s.terms.list([u1]) })
+        let id_x = s.terms.apps(id_c, [nat, x])
+        let eq_ty = match_eq(mut s, nat, id_x, .Some(x))?
+        let h = s.push_local(LocalDecl { name: s.name("h"), info: .Default, ty: eq_ty })
+        let empty = s.stx_node(s.name("null"), [], 0, 0)
+        let opt = s.stx_node(s.name("Lean.Parser.Tactic.optConfig"), [empty], 0, 0)
+        let kind = s.name("Mathlib.Tactic.dsimpPercent")
+        // On a value: `dsimp% (id x)` simplifies to `x`.
+        let val_stx = s.stx_node(kind, [empty, opt, empty, empty, empty, term_ref(mut s, empty, id_x)], 0, 0)
+        let val_out = term_dsimp_percent(mut s, val_stx, .None)?
+        assert val_out == x
+        // On a proof: `dsimp% h` wraps `h` with expected-type hint `x = x`.
+        let pf_stx = s.stx_node(kind, [empty, opt, empty, empty, empty, term_ref(mut s, empty, h)], 0, 0)
+        let pf_out = term_dsimp_percent(mut s, pf_stx, .None)?
+        assert infer_type(mut s, pf_out)? == match_eq(mut s, nat, x, .Some(x))?
+        // No progress fails with a Message error.
+        let noop_stx = s.stx_node(kind, [empty, opt, empty, empty, empty, term_ref(mut s, empty, x)], 0, 0)
+        assert (try term_dsimp_percent(mut s, noop_stx, .None)) is .Err(.Message {..})
+    }
+}

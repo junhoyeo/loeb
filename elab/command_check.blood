@@ -1,0 +1,333 @@
+namespace loeb.elab
+
+priv fn check_position(src: str, pos: u64) -> (u64,u64) {
+    let line = 1u64
+    let col = 1u64
+    for i in 0..std.num.min(pos,src.len()) {
+        let c = src.byte(i)
+        if c == 10 { line += 1; col = 1 } else if c < 128 || c >= 192 { col += 1 }
+    }
+    (line,col)
+}
+
+priv fn check_strict(file: str, source: str, search: Vec<str>, module_name: str, mut pos: u64, mut axioms: Vec<str>, deep: bool = false) -> AxiomReport
+    needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError } {
+    let files = ModuleFiles {}
+    check_module_file(mut files,file,source,search,module_name,mut pos,mut axioms,"",deep,[],false)?
+}
+
+/// Check a file, with the module files that earlier checks opened. With a `save` that is not empty,
+/// write its module files there.
+priv fn check_module_file(mut files: ModuleFiles, file: str, source: str, search: Vec<str>, module_name: str, mut pos: u64, mut axioms: Vec<str>, save: str, deep: bool, options: Vec<(str,str)>, pure: bool = false) -> AxiomReport
+    needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError } {
+    let store = ModuleStore {}
+    store.code.files = std.mem.replace(mut files,ModuleFiles {})
+    let result = try check_module_store(mut store,file,source,search,module_name,mut pos,mut axioms,save,deep,options,pure)
+    files = std.mem.replace(mut store.code.files,ModuleFiles {})
+    result?
+}
+
+/// Check a file borrowing imported modules and arenas from `store`.
+priv fn check_module_store(mut store: ModuleStore, file: str, source: str, search: Vec<str>, module_name: str, mut pos: u64, mut axioms: Vec<str>, save: str, deep: bool, options: Vec<(str,str)>, pure: bool = false) -> AxiomReport
+    needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError } {
+    let s = store_begin(mut store)
+    let result = try check_module_state(mut s,mut store,file,source,search,module_name,mut pos,mut axioms,save,deep,options,pure)
+    store_return(move s,mut store)
+    result?
+}
+
+priv fn check_module_state(mut s: State, mut store: ModuleStore, file: str, source: str, search: Vec<str>, module_name: str, mut pos: u64, mut axioms: Vec<str>, save: str, deep: bool, options: Vec<(str,str)>, pure: bool = false) -> AxiomReport
+    needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError } {
+    s.scope.strict_check = true
+    s.scope.main_module = s.name(module_name)
+    for o in options { s.scope.options.insert(s.name(o.0),o.1.clone()) }
+    s.fuel = 1000000
+    let (imports, at) = parse_header(mut s,source)?
+    pos = parser_space(source,0)?
+    s.scope.module_mode = parser_header_kw(mut s,source,pos,"module")? != pos
+    module_search_path(mut s,search)
+    // Not for a mode that does not trust the imports.
+    s.modules.check_on_read = !deep
+    for name in imports { module_import_mode(mut s,mut store,search,name,!s.scope.module_mode)? }
+    store_accepted(mut s,store)?
+    parser_prepare_imports(mut s)?
+    let index = prepare_known_names(mut s)?
+    command_import_noncomputable(mut s)?
+    store_settle(s,mut store)
+    let rt = file_runtime_new(s,source,file,search,imports)
+    rt.pure_vm = pure || !save.is_empty()
+    let worker: Option<NativeWorker> = .None
+    defer file_runtime_shutdown(mut rt, move worker)
+    defer rt_return_files(mut rt.vm,mut s)
+    let report = check_commands_io(mut rt,mut worker,mut s,mut index,source,at,mut pos,mut axioms,deep)?
+    if !save.is_empty() && !report_has_sorry(report) {
+        projects_publish(mut rt,mut s,save)?
+        if store.keep { store_publish_file(mut s,mut store,s.scope.main_module,save)? }
+    }
+    report
+}
+
+priv fn report_has_sorry(report: AxiomReport) -> bool {
+    for (axiom,_) in report.axioms { if axiom == "sorryAx" { return true } }
+    false
+}
+
+priv fn check_commands(mut s: State, source: str, at: u64, mut pos: u64, mut axioms: Vec<str>) fails { ElabError } {
+    let rt = FileRuntime {source:"",file:"",search:[],imports:[],main_module:s.scope.main_module,blocked:.Some("native check")}
+    check_commands_at(mut rt,mut s,source,at,mut pos,mut axioms)?
+}
+
+priv fn check_commands_at(mut rt: FileRuntime,mut s: State,source: str,at: u64,mut pos: u64,mut axioms: Vec<str>) fails { ElabError } {
+    let b = Bridge.new(loeb.DECLARATION_BUDGET)
+    let offset = at
+    while check_next_command(mut s,source,offset,mut pos)? is .Some((cmd,next)) {
+        let first = s.env.consts.len()
+        let saved = s.terms_elab.clone()
+        elab_command(mut s,cmd)?
+        s.terms_elab = move saved
+        check_admit_command(mut rt,mut s,mut b,cmd,first,mut axioms)?
+        offset = next
+    }
+}
+
+priv fn check_commands_io(mut rt: FileRuntime,mut worker: Option<NativeWorker>,mut s: State,mut index: ModuleIndex,source: str,at: u64,mut pos: u64,mut axioms: Vec<str>,deep: bool) -> AxiomReport
+    needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError } {
+    let b = Bridge.new(loeb.DECLARATION_BUDGET)
+    b.trust_imports = !deep
+    let offset = at
+    let arena_cap = command_arena_cap_from_env()
+    let arena_base = command_arena_usage(s)
+    command_arena_check(s, arena_base, arena_cap)?
+    // The bridge can start again in the middle of a file, so it does not know all of these at the end.
+    let ids: Vec<u64> = []
+    while check_next_command(mut s,source,offset,mut pos)? is .Some((cmd,next)) {
+        let gc_mark = command_gc_mark(s)
+        let uncapped_max = s.max_entries
+        command_arena_apply_limit(mut s, arena_base, arena_cap)?
+        let saved = s.terms_elab.clone()
+        let first = try { command_replay_tactics(mut s,mut b,mut rt,mut worker,cmd)? } catch {
+            e => {
+                if e is .Timeout {
+                    if command_arena_exceeded(s, arena_base, arena_cap) is .Some(why) { fail .Unsupported(why) }
+                    if s.max_entries < uncapped_max && s.entries() > s.max_entries {
+                        fail .Unsupported("elaborator arena memory cap exceeded")
+                    }
+                }
+                fail command_limit_error(s,e)
+            },
+        }
+        s.terms_elab = move saved
+        // The kernel follows private references inside the imported declarations.
+        for i in first..s.env.consts.len() {
+            if !s.env.dropped.contains(i) && !bridge_imported(s,i) { module_prepare_admission(mut s,mut index,i,!deep)? }
+        }
+        check_admit_command(mut rt,mut s,mut b,cmd,first,mut axioms)?
+        for i in first..s.env.consts.len() { if b.admitted.contains(i) && !bridge_imported(s,i) { ids.push(i) } }
+        command_gc_reclaim_capped(mut s, gc_mark, arena_base, arena_cap)?
+        offset = next
+    }
+    if deep { b = bridge_deep(mut s,mut index,ids)? }
+    axiom_report(mut s,mut index,b,ids)?
+}
+
+priv fn check_next_command(mut s: State,source: str,offset: u64,mut pos: u64) -> Option<(u64,u64)> fails { ElabError } {
+    s.start_command()
+    // A check stops at the first failure and undoes nothing.
+    s.env.undo.clear()
+    pos = parser_space(source,offset)?
+    if pos == source.len() { return .None }
+    let .Some((cmd,next)) = parse_command(mut s,source,pos)? else { fail .Unsupported("parser stopped before end of source") }
+    if next <= pos || next > source.len() { fail .Unsupported("invalid parser boundary") }
+    .Some((cmd,next))
+}
+
+priv fn check_admit_command(mut rt: FileRuntime,mut s: State,mut b: Bridge,cmd: u64,first: u64,mut axioms: Vec<str>) fails { ElabError } {
+    let visiting: Set<u64> = Set.new()
+    if s.scope.incomplete_aux is .Some(what) { fail .Unsupported(what.clone()) }
+    let ids: Vec<u64> = []
+    for i in first..s.env.consts.len() {
+        let c = s.env.consts[i]
+        if bridge_imported(s,i) || s.env.dropped.contains(i) { continue }
+        if command_is_unsafe_rec(s,c) { ids.push(i); continue }
+        command_admit_tree(mut b,mut s,i,mut visiting)?
+        if rt.blocked.is_none() && s.env.consts[i].name != 0 { ids.push(i) }
+        if s.env.consts[i].kind is .Axiom { axioms.push(s.names.show(s.env.consts[i].name)) }
+    }
+    let generated: Vec<u64> = []
+    command_run_generators(mut s,mut b,mut generated)
+    for i in generated { if s.env.consts[i].kind is .Axiom { axioms.push(s.names.show(s.env.consts[i].name)) } }
+    for m in s.scope.missing_generated {
+        fail .Unsupported("missing ${m.name ?? m.attribute} for ${m.declaration}: ${m.status}")
+    }
+    if s.env.by_name.get_cloned(s.name("sorryAx")) is .Some(id) && b.admitted.contains(id) { fail .Message { text:"proof depends on sorryAx",pos:0 } }
+    if rt.blocked.is_some() { return }
+    if generated.is_empty() { file_runtime_accept_parts(mut rt,s,b,cmd,command_parts(s,cmd,ids)); return }
+    ids.append_move(move generated)
+    file_runtime_accept(mut rt,s,b,cmd,ids)
+}
+
+pub fn check_file_command(args: Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError, std.Malformed } {
+    if args.len() > 1 && args[1] == "--one" { return check_step(args.slice(2,args.len()))? }
+    let search: Vec<str> = []
+    let targets: Vec<str> = []
+    let width = std.os.cpu_count()
+    let limited = true
+    let js = ProjectsJobs {}
+    let i = 1u64
+    while i < args.len() {
+        if args[i] == "--old" { js.old = true; i += 1; continue }
+        if args[i] == "--deep" { js.recheck = true; i += 1; continue }
+        if args[i] == "--pure" { js.pure = true; i += 1; continue }
+        if args[i] != "--search" && args[i] != "-j" && args[i] != "-D" { targets.push(args[i].clone()); i += 1; continue }
+        let value = args.get_cloned(i+1) ?? ""
+        if args[i] == "-j" {
+            width = std.num.parse_u64(value) ?? 0
+            if width == 0 { std.sys.Stdio.eprintln("expected -j N with N > 0"); return 2 }
+            limited = false
+        } else if args[i] == "-D" {
+            let .Some(o) = check_option(value) else { std.sys.Stdio.eprintln("not supported yet: option $value"); return 3 }
+            js.options.push(o)
+        } else {
+            if value.is_empty() { std.sys.Stdio.eprintln("expected --search DIR"); return 2 }
+            search.push(value)
+        }
+        i += 2
+    }
+    if targets.is_empty() { std.sys.Stdio.eprintln("usage: loeb check (FILE.lean | DIR)... [-j N] [--old] [--deep] [--pure] [-D NAME=VALUE]... [--search DIR]..."); return 2 }
+    for target in targets {
+        if !std.sys.Fs.exists(target)? { std.sys.Stdio.eprintln("no such file or folder: $target"); return 2 }
+        projects_target(mut js,search,target) catch {
+            CheckProjectError.Unsupported(what) => { std.sys.Stdio.eprintln("not supported yet: $what at 1:1"); return 3 },
+            _ => ?,
+        }
+    }
+    let code = 0u8
+    for job in js.jobs { code = projects_worse(code,projects_run(job,width,limited)?) }
+    code
+}
+
+/// An option of Lean for every file, as in `lean -D`. Löb accepts only those that it follows.
+priv fn check_option(text: str) -> Option<(str,str)> {
+    let at = text.find("=") ?? (return .None)
+    let name = text[0..at].clone()
+    let value = text[at+1..text.len()].clone()
+    let boolean = value == "true" || value == "false"
+    let number = value.len() > 0 && value.len() < 10 && memory_number(value) is .Some(n) && "$n" == value
+    let good = match name {
+        "autoImplicit" |
+        "relaxedAutoImplicit" |
+        "backward.defeqAttrib.useBackward" |
+        "backward.dsimp.instances" |
+        "backward.inferInstanceAs.wrap" |
+        "backward.inferInstanceAs.wrap.data" |
+        "backward.inferInstanceAs.wrap.instances" |
+        "backward.inferInstanceAs.wrap.reuseSubInstances" |
+        "backward.isDefEq.implicitBump" |
+        "backward.isDefEq.lazyProjDelta" |
+        "backward.isDefEq.respectTransparency" |
+        "backward.isDefEq.respectTransparency.types" |
+        "backward.isDefEq.respectTransparency.instanceSearchTypes" |
+        "backward.linearNoConfusionType" |
+        "backward.match.sparseCases" |
+        "backward.privateInPublic" |
+        "backward.proofsInPublic" |
+        "backward.whnf.reducibleClassField" |
+        "bootstrap.genMatcherCode" |
+        "bootstrap.inductiveCheckResultingUniverse" |
+        "checkBinderAnnotations" |
+        "cleanup.letToHave" |
+        "debug.rawDecreasingByGoal" |
+        "debugAssertions" |
+        "Elab.async" |
+        "genCtorIdx" |
+        "genInjectivity" |
+        "genSizeOf" |
+        "genSizeOfSpec" |
+        "inductive.autoPromoteIndices" |
+        "match.ignoreUnusedAlts" |
+        "quotPrecheck" |
+        "quotPrecheck.allowSectionVars" |
+        "simprocs" |
+        "smartUnfolding" |
+        "tactic.skipAssignedInstances" |
+        "wf.preprocess" => boolean,
+        // Enabling Verso docstrings requires docstring role validation that strict check does not do.
+        "doc.verso" | "doc.verso.module" => value == "false",
+        // Legacy modes are rejected during elaboration (`do.blood`, `tactic_split.blood`).
+        "backward.do.legacy" => value == "false",
+        "backward.split" => value == "true",
+        "maxSynthPendingDepth" |
+        "maxHeartbeats" |
+        "synthInstance.maxHeartbeats" |
+        "synthInstance.maxSize" |
+        "maxUniverseOffset" |
+        "exponentiation.threshold" |
+        "deriving.beq.linear_construction_threshold" |
+        "deriving.ord.linear_construction_threshold" => number,
+        _ => false,
+    }
+    if good { .Some((move name,move value)) } else { .None }
+}
+
+/// Check one file and report the result under the name `file`.
+priv fn check_one(file: str, absolute: str, roots: Vec<str>, mod: str, save: str, deep: bool, options: Vec<(str,str)>, pure: bool = false) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError } {
+    let store = ModuleStore {}
+    check_one_store(mut store,file,absolute,roots,mod,save,deep,options,pure)?
+}
+
+priv fn check_one_store(mut store: ModuleStore, file: str, absolute: str, roots: Vec<str>, mod: str, save: str, deep: bool, options: Vec<(str,str)>, pure: bool = false) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { std.sys.IoError } {
+    let source = std.sys.Fs.read_text(absolute) catch {
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("$file:1:1: invalid UTF-8"); return 1 },
+        _ => ?,
+    }
+    let pos = 0u64
+    let axioms: Vec<str> = []
+    let result = try check_module_store(mut store,absolute,source,roots,mod,mut pos,mut axioms,save,deep,options,pure)
+    if result is .Err(reason) {
+        let (code,why,at) = check_failure(reason,pos)
+        let (l,c) = check_position(source,at)
+        std.sys.Stdio.eprintln(if code == 1 { "$file:$l:$c: $why" } else { "$file: not supported yet: $why at $l:$c" })
+        return code
+    }
+    let .Ok(report) = result else { return 1 }
+    check_print_axioms(file,report,deep)?
+}
+
+/// The exit status, the reason and the position of a failure in the command at `pos`.
+priv fn check_failure(e: ElabError,pos: u64) -> (u8,str,u64) {
+    match e {
+        .Message { text,pos:offset } => (1,text.clone(),if offset == 0 { pos } else { offset }),
+        // With these errors the kernel did not come to a verdict.
+        .Kernel { error: .OutOfFuel | .BadTerm | .UnknownConstant,name } => (3,"kernel check of $name",pos),
+        .Kernel { error,name } => (1,"rejected by the kernel: $name: $error",pos),
+        .Unsupported(what) => (3,what.clone(),pos),
+        .Postpone => (3,"postponed elaboration",pos),
+        .Timeout => (3,"heartbeat limit",pos),
+        .Depth => (3,"maximum recursion depth",pos),
+    }
+}
+
+priv fn check_unchecked(report: AxiomReport) -> str {
+    let out: Vec<str> = []
+    for (n,one,many) in [(report.theorems,"theorem","theorems"),(report.definitions,"definition","definitions"),
+        (report.opaques,"opaque constant","opaque constants"),(report.inductives,"inductive type","inductive types"),
+        (report.quotients,"quotient constant","quotient constants")] { if n != 0 { out.push("$n ${if n == 1 { one } else { many }}") } }
+    std.text.join(out,", ")
+}
+
+/// The exit status: a file with `sorryAx` anywhere below it is not checked.
+priv fn check_print_axioms(file: str,report: AxiomReport,deep: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !report.axioms.is_empty() { std.sys.Stdio.write_out("axioms: ${std.text.join([a.0.clone() for a in report.axioms],", ")}\n")? }
+    let sorry = false
+    for (axiom,users) in report.axioms {
+        if axiom == "sorryAx" {
+            sorry = true
+            std.sys.Stdio.eprintln("$file:1:1: depends on sorryAx: ${std.text.join(users,", ")}")
+        } else if !users.is_empty() { std.sys.Stdio.write_out("$axiom is used by: ${std.text.join(users,", ")}\n")? }
+    }
+    let unchecked = check_unchecked(report)
+    if unchecked != "" { std.sys.Stdio.write_out("imported and not checked again: $unchecked${if deep { "" } else { " (--deep checks them)" }}\n")? }
+    if sorry { return 1 }
+    std.sys.Stdio.write_out("checked: $file\n")?
+    0
+}

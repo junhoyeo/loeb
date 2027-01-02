@@ -11,6 +11,11 @@ give the counts per class and per mutation kind.
     python3 bench/differential/fuzz.py --loeb .build/loeb --corpus DIR --out DIR --seed 1 \
         --mutants-per-bundle 20
 
+(c) `levels` needs no corpus: it generates bundles that exercise every use of a universe level
+(levels.py) and compares the two verdicts in the same way.
+
+    python3 bench/differential/fuzz.py levels --loeb .build/loeb --out DIR --seed 1 --cases 5000
+
 Lean runs through Replay.lean (next to this file) with `elan run`, one process per manifest
 chunk; a Lean timeout or crash is an infrastructure error, never agreement.
 """
@@ -26,6 +31,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+import levels
 
 HERE = Path(__file__).resolve().parent
 
@@ -631,14 +638,23 @@ def print_table(title, header, rows):
         print("  " + "  ".join(str(x).rjust(w) for x, w in zip(row, widths)))
 
 
+CLASSES = ["both-accept", "both-reject", "LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT", "crash"]
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    by_levels = argv[:1] == ["levels"]
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    if by_levels:
+        ap.add_argument("mode", choices=["levels"])
+        ap.add_argument("--cases", type=int, default=5000, help="number of generated bundles")
+    else:
+        ap.add_argument("--corpus", required=True, type=Path, help="directory of *.proof bundles")
+        ap.add_argument("--mutants-per-bundle", type=int, default=20)
+        ap.add_argument("--limit", type=int, default=0, help="only the first N bundles (0 = all)")
     ap.add_argument("--loeb", required=True, help="Löb checker binary (`loeb import FILE`)")
-    ap.add_argument("--corpus", required=True, type=Path, help="directory of *.proof bundles")
     ap.add_argument("--out", required=True, type=Path, help="output directory")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--mutants-per-bundle", type=int, default=20)
-    ap.add_argument("--limit", type=int, default=0, help="only the first N bundles (0 = all)")
     ap.add_argument("--replay", type=Path, default=HERE / "Replay.lean")
     ap.add_argument("--lean-toolchain", default="leanprover/lean4:v4.35.0")
     ap.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 4), help="parallel Löb processes")
@@ -650,23 +666,19 @@ def main(argv=None):
     args.out.mkdir(parents=True, exist_ok=True)
     loeb = str(Path(args.loeb).resolve())
     cmd = lean_cmd(args.lean_toolchain, args.replay)
-    classes = ["both-accept", "both-reject", "LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT", "crash"]
     t_start = time.time()
 
     try:
-        return run(args, loeb, cmd, classes, t_start)
+        return (run_levels if by_levels else run)(args, loeb, cmd, t_start)
     except HarnessError as e:
         print(f"INFRASTRUCTURE ERROR: {e}", file=sys.stderr)
         return 3
 
 
-def run(args, loeb, cmd, classes, t_start):
-    mut_dir, tmp = args.out / "mutants", args.out / "tmp"
-    mut_dir.mkdir(exist_ok=True)
-    tmp.mkdir(exist_ok=True)
-    # ---- self-test: both checkers on hand-written bundles with known verdicts
+def run_selftest(cases, args, loeb, cmd, tmp):
+    """Both checkers on hand-written bundles with known verdicts."""
     st_paths = []
-    for n, (_, text, _) in enumerate(SELFTEST):
+    for n, (_, text, _) in enumerate(cases):
         p = tmp / f"selftest-{n:02d}.proof"
         p.write_text(text)
         st_paths.append(p)
@@ -674,13 +686,27 @@ def run(args, loeb, cmd, classes, t_start):
         st_loeb = dict(zip(st_paths, ex.map(lambda p: run_loeb(loeb, p, args.loeb_timeout), st_paths)))
     st_lean, st_infra = run_lean(cmd, st_paths, tmp, args.lean_timeout, 1)
     selftest = []
-    for (title, _, expected), p in zip(SELFTEST, st_paths):
+    for (title, _, expected), p in zip(cases, st_paths):
         l, ln = st_loeb[p], st_lean.get(str(p))
         want = {"accepted": "accepted", "rejected": "rejected"}[expected]
         ok = l["status"] == want and ln is not None and (
             ln["verdict"] == "accepted" if expected == "accepted" else ln["verdict"] in ("rejected", "malformed"))
         selftest.append({"case": title, "expected": expected, "loeb": l, "lean": ln, "ok": ok})
     st_fail = [s for s in selftest if not s["ok"]]
+    print(f"self-test: {len(selftest) - len(st_fail)}/{len(selftest)} cases match the expected verdict in both checkers"
+          + ("" if not st_fail else "  <-- HARNESS OR KERNEL PROBLEM"))
+    for s in st_fail:
+        print(f"  self-test FAIL {s['case']!r}: expected {s['expected']}, loeb={s['loeb']}, lean={s['lean']}")
+    return selftest, st_fail, [{"stage": "selftest", **x} for x in st_infra]
+
+
+def run(args, loeb, cmd, t_start):
+    classes = CLASSES
+    mut_dir, tmp = args.out / "mutants", args.out / "tmp"
+    mut_dir.mkdir(exist_ok=True)
+    tmp.mkdir(exist_ok=True)
+    print(f"Löb vs Lean {args.lean_toolchain}: differential fuzz, seed {args.seed}, {args.mutants_per_bundle} mutants/bundle")
+    selftest, st_fail, st_infra = run_selftest(SELFTEST, args, loeb, cmd, tmp)
 
     # ---- (a) corpus
     corpus_paths = sorted(args.corpus.glob("*.proof"))
@@ -695,13 +721,8 @@ def run(args, loeb, cmd, classes, t_start):
         l, ln = par_loeb[p], par_lean.get(str(p))
         cls = "infra" if ln is None else ("malformed" if ln["verdict"] == "malformed" else classify(l, ln))
         parents[p.name] = {"path": str(p), "loeb": l, "lean": ln, "class": cls}
-    print(f"Löb vs Lean {args.lean_toolchain}: differential fuzz, seed {args.seed}, {args.mutants_per_bundle} mutants/bundle")
     pc = collections.Counter(v["class"] for v in parents.values())
-    print(f"self-test: {len(selftest) - len(st_fail)}/{len(selftest)} cases match the expected verdict in both checkers"
-          + ("" if not st_fail else "  <-- HARNESS OR KERNEL PROBLEM"))
     print(f"corpus: {len(parents)} bundles: " + ", ".join(f"{k} {pc.get(k, 0)}" for k in classes))
-    for s in st_fail:
-        print(f"  self-test FAIL {s['case']!r}: expected {s['expected']}, loeb={s['loeb']}, lean={s['lean']}")
     for n, v in parents.items():
         if v["class"] != "both-accept":
             print(f"  corpus DISAGREEMENT {n}: {v}")
@@ -720,7 +741,7 @@ def run(args, loeb, cmd, classes, t_start):
         loeb_res = dict(zip([m["path"] for m in mutants],
                             ex.map(lambda m: run_loeb(loeb, m["path"], args.loeb_timeout), mutants)))
     lean_res, lean_infra = run_lean(cmd, [m["path"] for m in mutants], tmp, args.lean_timeout, args.lean_procs)
-    infra = [{"stage": "corpus", **x} for x in par_infra] + [{"stage": "selftest", **x} for x in st_infra] + lean_infra
+    infra = [{"stage": "corpus", **x} for x in par_infra] + st_infra + lean_infra
     for m in mutants:
         m["loeb"] = loeb_res[m["path"]]
         m["lean"] = lean_res.get(m["path"])
@@ -784,6 +805,60 @@ def run(args, loeb, cmd, classes, t_start):
     unchecked = [m for m in mutants if m["class"] == "infra"]
     different = loeb_only or report["lean_only_accept"] or corpus_bad
     return 2 if (different or st_fail or crashes or infra or unchecked) else 0
+
+
+def run_levels(args, loeb, cmd, t_start):
+    case_dir, tmp = args.out / "levels", args.out / "tmp"
+    case_dir.mkdir(exist_ok=True)
+    tmp.mkdir(exist_ok=True)
+    print(f"Löb vs Lean {args.lean_toolchain}: universe levels, seed {args.seed}, {args.cases} cases")
+    selftest, st_fail, infra = run_selftest(levels.SELFTEST, args, loeb, cmd, tmp)
+
+    cases = []
+    for n, (family, group, text) in enumerate(levels.generate(args.seed, args.cases)):
+        path = case_dir / f"{n:05d}-{family}.proof"
+        path.write_text(text)
+        cases.append({"path": str(path), "family": family, "group": group})
+    paths = [c["path"] for c in cases]
+    with cf.ThreadPoolExecutor(args.workers) as ex:
+        loeb_res = list(ex.map(lambda p: run_loeb(loeb, p, args.loeb_timeout), paths))
+    lean_res, lean_infra = run_lean(cmd, paths, tmp, args.lean_timeout, args.lean_procs)
+    infra += lean_infra
+    by_family = {family: collections.Counter() for family, _, _ in levels.FAMILIES}
+    orders = collections.defaultdict(set)
+    for c, res in zip(cases, loeb_res):
+        c["loeb"], c["lean"] = res, lean_res.get(c["path"])
+        c["class"] = "infra" if c["lean"] is None else classify(res, c["lean"])
+        by_family[c["family"]][c["class"]] += 1
+        if c["family"] == "order" and c["lean"]:
+            orders[c["group"]].add(c["lean"]["verdict"])
+    # `numbers` breaks the format on purpose; a broken bundle elsewhere is a fault of the generator.
+    invalid = [c for c in cases if c["lean"] and (
+        c["class"] == "both-accept" if c["family"] == "numbers" else c["lean"]["verdict"] == "malformed")]
+
+    print_table("by family", ["family"] + CLASSES + ["infra", "total"],
+                [[f, *(n[c] for c in CLASSES), n["infra"], n.total()] for f, n in by_family.items()])
+    print(f"order: Lean's verdict depends on the numbering for {sum(len(v) > 1 for v in orders.values())} "
+          f"of {len(orders)} pairs of levels")
+    different = [c for c in cases if c["class"] in ("LOEB-ONLY-ACCEPT", "LEAN-ONLY-ACCEPT", "crash")]
+    shown = collections.Counter()
+    for c in different:
+        key = (c["family"], c["class"])
+        shown[key] += 1
+        if shown[key] <= 3:
+            print(f"  {c['class']} {c['path']}: loeb={c['loeb']} lean={c['lean']}")
+    if len(different) > sum(min(n, 3) for n in shown.values()):
+        print(f"  three for each family and class; report.json lists all {len(different)}")
+    for c in invalid:
+        print(f"  INVALID CASE {c['path']}: loeb={c['loeb']} lean={c['lean']}")
+    for x in infra:
+        print(f"  infra {x}")
+    print(f"elapsed {time.time() - t_start:.1f}s; report: {args.out / 'report.json'}")
+    report = {"mode": "levels", "seed": args.seed, "cases": len(cases), "loeb": loeb,
+              "lean_toolchain": args.lean_toolchain, "replay": str(args.replay), "selftest": selftest,
+              "by_family": by_family, "invalid": invalid, "infra": infra, "records": cases}
+    (args.out / "report.json").write_text(json.dumps(report, indent=1) + "\n")
+    return 2 if (different or st_fail or infra or invalid or len(cases) != args.cases) else 0
 
 
 if __name__ == "__main__":

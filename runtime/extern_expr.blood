@@ -1,0 +1,192 @@
+namespace loeb.rt
+
+// Transformations borrow their input and produce one owned result. Cached
+// results also own one reference, including the unchanged subtrees they reuse.
+priv struct ExprWalk {
+    op: u64, start: u64 = 0, amount: u64 = 0, subst: Vec<Value> = [],
+    memo: Map<(u64,u64),Value> = Map.new(),
+}
+
+priv fn expr_copy(mut vm: Vm,x: Value) -> Value fails { RtError } { vm.inc(x,1)?; x }
+
+/// Lean's computed field `Expr.data`.
+@inline
+priv fn expr_data(vm: Vm,e: Value) -> u64 fails { RtError } {
+    if e is .Ref { id } {
+        let off = pool_off(id)
+        if off < vm.pool.len() {
+            let h = vm.pool[off]
+            if (h & 0xffff_ffff) != 0 && ((h >> 32) & 0xff) >= 8 { return vm.pool[off + 1 + ((h >> 48) & 0xff)] }
+        }
+        if id < vm.heap.len() && vm.heap[id].obj is .Ctor { scalars, .. } && scalars.len() >= 8 { return std.bytes.load_u64_le(scalars,0) }
+    }
+    vm.scalar(e,vm.arity(e)?,0,8)?
+}
+
+/// `Expr.mkData` with the flags at their places in `flags`, or `.None` when Lean panics.
+priv fn expr_make_data(hash: u64,range: u64,depth: u64,flags: u64) -> Option<u64> {
+    if range > 1048575 { return .None }
+    .Some((hash & 0xffffffff) | (std.num.min(depth,255) << 32) | (flags & (15u64 << 40)) | (range << 44))
+}
+
+/// The computed field of an expression with the constructor `tag`, as in Lean/Expr.lean.
+priv fn expr_new_data(vm: Vm,tag: u64,args: [Value]) -> Option<u64> fails { RtError } {
+    let low = 0xffffffffu64
+    match tag {
+        0 => {
+            let .Tagged { n } = args[0] else { return .None }
+            if n > 1048575 { return .None }
+            expr_make_data(extern_hash_mix(7,n),n+1,0,0)
+        },
+        5 => {
+            let a = expr_data(vm,args[0])?
+            let b = expr_data(vm,args[1])?
+            expr_make_data(extern_hash_mix(a,b),std.num.max(a >> 44,b >> 44),1+std.num.max((a >> 32) & 255,(b >> 32) & 255),a|b)
+        },
+        6 | 7 => {
+            let a = expr_data(vm,args[1])?
+            let b = expr_data(vm,args[2])?
+            let d = 1+std.num.max((a >> 32) & 255,(b >> 32) & 255)
+            let range = std.num.max(a >> 44,std.num.max(b >> 44,1)-1)
+            expr_make_data(extern_hash_mix(d,extern_hash_mix(a & low,b & low)),range,d,a|b)
+        },
+        8 => {
+            let a = expr_data(vm,args[1])?
+            let v = expr_data(vm,args[2])?
+            let b = expr_data(vm,args[3])?
+            let d = 1+std.num.max(std.num.max((a >> 32) & 255,(v >> 32) & 255),(b >> 32) & 255)
+            let range = std.num.max(std.num.max(a >> 44,v >> 44),std.num.max(b >> 44,1)-1)
+            expr_make_data(extern_hash_mix(d,extern_hash_mix(a & low,extern_hash_mix(v & low,b & low))),range,d,a|v|b)
+        },
+        10 => {
+            let a = expr_data(vm,args[1])?
+            let d = 1+((a >> 32) & 255)
+            expr_make_data(extern_hash_mix(d,a & low),a >> 44,d,a)
+        },
+        11 => {
+            let .Tagged { n } = args[1] else { return .None }
+            let a = expr_data(vm,args[2])?
+            let d = 1+((a >> 32) & 255)
+            let name = if args[0] is .Tagged { .. } { 1723u64 } else { vm.scalar(args[0],2,0,8)? }
+            expr_make_data(extern_hash_mix(d,extern_hash_mix(name,extern_hash_mix(n,a & low))),a >> 44,d,a)
+        },
+        _ => .None,
+    }
+}
+
+/// Lean's constructor of `Expr` with its computed field. The arguments are owned; a binder and a `let`
+/// have their scalar last.
+priv fn expr_smart(mut vm: Vm,tag: u64,move args: Vec<Value>) -> Value fails { RtError } {
+    if expr_new_data(vm,tag,args)? is .Some(data) {
+        if tag == 0 { return pool_expr_1(mut vm, 0, aot_obj(args[0])?, data) }
+        if tag == 5 || tag == 10 { return pool_expr_2(mut vm, tag, aot_obj(args[0])?, aot_obj(args[1])?, data) }
+        if tag == 11 { return pool_expr_3(mut vm, 11, aot_obj(args[0])?, aot_obj(args[1])?, aot_obj(args[2])?, data, .None) }
+        if tag == 6 || tag == 7 {
+            let .Bits { bits } = args[3] else { fail .Panic }
+            return pool_expr_3(mut vm, tag, aot_obj(args[0])?, aot_obj(args[1])?, aot_obj(args[2])?, data, .Some(bits))
+        }
+        if tag == 8 {
+            let .Bits { bits } = args[4] else { fail .Panic }
+            return pool_expr_4_b(mut vm, 8, aot_obj(args[0])?, aot_obj(args[1])?, aot_obj(args[2])?, aot_obj(args[3])?, data, bits)
+        }
+    }
+    let ctor = match tag {
+        0 => "bvar", 5 => "app", 6 => "lam", 7 => "forallE", 8 => "letE",
+        10 => "mdata", 11 => "proj", _ => fail .Panic,
+    }
+    vm.call(vm.ir.names.of("Lean.Expr.${ctor}._override"),move args)?
+}
+
+priv fn expr_walk(mut vm: Vm,mut w: ExprWalk,e: Value,depth: u64) -> Value fails { RtError } {
+    let id = vm.object_id(e)?
+    if w.memo.get_cloned((id,depth)) is .Some(r) { return expr_copy(mut vm,r)? }
+    if vm.fuel == 0 || depth > 4096 { fail .Timeout }
+    vm.fuel -= 1
+    let nfields = vm.arity(e)?
+    let tag = vm.tag(e)?
+    let data = vm.scalar(e,nfields,0,8)?
+    let abstracting = w.op == 5
+    if abstracting {
+        if (data >> 40) & 7 == 0 { return expr_copy(mut vm,e)? }
+    } else if w.start >= (data >> 44) || depth >= (data >> 44)-w.start {
+        return expr_copy(mut vm,e)?
+    }
+    let r = if tag == 0 && !abstracting {
+        let idx = extern_index(vm.field(e,0)?)
+        let offset = depth + w.start
+        if idx < offset { expr_copy(mut vm,e)? } else if w.op == 3 || w.op == 4 {
+            let j = if w.op == 3 {idx+w.amount} else {idx-w.amount}
+            expr_smart(mut vm,0,[.Tagged(j)])?
+        } else if idx-offset >= w.subst.len() {
+            expr_smart(mut vm,0,[.Tagged(idx-w.subst.len())])?
+        } else {
+            let k = idx-offset
+            let v = w.subst[if w.op == 2 {w.subst.len()-1-k} else {k}]
+            if depth == 0 { expr_copy(mut vm,v)? } else {
+                let lift = ExprWalk { op: 3,amount: depth }
+                let q = expr_walk(mut vm,mut lift,v,0)?
+                for x in lift.memo.values_view() { vm.dec(x,1)? }
+                q
+            }
+        }
+    } else if abstracting && (tag == 1 || tag == 2) {
+        let j = w.subst.len()
+        let found: Option<u64> = .None
+        while j > 0 {
+            j -= 1
+            let x = w.subst[j]
+            if vm.tag(x)? == tag && extern_name_eq(vm,vm.field(x,0)?,vm.field(e,0)?)? {
+                found = .Some(depth+w.subst.len()-1-j); break
+            }
+        }
+        if found is .Some(idx) { expr_smart(mut vm,0,[.Tagged(idx)])? } else { expr_copy(mut vm,e)? }
+    } else if tag == 5 || tag == 6 || tag == 7 || tag == 8 || tag == 10 || tag == 11 {
+        let args: Vec<Value> = []
+        let changed = false
+        for j in 0..nfields {
+            let child = vm.field(e,j)?
+            let expr = tag == 5 || (tag >= 6 && tag <= 8 && j > 0) || (tag==10 && j==1) || (tag==11 && j==2)
+            let body = (tag==6 || tag==7 || tag==8) && j+1 == nfields
+            let v = if expr { expr_walk(mut vm,mut w,child,depth+(if body {1u64} else {0u64}))? }
+                    else { expr_copy(mut vm,child)? }
+            changed = changed || v != child
+            args.push(v)
+        }
+        if !changed {
+            for v in args { vm.dec(v,1)? }
+            expr_copy(mut vm,e)?
+        } else {
+            if tag==6 || tag==7 || tag==8 { args.push(.Bits(vm.scalar(e,nfields,8,1)?)) }
+            expr_smart(mut vm,tag,move args)?
+        }
+    } else { expr_copy(mut vm,e)? }
+    w.memo.insert((id,depth),expr_copy(mut vm,r)?)
+    r
+}
+
+priv fn extern_expr_walk(mut vm: Vm,op: u64,args: [Value]) -> Value fails { RtError } {
+    let count = match op { 0 | 1 | 2 | 5 => 2u64, 3 | 4 | 6 => 3, _ => 4 }
+    if args.len() != count { fail .Panic }
+    let w = ExprWalk { op }
+    if op == 3 || op == 4 {
+        let s = extern_index(args[1])
+        let d = extern_index(args[2])
+        if s == std.u64.MAX || d == std.u64.MAX || d == 0 || (op==4 && s<d) { return expr_copy(mut vm,args[0])? }
+        // Reference narrows both scalar Nats to unsigned before walking.
+        w.start = s.to_u32().to_u64()
+        w.amount = d.to_u32().to_u64()
+        if op==4 && w.start < w.amount { fail .Panic }
+    } else if op == 0 { w.subst.push(args[1]) }
+    else {
+        let items = vm.items(args[count-1])?
+        let start = if count==4 {extern_index(args[1])} else {0}
+        let end = if count==4 {extern_index(args[2])} else if op==6 {std.num.min(extern_index(args[1]),items.len())} else {items.len()}
+        if start > end || end > items.len() { fail .Panic }
+        if start==end { return expr_copy(mut vm,args[0])? }
+        w.subst = items.slice(start,end)
+        w.op = if op==6 {5} else if op==7 {1} else if op==8 {2} else {op}
+    }
+    let r = expr_walk(mut vm,mut w,args[0],0)?
+    for x in w.memo.values_view() { vm.dec(x,1)? }
+    r
+}

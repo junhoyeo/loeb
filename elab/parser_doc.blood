@@ -1,0 +1,703 @@
+namespace loeb.elab
+
+// Lean.Doc.Parser. A function returns .None when its construct does not start
+// here; the position is then unchanged. Every error after input was consumed, and
+// every error that Lean recovers from, makes versoCommentBody replace the whole
+// comment by a parseFailure node, so those only set `bad`.
+@derive(Copy)
+priv struct ParserDoc { pos: u64, stop: u64, bad: bool = false, base: i64, line: u64 = 0, col: i64 = 0 }
+
+@derive(Copy)
+priv struct ParserDocCtx { indent: i64 = 0, fence: u64 = 0, list: u8 = 0, column: i64 = 0 }
+
+@derive(Copy)
+priv struct ParserDocInline { newlines: bool = true, bold: Option<u64> = .None, emph: Option<u64> = .None, link: bool = false }
+
+priv fn ParserDoc.at(d: ParserDoc, src: str, i: u64) -> u8 { if i < d.stop { src.byte(i) } else { 0 } }
+priv fn ParserDoc.here(d: ParserDoc, src: str) -> u8 { d.at(src,d.pos) }
+priv fn ParserDoc.column(d: ParserDoc, src: str) -> i64 { parser_column(src,d.pos) }
+priv fn ParserDoc.ended(d: ParserDoc) -> bool { d.pos >= d.stop }
+
+priv fn ParserDoc.step(mut d: ParserDoc, src: str) {
+    d.pos += 1
+    while d.pos < d.stop && src.byte(d.pos) >= 128 && src.byte(d.pos) < 192 { d.pos += 1 }
+}
+
+priv fn ParserDoc.run(mut d: ParserDoc, src: str, b: u8) -> u64 {
+    let start = d.pos
+    while d.here(src) == b { d.pos += 1 }
+    d.pos - start
+}
+
+priv fn ParserDoc.eat(mut d: ParserDoc, src: str, text: str) -> bool {
+    if d.pos+text.len() > d.stop { return false }
+    for i in 0..text.len() { if src.byte(d.pos+i) != text.byte(i) { return false } }
+    d.pos += text.len()
+    true
+}
+
+priv fn ParserDoc.line_end(mut d: ParserDoc, src: str) -> bool {
+    if d.ended() { return true }
+    d.eat(src,"\n")
+}
+
+priv fn ParserDoc.blanks(mut d: ParserDoc, src: str) {
+    loop {
+        let start = d.pos
+        let _ = d.run(src,32)
+        if d.here(src) != 10 || d.ended() { d.pos = start; break }
+        d.pos += 1
+    }
+}
+
+priv fn parser_doc_line(src: str, pos: u64) -> u64 {
+    let i = pos
+    while i > 0 && src.byte(i-1) != 10 { i -= 1 }
+    i
+}
+
+priv fn ParserDoc.bol(d: ParserDoc, src: str) -> bool {
+    let col = d.column(src)
+    col <= d.base || (parser_doc_line(src,d.pos) == d.line && col <= d.col)
+}
+
+priv fn parser_doc_atom(mut s: State, text: str, start: u64, end: u64) -> u64 {
+    s.stx.push(SyntaxNode {node:.Atom(text.clone()),start,end})
+    s.stx.len()-1
+}
+
+priv fn parser_doc_mark(mut s: State, d: ParserDoc, text: str) -> u64 { parser_doc_atom(mut s,text,d.pos,d.pos) }
+priv fn parser_doc_raw(mut s: State, src: str, start: u64, end: u64) -> u64 { parser_doc_atom(mut s,src[start..end].clone(),start,end) }
+
+/// String.quote: other control characters become two lower-case hexadecimal digits.
+priv fn parser_doc_quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        match b {
+            10 => out.push_str("\\n"), 9 => out.push_str("\\t"), 92 => out.push_str("\\\\"), 34 => out.push_str("\\\""),
+            _ => if b < 32 || b == 127 {
+                out.push_str("\\x")
+                out.push_byte("0123456789abcdef".byte((b/16).to_u64()))
+                out.push_byte("0123456789abcdef".byte((b%16).to_u64()))
+            } else { out.push_byte(b) },
+        }
+    }
+    out.push_byte(34)
+    out.to_str() ?? ""
+}
+
+priv fn parser_doc_string(mut s: State, text: str, start: u64, end: u64) -> u64 {
+    parser_mnode(mut s,"str",[parser_doc_atom(mut s,parser_doc_quote(text),start,end)])
+}
+
+priv fn parser_doc_unescape(text: str) -> str {
+    if !text.contains("\\") { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 92 { i += 1; if i == text.len() { break } }
+        out.push_byte(text.byte(i)); i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// blockOpener, used only to look ahead.
+priv fn ParserDoc.opener(d: ParserDoc, src: str) -> bool {
+    let i = d.pos
+    while d.at(src,i) == 32 { i += 1 }
+    let b = d.at(src,i); let next = d.at(src,i+1)
+    if b == 42 || b == 45 || b == 43 { return next == 32 }
+    if b >= 48 && b <= 57 {
+        while parser_digit(d.at(src,i)) < 10 { i += 1 }
+        return (d.at(src,i) == 46 || d.at(src,i) == 41) && d.at(src,i+1) == 32
+    }
+    if b == 58 && next == 32 { return true }
+    if b == 58 || b == 96 || b == 37 { return next == b && d.at(src,i+2) == b }
+    b == 62
+}
+
+priv fn ParserDoc.text_char(mut d: ParserDoc, src: str) -> bool {
+    if d.ended() { return false }
+    let b = d.here(src); let next = d.at(src,d.pos+1)
+    match b {
+        92 => {
+            d.pos += 1
+            if d.ended() { d.bad = true; return false }
+        },
+        10 | 42 | 95 | 91 | 93 | 123 | 125 | 96 => return false,
+        33 => if next == 91 { return false },
+        36 => {
+            if next == 96 { return false }
+            if next == 36 {
+                if d.at(src,d.pos+2) == 96 { return false }
+                d.pos += 1
+            }
+        },
+        _ => {},
+    }
+    d.step(src)
+    true
+}
+
+priv fn parser_doc_text(mut s: State, src: str, mut d: ParserDoc) -> Option<u64> {
+    let start = d.pos
+    while d.text_char(src) {}
+    if d.pos == start || d.bad { return .None }
+    let value = parser_doc_unescape(src[start..d.pos].clone())
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.text",[parser_doc_string(mut s,value,start,d.pos)]))
+}
+
+priv fn parser_doc_ident(mut s: State, src: str, mut d: ParserDoc) -> Option<u64> fails { ElabError } {
+    if d.ended() { return .None }
+    let parsed = try { parser_ident(mut s.names,src,d.pos)? } catch {
+        ElabError.Message {..} => (0u64,d.pos), _ => ?,
+    }
+    let (name,end) = parsed
+    if end == d.pos || end > d.stop { return .None }
+    let id = parser_leaf(mut s,src,ParserTok {tag:.Ident,start:d.pos,end,name},false)
+    d.pos = end
+    .Some(id)
+}
+
+priv fn parser_doc_val(mut s: State, src: str, mut d: ParserDoc) -> Option<u64> fails { ElabError } {
+    let b = d.here(src)
+    if b == 34 || parser_digit(b) < 10 {
+        let tk = try { if b == 34 { ParserTok {tag:.Str,start:d.pos,end:parser_quoted(src,d.pos,34)?} } else { parser_number(src,d.pos)? } } catch {
+            ElabError.Message {..} => { d.bad = true; return .None }, _ => ?,
+        }
+        if tk.end > d.stop { d.bad = true; return .None }
+        d.pos = tk.end
+        let lit = parser_leaf(mut s,src,tk,false)
+        return .Some(parser_mnode(mut s,if b == 34 { "Lean.Doc.Syntax.arg_str" } else { "Lean.Doc.Syntax.arg_num" },[lit]))
+    }
+    let .Some(id) = parser_doc_ident(mut s,src,mut d)? else { return .None }
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.arg_ident",[id]))
+}
+
+priv fn parser_doc_arg(mut s: State, src: str, mut d: ParserDoc) -> Option<u64> fails { ElabError } {
+    let start = d.pos
+    let b = d.here(src)
+    if b == 43 || b == 45 {
+        d.pos += 1
+        let mark = parser_doc_raw(mut s,src,start,d.pos)
+        let .Some(id) = parser_doc_ident(mut s,src,mut d)? else { d.bad = true; return .None }
+        return .Some(parser_mnode(mut s,if b == 43 { "Lean.Doc.Syntax.flag_on" } else { "Lean.Doc.Syntax.flag_off" },[mark,id]))
+    }
+    let paren = b == 40
+    let parts: Vec<u64> = []
+    if paren {
+        d.pos += 1
+        parts.push(parser_doc_raw(mut s,src,start,d.pos))
+        let _ = d.run(src,32)
+    }
+    let .Some(id) = parser_doc_ident(mut s,src,mut d)? else {
+        if paren { d.bad = true; return .None }
+        let .Some(v) = parser_doc_val(mut s,src,mut d)? else { return .None }
+        return .Some(parser_mnode(mut s,"Lean.Doc.Syntax.anon",[v]))
+    }
+    let _ = d.run(src,32)
+    let eq = d.pos
+    if !d.eat(src,":=") {
+        if paren { d.bad = true; return .None }
+        return .Some(parser_mnode(mut s,"Lean.Doc.Syntax.anon",[parser_mnode(mut s,"Lean.Doc.Syntax.arg_ident",[id])]))
+    }
+    parts.push(id); parts.push(parser_doc_raw(mut s,src,eq,d.pos))
+    let _ = d.run(src,32)
+    let .Some(v) = parser_doc_val(mut s,src,mut d)? else { d.bad = true; return .None }
+    parts.push(v)
+    let _ = d.run(src,32)
+    if !paren { return .Some(parser_mnode(mut s,"Lean.Doc.Syntax.named_no_paren",move parts)) }
+    if !d.eat(src,")") { d.bad = true; return .None }
+    parts.push(parser_doc_raw(mut s,src,d.pos-1,d.pos))
+    let _ = d.run(src,32)
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.named",move parts))
+}
+
+/// nameAndArgs on one line: the name and a null node with the arguments.
+priv fn parser_doc_name_args(mut s: State, src: str, mut d: ParserDoc) -> Option<(u64,u64)> fails { ElabError } {
+    let _ = d.run(src,32)
+    let .Some(name) = parser_doc_ident(mut s,src,mut d)? else { return .None }
+    let _ = d.run(src,32)
+    let args: Vec<u64> = []
+    while parser_doc_arg(mut s,src,mut d)? is .Some(arg) { args.push(arg); let _ = d.run(src,32) }
+    if d.bad { return .None }
+    .Some((name,parser_mnode(mut s,"null",move args)))
+}
+
+priv fn parser_doc_emph(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocInline, b: u8) -> Option<u64> fails { ElabError } {
+    let start = d.pos
+    let depth = if b == 42 { ctx.bold } else { ctx.emph }
+    let count = d.run(src,b)
+    let ok = match depth { .None => count > 0, .Some(n) => n > 1 && count < n }
+    if !ok || (!d.ended() && (d.here(src) == 32 || d.here(src) == 10)) { d.pos = start; return .None }
+    let open = parser_doc_raw(mut s,src,start,d.pos)
+    let inner = ctx
+    if b == 42 { inner.bold = .Some(count) } else { inner.emph = .Some(count) }
+    let body = parser_doc_inlines(mut s,src,mut d,inner)?
+    if d.bad { return .None }
+    let close = d.pos
+    let prior = if close == 0 { 0u8 } else { src.byte(close-1) }
+    for _ in 0..count { if d.here(src) == b { d.pos += 1 } }
+    if d.pos-close != count || prior == 32 || (prior >= 9 && prior <= 13) { d.bad = true; return .None }
+    .Some(parser_mnode(mut s,if b == 42 { "Lean.Doc.Syntax.bold" } else { "Lean.Doc.Syntax.emph" },[open,body,parser_doc_raw(mut s,src,close,d.pos)]))
+}
+
+priv fn parser_doc_code(mut s: State, src: str, mut d: ParserDoc) -> Option<u64> {
+    let start = d.pos
+    let count = d.run(src,96)
+    if count == 0 { return .None }
+    let open = parser_doc_raw(mut s,src,start,d.pos)
+    let from = d.pos
+    loop {
+        if d.ended() { break }
+        let here = d.pos
+        let ticks = d.run(src,96)
+        if ticks == 0 { d.step(src) } else if ticks >= count { d.pos = here; break }
+    }
+    let to = d.pos
+    if d.run(src,96) != count || to == from { d.bad = true; return .None }
+    let a = from; let e = to
+    let core = parser_doc_quote(src[from..to].clone())
+    if core.len() >= 4 && core.starts_with("\" ") && core.ends_with(" \"") && to-from >= 2 {
+        let blank = true
+        for i in from+1..to-1 { if src.byte(i) != 32 { blank = false } }
+        if !blank { a += 1; e -= 1 }
+    }
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.code",[open,parser_doc_string(mut s,src[a..e].clone(),a,e),parser_doc_raw(mut s,src,to,d.pos)]))
+}
+
+/// A quoted string of escaped characters up to one of `ends`.
+priv fn parser_doc_until(mut s: State, src: str, mut d: ParserDoc, end: u8, required: bool, newline: bool) -> Option<u64> {
+    let start = d.pos
+    while !d.ended() {
+        let b = d.here(src)
+        if b == end || (b == 10 && !newline) { break }
+        if b == 92 { d.pos += 1; if d.ended() { d.bad = true; return .None } }
+        d.step(src)
+    }
+    if required && d.pos == start { return .None }
+    .Some(parser_doc_string(mut s,src[start..d.pos].clone(),start,d.pos))
+}
+
+priv fn parser_doc_target(mut s: State, src: str, mut d: ParserDoc) -> Option<u64> {
+    let ref = d.here(src) == 91
+    let start = d.pos
+    if !ref && d.here(src) != 40 { d.bad = true; return .None }
+    d.pos += 1
+    let open = parser_doc_raw(mut s,src,start,d.pos)
+    let .Some(text) = parser_doc_until(mut s,src,mut d,if ref { 93 } else { 41 },true,false) else { d.bad = true; return .None }
+    if !d.eat(src,if ref { "]" } else { ")" }) { d.bad = true; return .None }
+    .Some(parser_mnode(mut s,if ref { "Lean.Doc.Syntax.ref" } else { "Lean.Doc.Syntax.url" },[open,text,parser_doc_raw(mut s,src,d.pos-1,d.pos)]))
+}
+
+priv fn parser_doc_bracket(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocInline) -> Option<u64> fails { ElabError } {
+    if ctx.link { return .None }
+    let start = d.pos
+    let note = d.eat(src,"[^")
+    if !note { d.pos += 1 }
+    let open = parser_doc_raw(mut s,src,start,d.pos)
+    let body = 0u64
+    if note {
+        if parser_doc_until(mut s,src,mut d,93,true,false) is .Some(text) { body = text } else { d.bad = true }
+    } else {
+        let inner = ctx
+        inner.link = true
+        body = parser_doc_inlines(mut s,src,mut d,inner)?
+        if s.stx_arg(body,0) == 0 { d.bad = true }
+    }
+    if d.bad || !d.eat(src,"]") { d.bad = true; return .None }
+    let close = parser_doc_raw(mut s,src,d.pos-1,d.pos)
+    if note { return .Some(parser_mnode(mut s,"Lean.Doc.Syntax.footnote",[open,body,close])) }
+    let .Some(target) = parser_doc_target(mut s,src,mut d) else { return .None }
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.link",[open,body,close,target]))
+}
+
+priv fn parser_doc_role(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocInline) -> Option<u64> fails { ElabError } {
+    let start = d.pos
+    d.pos += 1
+    let open = parser_doc_raw(mut s,src,start,d.pos)
+    let .Some((name,args)) = parser_doc_name_args(mut s,src,mut d)? else { d.bad = true; return .None }
+    if !d.eat(src,"}") { d.bad = true; return .None }
+    let close = parser_doc_raw(mut s,src,d.pos-1,d.pos)
+    let at = d.pos
+    if d.eat(src,"[") {
+        let left = parser_doc_raw(mut s,src,at,d.pos)
+        let body = parser_doc_inlines(mut s,src,mut d,ctx)?
+        if d.bad || !d.eat(src,"]") { d.bad = true; return .None }
+        return .Some(parser_mnode(mut s,"Lean.Doc.Syntax.role",[open,name,args,close,left,body,parser_doc_raw(mut s,src,d.pos-1,d.pos)]))
+    }
+    let .Some(item) = parser_doc_delimited(mut s,src,mut d,ctx)? else { d.bad = true; return .None }
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.role",[open,name,args,close,parser_doc_atom(mut s,"[",0,0),
+        parser_mnode(mut s,"null",[item]),parser_doc_atom(mut s,"]",0,0)]))
+}
+
+priv fn parser_doc_delimited(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocInline) -> Option<u64> fails { ElabError } {
+    for b in [95u8,42u8] {
+        if parser_doc_emph(mut s,src,mut d,ctx,b)? is .Some(id) { return .Some(id) }
+        if d.bad { return .None }
+    }
+    let start = d.pos
+    match d.here(src) {
+        96 => parser_doc_code(mut s,src,mut d),
+        36 => {
+            let n = if d.at(src,start+1) == 36 { 2u64 } else { 1u64 }
+            d.pos += n
+            let mark = parser_doc_raw(mut s,src,start,d.pos)
+            let .Some(code) = parser_doc_code(mut s,src,mut d) else { d.pos = start; return .None }
+            .Some(parser_mnode(mut s,if n == 2 { "Lean.Doc.Syntax.display_math" } else { "Lean.Doc.Syntax.inline_math" },[mark,code]))
+        },
+        123 => parser_doc_role(mut s,src,mut d,ctx)?,
+        33 => {
+            if !d.eat(src,"![") { return .None }
+            let open = parser_doc_raw(mut s,src,start,d.pos)
+            let .Some(text) = parser_doc_until(mut s,src,mut d,93,false,false) else { return .None }
+            if !d.eat(src,"]") { d.bad = true; return .None }
+            let close = parser_doc_raw(mut s,src,d.pos-1,d.pos)
+            let .Some(target) = parser_doc_target(mut s,src,mut d) else { return .None }
+            .Some(parser_mnode(mut s,"Lean.Doc.Syntax.image",[open,text,close,target]))
+        },
+        91 => parser_doc_bracket(mut s,src,mut d,ctx)?,
+        _ => .None,
+    }
+}
+
+priv fn parser_doc_linebreak(mut s: State, src: str, mut d: ParserDoc) -> Option<u64> {
+    if d.ended() || d.here(src) != 10 { return .None }
+    let start = d.pos
+    d.pos += 1
+    let next = d.pos
+    let blocked = d.opener(src)
+    let _ = d.run(src,32)
+    if !d.ended() && d.here(src) == 10 { blocked = true }
+    if blocked { d.pos = start; return .None }
+    d.pos = next
+    let mark = parser_doc_atom(mut s,"line!",start,start)
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.linebreak",[mark,parser_doc_string(mut s,"\n",start,next)]))
+}
+
+/// manyFn (inline ctx)
+priv fn parser_doc_inlines(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocInline) -> u64 fails { ElabError } {
+    if s.stx.len() > 100000000 { fail .Timeout }
+    let items: Vec<u64> = []
+    while !d.bad {
+        if parser_doc_text(mut s,src,mut d) is .Some(id) { items.push(id); continue }
+        if d.bad { break }
+        if ctx.newlines && parser_doc_linebreak(mut s,src,mut d) is .Some(id) { items.push(id); continue }
+        let .Some(id) = parser_doc_delimited(mut s,src,mut d,ctx)? else { break }
+        items.push(id)
+    }
+    parser_mnode(mut s,"null",move items)
+}
+
+priv fn parser_doc_line_text(mut s: State, src: str, mut d: ParserDoc, newlines: bool) -> Option<u64> fails { ElabError } {
+    let id = parser_doc_inlines(mut s,src,mut d,ParserDocInline {newlines})?
+    if d.bad || parser_args(s,id).is_empty() { .None } else { .Some(id) }
+}
+
+/// onlyBlockOpeners: the line up to here consists of nestable block openers.
+priv fn ParserDoc.nestable(d: ParserDoc, src: str) -> bool {
+    let i = parser_doc_line(src,d.pos)
+    while i < d.pos {
+        let b = src.byte(i)
+        if parser_digit(b) < 10 {
+            while i < d.pos && parser_digit(src.byte(i)) < 10 { i += 1 }
+            if parser_byte(src,i) == 46 || parser_byte(src,i) == 41 { i += 1 }
+        } else if b == 32 || b == 62 || b == 42 || b == 43 || b == 45 { i += 1 } else { return false }
+    }
+    true
+}
+
+/// The indicator of a list item: its marker byte, or 0.
+priv fn ParserDoc.indicator(mut d: ParserDoc, src: str) -> u8 {
+    let b = d.here(src)
+    if parser_digit(b) < 10 {
+        while parser_digit(d.here(src)) < 10 { d.pos += 1 }
+        b = d.here(src)
+        if b != 46 && b != 41 { return 0 }
+    } else if b != 42 && b != 45 && b != 43 { return 0 }
+    d.pos += 1
+    let next = d.here(src)
+    if d.ended() || (next != 32 && next != 10) { 0 } else { b }
+}
+
+priv fn parser_doc_list(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocCtx) -> Option<u64> fails { ElabError } {
+    let start = d.pos
+    if !d.nestable(src) { return .None }
+    let _ = d.run(src,32)
+    let at = d.pos; let col = d.column(src)
+    let ordered = parser_digit(d.here(src)) < 10
+    let marker = d.indicator(src)
+    if col < ctx.indent || marker == 0 { d.pos = start; return .None }
+    let parts: Vec<u64> = []
+    if ordered {
+        parts.push(parser_doc_atom(mut s,"ol(",start,start))
+        parts.push(parser_mnode(mut s,"num",[parser_doc_raw(mut s,src,at,d.pos-1)]))
+        parts.push(parser_doc_atom(mut s,")",at,at)); parts.push(parser_doc_atom(mut s,"{",at,at))
+    } else { parts.push(parser_doc_atom(mut s,"ul{",at,at)) }
+    d.pos = at
+    let items: Vec<u64> = []
+    let inner = ctx
+    loop {
+        let from = d.pos
+        let _ = d.run(src,32)
+        let bullet = d.pos; let here = d.column(src)
+        if here != col || d.indicator(src) != marker || (parser_digit(src.byte(bullet)) < 10) != ordered { d.pos = from; break }
+        let mark = parser_doc_raw(mut s,src,bullet,d.pos)
+        inner.indent = d.column(src)
+        while d.here(src) == 32 || d.here(src) == 10 { d.pos += 1 }
+        let blocks = parser_doc_blocks(mut s,src,mut d,inner)?
+        if d.bad || s.stx_arg(blocks,0) == 0 { d.bad = true; return .None }
+        items.push(parser_mnode(mut s,"Lean.Doc.Syntax.li",[mark,blocks]))
+    }
+    parts.push(parser_mnode(mut s,"null",move items)); parts.push(parser_doc_mark(mut s,d,"}"))
+    .Some(parser_mnode(mut s,if ordered { "Lean.Doc.Syntax.ol" } else { "Lean.Doc.Syntax.ul" },move parts))
+}
+
+priv fn parser_doc_definitions(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocCtx) -> Option<u64> fails { ElabError } {
+    let start = d.pos
+    if !d.nestable(src) { return .None }
+    let _ = d.run(src,32)
+    let col = d.column(src)
+    if d.here(src) != 58 || d.at(src,d.pos+1) != 32 || col < ctx.indent { d.pos = start; return .None }
+    let open = parser_doc_mark(mut s,d,"dl{")
+    let items: Vec<u64> = []
+    loop {
+        let from = d.pos
+        let _ = d.run(src,32)
+        if d.column(src) != col || d.here(src) != 58 || d.at(src,d.pos+1) != 32 { d.pos = from; break }
+        d.pos += 1
+        let colon = parser_doc_raw(mut s,src,d.pos-1,d.pos)
+        let inner = ctx
+        inner.indent = d.column(src)
+        let .Some(term) = parser_doc_line_text(mut s,src,mut d,true)? else { d.bad = true; return .None }
+        d.blanks(src)
+        let arrow = parser_doc_atom(mut s,"=>",0,0)
+        let _ = d.run(src,32)
+        if d.column(src) < inner.indent { d.bad = true; return .None }
+        let blocks = parser_doc_blocks(mut s,src,mut d,inner)?
+        if d.bad || s.stx_arg(blocks,0) == 0 { d.bad = true; return .None }
+        d.blanks(src)
+        items.push(parser_mnode(mut s,"Lean.Doc.Syntax.desc",[colon,term,arrow,blocks]))
+    }
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.dl",[open,parser_mnode(mut s,"null",move items),parser_doc_mark(mut s,d,"}")]))
+}
+
+priv fn parser_doc_header(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocCtx) -> Option<u64> fails { ElabError } {
+    let start = d.pos
+    if d.column(src) < ctx.indent || !d.bol(src) { return .None }
+    let _ = d.run(src,32)
+    if d.here(src) != 35 { d.pos = start; return .None }
+    let at = d.pos
+    let ok = d.bol(src)
+    let level = d.run(src,35)
+    let mark = parser_doc_atom(mut s,"header(",at,d.pos)
+    if !ok || d.run(src,32) == 0 || d.ended() || d.here(src) == 10 { d.bad = true; return .None }
+    let num = parser_mnode(mut s,"num",[parser_doc_atom(mut s,"${level-1}",0,0)])
+    let close = parser_doc_atom(mut s,")",0,0); let open = parser_doc_atom(mut s,"{",0,0)
+    let .Some(text) = parser_doc_line_text(mut s,src,mut d,false)? else { d.bad = true; return .None }
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.header",[mark,num,close,open,text,parser_doc_mark(mut s,d,"}")]))
+}
+
+priv fn parser_doc_deindent(text: str, n: i64) -> str {
+    let body = if text.ends_with("\n") { text[0..text.len()-1].clone() } else { text.clone() }
+    let out = ""
+    for line in body.split("\n") {
+        let i = 0u64; let left = n
+        while i < line.len() && left > 0 {
+            i += 1; left -= 1
+            while i < line.len() && line.byte(i) >= 128 && line.byte(i) < 192 { i += 1 }
+        }
+        out.push(line[i..line.len()]); out.push("\n")
+    }
+    out
+}
+
+priv fn parser_doc_codeblock(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocCtx) -> Option<u64> fails { ElabError } {
+    let start = d.pos
+    let _ = d.run(src,32)
+    let col = d.column(src); let at = d.pos
+    let width = d.run(src,96)
+    if col < ctx.indent || width < 3 { d.pos = start; return .None }
+    let open = parser_doc_raw(mut s,src,at,d.pos)
+    let _ = d.run(src,32)
+    let before = d.pos
+    let head: Vec<u64> = []
+    if parser_doc_name_args(mut s,src,mut d)? is .Some((name,args)) { head = [name,args] } else if d.pos != before { d.bad = true }
+    if d.bad || !d.eat(src,"\n") { d.bad = true; return .None }
+    let newline = parser_doc_raw(mut s,src,d.pos-1,d.pos)
+    let from = d.pos
+    loop {
+        let line = d.pos
+        let bol = d.bol(src)
+        let _ = d.run(src,32)
+        if !d.ended() && d.here(src) == 10 { d.pos += 1; continue }
+        let here = d.column(src)
+        if !bol || here < col || d.run(src,96) >= width { d.pos = line; break }
+        while !d.ended() && d.here(src) != 10 { d.pos += 1 }
+        if d.ended() { d.bad = true; return .None }
+        d.pos += 1
+    }
+    let to = d.pos
+    let bol = d.bol(src)
+    let _ = d.run(src,32)
+    let fence = d.pos; let here = d.column(src)
+    if !bol || here != col || d.run(src,96) != width { d.bad = true; return .None }
+    let close = parser_doc_raw(mut s,src,fence,d.pos)
+    let _ = d.run(src,32)
+    if !d.line_end(src) { d.bad = true; return .None }
+    let content = parser_doc_string(mut s,parser_doc_deindent(src[from..to].clone(),col),from,to)
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.codeblock",[open,parser_mnode(mut s,"null",move head),newline,content,close]))
+}
+
+priv fn parser_doc_directive(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocCtx) -> Option<u64> fails { ElabError } {
+    let start = d.pos
+    let _ = d.run(src,32)
+    let col = d.column(src); let at = d.pos
+    let width = d.run(src,58)
+    if col < ctx.indent || width < 3 || (ctx.fence != 0 && width >= ctx.fence) { d.pos = start; return .None }
+    let open = parser_doc_raw(mut s,src,at,d.pos)
+    let .Some((name,args)) = parser_doc_name_args(mut s,src,mut d)? else { d.bad = true; return .None }
+    if !d.eat(src,"\n") { d.bad = true; return .None }
+    let newline = parser_doc_atom(mut s,"\n",0,0)
+    d.blanks(src)
+    let inner = ctx
+    inner.indent = col; inner.fence = width
+    let blocks = parser_doc_blocks(mut s,src,mut d,inner)?
+    let bol = d.bol(src)
+    let _ = d.run(src,32)
+    let fence = d.pos; let here = d.column(src)
+    if d.bad || !bol || here != col || d.run(src,58) != width { d.bad = true; return .None }
+    let close = parser_doc_raw(mut s,src,fence,d.pos)
+    let _ = d.run(src,32)
+    if !d.line_end(src) { d.bad = true; return .None }
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.directive",[open,name,args,newline,blocks,close]))
+}
+
+priv fn parser_doc_command(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocCtx) -> Option<u64> fails { ElabError } {
+    let start = d.pos
+    let _ = d.run(src,32)
+    let at = d.pos
+    if d.column(src) >= ctx.indent && d.eat(src,"{") {
+        let open = parser_doc_raw(mut s,src,at,d.pos)
+        if parser_doc_name_args(mut s,src,mut d)? is .Some((name,args)) && d.eat(src,"}") {
+            let close = parser_doc_raw(mut s,src,d.pos-1,d.pos)
+            let _ = d.run(src,32)
+            if d.line_end(src) { return .Some(parser_mnode(mut s,"Lean.Doc.Syntax.command",[open,name,args,close])) }
+        }
+    }
+    d.pos = start
+    .None
+}
+
+priv fn parser_doc_reference(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocCtx) -> Option<u64> fails { ElabError } {
+    let start = d.pos
+    if !d.bol(src) { return .None }
+    let _ = d.run(src,32)
+    let at = d.pos; let col = d.column(src)
+    let note = d.eat(src,"[^")
+    if col < ctx.indent || (!note && !d.eat(src,"[")) { d.pos = start; return .None }
+    let open = parser_doc_raw(mut s,src,at,d.pos)
+    let label = parser_doc_until(mut s,src,mut d,93,true,true)
+    let end = d.pos
+    if label.is_none() || !d.eat(src,"]:") { d.pos = start; d.bad = false; return .None }
+    let close = parser_doc_raw(mut s,src,end,d.pos)
+    let _ = d.run(src,32)
+    if note {
+        if d.opener(src) || d.column(src) < ctx.indent { d.bad = true; return .None }
+        let .Some(text) = parser_doc_line_text(mut s,src,mut d,true)? else { d.bad = true; return .None }
+        return .Some(parser_mnode(mut s,"Lean.Doc.Syntax.footnote_ref",[open,label ?? 0,close,text]))
+    }
+    let from = d.pos
+    while !d.ended() && d.here(src) != 10 { d.pos += 1 }
+    let url = parser_doc_string(mut s,src[from..d.pos].clone(),from,d.pos)
+    let _ = d.line_end(src)
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.link_ref",[open,label ?? 0,close,url]))
+}
+
+priv fn parser_doc_block(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocCtx) -> Option<u64> fails { ElabError } {
+    if parser_doc_command(mut s,src,mut d,ctx)? is .Some(id) { return .Some(id) }
+    if d.bad { return .None }
+    if parser_doc_list(mut s,src,mut d,ctx)? is .Some(id) { return .Some(id) }
+    if d.bad { return .None }
+    if parser_doc_definitions(mut s,src,mut d,ctx)? is .Some(id) { return .Some(id) }
+    if d.bad { return .None }
+    if parser_doc_header(mut s,src,mut d,ctx)? is .Some(id) { return .Some(id) }
+    if d.bad { return .None }
+    if parser_doc_codeblock(mut s,src,mut d,ctx)? is .Some(id) { return .Some(id) }
+    if d.bad { return .None }
+    if parser_doc_directive(mut s,src,mut d,ctx)? is .Some(id) { return .Some(id) }
+    if d.bad { return .None }
+    let start = d.pos
+    let spaces = d.run(src,32)
+    if d.here(src) == 62 && d.column(src) >= ctx.indent {
+        d.pos += 1
+        let mark = parser_doc_raw(mut s,src,d.pos-1,d.pos)
+        let inner = ctx
+        inner.indent = d.column(src)
+        let blocks = parser_doc_blocks(mut s,src,mut d,inner)?
+        if d.bad { return .None }
+        return .Some(parser_mnode(mut s,"Lean.Doc.Syntax.blockquote",[mark,blocks]))
+    }
+    if d.eat(src,"%%%") {
+        d.pos = start
+        if d.bol(src) { fail .Unsupported("Verso metadata block") }
+    }
+    d.pos = start
+    if parser_doc_reference(mut s,src,mut d,ctx)? is .Some(id) { return .Some(id) }
+    if d.bad { return .None }
+    if d.opener(src) { return .None }
+    let _ = d.run(src,32)
+    if d.column(src) < ctx.indent { d.pos = start; return .None }
+    let open = parser_doc_mark(mut s,d,"para{")
+    let .Some(text) = parser_doc_line_text(mut s,src,mut d,true)? else { d.bad = d.bad || spaces > 0; return .None }
+    .Some(parser_mnode(mut s,"Lean.Doc.Syntax.para",[open,text,parser_doc_mark(mut s,d,"}")]))
+}
+
+/// sepByFn true (block ctx) blockSep
+priv fn parser_doc_blocks(mut s: State, src: str, mut d: ParserDoc, ctx: ParserDocCtx) -> u64 fails { ElabError } {
+    let blocks: Vec<u64> = []
+    while parser_doc_block(mut s,src,mut d,ctx)? is .Some(id) {
+        blocks.push(id)
+        d.blanks(src)
+        let at = d.pos
+        let _ = d.run(src,32)
+        if !d.ended() { d.pos = at }
+    }
+    parser_mnode(mut s,"null",move blocks)
+}
+
+/// BlockCtxt.forDocString. `start` follows the white space after the opening token.
+priv fn parser_doc_context(src: str, start: u64, stop: u64) -> ParserDoc {
+    let base = std.num.min(parser_column(src,start-3),parser_column(src,stop))
+    let col = 0i64
+    let fresh = false
+    let i = start
+    while i < stop {
+        let b = src.byte(i)
+        i += 1
+        if b >= 128 && b < 192 { continue }
+        if b == 10 { fresh = true; col = 0 }
+        else if fresh && b != 32 { base = std.num.min(base,col); fresh = false }
+        else { col += 1 }
+    }
+    let d = ParserDoc {pos:start,stop,base}
+    if parser_column(src,start) > base {
+        let at = start
+        while parser_byte(src,at) == 32 { at += 1 }
+        d.line = parser_doc_line(src,at); d.col = parser_column(src,at)
+    }
+    d
+}
+
+/// versoCommentBody: `end` is the position after the closing delimiter.
+priv fn parser_doc_para(mut s: State, src: str, start: u64, end: u64) -> u64 fails { ElabError } {
+    let stop = end-2
+    let d = parser_doc_context(src,start,stop)
+    let _ = d.run(src,32)
+    d.blanks(src)
+    let body = parser_doc_blocks(mut s,src,mut d,ParserDocCtx {})?
+    if d.bad || !d.ended() { body = parser_mnode(mut s,"Lean.Doc.Syntax.parseFailure",[parser_doc_raw(mut s,src,start,stop)]) }
+    parser_mnode(mut s,"Lean.Parser.Command.versoCommentBody",[body,parser_doc_atom(mut s,"-/",stop,end)])
+}

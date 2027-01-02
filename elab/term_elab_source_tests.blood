@@ -1,0 +1,207 @@
+namespace loeb.elab
+
+/// Elaborate a source file against the installed Lean library and check every term with the kernel.
+priv fn term_source_check(source: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc, loeb.rt.ThreadId, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { ElabError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let lib = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+    let pos = 0u64
+    let axioms: Vec<str> = []
+    let files = ModuleFiles { bundle:"runtime/compiled" }
+    check_module_file(mut files,"Fixture.lean",source,[lib],"Fixture",mut pos,mut axioms,"",false,[])?
+    if !axioms.is_empty() { fail .Unsupported("unexpected axioms") }
+}
+
+test "term source oracle unfolds a body that only import all provides" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let body = "namespace Std.DHashMap.Internal.Raw₀\nvariable {α : Type u} {β : α → Type v}\ntheorem same [BEq α] [LawfulBEq α] [Hashable α] (m : Raw₀ α β) (a : α) : get? m a = get?ₘ m a := (rfl)\n"
+        let imports = "public import Std.Data.DHashMap.Internal.Model\nimport all Std.Data.DHashMap.Internal.AssocList.Basic\n"
+        term_source_check("module\nprelude\nimport all Std.Data.DHashMap.Internal.Defs\n$imports$body")?
+        assert (try term_source_check("module\nprelude\npublic import Std.Data.DHashMap.Internal.Defs\n$imports$body")) is .Err
+    }
+}
+
+test "term source oracle names an instance after the body of a lambda argument" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("structure Fn (α : Type) where\n  run : α → α\ninstance {α : Type} : CoeFun (Fn α) (fun _ => α → α) := ⟨Fn.run⟩\nexample {α : Type} := @instCoeFunFnForall α\ntheorem same {α : Type} (f : Fn α) (x : α) : f x = f.run x := rfl\n")?
+    }
+}
+
+test "term source oracle places a field receiver after a coercion to a function" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("structure Hom (α β : Type) where\n  run : α → β\ninstance {α β : Type} : CoeFun (Hom α β) (fun _ => α → β) := ⟨Hom.run⟩\nstructure Box where\n  val : Nat\ndef Box.get : Hom Box Nat := ⟨Box.val⟩\ntheorem got (b : Box) : b.get = b.val := rfl\n")?
+    }
+}
+
+test "term source oracle postpones a pattern lambda until the element type is known" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("def total (xs : List (Nat × Nat)) := (xs.filter fun (a, b) => a > b) ++ xs\ntheorem same (xs : List (Nat × Nat)) : total xs = (xs.filter (fun p => p.1 > p.2)) ++ xs := rfl\n")?
+    }
+}
+
+test "term source oracle coerces only the operands that share an operator tree" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem up (n : Nat) (i : Int) : n + 1 + i = (n : Int) + 1 + i := rfl\ntheorem pow (n : Nat) (i : Int) : i ^ (n + 1) = i ^ (Nat.succ n) := rfl\n")?
+    }
+}
+
+test "term source oracle rewrites with ▸ in the value when the goal does not match" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem to {p : Nat → Prop} {a b : Nat} (h : a = b) (x : p a) : p b := h ▸ x\ntheorem from' {p : Nat → Prop} {a b : Nat} (h : a = b) (x : p b) : p a := h ▸ x\ntheorem both {p : Nat → Nat → Prop} {a b : Nat} (h : a = b) (x : p a a) : p b b := h ▸ x\n")?
+        assert (try term_source_check("theorem no {p : Nat → Prop} {a b c : Nat} (h : a = b) (x : p c) : p c := h ▸ x\n")) is .Err
+    }
+}
+
+test "term source oracle elaborates let options and equations" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("def f (n : Nat) : Nat :=\n  let g : Nat → Nat\n    | 0 => 1\n    | k + 1 => k\n  g n\ntheorem f0 : f 0 = 1 := rfl\ntheorem eqn (n : Nat) : ∃ m, m = n + 1 := have (eq := h) m := n + 1; ⟨m, h⟩\n")?
+    }
+}
+
+test "term source oracle selects overloaded names as getSuccesses does" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let names = "namespace A\ndef f (n : Nat) : Nat := n\ndef g (n : Nat) : Nat := n\nend A\nnamespace B\ndef f (s : String) : String := s\ndef g (s : List Nat) : Nat := s.length\nend B\nopen A B\n"
+        term_source_check("${names}theorem f1 : f 1 = A.f 1 := rfl\ntheorem f2 : f \"a\" = B.f \"a\" := rfl\ntheorem g1 : g [1, 2] = B.g [1, 2] := rfl\n")?
+        // The instance for the literal fails too late to reject B.g, so Lean reports an ambiguity.
+        assert (try term_source_check("${names}def h := g (1 + 2)\n")) is .Err(.Message {text,..}) && text == "ambiguous term"
+        assert (try term_source_check("${names}def h := f true\n")) is .Err(.Message {..})
+    }
+}
+
+test "term source oracle types the leading hole of a calc step in terms and tactics" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem t (a b c : Nat) (h : a = b) (k : b ≤ c) : a ≤ c := calc\n  a = b := h\n  _ ≤ c := k\ntheorem u (a b c : Nat) (h : a = b) (k : b = c) : a = c := by\n  calc a\n    _ = b := h\n    _ = c := k\ntheorem v (a b : Nat) (h : a = b) : a + 0 = b := calc\n  _ = a := rfl\n  _ = b := h\n")?
+        assert (try term_source_check("theorem w (a b c : Nat) (h : a = b) (k : c = a) : a = a := calc\n  a = b := h\n  c = a := k\n")) is .Err(.Message {..})
+    }
+}
+
+test "term source oracle finds the declaration being defined by field notation and partial names" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("namespace N\ninductive F2 {α β : Type} (R : α → β → Prop) : List α → List β → Prop where\n  | nil : F2 R [] []\n  | cons {a b l m} : R a b → F2 R l m → F2 R (a :: l) (b :: m)\ntheorem F2.swap {α β : Type} {R : α → β → Prop} : ∀ {l m}, F2 R l m → F2 (fun b a => R a b) m l\n  | _, _, F2.nil => F2.nil\n  | _, _, F2.cons h t => F2.cons h t.swap\ntheorem F2.swap' {α β : Type} {R : α → β → Prop} : ∀ {l m}, F2 R l m → F2 (fun b a => R a b) m l\n  | _, _, F2.nil => F2.nil\n  | _, _, F2.cons h t => F2.cons h (F2.swap' t)\nend N\ninductive Nat.Od : Nat → Prop where\n  | one : Nat.Od 1\n  | two {n : Nat} : n.Od → (n + 2).Od\n")?
+    }
+}
+
+test "term source oracle obtains from a stated type with and without a value" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem typed {p q : Prop} (h : p ∧ q) : q ∧ p := by\n  obtain ⟨a, b⟩ : p ∧ q := h\n  exact ⟨b, a⟩\ntheorem reduced {p : Prop} (h : ¬ p) (x : p) : False := by\n  obtain k : p → False := h\n  exact h x\ntheorem later {p q : Prop} (h : p ∧ q) : q := by\n  obtain ⟨_, b⟩ : p ∧ q\n  · exact h\n  · exact b\ntheorem named {p q : Prop} (h : p ∧ q) : q := by\n  obtain k := h.2\n  exact k\n")?
+        assert (try term_source_check("theorem no {p q : Prop} (h : p) : q := by\n  obtain k : q := h\n  exact k\n")) is .Err
+    }
+}
+
+test "term source oracle splits alternatives and clears with rcases patterns" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem alts {p q r : Prop} (h : p ∨ q ∨ r) : r ∨ q ∨ p := by\n  rcases h with (hp | hq | hr)\n  · exact Or.inr (Or.inr hp)\n  · exact Or.inr (Or.inl hq)\n  · exact Or.inl hr\ntheorem after {p : Nat → Prop} (h : ∃ n m, n = m ∧ (p m ∧ p n)) : ∃ n, p n := by\n  obtain ⟨n, m, rfl, ⟨a, b⟩⟩ := h\n  exact ⟨n, b⟩\ntheorem typed {p q : Prop} : p ∧ q → ¬ q → False := by\n  rintro ⟨-, b⟩ (c : q → False)\n  exact c b\n")?
+        assert (try term_source_check("theorem no {p q : Prop} : p ∧ q → p := by\n  rintro ⟨-, b⟩\n  assumption\n")) is .Err
+    }
+}
+
+test "term source oracle generalizes a let that depends on the induction target" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem gen (l : List Nat) (h : l ≠ []) : (if l = [] then 0 else 1) = 1 := by\n  let h' : l ≠ [] := h\n  induction l\n  · contradiction\n  · rename_i x xs ih\n    simp\n")?
+    }
+}
+
+test "term source oracle closes an implicit goal after a rewrite" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem same (a b : Nat) (h : a = b) : ∀ {i : Nat}, i < a ↔ i < b := by\n  rw [h]\n")?
+        assert (try term_source_check("theorem no (a b c : Nat) (h : a = b) : ∀ {i : Nat}, i < a ↔ i < c := by\n  rw [h]\n")) is .Err
+    }
+}
+
+test "term source oracle matches a pattern in a binder with a type" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem elim (p : Nat → Prop) (h : ∃ n, p n ∧ n = n) : ∃ n, p n := h.elim fun n (⟨a, _⟩ : p n ∧ n = n) => ⟨n, a⟩\ntheorem same (xs : List (Nat × Nat)) : xs.map (fun ((a, b) : Nat × Nat) => a + b) = xs.map (fun (a, b) => a + b) := rfl\n")?
+    }
+}
+
+test "term source oracle assigns explicit parameters of an eliminator from its targets" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem ind (α : Type) {C : List α → Prop} (h : ∀ l, C l) (x : List α) : C x := h x\ntheorem use (β : Type) (l : List β) : l = l := by\n  induction l using ind with | h l => rfl\n")?
+    }
+}
+
+test "term source oracle replaces the anonymous hypothesis and unfolds with simpa using!" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem anon (p q : Prop) (h : p ∧ q) : q := by\n  have := h\n  replace := this.2\n  exact this\ndef Pos (n : Nat) : Prop := 0 < n\ntheorem bang (n : Nat) (h : 0 < n + 0) : Pos n := by simpa using! h\n")?
+        assert (try term_source_check("def Pos (n : Nat) : Prop := 0 < n\ntheorem no (n : Nat) (h : 0 < n + 0) : Pos n := by simpa using h\n")) is .Err
+    }
+}
+
+test "term source oracle takes apart what ext introduces" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem pair {α β γ : Type} (f g : α × β → γ) (h : ∀ a b, f (a, b) = g (a, b)) : f = g := by\n  ext ⟨a, b⟩\n  exact h a b\n")?
+    }
+}
+
+test "term source oracle unifies a quasi pattern in apply but not in an application" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let statement = "{α : Type} (f : α → α → α) (a : α) (ih : ∀ {g : α → Prop}, (∀ x, g x) → g a) (k : ∀ x, f x x = x) : f a a = a := "
+        term_source_check("theorem yes ${statement}by\n  apply ih\n  exact k\n")?
+        assert (try term_source_check("theorem no ${statement}ih k\n")) is .Err
+    }
+}
+
+test "term source oracle leaves the instance of an eliminator as the last goal" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem both {r s : Nat → Nat → Prop} {C : Quot r → Quot s → Prop} [i : ∀ a b, Subsingleton (C (Quot.mk _ a) (Quot.mk _ b))] (x : Quot r) (y : Quot s) (g : ∀ a b, C (Quot.mk _ a) (Quot.mk _ b)) : C x y := by\n  induction x using Quot.recOnSubsingleton\n  induction y using Quot.recOnSubsingleton\n  apply g\n  intro a; apply i\n  induction y using Quot.recOnSubsingleton\n  intro a; apply i\n  infer_instance\n")?
+    }
+}
+
+test "term source oracle keeps the transparency below a macro for rfl" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let source = "def Two : Nat := 2\nmacro_rules | `(tactic| rfl) => `(tactic| exact Iff.rfl)\n"
+        term_source_check("${source}theorem yes (a b : Nat) (h : a = b) : a = b ↔ b = b := by rw [h]\ntheorem open_ : Two = 2 ↔ 2 = 2 := by rfl\n")?
+        assert (try term_source_check("${source}theorem no : Two = 2 ↔ 2 = 2 := by with_reducible rfl\n")) is .Err
+    }
+}
+
+test "term source oracle turns a single variable alternative into a let and reuses a matcher" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem ins (a : Prop) : ¬(a ↔ ¬a) | H => let f h := H.1 h h; f (H.2 f)\ntheorem self (a : Prop) : a → a := fun | H => H\nabbrev first {p q : Prop} [dp : Decidable p] (h : p ↔ q) : Decidable q where\n  decide := decide p\n  reflects_decide :=\n    match dp with\n    | isTrue hp => Iff.mp h hp\n    | isFalse hp => fun hq => absurd (Iff.mpr h hq) hp\ninstance second (p : Prop) : Subsingleton (Decidable p) := .intro fun\n  | isTrue t => fun | isTrue _ => rfl | isFalse f => absurd t f\n  | isFalse f => fun | isTrue t => absurd t f | isFalse _ => rfl\n")?
+    }
+}
+
+test "term source oracle generalizes the universes of a proposition before its body" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("instance both [h : Nonempty α] [k : Nonempty β] : Nonempty (α × β) := h.elim fun x => k.elim fun y => ⟨(x, y)⟩\n")?
+    }
+}
+
+test "term source oracle declares the parser, the macro and the unexpander of a notation" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let source = "infix:50 \" ~~~~ \" => Eq\nlocal notation \"⟪\" a \", \" b \"⟫\" => Prod.mk a b\nsyntax \"tok\" term,* : term\nmacro_rules | `(tok) => `(0) | `(tok $$x) => `($$x)\n"
+        let parser = "theorem parser : «term_~~~~_» = .trailingNode `«term_~~~~_» 50 51 (.binary `andthen (.symbol \" ~~~~ \") (.cat `term 51)) := rfl\n"
+        let rest = "theorem use : ⟪1, tok 2⟫ ~~~~ (1, 2) := rfl\nexample : Lean.Macro := «_aux_Fixture___macroRules_term_~~~~__1»\nexample : Lean.Macro := «_aux_Fixture___macroRules_termTok__1»\nexample : Lean.PrettyPrinter.Unexpander := _aux_Fixture___unexpand_Eq_1\n"
+        term_source_check("$source$parser$rest")?
+        assert (try term_source_check("${source}theorem parser : «term_~~~~_» = .trailingNode `«term_~~~~_» 50 50 (.binary `andthen (.symbol \" ~~~~ \") (.cat `term 51)) := rfl\n")) is .Err
+    }
+}
+
+test "term source oracle declares syntax abbreviations, categories, macros and syntax of another namespace" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("syntax foo := \"ccc\" <|> \"ddd\"\ndeclare_syntax_cat mycat\nmacro \"fff\" x:ident b:foo : tactic => `(tactic| exact $$x)\ntheorem a : foo = .nodeWithAntiquot \"foo\" `foo (.binary `orelse (.nodeWithAntiquot \"ccc\" `token.ccc (.symbol \"ccc\")) (.nodeWithAntiquot \"ddd\" `token.ddd (.symbol \"ddd\"))) := rfl\nexample : Lean.Macro := _aux_Fixture___macroRules_tacticFff___1\nexample : Lean.ParserDescr := mycat.quot\nexample : Lean.Parser.Category := Lean.Parser.Category.mycat\nwith_weak_namespace A.B scoped infixl:65 \" +++ \" => Nat.add\nopen A.B in theorem b (h : 1 +++ 1 = 3) : 1 +++ 1 = 3 := by fff h ccc\nexample : Lean.TrailingParserDescr := A.B.«term_+++_»\n")?
+    }
+}
+
+test "term source oracle keeps an argument open that obtain does not determine" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let ex = "theorem ex {n : Nat} (_ : 0 < n) {d : Nat} : ∃ m : Nat, m = n ∧ d + m = d + n := ⟨n, rfl, rfl⟩\n"
+        term_source_check("${ex}theorem used (n k : Nat) (h : 0 < n) : ∃ m, k + m = k + n := by\n  obtain ⟨m, _, h₂⟩ := ex h\n  exact ⟨m, h₂⟩\n")?
+        // Lean refuses an argument that stays open, and one that would need a later variable.
+        assert (try term_source_check("${ex}theorem stays (n : Nat) (h : 0 < n) : ∃ m, m = n := by\n  obtain ⟨m, h₁, _⟩ := ex h\n  exact ⟨m, h₁⟩\n")) is .Err
+        assert (try term_source_check("${ex}theorem late (n : Nat) (h : 0 < n) : ∀ k, ∃ m, k + m = k + n := by\n  obtain ⟨m, _, h₂⟩ := ex h\n  intro k\n  exact ⟨m, h₂⟩\n")) is .Err
+    }
+}
+
+test "term source oracle recovers auto-implicit locals referenced via field notation first" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem pred_self : n.pred = n ↔ n = 0 := by cases n <;> simp [(Nat.succ_ne_self _).symm]\n")?
+        // Without a later atomic occurrence of `n`, `n.pred` must still fail as an unknown identifier.
+        assert (try term_source_check("theorem pred_bad : n.pred = 0 := rfl\n")) is .Err(.Message {..})
+    }
+}
+
+test "term source oracle elaborates no_index terms and implicit-binder simpa using targets" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        term_source_check("theorem noidx (n : Nat) : no_index (n + 0) = n := rfl\nclass RelC (α : Type) where\n  r : α → α → Prop\n  r_trans : ∀ {a b c : α}, r a b → r b c → r a c\nclass LawC (α : Type) [RelC α] [LE α] where\n  le_iff : ∀ a b : α, a ≤ b ↔ RelC.r a b\ndef instTrans {α : Type} [LE α] [RelC α] [LawC α] : Trans (α := α) (· ≤ ·) (· ≤ ·) (· ≤ ·) where\n  trans := by simpa [LawC.le_iff] using @RelC.r_trans\n")?
+    }
+}

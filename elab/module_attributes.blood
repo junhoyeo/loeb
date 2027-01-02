@@ -1,0 +1,164 @@
+namespace loeb.elab
+
+pub enum ModuleKey {
+    Star, Other, Arrow, Nat { digits: str }, String { text: str },
+    Const { name: u64, arity: u64 }, FVar { name: u64, arity: u64 },
+    Proj { strukt: u64, index: u64, arity: u64 },
+}
+
+pub enum ModuleSimp {
+    Theorem { origin: u64, levels: Vec<u64>, proof: u64, priority: u64, keys: Vec<ModuleKey>,
+        post: bool, perm: bool, inv: bool, rfl: bool, backward_rfl: bool },
+    Unfold { name: u64 }, UnfoldThms { name: u64, equations: Vec<u64> },
+    /// An imported entry before the first use of simp, see `ModuleExtensions.simp_saved`.
+    Saved,
+}
+
+pub struct ModuleAttrRule { attr: u64, scope: u64, name: u64, priority: Option<u64>, keys: Vec<ModuleKey> }
+
+priv fn module_name_array(mut img: ModuleImage, mut ns: Names, p: u64) -> Vec<u64> fails { ElabError } {
+    let a = module_array(img,p)?
+    let out: Vec<u64> = []
+    for i in 0..module_count(img,a) {
+        let np = module_item(img,a,i)?
+        out.push(module_name(mut img,mut ns,np)?)
+    }
+    out
+}
+
+priv fn module_keys(mut img: ModuleImage, mut ns: Names, p: u64) -> Vec<ModuleKey> fails { ElabError } {
+    let a = module_array(img,p)?
+    let keys: Vec<ModuleKey> = []
+    for i in 0..module_count(img,a) {
+        let k = module_item(img,a,i)?
+        if k%2 != 0 {
+            keys.push(match k { 1 => .Star, 3 => .Other, 11 => .Arrow, _ => fail module_bad(a.at) })
+            continue
+        }
+        let o = module_obj(img,k)?
+        keys.push(match o.tag {
+            2 => {
+                let l = module_obj(img,module_child(img,o,0)?)?
+                let v = module_child(img,l,0)?
+                match l.tag {
+                    0 => .Nat { digits: module_nat_text(img,v)? },
+                    1 => .String { text: module_string(img,v)? },
+                    _ => fail module_bad(l.at),
+                }
+            },
+            3 | 4 => {
+                let name = module_named(mut img,mut ns,o,0)?
+                let arity = module_field_nat(img,o,1)?
+                if o.tag == 3 { .FVar { name,arity } } else { .Const { name,arity } }
+            },
+            6 => .Proj { strukt: module_named(mut img,mut ns,o,0)?, index: module_field_nat(img,o,1)?, arity: module_field_nat(img,o,2)? },
+            _ => fail module_bad(o.at),
+        })
+    }
+    keys
+}
+
+/// A `SimpTheorem`.
+priv fn module_simp_theorem(mut s: State, mut img: ModuleImage, thm: ModuleObj) -> ModuleSimp fails { ElabError } {
+    let from = module_obj(img,module_child(img,thm,4)?)?
+    if from.tag != 0 { fail .Unsupported("non-declaration simp origin") }
+    let origin = module_named(mut img,mut s.names,from,0)?
+    let kp = module_child(img,thm,0)?
+    let lp = module_child(img,thm,1)?
+    let pp = module_child(img,thm,2)?
+    let keys = module_keys(mut img,mut s.names,kp)?
+    let levels = module_name_array(mut img,mut s.names,lp)?
+    let proof = module_expr(mut img,mut s.names,mut s.terms,pp,0)?
+    .Theorem { origin, levels: move levels, proof, keys: move keys, priority: module_field_nat(img,thm,3)?,
+        post: module_byte(img,thm,0)? != 0, perm: module_byte(img,thm,1)? != 0, inv: module_byte(img,from,1)? != 0,
+        rfl: module_byte(img,thm,2)? != 0, backward_rfl: module_byte(img,thm,3)? != 0 }
+}
+
+/// Bucket key for a saved imported simp entry without decoding its proof term.
+/// Unfold entries (tag 1/2) use `std.u64.MAX` so `tactic_simp_index` decodes them eagerly.
+priv fn module_simp_head_key_saved(mut s: State, mut img: ModuleImage, o: ModuleObj) -> u64 fails { ElabError } {
+    if o.tag != 0 { return std.u64.MAX }
+    let thm = module_obj(img,module_child(img,o,0)?)?
+    let a = module_array(img,module_child(img,thm,0)?)?
+    if module_count(img,a) == 0 { return 0 }
+    let k0 = module_item(img,a,0)?
+    if k0%2 != 0 { return 0 }
+    let ko = module_obj(img,k0)?
+    match ko.tag {
+        4 | 6 => module_named(mut img,mut s.names,ko,0)?,
+        _ => 0,
+    }
+}
+
+priv fn module_simp_head_key(k: InstanceKey) -> u64 {
+    match k {
+        .Const { name, .. } => name,
+        .Proj { strukt, .. } => strukt,
+        _ => 0,
+    }
+}
+
+priv fn module_simp_decode_one(mut s: State, index: u64, image: u64, at: u64) fails { ElabError } {
+    if !(s.modules.extensions.simp[index].1 is .Saved) { return }
+    let img = std.mem.replace(mut s.modules.images[image],ModuleImage {})
+    let read = try { module_simp_entry(mut s,mut img,module_obj(img,at)?)?.1 }
+    s.modules.images[image] = move img
+    match move read {
+        .Ok(rule) => {
+            s.modules.extensions.simp[index].1 = move rule
+            s.modules.extensions.simp_decoded.push(index)
+            s.modules.extensions.simp_ready += 1
+        },
+        .Err(e) => fail module_blame(s.modules.images[image].file,e),
+    }
+}
+
+/// Partition saved imported simp entries by head name without decoding proof terms.
+priv fn module_simp_bucket_saved(mut s: State) fails { ElabError } {
+    while s.modules.extensions.simp_bucketed < s.modules.extensions.simp_saved.len() {
+        let pos = s.modules.extensions.simp_bucketed
+        let (index,image,at) = s.modules.extensions.simp_saved[pos]
+        let img = std.mem.replace(mut s.modules.images[image],ModuleImage {})
+        let read = try { module_simp_head_key_saved(mut s,mut img,module_obj(img,at)?)? }
+        s.modules.images[image] = move img
+        match read {
+            .Ok(hk) => {
+                let bucket = s.modules.extensions.simp_head_buckets.remove(hk) ?? []
+                bucket.push((index,image,at))
+                s.modules.extensions.simp_head_buckets.insert(hk,move bucket)
+            },
+            .Err(e) => fail module_blame(s.modules.images[image].file,e),
+        }
+        s.modules.extensions.simp_bucketed += 1
+    }
+}
+
+/// Decode all remaining saved imported simp entries.
+priv fn module_simp_decode_all(mut s: State) fails { ElabError } {
+    for i in 0..s.modules.extensions.simp_saved.len() {
+        let (index,image,at) = s.modules.extensions.simp_saved[i]
+        if s.modules.extensions.simp[index].1 is .Saved {
+            module_simp_decode_one(mut s,index,image,at)?
+        }
+    }
+}
+
+/// The declaration and the rule of one entry of a simp set.
+priv fn module_simp_entry(mut s: State, mut img: ModuleImage, o: ModuleObj) -> (u64,ModuleSimp) fails { ElabError } {
+    let name: u64 = 0
+    let rule: ModuleSimp = match o.tag {
+        0 => {
+            let thm = module_simp_theorem(mut s,mut img,module_obj(img,module_child(img,o,0)?)?)?
+            if thm is .Theorem { origin, .. } { name = origin }
+            move thm
+        },
+        1 => { name = module_named(mut img,mut s.names,o,0)?; .Unfold { name } },
+        2 => {
+            name = module_named(mut img,mut s.names,o,0)?
+            let ep = module_child(img,o,1)?
+            .UnfoldThms { name,equations: module_name_array(mut img,mut s.names,ep)? }
+        },
+        _ => fail module_bad(o.at),
+    }
+    (name,move rule)
+}

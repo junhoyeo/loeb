@@ -1,0 +1,484 @@
+namespace loeb.elab
+
+// Strip the parser's precedence wrappers, retaining actual pattern structure.
+priv fn tactic_pattern(s: State, stx: u64) -> u64 {
+    let p = stx
+    while p != 0 {
+        let k = term_kind(s,p)
+        if k == "Lean.Parser.Tactic.rcasesPatLo" {
+            if tactic_arity(s,s.stx_arg(p,1)) != 0 { break }
+            p = s.stx_arg(p,0)
+        } else if k == "Lean.Parser.Tactic.rcasesPatMed" && tactic_arity(s,s.stx_arg(p,0)) == 1 {
+            p = s.stx_arg(s.stx_arg(p,0),0)
+        } else if k == "Lean.Parser.Tactic.rintroPat.one" || k == "Lean.Parser.Tactic.rcasesPat.one" {
+            p = s.stx_arg(p,0)
+        } else if k == "Lean.Parser.Tactic.rcasesPat.paren" { p = s.stx_arg(p,1) }
+        else { break }
+    }
+    p
+}
+
+priv fn tactic_pattern_name(s: State, p: u64) -> u64 fails { ElabError } {
+    let x = tactic_pattern(s,p)
+    if x == 0 || term_kind(s,x) == "Lean.Parser.Tactic.rcasesPat.ignore" { return 0 }
+    if term_kind(s,x) == "Lean.Parser.Tactic.rcasesPatLo" { return tactic_pattern_name(s,s.stx_arg(x,0))? }
+    if s.stx[x].node is .Ident { .. } { return term_binder_id(s,x)? }
+    0
+}
+
+priv fn tactic_pattern_list(s: State, p: u64, alts: bool) -> Vec<u64> {
+    let x = tactic_pattern(s,p)
+    let k = term_kind(s,x)
+    let list = if alts && k == "Lean.Parser.Tactic.rcasesPatMed" { s.stx_arg(x,0) }
+        else if !alts && k == "Lean.Parser.Tactic.rcasesPat.tuple" { s.stx_arg(x,1) }
+        else { return [x] }
+    let ps: Vec<u64> = []
+    let i = 0u64
+    while i < tactic_arity(s,list) { ps.push(tactic_pattern(s,s.stx_arg(list,i))); i += 2 }
+    ps
+}
+
+priv fn tactic_rcase(mut s: State, mut f: TacticFrame, g: u64, term: u64, pat: u64, stx: u64) -> Vec<u64> fails { ElabError } {
+    s.tick()?
+    let saved = s.ctx
+    defer s.ctx = saved
+    let d = s.mvars[tactic_id(s,g)?]
+    s.ctx = d.ctx
+    let p = tactic_pattern(s,pat)
+    if p == 0 || term_kind(s,p) == "Lean.Parser.Tactic.rcasesPat.ignore" { return [g] }
+    let kind = term_kind(s,p)
+    let typed = kind == "Lean.Parser.Tactic.rcasesPatLo"
+    let named = if typed { 0u64 } else { tactic_pattern_name(s,p)? }
+    if named != 0 && named != s.name("rfl") { return [g] }
+    if s.terms.at(term) is .FVar { id } && !meta_ctx_has(s,d.ctx,id) { fail .Unsupported("rcases variable that an earlier pattern replaced") }
+    if named == s.name("rfl") { return [tactic_subst_var(mut s,mut f,g,term,stx)?] }
+    if kind == "Lean.Parser.Tactic.rcasesPat.clear" { f.clears.push(term); return [g] }
+    if typed {
+        let start = s.terms_elab.pending.len()
+        let ann = s.stx_arg(s.stx_arg(p,1),1)
+        let want = elab_type(mut s,ann)?
+        if !is_def_eq(mut s,infer_type(mut s,term)?,want,.SemiReducible)? { fail tactic_err(s,ann,"type of the rcases value does not match") }
+        term_synthesize(mut s,start)?
+        let (sub,x) = tactic_rcases_retype(mut s,mut f,g,term,want,ann,stx)?
+        return tactic_rcase(mut s,mut f,sub,x,s.stx_arg(p,0),stx)?
+    }
+    if kind != "Lean.Parser.Tactic.rcasesPat.tuple" && kind != "Lean.Parser.Tactic.rcasesPatMed" { fail .Unsupported("rcases pattern $kind") }
+    let ty = infer_type(mut s,term)?
+    let .FVar { id: fid } = s.terms.at(term) else { fail .Unsupported("rcases target") }
+    let target = whnf(mut s,ty,.SemiReducible)?
+    let .Const { name,levels } = s.terms.at(s.terms.head(target)) else { fail .Unsupported("rcases target type") }
+    let .Some(id) = find_const(mut s,name)? else { fail .Unsupported("rcases family") }
+    let .Inductive { nparams: np,nindices,ctors: cs, .. } = s.env.consts[id].kind.clone() else { fail .Unsupported("rcases quotient") }
+    if nindices != 0 { return tactic_rcase_indexed(mut s,mut f,g,term,p,stx)? }
+    let ctx = 0u64
+    let dependencies = [term].to_vec()
+    let gen: Vec<u64> = []
+    let source = tactic_clear_dependent_aux(mut s,d,dependencies)?
+    for fv in s.locals(source) {
+        if fv == fid { continue }
+        let l = s.fvars[fv]
+        if tactic_local_depends(mut s,fv,dependencies)? {
+            if (l.value.is_some() && !l.nondep) || l.hidden { fail .Unsupported("rcases dependent let or implementation detail") }
+            let x = s.terms.mk(.FVar {id:fv})
+            dependencies.push(x)
+            gen.push(x)
+            continue
+        }
+        s.contexts.push(Context { parent: ctx,fvar: fv })
+        ctx = s.contexts.len()-1
+    }
+    let cname = s.names.str(name,"casesOn")
+    // useNatCasesAuxOn: the goals have 0 and n+1.
+    if name == s.name("Nat") && find_const(mut s,s.name("Nat.casesAuxOn"))?.is_some() { cname = s.name("Nat.casesAuxOn") }
+    let .Some(ci) = find_const(mut s,cname)? else { fail .Unsupported("rcases eliminator") }
+    let us = s.terms.list_at(levels)
+    if s.env.consts[ci].params.len() == us.len()+1 {
+        let all: Vec<u64> = [term_type_level(mut s,d.ty)?]
+        all.append_move(move us)
+        us = move all
+    }
+    let c = s.terms.mk(.Const { name: cname,levels: s.terms.list(move us) })
+    let args = s.terms.args(target)
+    if args.len() != np { fail .Unsupported("rcases index parameters") }
+    let bound = s.terms.abstract_over(tactic_revert_type(mut s,gen,instantiate_mvars(mut s,d.ty)?)?,[term])
+    let motive = s.terms.mk(.Lam { name: term_fresh_binder_name(mut s,"x"),info: .Default,ty,body: bound })
+    args.push(motive)
+    args.push(term)
+    let app = s.terms.apps(c,args)
+    let ps = tactic_pattern_list(s,p,true)
+    let goals: Vec<u64> = []
+    for i in 0..cs.len() {
+        let fields = tactic_ctor_patterns(mut s,ps,i,cs.len())
+        let .Some(ctor) = find_const(mut s,cs[i])? else { fail .Unsupported("rcases constructor") }
+        let .Constructor { nfields, .. } = s.env.consts[ctor].kind else { fail .Unsupported("rcases constructor fields") }
+        let w = whnf(mut s,infer_type(mut s,app)?,.SemiReducible)?
+        let .Pi { ty: minor_ty, .. } = s.terms.at(w) else { fail .Unsupported("rcases minor type") }
+        let cx = s.ctx
+        let tel = minor_ty
+        let infos: Vec<BinderInfo> = []
+        for _ in 0..nfields {
+            let binder = whnf(mut s,tel,.SemiReducible)?
+            let .Pi {name,info,ty: dom,body} = s.terms.at(binder) else { fail .Unsupported("rcases field telescope") }
+            infos.push(info)
+            let x = s.push_local(LocalDecl {name,info,ty: dom})
+            tel = s.terms.instantiate(body,[x])
+        }
+        s.ctx = cx
+        tactic_fold_patterns(mut s,mut fields,infos)
+        let names: Vec<u64> = []
+        if !(fields.len() == 1 && fields[0] == 0) {
+            for q in fields { names.push(tactic_pattern_binder(mut s,q)?) }
+        }
+        let pair = tactic_minor(mut s,mut f,ctx,d.user,minor_ty,nfields,cs[i],.Some(TacticAlt { names,body: 0 }),gen,stx,cs.len() == 1)?
+        app = s.terms.apps(app,[pair.0])
+        let locals = f.binders[f.binders.len()-1].locals.clone()
+        let vars = locals.slice(0,nfields)
+        for k in 0..gen.len() { f.moved.push((gen[k],locals[nfields+k])) }
+        goals.append_move(tactic_rcase_fields(mut s,mut f,pair.1,vars,infos,fields,stx)?)
+    }
+    tactic_assign(mut s,g,s.terms.apps(app,gen),stx)?
+    goals
+}
+
+/// processConstructors: the last constructor gets all remaining alternatives.
+priv fn tactic_ctor_patterns(mut s: State, ps: Vec<u64>, i: u64, count: u64) -> Vec<u64> {
+    if i+1 == count && ps.len() > count { return [tactic_pattern_alts(mut s,ps.slice(i,ps.len()))] }
+    tactic_pattern_list(s,if i < ps.len() { ps[i] } else { 0 },false)
+}
+
+/// RCases.processConstructor folds surplus patterns into the final explicit field. Implicit
+/// fields consume no user pattern.
+priv fn tactic_fold_patterns(mut s: State, mut fields: Vec<u64>, infos: Vec<BinderInfo>) {
+    let count = [i for i in infos if i == .Default].len()
+    if fields.len() > count && !infos.is_empty() && infos[infos.len()-1] == .Default {
+        let tail: Vec<u64> = []
+        for j in (count-1)..fields.len() {
+            if !tail.is_empty() { tail.push(0) }
+            tail.push(fields[j])
+        }
+        let list = s.stx_node(s.name("null"),move tail,0,0)
+        fields.truncate(count-1)
+        fields.push(s.stx_node(s.name("Lean.Parser.Tactic.rcasesPat.tuple"),[0,list,0],0,0))
+    }
+    fields.truncate(count)
+}
+
+/// rcasesContinue on the fields of one constructor.
+priv fn tactic_rcase_fields(mut s: State, mut f: TacticFrame, goal: u64, vars: Vec<u64>, infos: Vec<BinderInfo>, fields: Vec<u64>, stx: u64)
+    -> Vec<u64> fails { ElabError } {
+    let current: Vec<u64> = [goal]
+    let j = 0u64
+    for i in 0..vars.len() {
+        if infos[i] != .Default || j >= fields.len() { continue }
+        let next: Vec<u64> = []
+        for sub in current {
+            let at = tactic_follow(s,f,s.mvars[tactic_id(s,sub)?].ctx,vars[i])
+            next.append_move(tactic_rcase(mut s,mut f,sub,if at == 0 { vars[i] } else { at },fields[j],stx)?)
+        }
+        current = move next
+        j += 1
+    }
+    current
+}
+
+/// MVarId.cases for a family with indices.
+priv fn tactic_rcase_indexed(mut s: State, mut f: TacticFrame, g: u64, term: u64, p: u64, stx: u64) -> Vec<u64> fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let family = match_family(mut s,infer_type(mut s,term)?)?
+    let inputs = family.indices.clone()
+    inputs.push(term)
+    let source = tactic_clear_dependent_aux(mut s,d,inputs)?
+    let locals = [s.terms.mk(.FVar { id }) for id in s.locals(source)]
+    let start = match_goal_new(mut s,move locals,instantiate_mvars(mut s,d.ty)?)
+    let cases = match_cases(mut s,start,term,.None)?
+    let ps = tactic_pattern_list(s,p,true)
+    let solutions: Vec<u64> = []
+    let open: Vec<(u64,u64)> = []
+    for i in 0..cases.minors.len() {
+        if cases.minors[i].closed is .Some(v) { solutions.push(v); continue }
+        s.ctx = cases.minors[i].goal.ctx
+        let sub = mk_mvar(mut s,cases.minors[i].goal.target,.SyntheticOpaque,d.user)?
+        open.push((i,sub))
+        solutions.push(sub)
+    }
+    s.ctx = d.ctx
+    tactic_assign(mut s,g,match_cases_close(mut s,cases,solutions)?,stx)?
+    let goals: Vec<u64> = []
+    for (i,sub) in open {
+        let .Some(ctor) = find_const(mut s,cases.minors[i].ctor)? else { fail .Unsupported("rcases constructor") }
+        let .Constructor { nparams, .. } = s.env.consts[ctor].kind else { fail .Unsupported("rcases constructor fields") }
+        let infos: Vec<BinderInfo> = []
+        let tel = s.env.consts[ctor].ty
+        while s.terms.at(tel) is .Pi { info,body, .. } { infos.push(info); tel = body }
+        infos = infos.slice(nparams,infos.len())
+        let vars = cases.minors[i].fields.clone()
+        if infos.len() != vars.len() { fail .Unsupported("rcases field telescope") }
+        let fields = tactic_ctor_patterns(mut s,ps,i,cases.minors.len())
+        tactic_fold_patterns(mut s,mut fields,infos)
+        let j = 0u64
+        for k in 0..vars.len() {
+            let name = 0u64
+            if infos[k] == .Default && j < fields.len() { name = tactic_pattern_binder(mut s,fields[j])?; j += 1 }
+            let .FVar { id } = s.terms.at(vars[k]) else { continue }
+            if start.locals.contains(vars[k]) { continue }
+            s.fvars[id].name = if name != 0 { name } else { term_fresh_binder_name(mut s,s.names.last(s.fvars[id].name)) }
+        }
+        let subst = cases.minors[i].subst
+        for k in 0..subst.from.len() { if s.terms.at(subst.to[k]) is .FVar { .. } { f.moved.push((subst.from[k],subst.to[k])) } }
+        goals.append_move(tactic_rcase_fields(mut s,mut f,sub,vars,infos,fields,stx)?)
+    }
+    goals
+}
+
+/// RCasesPatt.name?: the name that a pattern gives to the value it matches.
+priv fn tactic_pattern_binder(mut s: State, p: u64) -> u64 fails { ElabError } {
+    let n = tactic_pattern_name(s,p)?
+    if n == s.name("rfl") { 0 } else { n }
+}
+
+priv fn tactic_pattern_ident(s: State, p: u64) -> u64 fails { ElabError } {
+    let x = tactic_pattern(s,p)
+    if term_kind(s,x) == "Lean.Parser.Tactic.rcasesPatLo" { tactic_pattern_ident(s,s.stx_arg(x,0))? } else { x }
+}
+
+priv fn tactic_pattern_alts(mut s: State, ps: Vec<u64>) -> u64 {
+    let list: Vec<u64> = []
+    for p in ps {
+        if !list.is_empty() { list.push(0) }
+        list.push(p)
+    }
+    s.stx_node(s.name("Lean.Parser.Tactic.rcasesPatMed"),[s.stx_node(s.name("null"),move list,0,0)],0,0)
+}
+
+/// FVarSubst.apply: the hypothesis of this context that stands for `x`, or 0.
+priv fn tactic_follow(s: State, f: TacticFrame, ctx: u64, x: u64) -> u64 {
+    let todo: Vec<u64> = [x]
+    while !todo.is_empty() {
+        let v = todo.pop() ?? break
+        if s.terms.at(v) is .FVar { id } && meta_ctx_has(s,ctx,id) { return v }
+        for (from,to) in f.moved { if from == v { todo.push(to) } }
+        for b in f.binders {
+            for i in 0..b.rename_old.len() { if b.rename_old[i] == v { todo.push(b.rename_new[i]) } }
+        }
+    }
+    0
+}
+
+/// MVarId.replaceLocalDeclDefEq for the value of a pattern with a type.
+priv fn tactic_rcases_retype(mut s: State, mut f: TacticFrame, g: u64, x: u64, ty: u64, ann: u64, stx: u64) -> (u64,u64) fails { ElabError } {
+    let .FVar { id } = s.terms.at(x) else { fail .Unsupported("rcases target") }
+    let want = instantiate_mvars(mut s,ty)?
+    if s.terms.facts_of(want).mvar { fail tactic_err(s,ann,"unsolved metavariable") }
+    if want == instantiate_mvars(mut s,s.fvars[id].ty)? { return (g,x) }
+    let (sub,from,to) = tactic_retype_local(mut s,mut f,g,id,want,stx)?
+    let .Some(i) = from.find_index { v => v == x } else { fail .Unsupported("rcases retyped value") }
+    (sub,to[i])
+}
+
+/// RCases.finish: the `-` patterns clear their hypotheses, and what depends on them, where possible.
+priv fn tactic_rcases_finish(mut s: State, mut f: TacticFrame, goals: Vec<u64>, stx: u64) -> Vec<u64> fails { ElabError } {
+    if f.clears.is_empty() { return goals.clone() }
+    let clears = std.mem.replace(mut f.clears,[])
+    let out: Vec<u64> = []
+    let old = s.ctx
+    defer s.ctx = old
+    for g in goals {
+        let d = s.mvars[tactic_id(s,g)?]
+        let erase: Vec<u64> = []
+        for x in clears {
+            let v = tactic_follow(s,f,d.ctx,x)
+            if v != 0 && !erase.contains(v) { erase.push(v) }
+        }
+        let keep = s.locals(d.ctx)
+        if !erase.is_empty() {
+            for id in keep {
+                let v = s.terms.mk(.FVar { id })
+                if !erase.contains(v) && tactic_local_depends(mut s,id,erase)? { erase.push(v) }
+            }
+        }
+        let count = keep.len()
+        let i = erase.len()
+        while i != 0 {
+            i -= 1
+            let x = erase[i]
+            if tactic_depends(mut s,d.ty,[x])? { continue }
+            let used = for id in keep { if s.terms.mk(.FVar { id }) != x && tactic_local_depends(mut s,id,[x])? { break true } } else { false }
+            if !used { keep = [id for id in keep if s.terms.mk(.FVar { id }) != x] }
+        }
+        if keep.len() == count { out.push(g); continue }
+        s.ctx = 0
+        for id in keep { s.contexts.push(Context { parent: s.ctx,fvar: id }); s.ctx = s.contexts.len()-1 }
+        let sub = mk_mvar(mut s,d.ty,.SyntheticOpaque,d.user)?
+        s.ctx = d.ctx
+        tactic_assign(mut s,g,sub,stx)?
+        out.push(sub)
+    }
+    out
+}
+
+priv fn tactic_local_depends(mut s: State, id: u64, xs: Vec<u64>) -> bool fails { ElabError } {
+    let l = s.fvars[id]
+    if tactic_depends(mut s,l.ty,xs)? { return true }
+    if !l.nondep && l.value is .Some(v) { tactic_depends(mut s,v,xs)? } else { false }
+}
+
+/// expandRIntroPats: every pattern with its nearest type.
+priv fn tactic_rintro_patterns(mut s: State, list: u64, ty: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in term_children(s,list) {
+        if term_kind(s,p) == "Lean.Parser.Tactic.rintroPat.binder" {
+            let own = s.stx_arg(s.stx_arg(p,2),1)
+            out.append_move(tactic_rintro_patterns(mut s,s.stx_arg(p,1),if own != 0 { own } else { ty }))
+        } else if ty == 0 { out.push(p) } else {
+            let ann = s.stx_node(s.name("null"),[0,ty],0,0)
+            out.push(s.stx_node(s.name("Lean.Parser.Tactic.rcasesPatLo"),[p,ann],s.stx[p].start,s.stx[p].end))
+        }
+    }
+    out
+}
+
+/// RCases.generalizeExceptFVar for one target.
+priv fn tactic_rcases_generalize(mut s: State, mut f: TacticFrame, g: u64, e: u64, name: u64, stx: u64) -> (u64,u64) fails { ElabError } {
+    if s.terms.at(e) is .FVar { return (g,e) }
+    let d = s.mvars[tactic_id(s,g)?]
+    let ty = instantiate_mvars(mut s,infer_type(mut s,e)?)?
+    let target = kabstract(mut s,instantiate_mvars(mut s,d.ty)?,e,.Instances)?
+    let n = if name != 0 { name } else { term_fresh_binder_name(mut s,"x") }
+    tactic_rcases_assert(mut s,mut f,g,n,ty,target,e,stx)?
+}
+
+/// The goal `(n : ty) → target`, applied to `e`, and the introduced hypothesis.
+priv fn tactic_rcases_assert(mut s: State, mut f: TacticFrame, g: u64, n: u64, ty: u64, target: u64, e: u64, stx: u64) -> (u64,u64) fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let old = s.ctx
+    defer s.ctx = old
+    s.ctx = d.ctx
+    let aux = mk_mvar(mut s,s.terms.mk(.Pi { name: n,info: .Default,ty,body: target }),.SyntheticOpaque,d.user)?
+    tactic_assign(mut s,g,s.terms.apps(aux,[e]),stx)?
+    let x = s.push_local(LocalDecl { name: n,info: .Default,ty })
+    let sub_ty = s.terms.instantiate(target,[x])
+    let seen: Set<u64> = Set.new()
+    tactic_check(mut s,sub_ty,mut seen,stx)?
+    let sub = mk_mvar(mut s,sub_ty,.SyntheticOpaque,d.user)?
+    f.binders.push(TacticBinder { goal: aux,body: sub,locals: [x] })
+    (sub,x)
+}
+
+/// RCases.rintro: the goals after the patterns. It leaves the other goals of the frame alone.
+priv fn tactic_rintro(mut s: State, mut f: TacticFrame, goal: u64, patterns: Vec<u64>, stx: u64) -> Vec<u64> fails { ElabError } {
+    let saved = f.goals.clone()
+    let current: Vec<u64> = [goal]
+    for p in patterns {
+        let pat = tactic_pattern(s,p)
+        let ident = if tactic_pattern_binder(mut s,pat)? != 0 { tactic_pattern_ident(s,pat)? } else { s.stx_node(s.name("Lean.Parser.Term.hole"),[],0,0) }
+        let args = s.stx_node(s.name("null"),[ident],0,0)
+        let intro = s.stx_node(s.name("Lean.Parser.Tactic.intro"),[0,args],s.stx[stx].start,s.stx[stx].end)
+        let next: Vec<u64> = []
+        for g in current {
+            f.goals = [g]
+            tactic_eval(mut s,mut f,intro)?
+            let x = f.binders[f.binders.len()-1].locals[0]
+            next.append_move(tactic_rcase(mut s,mut f,f.goals[0],x,pat,stx)?)
+        }
+        current = move next
+    }
+    f.goals = move saved
+    tactic_rcases_finish(mut s,mut f,current,stx)?
+}
+
+priv fn tactic_rcases(mut s: State, mut f: TacticFrame, g: u64, stx: u64, kind: str) fails { ElabError } {
+    let target: u64 = 0
+    let pat: u64 = 0
+    let ann: u64 = 0
+    let hyp: u64 = 0
+    if kind == "rcases" {
+        let targets = s.stx_arg(stx,1)
+        let arg = s.stx_arg(targets,0)
+        if tactic_arity(s,targets) != 1 { fail .Unsupported("rcases with several targets") }
+        hyp = tactic_binder_ident(mut s,s.stx_arg(s.stx_arg(arg,0),0))?
+        target = s.stx_arg(arg,1)
+        pat = s.stx_arg(s.stx_arg(stx,2),1)
+        if pat == 0 { pat = s.stx_node(s.name("Lean.Parser.Tactic.rcasesPat.tuple"),[0,0,0],0,0) }
+    } else {
+        pat = s.stx_arg(s.stx_arg(stx,1),0)
+        ann = s.stx_arg(s.stx_arg(stx,2),1)
+        let val = s.stx_arg(s.stx_arg(stx,3),1)
+        if val == 0 {
+            if ann == 0 { fail tactic_err(s,stx,"obtain requires either an expected type or a value") }
+            tactic_obtain_none(mut s,mut f,g,pat,ann,stx)?
+            return
+        }
+        if tactic_arity(s,val) != 1 { fail .Unsupported("obtain with several values") }
+        target = s.stx_arg(val,0)
+    }
+    let start = s.terms_elab.pending.len()
+    let ty: Option<u64> = if ann == 0 { .None } else { .Some(elab_type(mut s,ann)?) }
+    // The goals of the type are older than those of the value.
+    if ty is .Some(_) { term_synth(mut s,start,.Partial)? }
+    let e = elab_open_term(mut s,target,ty)?
+    if ty is .Some(_) { term_synthesize(mut s,start)? }
+    let name = tactic_pattern_binder(mut s,pat)?
+    let (sub,x) = if hyp == 0 { tactic_rcases_generalize(mut s,mut f,g,e,name,stx)? } else {
+        let (xs,rest) = tactic_generalize_core(mut s,mut f,g,[TacticGeneral { expr: e,name,hyp }],stx)?
+        (rest,xs[0])
+    }
+    if ty is .Some(t) { let r = tactic_rcases_retype(mut s,mut f,sub,x,t,ann,stx)?; sub = r.0; x = r.1 }
+    let open = tactic_rcase(mut s,mut f,sub,x,pat,stx)?
+    let goals = tactic_rcases_finish(mut s,mut f,open,stx)?
+    tactic_replace(mut f,move goals)
+}
+
+/// RCases.obtainNone: the assumed goal comes before the goals of the pattern.
+priv fn tactic_obtain_none(mut s: State, mut f: TacticFrame, g: u64, pat: u64, ann: u64, stx: u64) fails { ElabError } {
+    let start = s.terms_elab.pending.len()
+    let ty = elab_type(mut s,ann)?
+    term_synthesize(mut s,start)?
+    ty = instantiate_mvars(mut s,ty)?
+    if s.terms.facts_of(ty).mvar { fail tactic_err(s,ann,"unsolved metavariable") }
+    let first = mk_mvar(mut s,ty,.Natural,0)?
+    let name = if pat == 0 { s.name("this") } else { tactic_pattern_binder(mut s,pat)? }
+    let (sub,x) = tactic_rcases_assert(mut s,mut f,g,name,ty,s.mvars[tactic_id(s,g)?].ty,first,stx)?
+    let goals: Vec<u64> = [first]
+    let open = tactic_rcase(mut s,mut f,sub,x,pat,stx)?
+    goals.append_move(tactic_rcases_finish(mut s,mut f,open,stx)?)
+    tactic_replace(mut f,move goals)
+}
+
+priv fn tactic_intro_pattern(mut s: State, mut f: TacticFrame, goal: u64, stx: u64, pat: u64) fails { ElabError } {
+    let args = s.stx_node(s.name("null"),[],0,0)
+    let intro = s.stx_node(s.name("Lean.Parser.Tactic.intro"),[0,args],s.stx[pat].start,s.stx[pat].end)
+    tactic_intro(mut s,mut f,goal,s.mvars[tactic_id(s,goal)?],intro,false)?
+    let binding = f.binders[f.binders.len()-1]
+    let x = binding.locals[0]
+    let d = s.mvars[tactic_id(s,binding.body)?]
+    s.ctx = d.ctx
+    let hole = s.stx_node(s.name("Lean.Parser.Term.syntheticHole"),[],s.stx[pat].start,s.stx[pat].end)
+    let first = s.mvars.len()
+    let row = MatchAltSyntax { pats: [pat],rhs: hole,pos: s.stx[pat].start }
+    let proof = match_variable(mut s,x,row,d.ty,s.stx[pat].start)?
+    let goals: Vec<u64> = []
+    for id in tactic_holes(s,proof,first) {
+        let pending = if s.meta.delayed.get_view(id) is .Some(delay) { delay.pending } else { s.terms.mk(.MVar { id }) }
+        if !goals.contains(pending) { goals.push(pending) }
+    }
+    if goals.len() != 1 { fail .Unsupported("pattern intro branch metavariables") }
+    let sub = goals[0]
+    let ctx = s.mvars[tactic_id(s,sub)?].ctx
+    let clean = 0u64
+    for local in s.locals(ctx) {
+        let fv = s.terms.mk(.FVar { id: local })
+        if fv == x { continue }
+        if tactic_local_depends(mut s,local,[x])? { fail .Unsupported("dependent pattern intro scrutinee") }
+        s.contexts.push(Context { parent: clean,fvar: local })
+        clean = s.contexts.len()-1
+    }
+    let target = s.mvars[tactic_id(s,sub)?].ty
+    if tactic_depends(mut s,target,[x])? { fail .Unsupported("dependent pattern intro target") }
+    s.ctx = clean
+    let next = mk_mvar(mut s,target,.SyntheticOpaque,d.user)?
+    s.ctx = ctx
+    tactic_assign(mut s,sub,next,stx)?
+    s.ctx = d.ctx
+    tactic_assign(mut s,binding.body,proof,stx)?
+    tactic_replace(mut f,[next])
+}

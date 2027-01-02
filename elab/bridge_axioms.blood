@@ -1,0 +1,209 @@
+namespace loeb.elab
+
+/// What the checked declarations of a file rest on, as Lean's `#print axioms` finds it.
+pub struct AxiomReport {
+    /// Each axiom that is not one of Lean's three, with the declarations of the file that use it.
+    axioms: Vec<(str,Vec<str>)> = [],
+    /// Imported declarations below them that the kernel did not check, by kind.
+    theorems: u64 = 0, definitions: u64 = 0, opaques: u64 = 0, inductives: u64 = 0, quotients: u64 = 0,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum AxiomNode { Source { id: u64 }, Import { module: u64, name: u64 } }
+
+priv fn axiom_uses(s: State,c: ConstInfo) -> Vec<u64> {
+    let names = module_dependencies(s.terms,c)
+    if c.kind is .Inductive {ctors,..} { for n in ctors { let _ = names.insert(n) } }
+    names.items_view().to_vec()
+}
+
+priv fn axiom_known(name: str) -> bool { name == "propext" || name == "Classical.choice" || name == "Quot.sound" }
+
+/// Whether the import `c` is one of the three axioms of Lean with Lean's own statement. The name
+/// alone does not count, because a file without `Init` can have an axiom with that name.
+priv fn axiom_standard(mut s: State,mut x: ModuleIndex,c: ConstInfo) -> bool {
+    let name = s.names.show(c.name)
+    if !axiom_known(name) || c.safety != .Safe { return false }
+    let checked = try {
+        let deps: Vec<u64> = []
+        for n in axiom_uses(s,c) { for id in index_refs(mut s,mut x,c.home,n)? { deps.push(id) } }
+        module_prepare_known(mut s,mut x,deps.clone())?
+        let b = Bridge.new(loeb.DECLARATION_BUDGET)
+        // The closure of the known names has the axiom itself, and the statement needs none of it.
+        b.originals = bridge_known_count(s)
+        let visiting: Set<u64> = Set.new()
+        for id in deps { command_admit_tree(mut b,mut s,id,mut visiting)? }
+        let l = Lowering { home:c.home,ranked:bridge_ranked(s.names,c.params),levels:Map.new(),terms:Map.new() }
+        let ty = bridge_lower(mut b,mut l,s,c.ty)?
+        if (try b.kernel.add_standard_axiom(name,c.params.len(),ty)) is .Err(_) { fail ElabError.Unsupported("other statement") }
+    }
+    checked.is_ok()
+}
+
+/// Follow the declarations `ids` of the file through everything that they are made of. `x` has every
+/// module. Uses a zero-decode dependency scan on the common clean path (no non-standard axioms),
+/// falling back to `axiom_report_full` to compute exact reaching `users` whenever an axiom is found.
+pub fn axiom_report(mut s: State,mut x: ModuleIndex,b: Bridge,ids: Vec<u64>) -> AxiomReport fails { ElabError } {
+    let report = AxiomReport {}
+    let originals = s.modules.kernel_private.originals.clone()
+    let scanned: Map<u64,Set<u64>> = Map.new()
+    let seen: Set<AxiomNode> = Set.new()
+    let todo: Vec<AxiomNode> = []
+    for id in ids { let n = AxiomNode.Source {id}; if seen.insert(n) { todo.push(n) } }
+    while !todo.is_empty() {
+        let node = todo.pop() ?? break
+        let home = 0u64
+        let deps_names: Vec<u64> = []
+        match node {
+            .Source {id} => {
+                let c = s.env.consts[id].clone()
+                if c.kind is .Axiom { return axiom_report_full(mut s,mut x,b,ids)? }
+                deps_names = axiom_uses(s,c)
+            },
+            .Import {module,name} => {
+                home = module
+                let .Some((tag,scanned_deps)) = index_scan_deps(mut s,mut x,module,name,mut scanned)? else {
+                    fail module_error("${s.names.show(name)} is not in ${s.names.show(module)}")
+                }
+                if tag == 0 {
+                    let c = index_read(mut s,mut x,module,name)? ?? (fail module_error("${s.names.show(name)} is not in ${s.names.show(module)}"))
+                    if !axiom_standard(mut s,mut x,c) { return axiom_report_full(mut s,mut x,b,ids)? }
+                    deps_names = axiom_uses(s,c)
+                } else {
+                    axiom_count_tag(s,b,originals,index_id(s,module,name),name,tag,mut report)?
+                    deps_names = move scanned_deps
+                }
+            },
+        }
+        for n in deps_names {
+            let deps: Vec<AxiomNode> = []
+            if home == 0 && s.env.by_name.get_cloned(n) is .Some(id) && !bridge_imported(s,id) { deps.push(.Source {id}) }
+            else { for module in index_find(mut s,mut x,home,n)? { deps.push(.Import {module,name:n}) } }
+            if home != 0 && b.used.get_cloned((home,n)) is .Some(used) && !deps.any({ d => d is .Import {module,..} && module == used }) {
+                fail module_error("the kernel and the report disagree about ${s.names.show(n)} in ${s.names.show(home)}")
+            }
+            if deps.is_empty() { fail .Unsupported("axioms of ${s.names.show(n)}, which no import declares") }
+            for dep in deps { if seen.insert(dep) { todo.push(dep) } }
+        }
+    }
+    move report
+}
+
+/// Exact full walk recording reverse edges so non-standard axioms report every reaching declaration.
+priv fn axiom_report_full(mut s: State,mut x: ModuleIndex,b: Bridge,ids: Vec<u64>) -> AxiomReport fails { ElabError } {
+    let report = AxiomReport {}
+    // What the kernel had with a value. `axiom_standard` can add more, which `b` does not have.
+    let originals = s.modules.kernel_private.originals.clone()
+    let users: Map<AxiomNode,Vec<AxiomNode>> = Map.new()
+    let axioms: Vec<(AxiomNode,str)> = []
+    let seen: Set<AxiomNode> = Set.new()
+    let todo: Vec<AxiomNode> = []
+    for id in ids { let n = AxiomNode.Source {id}; if seen.insert(n) { todo.push(n) } }
+    while !todo.is_empty() {
+        let node = todo.pop() ?? break
+        let c = match node { .Source {id} => s.env.consts[id].clone(), .Import {module,name} => index_read(mut s,mut x,module,name)? ?? (fail module_error("${s.names.show(name)} is not in ${s.names.show(module)}")) }
+        if node is .Import {module,name} { axiom_count(s,b,originals,index_id(s,module,name),c,mut report)? }
+        // The file does not get to choose the statement of an axiom, whatever its name is.
+        if c.kind is .Axiom && (c.home == 0 || !axiom_standard(mut s,mut x,c)) { axioms.push((node,s.names.show(c.name))) }
+        for n in axiom_uses(s,c) {
+            let deps: Vec<AxiomNode> = []
+            if c.home == 0 && s.env.by_name.get_cloned(n) is .Some(id) && !bridge_imported(s,id) { deps.push(.Source {id}) }
+            else { for module in index_find(mut s,mut x,c.home,n)? { deps.push(.Import {module,name:n}) } }
+            // The kernel has taken one of these for the name, or has not asked.
+            if c.home != 0 && b.used.get_cloned((c.home,n)) is .Some(used) && !deps.any({ d => d is .Import {module,..} && module == used }) {
+                fail module_error("the kernel and the report disagree about ${s.names.show(n)} in ${s.names.show(c.home)}")
+            }
+            if deps.is_empty() { fail .Unsupported("axioms of ${s.names.show(n)}, which no import declares") }
+            for dep in deps {
+                let back = users.remove(dep) ?? []
+                back.push(node)
+                users.insert(dep,move back)
+                if seen.insert(dep) { todo.push(dep) }
+            }
+        }
+    }
+    for (node,name) in axioms {
+        let shown = if axiom_known(name) { "$name (not known to be Lean's)" } else { name.clone() }
+        report.axioms.push((shown,axiom_users(s,users,node)))
+    }
+    report.axioms.sort_by { x,y => x.0.cmp(y.0) }
+    move report
+}
+
+/// Count the import `name` (with serialized constant tag `tag`) unless the kernel has checked it.
+priv fn axiom_count_tag(s: State,b: Bridge,originals: Map<u64,u64>,known: Option<u64>,name: u64,tag: u8,mut report: AxiomReport) fails { ElabError } {
+    if known is .Some(id) && b.admitted.contains(id) && !b.trusted.contains(id) {
+        let full = originals.get_cloned(id) ?? id
+        if !(s.env.consts[full].kind is .Axiom) { return }
+        if tag > 3 {
+            fail module_error("no module says what the axiom ${s.names.show(name)} stands for")
+        }
+    }
+    match tag {
+        2 => report.theorems += 1,
+        1 => report.definitions += 1,
+        3 => report.opaques += 1,
+        5 => report.inductives += 1,
+        4 => report.quotients += 1,
+        _ => (),
+    }
+}
+
+/// Count the import `c` unless the kernel has checked it. `known` is its constant in the environment.
+priv fn axiom_count(s: State,b: Bridge,originals: Map<u64,u64>,known: Option<u64>,c: ConstInfo,mut report: AxiomReport) fails { ElabError } {
+    if known is .Some(id) && b.admitted.contains(id) && !b.trusted.contains(id) {
+        let full = originals.get_cloned(id) ?? id
+        if !(s.env.consts[full].kind is .Axiom) { return }
+        // The kernel took an axiom. The file must say what it stands for.
+        if !(c.kind is .Axiom | .Theorem {..} | .Definition {..} | .Opaque {..}) {
+            fail module_error("no module says what the axiom ${s.names.show(c.name)} stands for")
+        }
+    }
+    match c.kind {
+        .Theorem {..} => report.theorems += 1,
+        .Definition {..} => report.definitions += 1,
+        .Opaque {..} => report.opaques += 1,
+        .Inductive {..} => report.inductives += 1,
+        .Quot => report.quotients += 1,
+        // A constructor or recursor leads to its inductive type, which counts for the whole block.
+        .Axiom | .Constructor {..} | .Recursor {..} => (),
+    }
+}
+
+/// The declarations of the file that reach `node`.
+priv fn axiom_users(s: State,users: Map<AxiomNode,Vec<AxiomNode>>,node: AxiomNode) -> Vec<str> {
+    let ids: Vec<u64> = []
+    let seen: Set<AxiomNode> = Set.new()
+    let todo: Vec<AxiomNode> = [node]
+    while !todo.is_empty() {
+        let n = todo.pop() ?? break
+        if !seen.insert(n) { continue }
+        if n is .Source {id} && n != node { ids.push(id) }
+        if users.get_view(n) is .Some(back) { for m in back { todo.push(m) } }
+    }
+    ids.sort()
+    [axiom_user(s,s.env.consts[id].name) for id in ids]
+}
+
+/// The name of a declaration of the file as it is written there.
+priv fn axiom_user(s: State,n: u64) -> str {
+    if n == 0 { return "example" }
+    let text = s.names.show(n)
+    let hidden = "_private.${s.names.show(s.scope.main_module)}.0."
+    if text.starts_with(hidden) { text[hidden.len()..text.len()].clone() } else { text }
+}
+
+/// Check the proofs and values of all imports below the declarations `ids`, and then these again.
+pub fn bridge_deep(mut s: State,mut x: ModuleIndex,ids: Vec<u64>) -> Bridge fails { ElabError } {
+    let roots: Vec<u64> = []
+    for id in ids {
+        for n in axiom_uses(s,s.env.consts[id].clone()) {
+            roots.append_move(index_proofs(mut s,mut x,0,n)?)
+        }
+    }
+    module_prepare_known(mut s,mut x,move roots)?
+    let b = Bridge.new(loeb.DECLARATION_BUDGET)
+    let visiting: Set<u64> = Set.new()
+    for id in ids { command_admit_tree(mut b,mut s,id,mut visiting)? }
+    move b
+}

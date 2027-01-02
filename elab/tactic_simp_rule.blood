@@ -1,0 +1,358 @@
+namespace loeb.elab
+
+// Lean.Meta.Tactic.Simp.Rewrite.
+
+priv fn tactic_simp_pre(mut s: State, e: u64, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    if set.pull { return .None }
+    if set.push is .Some(name) { return if set.defeq { .None } else { push_step(mut s,name,e,mut set)? } }
+    if set.matcher != 0 { return tactic_split_rewrite(mut s,e,mut set)? }
+    if set.conditionals is .Some(decide) { return match_if_step(mut s,e,decide,mut set)? }
+    if set.unfold_equation != 0 { return if set.defeq { .None } else { tactic_unfold_pre(mut s,e,mut set)? } }
+    if set.conv.is_some() { return if set.defeq { .None } else { conv_pattern_pre(mut s,e,mut set)? } }
+    if tactic_simp_rewrite(mut s,e,mut set,false)? is .Some(r) { return .Some(r) }
+    if set.wf { return match_wf_pre(mut s,e)? }
+    if !set.defeq && set.config.iota && tactic_simp_match(mut s,e,mut set)? is .Some(r) { return .Some(r) }
+    if tactic_simp_procs(mut s,e,mut set,false)? is .Some(r) { return .Some(r) }
+    if set.defeq { .None } else { tactic_simp_decide(mut s,e,set)? }
+}
+
+priv fn tactic_simp_post(mut s: State, e: u64, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    if set.matcher != 0 || set.unfold_equation != 0 || set.conv.is_some() { return .Some(TacticSimpStep { expr: e,done: true }) }
+    if (set.pull && set.defeq) || set.push.is_some() { return .None }
+    if tactic_simp_rewrite(mut s,e,mut set,true)? is .Some(r) { return .Some(r) }
+    if set.pull { return .None }
+    if set.wf { return match_wf_post(mut s,e)? }
+    if tactic_simp_procs(mut s,e,mut set,true)? is .Some(r) { return .Some(r) }
+    if set.defeq { return .None }
+    if !set.config.arith { return tactic_simp_decide(mut s,e,set)? }
+    let .Some(sum) = tactic_simp_arith(mut s,e,set)? else { return tactic_simp_decide(mut s,e,set)? }
+    if !sum.uncached { return .Some(sum) }
+    if tactic_simp_decide(mut s,e,set)? is .Some(r) { .Some(TacticSimpStep { uncached: true,..r }) } else { .Some(sum) }
+}
+
+/// simpUsingDecide
+priv fn tactic_simp_decide(mut s: State, e: u64, set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    let f = s.terms.facts_of(e)
+    if !set.config.decide || f.fvar || f.mvar || tactic_is_const(mut s,e,"True") || tactic_is_const(mut s,e,"False") { return .None }
+    let ty = infer_type(mut s,e)?
+    if !(s.terms.at(whnf(mut s,ty,.SemiReducible)?) is .Sort { level: 0 }) { return .None }
+    let .Some(inst) = synth_instance(mut s,tactic_constant_app(mut s,"Decidable",[],[e])?)? else { return .None }
+    let d = whnf(mut s,tactic_constant_app(mut s,"Decidable.decide",[],[e,inst])?,.SemiReducible)?
+    let yes = tactic_is_const(mut s,d,"Bool.true")
+    if !yes && !tactic_is_const(mut s,d,"Bool.false") { return .None }
+    let refl = tactic_mk_refl(mut s,d)?
+    let proof = tactic_constant_app(mut s,if yes { "eq_true_of_decide" } else { "eq_false_of_decide" },[],[e,inst,refl])?
+    .Some(TacticSimpStep { expr: meta_const(mut s,if yes { "True" } else { "False" }),proof: .Some(proof),done: true })
+}
+
+// ------------------------------------------------------------ candidates
+
+priv fn tactic_simp_active(s: State, set: TacticSimpSet, hit: TacticIndexedRule, procs: bool) -> bool {
+    if hit.proc != procs { return false }
+    if hit.scope == tactic_local_scope() { return if procs { !set.erased_procs.contains(hit.index) } else { !set.thms[hit.index].dead } }
+    if hit.scope != 0 && !s.scope.scoped.contains(hit.scope) { return false }
+    if procs { return !set.erased_procs.contains(hit.index) && (set.env || set.procs.contains(hit.index)) }
+    if s.modules.extensions.simp[hit.index].1 is .Theorem { origin,inv, .. } && !(set.erased.is_empty() && s.scope.simp_erased.is_empty()) {
+        return !set.erased.contains((origin,inv)) && (inv || !s.scope.simp_erased.contains(origin))
+    }
+    true
+}
+
+/// getMatchWithExtra on the default set and the arguments, which are one tree in Lean. The
+/// number is the count of arguments after the matched prefix.
+priv fn tactic_simp_hits(mut s: State, e: u64, set: TacticSimpSet, post: bool, procs: bool) -> Vec<(TacticIndexedRule,u64)> fails { ElabError } {
+    let out: Vec<(TacticIndexedRule,u64)> = []
+    let use_env = set.env || (procs && (set.all_procs || !set.procs.is_empty()))
+    let local: view TacticRuleTrie = if post { set.post } else { set.pre }
+    if !use_env && local.size == 1 { return out }
+    let t = e
+    let extra = 0u64
+    while true {
+        let path = instance_path(mut s,t,std.u64.MAX,false,true)?
+        if use_env && !path.is_empty() { tactic_simp_ensure_head(mut s,path[0])? }
+        let hits: Vec<TacticIndexedRule> = []
+        let env: view TacticRuleTrie = if post { s.tactics.simp.post } else { s.tactics.simp.pre }
+        tactic_merged_hits(env,local,path,instance_ends(path),if use_env { Option.Some(0u64) } else { Option.None<u64> },.Some(0),0,mut hits)
+        for hit in hits { if (if procs && set.all_procs { comm_proc_active(s,set,hit) } else { tactic_simp_active(s,set,hit,procs) }) { out.push((hit,extra)) } }
+        if extra == 0 && !path.is_empty() && !tactic_simp_prefix(env,local,path[0]) { break }
+        let .App { fun, .. } = s.terms.at(t) else { break }
+        t = fun
+        extra += 1
+    }
+    out
+}
+
+/// mayMatchPrefix: whether some rule has the head of `e` with fewer arguments.
+priv fn tactic_simp_prefix(a: TacticRuleTrie, b: TacticRuleTrie, key: InstanceKey) -> bool {
+    let n = match key { .Const { args, .. } | .FVar { args, .. } | .Proj { args, .. } => args, _ => 0 }
+    for args in 0..n {
+        let k: InstanceKey = match key {
+            .Const { name, .. } => .Const { name,args },
+            .FVar { id, .. } => .FVar { id,args },
+            .Proj { strukt, index, .. } => .Proj { strukt,index,args },
+            _ => return false,
+        }
+        if a.edges.contains((0,k)) || b.edges.contains((0,k)) { return true }
+    }
+    false
+}
+
+priv fn tactic_merged_hits(a: TacticRuleTrie, b: TacticRuleTrie, path: Vec<InstanceKey>, ends: Vec<u64>, na: Option<u64>, nb: Option<u64>, at: u64, mut out: Vec<TacticIndexedRule>) {
+    if na.is_none() && nb.is_none() { return }
+    if at == path.len() {
+        if na is .Some(n) && a.leaves.get_view(n) is .Some(entries) { for e in entries { out.push(e) } }
+        if nb is .Some(n) && b.leaves.get_view(n) is .Some(entries) { for e in entries { out.push(e) } }
+        return
+    }
+    let star = InstanceKey.Star
+    let sa = if na is .Some(n) { a.edges.get_cloned((n,star)) } else { Option.None<u64> }
+    let sb = if nb is .Some(n) { b.edges.get_cloned((n,star)) } else { Option.None<u64> }
+    tactic_merged_hits(a,b,path,ends,sa,sb,ends[at],mut out)
+    if path[at] == star { return }
+    let ka = if na is .Some(n) { a.edges.get_cloned((n,path[at])) } else { Option.None<u64> }
+    let kb = if nb is .Some(n) { b.edges.get_cloned((n,path[at])) } else { Option.None<u64> }
+    tactic_merged_hits(a,b,path,ends,ka,kb,at+1,mut out)
+}
+
+/// rewrite?
+priv fn tactic_simp_rewrite(mut s: State, e: u64, mut set: TacticSimpSet, post: bool) -> Option<TacticSimpStep> fails { ElabError } {
+    let hits = tactic_simp_hits(mut s,e,set,post,false)?
+    // Lean's insertionSort is stable: the order of the tree decides between equal priorities.
+    for i in 1..hits.len() {
+        let hit = hits[i]
+        let j = i
+        while j > 0 && hits[j-1].0.priority < hit.0.priority { hits[j] = hits[j-1]; j -= 1 }
+        hits[j] = hit
+    }
+    for (hit,extra) in hits {
+        let thm = if hit.scope == tactic_local_scope() { set.thms[hit.index].clone() } else { tactic_env_theorem(mut s,hit.index)? }
+        if set.defeq && !thm.rfl { continue }
+        if tactic_simp_apply(mut s,e,thm,extra,mut set)? is .Some(r) { return .Some(r) }
+    }
+    if post && !set.missing.is_empty() && s.terms.at(s.terms.head(e)) is .Const { name, .. } {
+        let n = s.terms.args(e).len()
+        for (owner,arity,what) in set.missing { if owner == name && n >= arity { fail .Unsupported(what.clone()) } }
+    }
+    for attr in set.named.clone() { if tactic_named_rewrite(mut s,e,attr,mut set,post)? is .Some(r) { return .Some(r) } }
+    .None
+}
+
+priv fn tactic_env_theorem(mut s: State, index: u64) -> TacticSimpThm fails { ElabError } {
+    let (_,entry) = s.modules.extensions.simp[index].clone()
+    let .Theorem { proof,levels,perm,rfl,backward_rfl, .. } = entry else { fail .Unsupported("simp theorem entry") }
+    TacticSimpThm { proof,params: move levels,perm,rfl: rfl || (backward_rfl && tactic_use_backward(mut s)) }
+}
+
+/// tryTheoremWithExtraArgs?. The variables of the theorem live one depth below the goal.
+priv fn tactic_simp_apply(mut s: State, e: u64, thm: TacticSimpThm, extra: u64, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    let point = save(mut s)?
+    let scope = meta_enter_depth(mut s,false)
+    let result = try tactic_simp_match_rule(mut s,e,thm,extra,mut set)
+    meta_leave_depth(mut s,scope)
+    if !(result is .Ok(.Some(_))) { restore(mut s,point)? }
+    result?
+}
+
+priv fn tactic_simp_match_rule(mut s: State, whole: u64, thm: TacticSimpThm, extra: u64, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    let args = s.terms.args(whole)
+    let e = if extra == 0 { whole } else { s.terms.apps(s.terms.head(whole),args.slice(0,args.len()-extra)) }
+    let val = if s.terms.at(thm.proof) is .Const { name, .. } { term_const(mut s,name,[],0)? } else if thm.params.is_empty() { thm.proof } else {
+        let us = mk_level_mvars(mut s,thm.params.len())?
+        s.terms.instantiate_params(thm.proof,thm.params,us)
+    }
+    let xs: Vec<u64> = []
+    let (ty,insts) = tactic_open_metas(mut s,instantiate_mvars(mut s,infer_type(mut s,val)?)?,mut xs)?
+    let .Some(eq) = tactic_app_of(mut s,ty,"Eq",3) else { fail .Unsupported("simp theorem without an equality") }
+    if !is_def_eq(mut s,eq[1],e,.Reducible)? { return .None }
+    if !tactic_simp_synthesize(mut s,xs,insts,mut set)? { return .None }
+    let proof = Option.None<u64>
+    if !thm.rfl || !set.config.implicit_defeq {
+        let p = instantiate_mvars(mut s,s.terms.apps(val,xs))?
+        if tactic_assignable(s,p) { return .None }
+        proof = .Some(p)
+    }
+    let rhs = instantiate_mvars(mut s,eq[2])?
+    if meta_has_binder_hint(mut s,eq[2]) { rhs = meta_resolve_binder_hint(mut s,rhs)? }
+    if rhs == instantiate_mvars(mut s,e)? { return .None }
+    if thm.perm {
+        let memo: Map<(u64,u64),bool> = Map.new()
+        if !tactic_ac_lt(mut s,rhs,e,mut memo)? { return .None }
+    }
+    if tactic_assignable(s,rhs) { return .None }
+    .Some(tactic_step_extra(mut s,TacticSimpStep { expr: rhs,proof },args.slice(args.len()-extra,args.len()))?)
+}
+
+/// synthesizeArgs
+priv fn tactic_simp_synthesize(mut s: State, xs: Vec<u64>, insts: Vec<bool>, mut set: TacticSimpSet) -> bool fails { ElabError } {
+    let skip = s.scope.options.get_cloned(s.name("tactic.skipAssignedInstances")) != .Some("false")
+    for i in 0..xs.len() {
+        let dom = instantiate_mvars(mut s,infer_type(mut s,xs[i])?)?
+        if !skip && insts[i] && !tactic_simp_instance(mut s,xs[i],dom)? { return false }
+        if s.mvars[tactic_id(s,xs[i])?].value.is_some() { continue }
+        if class_of(mut s,dom)?.is_some() && tactic_simp_instance(mut s,xs[i],dom)? { continue }
+        if term_type_level(mut s,dom)? != 0 { continue }
+        if set.discharge_depth >= set.config.discharge_depth { return false }
+        let .Some(p) = tactic_discharge(mut s,dom,mut set)? else { return false }
+        if !is_def_eq(mut s,xs[i],p,.Reducible)? { return false }
+    }
+    true
+}
+
+priv fn tactic_simp_instance(mut s: State, x: u64, ty: u64) -> bool fails { ElabError } {
+    let .Some(v) = tactic_simp_synth(mut s,ty)? else { return false }
+    let delta = s.meta.zeta_delta
+    defer s.meta.zeta_delta = delta
+    s.meta.zeta_delta = true
+    is_def_eq(mut s,x,v,.Instances)?
+}
+
+/// trySynthInstance: `zetaDelta := false` is for the terms that simp matches and reduces, so the search for an
+/// instance still looks through a `let` variable.
+priv fn tactic_simp_synth(mut s: State, ty: u64) -> Option<u64> fails { ElabError } {
+    let delta = s.meta.zeta_delta
+    defer s.meta.zeta_delta = delta
+    s.meta.zeta_delta = true
+    term_attempt_instance(mut s,ty)?
+}
+
+// ------------------------------------------------------------ side conditions
+
+priv fn tactic_discharge(mut s: State, ty: u64, mut set: TacticSimpSet) -> Option<u64> fails { ElabError } {
+    let saved = std.mem.replace(mut set.cache,Map.new())
+    defer set.cache = move saved
+    set.discharge_depth += 1
+    defer set.discharge_depth -= 1
+    if set.split { return tactic_split_discharge(mut s,ty,set)? }
+    if set.discharger != 0 {
+        let goal = mk_mvar(mut s,ty,.SyntheticOpaque,0)?
+        let outcome = try run_tactic(mut s,goal,set.discharger)
+        match move outcome {
+            .Ok(_) => return .Some(instantiate_mvars(mut s,goal)?),
+            .Err(err) => { if err is .Message { .. } { return .None }; fail move err },
+        }
+    }
+    if tactic_eqn_hypothesis(mut s,ty) {
+        if tactic_discharge_assumption(mut s,ty,set)? is .Some(h) { return .Some(h) }
+        if tactic_discharge_apart(mut s,ty)? is .Some(h) { return .Some(h) }
+    }
+    let r = tactic_simp_expr(mut s,ty,mut set)?
+    if tactic_discharge_rfl(mut s,r.expr)? is .Some(p) {
+        let h = tactic_step_proof(mut s,r)?
+        return .Some(tactic_constant_app(mut s,"Eq.mpr",[0],[ty,r.expr,h,p])?)
+    }
+    if !tactic_is_const(mut s,r.expr,"True") { return .None }
+    .Some(tactic_of_eq_true(mut s,tactic_step_proof(mut s,r)?)?)
+}
+
+/// isEqnThmHypothesis: a statement that an earlier alternative does not apply.
+priv fn tactic_eqn_hypothesis(mut s: State, ty: u64) -> bool {
+    let t = ty
+    if !(s.terms.at(t) is .Pi) { return false }
+    while s.terms.at(t) is .Pi { ty: dom,body, .. } {
+        if tactic_app_of(mut s,dom,"Eq",3).is_none() && tactic_app_of(mut s,dom,"HEq",4).is_none() && s.terms.facts_of(body).loose == 0 { return false }
+        t = body
+    }
+    tactic_is_const(mut s,t,"False")
+}
+
+priv fn tactic_discharge_assumption(mut s: State, ty: u64, set: TacticSimpSet) -> Option<u64> fails { ElabError } {
+    let ctx = s.ctx
+    while ctx != 0 {
+        let c = s.contexts[ctx]
+        ctx = c.parent
+        let d = s.fvars[c.fvar]
+        if d.hidden || (!set.config.contextual && !meta_ctx_has(s,set.base_ctx,c.fvar)) { continue }
+        if is_def_eq(mut s,ty,d.ty,.Reducible)? { return .Some(s.terms.mk(.FVar { id: c.fvar })) }
+    }
+    .None
+}
+
+/// dischargeRfl: `∀ xs, a = b` with an unknown function on one side.
+priv fn tactic_discharge_rfl(mut s: State, ty: u64) -> Option<u64> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let xs: Vec<u64> = []
+    let t = ty
+    while s.terms.at(t) is .Pi { name,info,ty: dom,body } {
+        let x = s.push_local(LocalDecl { name,info,ty: dom })
+        xs.push(x)
+        t = s.terms.instantiate(body,[x])
+    }
+    let .Some(a) = tactic_app_of(mut s,t,"Eq",3) else { return .None }
+    if !(s.terms.at(s.terms.head(a[1])) is .MVar) && !(s.terms.at(s.terms.head(a[2])) is .MVar) { return .None }
+    if !is_def_eq(mut s,a[1],a[2],.Reducible)? { return .None }
+    let refl = tactic_constant_app(mut s,"rfl",[term_type_level(mut s,a[0])?],[a[0],a[1]])?
+    .Some(mk_lambda(mut s,xs,refl)?)
+}
+
+// ------------------------------------------------------------ matchers
+
+/// simpMatch: reduce, else simplify the discriminants, else use the equations.
+priv fn tactic_simp_match(mut s: State, e: u64, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    let args = s.terms.args(e)
+    if args.is_empty() { return .None }
+    if tactic_reduce_rec(mut s,e,args)? is .Some(v) && v != e { return .Some(TacticSimpStep { expr: v }) }
+    let head = s.terms.head(e)
+    let .Const { name, .. } = s.terms.at(head) else { return .None }
+    let .Some((np,nd,alts,_)) = tactic_match_shape(s,name) else { return .None }
+    if args.len() < np+1+nd+alts.len() { return .None }
+    let prefix = s.terms.apps(head,args.slice(0,np+1))
+    let infos = tactic_infos(mut s,prefix,.Some(args.len()-np-1),mut set)?
+    let r = TacticSimpStep { expr: prefix }
+    let changed = false
+    for i in 0..nd {
+        let arg = args[np+1+i]
+        let free = i < infos.len() && !infos[i].forward || tactic_is_arrow(mut s,r.expr)?
+        let step = if free { tactic_simp_expr(mut s,arg,mut set)? } else { TacticSimpStep { expr: tactic_dsimp(mut s,arg,mut set)? } }
+        changed = changed || !tactic_eqv(mut s,step.expr,arg)
+        r = if free { tactic_step_congr(mut s,r,step)? } else { tactic_step_extra(mut s,r,[step.expr])? }
+    }
+    if changed { return .Some(tactic_step_extra(mut s,r,args.slice(np+1+nd,args.len()))?) }
+    tactic_simp_match_equations(mut s,e,name,alts.len(),args.len()-(np+1+nd+alts.len()),mut set)?
+}
+
+// simpMatchCore. Lean makes the equations of every stuck matcher, also when none can apply, and the
+// name generator counts them.
+priv fn tactic_simp_match_equations(mut s: State, e: u64, name: u64, count: u64, extra: u64, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    match_aux_splitter(mut s,name)?
+    let _ = match_realize_equations(mut s,name)?
+    for i in 1..=count {
+        let public = s.names.str(name,"eq_$i")
+        let found = 0u64
+        for n in [public,command_private_name(mut s,public)] { if found == 0 && find_const(mut s,n)?.is_some() { found = n } }
+        if found == 0 { continue }
+        let proof = s.terms.mk(.Const { name: found,levels: 0 })
+        let thm = TacticSimpThm { proof,rfl: tactic_is_rfl(mut s,found,tactic_use_backward(mut s)) }
+        if tactic_simp_apply(mut s,e,thm,extra,mut set)? is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+// ------------------------------------------------------------ procedures
+
+priv fn tactic_simp_procs(mut s: State, e: u64, mut set: TacticSimpSet, post: bool) -> Option<TacticSimpStep> fails { ElabError } {
+    if s.scope.options.get_cloned(s.name("simprocs")) == .Some("false") { return .None }
+    for (hit,extra) in tactic_simp_hits(mut s,e,set,post,true)? {
+        let args = s.terms.args(e)
+        let n = args.len()-extra
+        let prefix = if extra == 0 { e } else { s.terms.apps(s.terms.head(e),args.slice(0,n)) }
+        if tactic_proc_step(mut s,hit.index,prefix,mut set)? is .Some(r) { return .Some(tactic_step_extra(mut s,r,args.slice(n,args.len()))?) }
+    }
+    .None
+}
+
+/// dischargeEqnThmHypothesis?, where one equation has different constructors on its sides.
+priv fn tactic_discharge_apart(mut s: State, ty: u64) -> Option<u64> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let xs: Vec<u64> = []
+    let t = ty
+    while s.terms.at(t) is .Pi { name,info,ty: dom,body } {
+        let x = s.push_local(LocalDecl { name,info,ty: dom })
+        xs.push(x)
+        t = s.terms.instantiate(body,[x])
+        if tactic_app_of(mut s,dom,"Eq",3).is_none() { continue }
+        if match_contradiction(mut s,x,t)? is .Some(p) { return .Some(mk_lambda(mut s,xs,p)?) }
+    }
+    .None
+}

@@ -1,0 +1,157 @@
+namespace loeb.elab
+
+/// Elaborate an entire declaration header so an auto-bound name discovered in its
+/// result type is inserted before the explicit binders. Caller restores the context.
+pub fn elab_term_header(mut s: State, binders: Vec<u64>, result_type: u64, auto_implicit: bool)
+    -> (Vec<u64>, Option<u64>) fails { ElabError } {
+    let original = s.ctx
+    errdefer s.ctx = original
+    let saved_request = s.terms_elab.auto_request
+    let saved_error = s.terms_elab.auto_error.clone()
+    let was_active = s.terms_elab.auto_header
+    defer s.terms_elab.auto_request = saved_request
+    defer s.terms_elab.auto_error = saved_error
+    defer s.terms_elab.auto_header = was_active
+    s.terms_elab.auto_header = auto_implicit
+    let xs: Vec<u64> = []
+    loop {
+        let context = s.ctx
+        let start = term_point(mut s)?
+        let point = start.mark
+        let holes = s.terms_elab.named_holes.len()
+        let pending = s.terms_elab.pending.len()
+        let levels = s.terms_elab.level_names.clone()
+        s.terms_elab.auto_request = 0
+        s.terms_elab.auto_error = .None
+        let trial = try {
+            let (ys, _) = term_bind(mut s, binders, 0, .None, false)?
+            let ty: Option<u64> = if result_type == 0 { .None } else { .Some(elab_type(mut s, result_type)?) }
+            (move ys, ty)
+        }
+        match trial {
+            .Ok((ys, raw)) => {
+                if s.terms_elab.auto_error is .Some(err) {
+                    s.ctx = context
+                    s.terms_elab.pending.truncate(pending)
+                    s.terms_elab.named_holes.truncate(holes)
+                    s.terms_elab.level_names = levels
+                    restore(mut s, point)?
+                    fail err.clone()
+                }
+                let ty: Option<u64> = if raw is .Some(t) { .Some(induct_header_result(mut s, t, pending)?) } else { .None }
+                // Otherwise goals created in the signature precede the body's synthesis
+                // checkpoint, and its expected type keeps stale instance placeholders.
+                term_synthesize(mut s, pending)?
+                if !meta_process_postponed(mut s, false)? {
+                    fail .Message { text: "inconsistent universe constraints in declaration header", pos: s.stx[result_type].start }
+                }
+                return term_close_auto_types(mut s,original,xs,ys,ty)?
+            },
+            .Err(e) => {
+                let request = s.terms_elab.auto_request
+                let deferred_err = s.terms_elab.auto_error.clone()
+                s.ctx = context
+                s.terms_elab.pending.truncate(pending)
+                s.terms_elab.named_holes.truncate(holes)
+                s.terms_elab.level_names = levels
+                restore(mut s, point)?
+                if request == 0 || !(e is .Unsupported { .. }) {
+                    if deferred_err is .Some(err) && e is .Message { .. } { fail err }
+                    fail e
+                }
+                s.tick()?
+                // The declarations of this attempt go, but Lean's generator of auxiliary names and
+                // its macro scopes are not part of the state that it restores.
+                let (index, scope) = (s.scope.proof_index, s.terms_elab.next_macro_scope)
+                let key = match_aux_key(mut s)
+                let progress = s.matching.aux_progress.get_cloned(key)
+                term_rollback(mut s, start)?
+                s.scope.proof_index = index
+                s.terms_elab.next_macro_scope = scope
+                if progress is .Some((next, _, _)) {
+                    s.env.undo.push(.Index { key, old: s.matching.aux_progress.get_cloned(key) })
+                    s.matching.aux_progress.insert(key, (next, 0, 0))
+                }
+                let ty = term_fresh_type(mut s)?
+                xs.push(s.push_local(LocalDecl { name: request, info: .Implicit, ty }))
+            },
+        }
+    }
+    fail .Unsupported("auto-bound header")
+}
+
+
+priv fn term_auto_name(s: State, n: u64, relaxed: bool) -> bool {
+    if n == 0 || s.names.parent(n) != 0 || s.terms_elab.auto_forbidden.contains(n) { return false }
+    let text = s.names.last(n)
+    if text.is_empty() { return false }
+    if relaxed { return true }
+    let first = true
+    for c in text.chars() {
+        if first { first = false; continue }
+        if !(c == 95 || c == 39 || (48 <= c && c <= 57) || (0x2080 <= c && c <= 0x2089) ||
+             (0x2090 <= c && c <= 0x209c) || (0x1d62 <= c && c <= 0x1d6a) || c == 0x2c7c) { return false }
+    }
+    true
+}
+
+/// Lean.addAutoBoundImplicits' abstracts holes in the types of auto-bound
+/// variables before reopening the telescope. Never generalize arbitrary RHS holes.
+priv fn term_close_auto_types(mut s: State, outer: u64, autos: Vec<u64>, explicit: Vec<u64>, ty: Option<u64>)
+    -> (Vec<u64>,Option<u64>) fails { ElabError } {
+    let xs: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let added = false
+    for x in autos {
+        let type = instantiate_mvars(mut s,infer_type(mut s,x)?)?
+        let before = xs.len()
+        term_auto_dependencies(mut s,type,mut xs,mut seen)?
+        if xs.len() != before { added = true }
+        xs.push(x)
+    }
+    xs.append_copy(explicit)
+    if !added { return (move xs,ty) }
+    let body = if ty is .Some(t) { t } else { s.terms.mk(.Sort {level:0}) }
+    let tel = mk_pi(mut s,xs,body)?
+    let new_xs: Vec<u64> = []
+    s.ctx = outer
+    for old in xs {
+        let .Pi {name,info,ty:dom,body:tail} = s.terms.at(tel) else { fail .Unsupported("auto implicit telescope") }
+        if s.terms.facts_of(dom).mvar { fail .Unsupported("auto implicit type contains an unsolved metavariable") }
+        let hidden = s.terms.at(old) is .MVar
+        let n = if hidden { term_fresh_binder_name(mut s, if name == 0 { "α" } else { s.names.last(name) }) } else { name }
+        let x = s.push_local(LocalDecl {name:n,info,ty:dom,hidden})
+        new_xs.push(x)
+        tel = s.terms.instantiate(tail,[x])
+    }
+    let result: Option<u64> = if ty.is_some() { .Some(tel) } else { .None }
+    (move new_xs,result)
+}
+
+priv fn term_auto_dependencies(mut s: State, t: u64, mut out: Vec<u64>, mut seen: Set<u64>) fails { ElabError } {
+    if !s.terms.facts_of(t).mvar || !seen.insert(t) { return }
+    match s.terms.at(t) {
+        .MVar {id} => {
+            if s.mvars[id].kind != .Natural || s.meta.delayed.contains(id) {
+                fail .Unsupported("synthetic or delayed auto implicit dependency")
+            }
+            term_auto_dependencies(mut s,instantiate_mvars(mut s,s.mvars[id].ty)?,mut out,mut seen)?
+            out.push(t)
+        },
+        .App {fun,arg} => {
+            term_auto_dependencies(mut s,fun,mut out,mut seen)?
+            term_auto_dependencies(mut s,arg,mut out,mut seen)?
+        },
+        .Lam {ty,body,..} | .Pi {ty,body,..} => {
+            term_auto_dependencies(mut s,ty,mut out,mut seen)?
+            term_auto_dependencies(mut s,body,mut out,mut seen)?
+        },
+        .Let {ty,value,body,..} => {
+            term_auto_dependencies(mut s,ty,mut out,mut seen)?
+            term_auto_dependencies(mut s,value,mut out,mut seen)?
+            term_auto_dependencies(mut s,body,mut out,mut seen)?
+        },
+        .Proj {value,..} => term_auto_dependencies(mut s,value,mut out,mut seen)?,
+        _ => {},
+    }
+}

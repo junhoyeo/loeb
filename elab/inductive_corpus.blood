@@ -1,0 +1,223 @@
+namespace loeb.elab
+
+priv fn induct_same_constant(a: ConstInfo, b: ConstInfo) -> bool {
+    if a.name != b.name || a.params != b.params || a.ty != b.ty { return false }
+    match (a.kind, b.kind) {
+        (.Definition { value: x, height: h, abbreviation: ab }, .Definition { value: y, height: k, abbreviation: bb }) => x == y && h == k && ab == bb,
+        (.Theorem(x), .Theorem(y)) => x == y,
+        (.Inductive { nparams: p, nindices: i, all: as_, ctors: cs, nested: n, recursive: r },
+         .Inductive { nparams: q, nindices: j, all: bs, ctors: ds, nested: m, recursive: v }) =>
+             p == q && i == j && as_ == bs && cs == ds && n == m && r == v,
+        (.Constructor { induct: f, index: i, nparams: p, nfields: n },
+         .Constructor { induct: g, index: j, nparams: q, nfields: m }) => f == g && i == j && p == q && n == m,
+        (.Recursor { all: as_, nparams: p, nindices: i, nmotives: m, nminors: n, rules: rs, k },
+         .Recursor { all: bs, nparams: q, nindices: j, nmotives: o, nminors: v, rules: ss, k: l }) => {
+            if as_ != bs || p != q || i != j || m != o || n != v || k != l || rs.len() != ss.len() { return false }
+            for z in 0..rs.len() {
+                if rs[z].ctor != ss[z].ctor || rs[z].nfields != ss[z].nfields || rs[z].rhs != ss[z].rhs { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Intern the same expression DAG after erasing only binder names. Universe
+/// parameter names, binder info, let nondependency and all other fields remain.
+priv fn induct_alpha(mut ts: Terms,t: u64,mut cache: Map<u64,u64>) -> u64 {
+    if cache.get_cloned(t) is .Some(v) { return v }
+    let v = match ts.at(t) {
+        .App { fun,arg } => {
+            let f = induct_alpha(mut ts,fun,mut cache)
+            let a = induct_alpha(mut ts,arg,mut cache)
+            ts.mk(.App { fun:f,arg:a })
+        },
+        .Lam { info,ty,body,.. } | .Pi { info,ty,body,.. } => {
+            let a = induct_alpha(mut ts,ty,mut cache)
+            let b = induct_alpha(mut ts,body,mut cache)
+            if ts.at(t) is .Lam { .. } { ts.mk(.Lam { name:0,info,ty:a,body:b }) }
+            else { ts.mk(.Pi { name:0,info,ty:a,body:b }) }
+        },
+        .Let { ty,value,body,nondep,.. } => {
+            let d = induct_alpha(mut ts,ty,mut cache)
+            let a = induct_alpha(mut ts,value,mut cache)
+            let b = induct_alpha(mut ts,body,mut cache)
+            ts.mk(.Let { name:0,ty:d,value:a,body:b,nondep })
+        },
+        .Proj { strukt,index,value } => {
+            let a = induct_alpha(mut ts,value,mut cache)
+            ts.mk(.Proj { strukt,index,value:a })
+        },
+        _ => t,
+    }
+    cache.insert(t,v)
+    v
+}
+
+priv fn induct_alpha_info(mut ts: Terms,c: ConstInfo,mut cache: Map<u64,u64>) -> ConstInfo {
+    let ci = c.clone()
+    ci.ty = induct_alpha(mut ts,ci.ty,mut cache)
+    ci.kind = match ci.kind {
+        .Definition { value,height,abbreviation } => .Definition { value:induct_alpha(mut ts,value,mut cache),height,abbreviation },
+        .Theorem(v) => .Theorem(induct_alpha(mut ts,v,mut cache)),
+        .Opaque(v) => .Opaque(induct_alpha(mut ts,v,mut cache)),
+        .Recursor { all,nparams,nindices,nmotives,nminors,rules,k } => {
+            let rs = rules.clone()
+            for r in mut rs { r.rhs = induct_alpha(mut ts,r.rhs,mut cache) }
+            .Recursor { all:all.clone(),nparams,nindices,nmotives,nminors,rules:move rs,k }
+        },
+        _ => ci.kind.clone(),
+    }
+    ci
+}
+
+/// Focused differential driver: prior dependencies come from the real module;
+/// hide the target name and its descendants before elaborating each command.
+/// Arguments: module name, syntax dump, Lean library directory.
+pub fn inductive_compare() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() < 3 || args.len() > 4 { std.sys.Stdio.eprintln("usage: inductive-compare MODULE DUMP LEAN_LIB [--kernel]"); return 2 }
+    let check_kernel = args.len() == 4 && args[3] == "--kernel"
+    if args.len() == 4 && !check_kernel { return 2 }
+    let s = State.new()
+    let search = args[2].split(":")
+    let module_name = s.name(args[0])
+    s.scope.main_module = module_name
+    s.scope.module_mode = true
+    module_search_path(mut s, search)
+    if (try module_prepare_recovery(mut s, module_name)) is .Err(e) {
+        std.sys.Stdio.eprintln(command_status(e)); return 2
+    }
+    let r = std.mem.replace(mut s.modules.recovery, ModuleRecovery {})
+    if (try import_private_module(mut s, search, module_name)) is .Err(e) {
+        std.sys.Stdio.eprintln(command_status(e)); return 2
+    }
+    let text = std.sys.Fs.read_text(args[1])?
+    let .Ok(cmds) = try read_syntax_dump(mut s, text) else { return 2 }
+    let targets: Set<u64> = Set.new()
+    for top in cmds {
+        let cmd = if term_kind(s, top) == "Lean.Parser.Command.in" { s.stx_arg(top, 2) } else { top }
+        if term_kind(s, cmd) == "Lean.Parser.Command.declaration" {
+            let id = s.stx_arg(s.stx_arg(s.stx_arg(cmd, 1), 1), 0)
+            if s.stx[id].node is .Ident { name, .. } { let _ = targets.insert(s.names.str(0,s.names.last(name))) }
+        }
+    }
+    let descendants: Map<u64, Vec<u64>> = Map.new()
+    for n in r.constants.keys_view() {
+        let p = n
+        while p != 0 {
+            let last = s.names.str(0,s.names.last(p))
+            if targets.contains(last) { module_recovery_group(mut descendants,p,n) }
+            p = s.names.parent(p)
+        }
+    }
+    // Test feature-trigger availability in source order, not against the final
+    // module (which would, e.g., generate ctorIdx for types declared before Nat).
+    let triggers: Map<u64,ModuleConstant> = Map.new()
+    for text in ["PUnit", "Nat", "Prod", "Eq", "HEq", "Eq.ndrec", "noConfusionEnum"] {
+        let n = s.name(text)
+        if r.constants.contains(n) && module_hide(mut s,n) is .Some(loc) { triggers.insert(n, loc) }
+    }
+    let owner_groups: Map<u64,Vec<u64>> = Map.new()
+    for line in r.sorted_lines {
+        let group = r.lines.get_cloned(line) ?? []
+        for name in group {
+            if targets.contains(s.names.str(0,s.names.last(name))) { owner_groups.insert(name,group.clone()) }
+        }
+    }
+    let different = false
+    let alpha_cache: Map<u64,u64> = Map.new()
+    for top in cmds {
+        s.fuel = 500000
+        let cmd = top
+        let saved = s.scope.options.clone()
+        defer s.scope.options = saved
+        if term_kind(s, cmd) == "Lean.Parser.Command.in" {
+            let modifier = s.stx_arg(cmd, 0)
+            if term_kind(s, modifier) == "Lean.Parser.Command.set_option" {
+                if (try term_id(s, s.stx_arg(modifier, 1))) is .Ok(option) {
+                    s.scope.options.insert(option, term_atom(s, s.stx_arg(modifier, 3)))
+                }
+            }
+            cmd = s.stx_arg(cmd, 2)
+        }
+        let kind = term_kind(s, cmd)
+        if kind == "Lean.Parser.Command.namespace" || kind == "Lean.Parser.Command.section" ||
+            kind == "Lean.Parser.Command.end" || kind == "Lean.Parser.Command.universe" ||
+            kind == "Lean.Parser.Command.open" || kind == "Lean.Parser.Command.variable" || kind == "Lean.Parser.Command.export" {
+            if (try elab_command(mut s, cmd)) is .Err(e) { std.sys.Stdio.eprintln("scope: ${command_status(e)}") }
+            continue
+        }
+        let injective = kind == "Lean.Parser.Command.genInjectiveTheorems"
+        if !injective && kind != "Lean.Parser.Command.declaration" && kind != "Lean.Parser.Command.mutual" { continue }
+        let target = if injective { term_id(s,s.stx_arg(cmd,1)) ?? 0u64 } else { command_decl_name(mut s,cmd) }
+        let trigger = triggers.remove(target)
+        defer { if trigger is .Some(loc) { module_unhide(mut s,target,loc) } }
+        let d = s.stx_arg(cmd, 1)
+        let dk = term_kind(s, d)
+        if !injective && kind != "Lean.Parser.Command.mutual" && dk != "Lean.Parser.Command.inductive" && dk != "Lean.Parser.Command.classInductive" && dk != "Lean.Parser.Command.structure" { continue }
+        let hidden: Vec<(u64, ModuleConstant)> = []
+        let loaded: Vec<(u64, u64)> = []
+        if target != 0 {
+            let group = descendants.get_cloned(target) ?? []
+            if injective {
+                group = []
+                if (try find_const(mut s,target)) is .Ok(.Some(id)) && s.env.consts[id].kind is .Inductive { ctors,.. } {
+                    let cs = ctors.clone()
+                    for c in cs { group.push(s.names.str(c,"inj")); group.push(s.names.str(c,"injEq")) }
+                }
+            } else { group.append_copy(owner_groups.get_cloned(target) ?? []) }
+            for n in group {
+                if module_hide(mut s,n) is .Some(loc) { hidden.push((n, loc)) }
+                if s.env.by_name.remove(n) is .Some(id) { loaded.push((n, id)) }
+            }
+        }
+        let first = s.env.consts.len()
+        let result = if injective { try induct_gen_injective(mut s,target) } else { try elab_command(mut s,cmd) }
+        let name = if injective { "inj:${s.names.show(target)}" } else { s.names.show(target) }
+        if result is .Err(e) {
+            std.sys.Stdio.write_out("command\t$name\t${command_status(e)}\n")?
+        } else {
+            std.sys.Stdio.write_out("command\t$name\tok\n")?
+            let bridge = Bridge.new(1000000)
+            let last = s.env.consts.len()
+            for i in first..last {
+                let c = s.env.consts[i].clone()
+                if module_has(s,c.name) { continue }
+                let status = "unexpected"
+                if r.constants.get_cloned(c.name) is .Some(loc) {
+                    let ref = try module_constant(mut r.image, mut s.names, mut s.terms, loc, c.name)
+                    status = match ref {
+                        .Ok(expected) => if induct_same_constant(c,expected) { "equal" } else {
+                            let a = induct_alpha_info(mut s.terms,c,mut alpha_cache)
+                            let b = induct_alpha_info(mut s.terms,expected,mut alpha_cache)
+                            if induct_same_constant(a,b) { "binder names" } else { "different" }
+                        },
+                        .Err(_) => "unreadable",
+                    }
+                }
+                if check_kernel {
+                    let visiting: Set<u64> = Set.new()
+                    if (try command_admit_tree(mut bridge,mut s,i,mut visiting)) is .Err(e) {
+                        status = command_status(e)
+                    }
+                }
+                different = different || status != "equal"
+                std.sys.Stdio.write_out("constant\t${s.names.show(c.name)}\t$status\n")?
+            }
+        }
+        for i in first..s.env.consts.len() {
+            let n = s.env.consts[i].name
+            if !module_has(s,n) { command_forget(mut s, i) }
+        }
+        for (n, loc) in hidden { module_unhide(mut s,n,loc) }
+        for (n, id) in loaded { s.env.by_name.insert(n, id) }
+    }
+    if different { 1 } else { 0 }
+}
+
+namespace loeb.inductive_corpus
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } { loeb.elab.inductive_compare()? }
+}

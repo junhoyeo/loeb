@@ -1,0 +1,341 @@
+namespace loeb.rt
+
+priv struct Frame {
+    name: u64 = 0, image: u64, pc: u64, vars: Vec<Value> = [.Tagged(0)],
+    joins: Vec<(u64,u64)> = [], dest: u64 = 0, constant: Option<u64> = .None,
+    extra: Vec<Value> = [],
+    /// One more than the step whose `next` is `pc`, or 0 after a branch, a jump or a call.
+    link: u64 = 0,
+    /// The delayed state that this call computes.
+    force: Option<u64> = .None,
+}
+
+priv fn spare_frame(mut vm: Vm, move vars: Vec<Value>) {
+    if vm.spare.frames.len() < 64 { vars.clear(); vm.spare.frames.push(move vars) }
+}
+
+priv fn reg(f: Frame, i: u64) -> Value fails { RtError } {
+    if i >= f.vars.len() { fail .Panic }
+    f.vars[i]
+}
+
+priv fn put(mut f: Frame, i: u64, v: Value) fails { RtError } {
+    if i == 0 || i > 1048576 { fail .Panic }
+    while i >= f.vars.len() { f.vars.push(.Tagged(0)) }
+    f.vars[i] = v
+}
+
+priv fn arguments(mut vm: Vm, f: Frame, ids: Vec<u64>) -> Vec<Value> fails { RtError } {
+    let n = ids.len()
+    if n < 9 && (try vm.spare.values[n].pop()) is .Ok(out) {
+        for i in 0..n { out[i] = reg(f,ids[i])? }
+        return move out
+    }
+    let xs: Vec<Value> = Vec.with_capacity(n)
+    for i in ids { xs.push(reg(f,i)?) }
+    xs
+}
+
+priv enum Action {
+    Next, Force { slot: u64 }, Return { v: Value }, Invoke { name: u64, args: Vec<Value>, dest: u64, tail: bool, extra: Vec<Value> },
+}
+
+priv fn make_ctor(mut vm: Vm, f: Frame, c: Ctor, ids: Vec<u64>) -> Value fails { RtError } {
+    if c.fields > 255 || ids.len() > c.fields || c.words > 128 || c.bytes > 1024 { fail .Panic }
+    let fields = arguments(mut vm,f,ids)?
+    while fields.len() < c.fields { fields.push(.Tagged(0)) }
+    vm.ctor(c.tag,move fields,c.words*8+c.bytes)?
+}
+
+priv fn apply_closure(mut vm: Vm, fnv: Value, move args: Vec<Value>, dest: u64, tail: bool) -> Action fails { RtError } {
+    let id = vm.slot(fnv)?
+    let .Closure { fun, .. } = vm.heap[id].obj else { fail .Panic }
+    ir_decl(mut vm,fun)?
+    let .Some(d) = vm.ir.decls.get_view(fun) else { fail .Panic }
+    let arity = d.params.len()
+    let xs: Vec<Value> = if vm.heap[id].rc == 1 {
+        vm.heap[id].rc = 0
+        let .Closure { captures, .. } = std.mem.replace(mut vm.heap[id].obj, Object.Dead) else { fail .Panic }
+        vm.free.push(id)
+        move captures
+    } else {
+        let .Closure { captures, .. } = vm.heap[id].obj else { fail .Panic }
+        let ys = captures.clone()
+        for v in ys { vm.inc(v,1)? }
+        vm.dec(fnv,1)?
+        move ys
+    }
+    xs.append_move(move args)
+    if xs.len() < arity { return .Return { v: vm.alloc(.Closure { fun,captures: move xs }) } }
+    let extra: Vec<Value> = if xs.len() == arity { [] } else { xs.slice(arity,xs.len()) }
+    xs.truncate(arity)
+    .Invoke { name: fun,args: move xs,dest,tail,extra: move extra }
+}
+
+priv fn expr(mut vm: Vm, f: Frame, op: Op, ty: u64, dest: u64, tail: bool) -> Action fails { RtError } {
+    let v = match op {
+        .Make { ctor,args } => make_ctor(mut vm,f,ctor,args)?,
+        .Reset { count,x } => {
+            let obj = reg(f,x)?
+            if vm.exclusive(obj)? {
+                for i in 0..count {
+                    let old = vm.field(obj,i)?
+                    vm_set(mut vm,obj,i,.Tagged(0))?
+                    vm.dec(old,1)?
+                }
+                obj
+            } else { vm.dec(obj,1)?; Value.Tagged(0) }
+        },
+        .Reuse { x,ctor,tag,args } => {
+            let obj = reg(f,x)?
+            if obj is .Tagged { .. } { make_ctor(mut vm,f,ctor,args)? }
+            else {
+                if tag { vm_set_tag(mut vm,obj,ctor.tag)? }
+                for i in 0..args.len() { vm_set(mut vm,obj,i,reg(f,args[i])?)? }
+                obj
+            }
+        },
+        .Proj { i,x } => vm.field(reg(f,x)?,i)?,
+        .Scalar { i,offset,x,ty: scalar_ty } => Value.Bits(vm.scalar(reg(f,x)?,i,offset,scalar_width(scalar_ty)?)?),
+        .Call { name,args } => return .Invoke { name,args: arguments(mut vm,f,args)?,dest,tail,extra: [] },
+        .Pap { name,args } => vm.alloc(.Closure { fun: name,captures: arguments(mut vm,f,args)? }),
+        .Apply { x,args } => return apply_closure(mut vm,reg(f,x)?,arguments(mut vm,f,args)?,dest,tail)?,
+        .Boxed { ty: scalar_ty,x } => vm.box_scalar(scalar_ty,reg(f,x)?)?,
+        .Unbox { ty: scalar_ty,x } => vm.unbox_scalar(scalar_ty,reg(f,x)?)?,
+        .Num { digits } => vm_lit(mut vm,digits,ty)?,
+        .String { text } => vm.alloc(.String { text: text.clone() }),
+        .Shared { x } => Value.Bits(if vm.exclusive(reg(f,x)?)? { 0u64 } else { 1u64 }),
+    }
+    .Return { v }
+}
+
+/// The object that an operation looks into.
+priv fn op_reads(f: Frame, op: Op) -> Value fails { RtError } {
+    match op {
+        .Proj { x, .. } => reg(f,x)?, .Shared { x } => reg(f,x)?, .Reset { x, .. } => reg(f,x)?, .Scalar { x, .. } => reg(f,x)?,
+        _ => .Tagged(0),
+    }
+}
+
+/// Run steps of a frame until one leaves it.
+priv fn run_steps(mut vm: Vm, mut f: Frame) -> Action fails { RtError } {
+    while true {
+        let action = run_step(mut vm,mut f)?
+        if !(action is .Next) { return move action }
+        if vm.fuel == 0 { fail .Timeout }
+        vm.fuel -= 1
+        vm.steps += 1
+    }
+    fail .Panic
+}
+
+@inline
+priv fn run_step(mut vm: Vm, mut f: Frame) -> Action fails { RtError } {
+    vm.last_function = f.name
+    vm.last_pc = f.pc
+    let known = if f.link == 0 { 0 } else { vm.ir.linked[f.link-1] }
+    let id = if known != 0 { known-1 } else {
+        let found = ir_step(mut vm,f.image,f.pc)?
+        if f.link != 0 { vm.ir.linked[f.link-1] = found+1 }
+        found
+    }
+    f.link = 0
+    let step = vm.ir.code[id]
+    match step {
+        .Let { x,ty,op,next,tail } => {
+            if vm.delayed != 0 && delayed_slot(vm,op_reads(f,op)?) is .Some(slot) { return .Force { slot } }
+            f.pc = next; f.link = id+1
+            let result = expr(mut vm,f,op,ty,x,tail)?
+            if result is .Return { v } { put(mut f,x,v)? }
+            else { return move result }
+        },
+        .Join { j,next, .. } => { f.joins.push((j,id)); f.pc = next; f.link = id+1 },
+        .Set { x,i,y,next } => { vm_set(mut vm,reg(f,x)?,i,reg(f,y)?)?; f.pc = next; f.link = id+1 },
+        .SetTag { x,tag,next } => { vm_set_tag(mut vm,reg(f,x)?,tag)?; f.pc = next; f.link = id+1 },
+        .ScalarSet { x,i,offset,y,ty,next } => {
+            vm.put_scalar(reg(f,x)?,i,offset,scalar_width(ty)?,obj_bits(reg(f,y)?)?)?
+            f.pc = next; f.link = id+1
+        },
+        .Rc { x,n,inc,next } => {
+            let v = reg(f,x)?
+            if inc { vm.inc(v,n)? } else { vm.dec(v,n)? }
+            f.pc = next; f.link = id+1
+        },
+        .Del { x,next } => {
+            let obj = reg(f,x)?
+            if obj is .Ref { id } { vm_del_obj(mut vm, id << 1)? }
+            else if !(obj is .Tagged { .. }) { fail .Panic }
+            f.pc = next; f.link = id+1
+        },
+        .Case { x,alts } => {
+            if vm.delayed != 0 && delayed_slot(vm,reg(f,x)?) is .Some(slot) { return .Force { slot } }
+            let tag = vm.tag(reg(f,x)?)?
+            for alt in alts { if alt.0 == tag || alt.0 == std.u64.MAX { f.pc = alt.1; return .Next } }
+            fail .Panic
+        },
+        .Ret { x } => return .Return { v: reg(f,x)? },
+        .Jump { j,args } => {
+            let at = f.joins.len()
+            while at > 0 && f.joins[at-1].0 != j { at -= 1 }
+            if at == 0 { fail .Panic }
+            let jid = f.joins[at-1].1
+            let .Join { params,body, .. } = vm.ir.code[jid] else { fail .Panic }
+            if params.len() != args.len() { fail .Panic }
+            if params.len() == 1 { put(mut f,params[0],reg(f,args[0])?)? } else {
+                let xs = arguments(mut vm,f,args)?
+                for i in 0..params.len() { put(mut f,params[i],xs[i])? }
+                recycle(mut vm,move xs)
+            }
+            f.pc = body
+        },
+        .Unreachable => fail .Panic,
+    }
+    .Next
+}
+
+/// Evaluate a fully applied IR function. Call frames live in a vector; a tail
+/// call replaces its caller. All instruction and call boundaries consume fuel.
+pub fn Vm.call(mut vm: Vm, name: u64, move args: Vec<Value>) -> Value fails { RtError } {
+    let eval = start_eval(name,move args)
+    errdefer { vm.active_constants.clear(); delayed_fail(mut vm) }
+    while true {
+        match run_until_extern(mut vm,mut eval)? {
+            .Done { v } => return v,
+            .Extern { id, args: raw, cache } => {
+                let v = if id >= AOT_OP && id < LEAN_OP {
+                    // A translated function can need the host, which this entry does not have.
+                    let original = native_original(mut vm,vm.last_function)
+                    vm.call(original,move raw)?
+                } else if id >= LEAN_OP && id < EXTERN_MISSING { provide { LeanCall.Interpret } { call_lean_extern(mut vm,id,raw)? } }
+                    else { call_extern(mut vm,id,raw)? }
+                finish_extern(mut vm,mut eval,cache,v)?
+            },
+        }
+    }
+    fail .Panic
+}
+
+priv struct Eval { frames: Vec<Frame> = [], dest: u64 = 0, extra: Vec<Value> = [], action: Action }
+priv enum Event { Done { v: Value }, Extern { id: u64,args: Vec<Value>,cache: Option<u64> } }
+
+priv fn start_eval(name: u64, move args: Vec<Value>) -> Eval {
+    Eval { action: .Invoke { name,args: move args,dest: 0,tail: false,extra: [] } }
+}
+
+priv fn finish_extern(mut vm: Vm, mut ev: Eval, cache: Option<u64>, v: Value) fails { RtError } {
+    if cache is .Some(fun) {
+        vm.persist(v)?
+        vm.constants.insert(fun,v)
+        let _ = vm.active_constants.remove(fun)
+    }
+    ev.action = .Return { v }
+}
+
+priv fn run_until_extern(mut vm: Vm, mut ev: Eval) -> Event fails { RtError } {
+    while true {
+        if vm.fuel == 0 { fail .Timeout }
+        vm.fuel -= 1
+        vm.steps += 1
+        let current = std.mem.replace(mut ev.action,Action.Next)
+        match move current {
+            .Next => {
+                if ev.frames.is_empty() { fail .Panic }
+                ev.action = run_steps(mut vm,mut ev.frames[ev.frames.len()-1])?
+                if ev.action is .Return { .. } {
+                    let frame = ev.frames.pop() ?? Frame { image: 0,pc: 0 }
+                    if frame.force is .Some(slot) && ev.action is .Return { v } {
+                        // The reader runs its step again.
+                        delayed_finish(mut vm,slot,v)?
+                        if ev.frames.is_empty() { return .Done { v:.Tagged(0) } }
+                        ev.action = .Next
+                        continue
+                    }
+                    if frame.constant is .Some(key) && ev.action is .Return { v } {
+                        vm.persist(v)?
+                        vm.constants.insert(key,v)
+                        let _ = vm.active_constants.remove(key)
+                    }
+                    ev.dest = frame.dest
+                    ev.extra = std.mem.take(mut frame.extra)
+                    spare_frame(mut vm,std.mem.take(mut frame.vars))
+                }
+            },
+            .Force { slot } => {
+                if ev.frames.len() >= 65536 { fail .Timeout }
+                ev.frames.push(delayed_start(mut vm,slot)?)
+                ev.action = .Next
+            },
+            .Invoke { name: fun,args: xs,dest: slot,tail,extra: more } => {
+                vm.last_function = fun
+                vm.last_pc = 0
+                ir_decl(mut vm,fun)?
+                let .Some(d) = vm.ir.decls.get_view(fun) else { fail .Panic }
+                if d.params.len() != xs.len() { fail .Panic }
+                ev.dest = slot
+                ev.extra = move more
+                let parent_constant: Option<u64> = .None
+                if tail && !ev.frames.is_empty() {
+                    let caller = ev.frames[ev.frames.len()-1]
+                    // Leave the return continuation in place for a cached nullary
+                    // declaration or a closure with unapplied trailing arguments.
+                    if caller.constant.is_none() && caller.force.is_none() && caller.extra.is_empty() {
+                        ev.dest = caller.dest
+                        if (try ev.frames.pop()) is .Ok(old) { spare_frame(mut vm,std.mem.take(mut old.vars)) }
+                    }
+                }
+                if xs.is_empty() {
+                    if vm.constants.get_cloned(fun) is .Some(v) { ev.action = .Return { v }; continue }
+                    if !vm.active_constants.insert(fun) { fail .Panic }
+                    parent_constant = .Some(fun)
+                }
+                if d.ext is .Some(id) {
+                    if aot_translated(d.ext) && (vm.aot.full || vm.aot.depth >= vm.aot.limit) {
+                        ev.action = .Invoke { name:native_original(mut vm,fun),args:move xs,dest:ev.dest,tail:false,extra:std.mem.replace(mut ev.extra,[]) }
+                        continue
+                    }
+                    if id >= DELAY_OP && id < EXTERN_MISSING {
+                        if delayed_make(mut vm,id-DELAY_OP,fun,xs)? is .Some(v) { ev.action = .Return { v } }
+                        else { ev.action = .Invoke { name:native_original(mut vm,fun),args:move xs,dest:ev.dest,tail:false,extra:std.mem.replace(mut ev.extra,[]) } }
+                        continue
+                    }
+                    // Some C names are forward declarations of exported Lean definitions.
+                    // Match the *lowered* ABI: the two Lean signatures need not have
+                    // their erased type or world-token arguments in the same positions.
+                    if id >= EXTERN_MISSING && d.symbol is .Some(symbol) && vm.ir.exports.get_cloned_str(symbol) is .Some(target) && target != fun {
+                        let cname = symbol.clone()
+                        let raw = [xs[i] for i in 0..xs.len() if d.types[i] != 6 && d.types[i] != 13]
+                        ir_decl(mut vm,target)?
+                        let .Some(impl) = vm.ir.decls.get_view(target) else { fail .Panic }
+                        if (impl.ext.is_some() && !aot_translated(impl.ext)) || parent_constant.is_some() { fail .Missing {name:move cname} }
+                        let mapped: Vec<Value> = []
+                        let j: u64 = 0
+                        for t in impl.types {
+                            if t == 6 || t == 13 { mapped.push(.Tagged(0)) }
+                            else { if j >= raw.len() { fail .Panic }; mapped.push(raw[j]); j += 1 }
+                        }
+                        if j != raw.len() { fail .Panic }
+                        ev.action = .Invoke { name:target,args:move mapped,dest:ev.dest,tail:false,extra:std.mem.replace(mut ev.extra,[]) }
+                        continue
+                    }
+                    return .Extern { id,args: move xs,cache: parent_constant }
+                } else {
+                    if ev.frames.len() >= 65536 { fail .Timeout }
+                    let vars: Vec<Value> = if (try vm.spare.frames.pop()) is .Ok(old) { move old } else { Vec.with_capacity(32) }
+                    vars.push(.Tagged(0))
+                    let f = Frame { name: fun,image: d.image,pc: d.body,vars: move vars,dest: ev.dest,extra: std.mem.replace(mut ev.extra,[]),constant: parent_constant }
+                    for i in 0..xs.len() { put(mut f,d.params[i],xs[i])? }
+                    recycle(mut vm,move xs)
+                    ev.frames.push(move f)
+                    ev.action = .Next
+                }
+            },
+            .Return { v } => {
+                if !ev.extra.is_empty() {
+                    ev.action = apply_closure(mut vm,v,std.mem.replace(mut ev.extra,[]),ev.dest,false)?
+                } else if ev.frames.is_empty() { return .Done { v } }
+                else { put(mut ev.frames[ev.frames.len()-1],ev.dest,v)?; ev.action = .Next }
+            },
+        }
+    }
+    fail .Panic
+}

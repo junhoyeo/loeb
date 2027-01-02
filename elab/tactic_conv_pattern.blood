@@ -1,0 +1,114 @@
+namespace loeb.elab
+
+// Lean.Elab.Tactic.Conv.Pattern
+
+/// PatternMatchState. `rest` has the wanted matches in ascending order, each with its position in
+/// the list of the user, and `goals` the conv goals with the same positions.
+priv struct ConvPattern {
+    pattern: TacticAbstracted, head: MetaKey, all: bool, seen: u64 = 0,
+    rest: Vec<(u64,u64)> = [], goals: Vec<(u64,u64)> = [],
+}
+
+/// evalPattern
+priv fn conv_pattern(mut s: State, g: u64, stx: u64) -> Vec<u64> fails { ElabError } {
+    let pattern = conv_elab_pattern(mut s,s.stx_arg(stx,2))?
+    let (lhs,rhs) = conv_sides(mut s,g,stx)?
+    let body = pattern.term
+    for _ in 0..pattern.count { if s.terms.at(body) is .Lam { body: b, .. } { body = b } }
+    let state = ConvPattern { pattern,head: meta_key(mut s.terms,body).0,all: false }
+    let occs = s.stx_arg(stx,1)
+    if tactic_arity(s,occs) == 0 { state.rest = [(1,0)] } else {
+        let list = s.stx_arg(s.stx_arg(occs,0),3)
+        state.all = term_kind(s,list) == "Lean.Parser.Tactic.Conv.occsWildcard"
+        if !state.all { state.rest = conv_occurrences(s,s.stx_arg(list,0),stx)? }
+    }
+    let config = TacticSimpConfig {
+        zeta: false,beta: false,iota: false,proj: false,zeta_unused: false,let_to_have: false,memoize: state.all,
+    }
+    tactic_simp_index(mut s)?
+    let set = TacticSimpSet { config,conv: .Some(move state) }
+    let r = tactic_simp_run(mut s,lhs,mut set)?
+    let .Some(end) = set.conv else { fail .Unsupported("conv pattern state") }
+    if (if end.all { end.goals.is_empty() } else { end.seen == 0 }) { fail tactic_err(s,stx,"'pattern' conv tactic failed, pattern was not found") }
+    if !end.rest.is_empty() { fail tactic_err(s,stx,"'pattern' conv tactic failed, pattern was found only ${end.seen} times") }
+    let goals = end.goals.clone()
+    if !end.all { goals.sort() }
+    let .MVar { id } = s.terms.at(rhs) else { fail .Unsupported("conv pattern with a known right side") }
+    if s.mvars[id].value.is_some() { fail .Unsupported("conv pattern with a known right side") }
+    tactic_assign(mut s,rhs,r.expr,stx)?
+    tactic_assign(mut s,g,tactic_step_proof(mut s,r)?,stx)?
+    [p.1 for p in goals]
+}
+
+priv fn conv_occurrences(s: State, list: u64, stx: u64) -> Vec<(u64,u64)> fails { ElabError } {
+    let out: Vec<(u64,u64)> = []
+    for i in 0..tactic_arity(s,list) {
+        let n = std.num.parse_u64(term_nat_digits(s,s.stx_arg(list,i))?) ?? (fail .Unsupported("conv occurrence numeral"))
+        if n == 0 { fail tactic_err(s,stx,"positive integer expected") }
+        out.push((n,i))
+    }
+    out.sort()
+    for i in 1..out.len() { if out[i].0 == out[i-1].0 { fail tactic_err(s,stx,"occurrence list is not distinct") } }
+    out
+}
+
+/// The pattern is elaborated without synthesis, and leaves nothing behind but the closed term.
+priv fn conv_elab_pattern(mut s: State, stx: u64) -> TacticAbstracted fails { ElabError } {
+    let point = save(mut s)?
+    let terms = s.terms_elab.clone()
+    let consts = s.env.consts.len()
+    let first = s.mvars.len()
+    let levels = s.level_mvars.len()
+    s.terms_elab.ignore_instances = true
+    let r = tactic_abstract_mvars(mut s,tactic_elab(mut s,stx,.None)?,first,levels)?
+    restore(mut s,point)?
+    compiled_drop_aux(mut s,consts)
+    let next = s.terms_elab.next_macro_scope
+    s.terms_elab = move terms
+    s.terms_elab.next_macro_scope = next
+    r
+}
+
+/// matchPattern?: the number of arguments of `e` after the matched prefix.
+priv fn conv_match(mut s: State, e: u64, p: ConvPattern) -> Option<u64> fails { ElabError } {
+    if p.head is .Bound(_) || meta_key(mut s.terms,e).0 != p.head { return .None }
+    let point = save(mut s)?
+    let scope = meta_enter_depth(mut s,false)
+    defer { meta_rollback(mut s,point); meta_leave_depth(mut s,scope) }
+    let us = mk_level_mvars(mut s,p.pattern.params.len())?
+    let pattern = s.terms.instantiate_params(p.pattern.term,p.pattern.params,us)
+    let vars: Vec<u64> = []
+    for _ in 0..p.pattern.count {
+        let .Lam { name,ty,body, .. } = s.terms.at(pattern) else { fail .Unsupported("conv pattern telescope") }
+        vars.push(mk_mvar(mut s,s.terms.instantiate(ty,vars),.Natural,name)?)
+        pattern = body
+    }
+    pattern = s.terms.instantiate(pattern,vars)
+    let t = e
+    let extra = 0u64
+    while true {
+        if is_def_eq(mut s,pattern,t,.Reducible)? { return .Some(extra) }
+        let .App { fun, .. } = s.terms.at(t) else { break }
+        t = fun
+        extra += 1
+    }
+    .None
+}
+
+/// `pre`. A match that is skipped is still visited, an accepted one is not.
+priv fn conv_pattern_pre(mut s: State, e: u64, mut set: TacticSimpSet) -> Option<TacticSimpStep> fails { ElabError } {
+    let .Some(p) = std.mem.take(mut set.conv) else { return .None }
+    defer set.conv = .Some(move p)
+    if !p.all && p.rest.is_empty() { return .Some(TacticSimpStep { expr: e,done: true }) }
+    let .Some(extra) = conv_match(mut s,e,p)? else { return .None }
+    p.seen += 1
+    if !p.all && p.rest[0].0 != p.seen { return .None }
+    let args = s.terms.args(e)
+    let tail = args.slice(args.len()-extra,args.len())
+    let (rhs,goal) = conv_goal_for(mut s,s.terms.apps(s.terms.head(e),args.slice(0,args.len()-extra)),0)?
+    p.goals.push((if p.all { p.goals.len() } else { p.rest[0].1 },goal))
+    if !p.all { p.rest = p.rest.slice(1,p.rest.len()) }
+    let proof = goal
+    for a in tail { proof = tactic_mk_congr_fun(mut s,proof,a)? }
+    .Some(TacticSimpStep { expr: s.terms.apps(rhs,tail),proof: .Some(proof),done: true })
+}

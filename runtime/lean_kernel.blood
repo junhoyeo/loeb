@@ -1,0 +1,220 @@
+namespace loeb.rt
+
+priv fn kernel_export(mut vm: Vm,symbol: str,move args: Vec<Value>) -> Value needs { LeanCall } fails { RtError } {
+    let .Some(f) = vm.ir.exports.get_cloned_str(symbol) else { fail .Missing {name:symbol.clone()} }
+    LeanCall.call(mut vm,f,move args)?
+}
+
+priv fn rt_names(vm: Vm,mut s: loeb.elab.State,ls: Value) -> Vec<u64> fails { RtError } {
+    let names: Vec<u64> = []
+    let p = ls
+    while p != .Tagged(0) {
+        if names.len() > vm.heap.len() + vm.pool.len() { fail .Panic }
+        names.push(name_from_vm(vm,mut s.names,vm.field(p,0)?)?)
+        p = vm.field(p,1)?
+    }
+    names
+}
+
+/// Mirror only declarations actually reachable from this particular kernel
+/// environment. A fresh check cannot accidentally inherit another branch's axioms.
+priv fn kernel_info(vm: Vm,mut s: loeb.elab.State,tag: u64,v: Value) -> loeb.elab.ConstInfo fails { RtError } {
+    let base = vm.field(v,0)?
+    let name = name_from_vm(vm,mut s.names,vm.field(base,0)?)?
+    let params = rt_names(vm,mut s,vm.field(base,1)?)?
+    let ty = expr_from_vm_for_kernel(vm,mut s,vm.field(base,2)?)?
+    let safety: loeb.elab.DeclSafety = .Safe
+    let opaque_hint = false
+    let num_nested: u64 = 0
+    let kind: loeb.elab.ConstKind = match tag {
+        0 => { if vm.scalar(v,1,0,1)? != 0 { safety = .Unsafe }; .Axiom },
+        1 => {
+            safety = match vm.scalar(v,4,0,1)? { 0=>.Unsafe,1=>.Safe,2=>.Partial,_=>fail .Panic }
+            let h = vm.field(v,2)?
+            opaque_hint = h == .Tagged(0)
+            let height = if h is .Ref { .. } { vm.scalar(h,0,0,4)? } else { 0u64 }
+            .Definition { value:expr_from_vm_for_kernel(vm,mut s,vm.field(v,1)?)?,height,abbreviation:h == .Tagged(1) }
+        },
+        2 => .Theorem {value:expr_from_vm_for_kernel(vm,mut s,vm.field(v,1)?)?},
+        3 => {
+            if vm.scalar(v,3,0,1)? != 0 { safety = .Unsafe }
+            .Opaque {value:expr_from_vm_for_kernel(vm,mut s,vm.field(v,1)?)?}
+        },
+        4 => .Quot,
+        5 => {
+            num_nested = convert_u64(vm,vm.field(v,5)?)?
+            if vm.scalar(v,6,1,1)? != 0 { safety = .Unsafe }
+            .Inductive { nparams:convert_u64(vm,vm.field(v,1)?)?,nindices:convert_u64(vm,vm.field(v,2)?)?,
+                all:rt_names(vm,mut s,vm.field(v,3)?)?,ctors:rt_names(vm,mut s,vm.field(v,4)?)?,
+                nested:num_nested != 0,recursive:vm.scalar(v,6,0,1)? != 0 }
+        },
+        6 => {
+            if vm.scalar(v,5,0,1)? != 0 { safety = .Unsafe }
+            .Constructor {induct:name_from_vm(vm,mut s.names,vm.field(v,1)?)?,index:convert_u64(vm,vm.field(v,2)?)?,
+                nparams:convert_u64(vm,vm.field(v,3)?)?,nfields:convert_u64(vm,vm.field(v,4)?)?}
+        },
+        7 => {
+            if vm.scalar(v,7,1,1)? != 0 { safety = .Unsafe }
+            let rules: Vec<loeb.elab.RecRule> = []
+            let ls = vm.field(v,6)?
+            while ls != .Tagged(0) {
+                let rule = vm.field(ls,0)?
+                rules.push(loeb.elab.RecRule { ctor:name_from_vm(vm,mut s.names,vm.field(rule,0)?)?,nfields:convert_u64(vm,vm.field(rule,1)?)?,
+                    rhs:expr_from_vm_for_kernel(vm,mut s,vm.field(rule,2)?)? })
+                ls = vm.field(ls,1)?
+            }
+            .Recursor {all:rt_names(vm,mut s,vm.field(v,1)?)?,nparams:convert_u64(vm,vm.field(v,2)?)?,nindices:convert_u64(vm,vm.field(v,3)?)?,
+                nmotives:convert_u64(vm,vm.field(v,4)?)?,nminors:convert_u64(vm,vm.field(v,5)?)?,rules:move rules,k:vm.scalar(v,7,0,1)? != 0 }
+        },
+        _ => fail .Panic,
+    }
+    loeb.elab.ConstInfo {name,params:move params,ty,kind:move kind,safety,opaque_hint,num_nested}
+}
+
+priv fn kernel_lookup(mut vm: Vm,kenv: Value,n: Value) -> Value needs { LeanCall } fails { RtError } {
+    let env = expr_copy(mut vm,kenv)?
+    kernel_export(mut vm,"lean_environment_find",[env,n])?
+}
+
+/// Decode one constant of `kenv` into `s`. The result is its `ConstantInfo` with a reference for the
+/// caller, or none for a constant that an import hides, which only another declaration may lead to
+/// (`behind`).
+priv fn kernel_load_one(mut vm: Vm,kenv: Value,mut s: loeb.elab.State,dep: u64,behind: bool) -> Option<Value> needs { LeanCall } fails { RtError } {
+    let held: Option<Value> = .None
+    let c = if kernel_find(mut vm,kenv,s,dep)? is .Some(ci) {
+        held = .Some(ci)
+        kernel_info(vm,mut s,vm.tag(ci)?,vm.field(ci,0)?)?
+    } else {
+        if !behind { fail .Missing {name:"kernel dependency: ${s.names.show(dep)}"} }
+        // Only now: the file can declare a name that an import hides.
+        if loeb.elab.rt_hidden_const(mut s,dep) { return .None }
+        kernel_private_info(mut vm,mut s,dep)?
+    }
+    if c.name != dep { fail .Panic }
+    let _ = s.add_const(move c)
+    held
+}
+
+/// The `ConstantInfo` that `kenv` has for a name, with a reference for the caller.
+priv fn kernel_find(mut vm: Vm,kenv: Value,s: loeb.elab.State,name: u64) -> Option<Value> needs { LeanCall } fails { RtError } {
+    let n = vm.lean_name(s.names,name)?
+    let opt = kernel_lookup(mut vm,kenv,n)?
+    if opt == .Tagged(0) { return .None }
+    let ci = vm.field(opt,0)?
+    vm.inc(ci,1)?
+    vm.dec(opt,1)?
+    .Some(ci)
+}
+
+/// What the kernel needs to expand a string literal, as far as `kenv` has it. No term names these.
+priv fn kernel_string_parts(mut vm: Vm,kenv: Value,mut s: loeb.elab.State,dep: u64) -> Vec<u64> needs { LeanCall } fails { RtError } {
+    if dep != s.name("String") { return [] }
+    let out: Vec<u64> = []
+    for part in ["String.ofList","List.nil","List.cons","Char.ofNat"] {
+        let n = s.name(part)
+        if kernel_find(mut vm,kenv,s,n)? is .Some(ci) { vm.dec(ci,1)?; out.push(n) }
+    }
+    out
+}
+
+/// Load what `roots` need. `own` is the declaration under check, or 0: only the declarations that
+/// an earlier check or an import provided may lead to a private constant of an imported module.
+priv fn kernel_load_names(mut vm: Vm,kenv: Value,mut s: loeb.elab.State,roots: Vec<u64>,own: u64 = 0) needs { LeanCall } fails { RtError } {
+    let stack: Vec<(u64,bool)> = [(n,false) for n in roots]
+    let visited: Set<u64> = Set.new()
+    while !stack.is_empty() {
+        let (dep,behind) = stack.pop() ?? (fail .Panic)
+        if !visited.insert(dep) { continue }
+        if !s.env.by_name.contains(dep) {
+            if kernel_load_one(mut vm,kenv,mut s,dep,behind)? is .Some(ci) { vm.dec(ci,1)? }
+        }
+        let cid = s.env.by_name.get_cloned(dep) ?? (fail .Panic)
+        // The kernel has it already, with everything that it is made of.
+        if kernel_has(vm,s,cid) { continue }
+        for n in loeb.elab.rt_kernel_deps(mut s,cid)? { stack.push((n,dep != own)) }
+        for n in kernel_string_parts(mut vm,kenv,mut s,dep)? { stack.push((n,true)) }
+    }
+}
+
+priv fn lean_kernel_infer(mut vm: Vm,args: [Value]) -> Value needs { LeanCall } fails { RtError } {
+    if args.len() != 3 { fail .Panic }
+    let env = args[0]
+    let lctx = args[1]
+    let expr = args[2]
+    let all = LeanCall.call(mut vm,vm.ir.names.of("Lean.LocalContext.getFVars"),[expr_copy(mut vm,lctx)?])?
+    let vars = vm.items(all)?
+    let closed = LeanCall.call(mut vm,vm.ir.names.of("Lean.LocalContext.mkLambda"),[lctx,expr_copy(mut vm,all)?,expr,.Tagged(0),.Tagged(0)])?
+    let s = kernel_state(vm)
+    let first = s.env.consts.len()
+    let e = expr_from_vm_for_kernel(vm,mut s,closed)?
+    let kenv = kernel_export(mut vm,"lean_elab_environment_to_kernel_env",[env])?
+    let deps = loeb.elab.rt_expr_deps(mut s,e)?
+    kernel_load_names(mut vm,kenv,mut s,deps)?
+    vm.dec(kenv,1)?
+    let ty = try { loeb.elab.rt_infer_checked(mut s,kernel_bridge(vm),e,first)? } catch {
+        loeb.elab.ElabError.Unsupported {what} => fail RtError.Missing {name:what.clone()},
+        _ => fail RtError.Missing {name:"kernel expression check rejected"},
+    }
+    // Strip each closure binder and restore its original runtime fvar. A let
+    // whose type no longer depends on the binding is erased by type inference.
+    let t = expr_to_vm(mut vm,s,ty)?
+    let cursor = closed
+    for v in vars {
+        let tag = vm.tag(cursor)?
+        if tag != 6 && tag != 8 { fail .Panic }
+        cursor = vm.field(cursor,if tag==6 {2u64} else {3u64})?
+        if tag == 8 && vm.tag(t)? != 8 { fail .Missing {name:"inferred local let type lost its binding"} }
+        if tag == 6 && vm.tag(t)? != 7 { fail .Panic }
+        let body = vm.field(t,if tag==6 {2u64} else {3u64})?
+        let new_type = extern_expr_walk(mut vm,0,[body,v])?
+        vm.dec(t,1)?
+        t = new_type
+    }
+    vm.dec(closed,1)?
+    vm.dec(all,1)?
+    vm.ctor(1,[t],0)?
+}
+
+namespace loeb.elab
+
+pub fn rt_kernel_deps(mut s: State,id: u64) -> Vec<u64> fails { loeb.rt.RtError } {
+    let c = s.env.consts[id]
+    let deps = module_dependencies(s.terms,c)
+    let use = CommandUses {}
+    try {
+        command_uses(s.terms,mut use,c.ty)?
+        if c.kind is .Definition {value,..} | .Theorem {value} | .Opaque {value} { command_uses(s.terms,mut use,value)? }
+    } catch { _ => fail loeb.rt.RtError.Panic }
+    if use.nat { let _ = deps.insert(s.name("Nat")) }
+    if use.string { let _ = deps.insert(s.name("String")) }
+    if c.kind is .Inductive {all,ctors,..} {
+        for n in all { let _ = deps.insert(n); let _ = deps.insert(s.names.str(n,"rec")) }
+        for n in ctors { let _ = deps.insert(n) }
+    }
+    if c.kind is .Quot { for text in ["Eq","Quot","Quot.mk","Quot.lift","Quot.ind"] { let _ = deps.insert(s.name(text)) } }
+    deps.items_view().to_vec()
+}
+
+
+pub fn rt_expr_deps(mut s: State,e: u64) -> Vec<u64> fails { loeb.rt.RtError } {
+    let use = CommandUses {}
+    try { command_uses(s.terms,mut use,e)? } catch { _ => fail loeb.rt.RtError.Missing {name:"open kernel expression"} }
+    if use.nat { let _ = use.consts.insert(s.name("Nat")) }
+    if use.string { let _ = use.consts.insert(s.name("String")) }
+    use.consts.items_view().to_vec()
+}
+
+/// `first` is the first constant that the VM's environment gave.
+pub fn rt_infer_checked(mut s: State,move b: Bridge,e: u64,first: u64) -> u64 fails { ElabError,loeb.Error } {
+    let goal_use = CommandUses {}
+    command_uses(s.terms,mut goal_use,e)?
+    if !goal_use.fvars.is_empty() { fail ElabError.Unsupported("unbound kernel expression") }
+    let seen: Set<u64> = Set.new()
+    for id in first..s.env.consts.len() { command_admit_tree(mut b,mut s,id,mut seen)? }
+    let ty = infer_type(mut s,e)?
+    let l = Lowering { ranked:bridge_ranked(s.names,goal_use.params.items_view().to_vec()),levels:Map.new(),terms:Map.new() }
+    let term = lower_term(mut b,mut l,s,e)?
+    let expected = lower_term(mut b,mut l,s,ty)?
+    b.kernel.check(term,expected)?
+    ty
+}

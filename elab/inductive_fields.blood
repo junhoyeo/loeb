@@ -1,0 +1,593 @@
+namespace loeb.elab
+
+// Lean.Elab.Command.Structure. While a structure is elaborated, every field is a local variable,
+// also the fields of parents, and every parent is a local definition: its constructor applied to
+// the variables of its fields. The representation (subobjects, copied fields) is chosen here and
+// only matters when the constructor and the projections are made.
+
+@derive(Copy)
+priv enum InductKind {
+    New,
+    /// A field of a parent that is not embedded: the structure gets its own field.
+    Copied,
+    /// A field inside an embedded parent.
+    Embedded,
+    Subobject { strukt: u64 },
+    /// A parent that is not embedded, or an ancestor inside an embedded parent.
+    Parent { strukt: u64 },
+}
+
+@derive(Copy)
+priv enum InductChoice { Value { term: u64 }, Tactic { decl: u64 } }
+
+@derive(Copy)
+priv struct InductOffer { strukt: u64, choice: InductChoice }
+
+priv struct InductField {
+    name: u64, decl: u64, kind: InductKind, info: BinderInfo, fvar: u64,
+    overrides: Map<u64, BinderInfo> = Map.new(), binders: u64 = 0,
+    /// An embedded field as a projection of its subobject.
+    projection: Option<u64> = .None,
+    own: Option<InductChoice> = .None, offers: Vec<InductOffer> = [], chosen: Option<InductChoice> = .None,
+}
+
+@derive(Copy)
+priv struct InductParent { name: u64, strukt: u64, field: u64, subobject: bool }
+
+priv struct InductFields {
+    owner: u64, class: bool,
+    /// The local context with all fields.
+    ctx: u64,
+    fields: Vec<InductField> = [], parents: Vec<InductParent> = [],
+    index: Map<u64, u64> = Map.new(), vars: Map<u64, u64> = Map.new(), fam: InductFamily = InductFamily {},
+}
+
+/// The syntax of one new field or one new default.
+@derive(Copy)
+priv struct InductFieldStx { ref: u64, name: u64, info: BinderInfo, private_field: bool, protected_field: bool, sig: u64, ann: u64, default_stx: u64 }
+
+priv fn induct_kind_parent(k: InductKind) -> bool { k is .Subobject { .. } | .Parent { .. } }
+
+priv fn induct_kind_ctor(k: InductKind) -> bool { k is .New | .Copied | .Subobject { .. } }
+
+priv fn induct_push_field(mut s: State, mut b: InductFields, move f: InductField) -> u64 fails { ElabError } {
+    if b.index.contains(f.name) { fail .Message { text: "field already declared: ${s.names.show(f.name)}", pos: 0 } }
+    let i = b.fields.len()
+    b.index.insert(f.name, i)
+    b.vars.insert(f.name, f.fvar)
+    if f.kind is .Subobject { strukt } | .Parent { strukt } {
+        let one = induct_family(mut s, [strukt])?
+        for n in one.names.items_view() { let _ = b.fam.names.insert(n) }
+        for n in one.ctors.items_view() { let _ = b.fam.ctors.insert(n) }
+        let _ = b.fam.vars.insert(f.fvar)
+        s.inductives.ancestors.insert(strukt, f.fvar)
+    }
+    b.fields.push(move f)
+    i
+}
+
+// ------------------------------------------------------------ parents
+
+/// withParents.
+priv fn induct_parents(mut s: State, mut b: InductFields, opt: u64, families: Vec<u64>, index: u64) fails { ElabError } {
+    let ext = s.stx_arg(opt, 0)
+    if ext == 0 { return }
+    let list = term_children(s, s.stx_arg(ext, 1))
+    let auto = s.terms_elab.auto_bound_levels
+    defer s.terms_elab.auto_bound_levels = auto
+    s.terms_elab.auto_bound_levels = false
+    let i: u64 = 0
+    while i < list.len() {
+        let d = list[i]
+        i += 2
+        let pending = s.terms_elab.pending.len()
+        let elaborated = elab_type(mut s, s.stx_arg(d, 1))?
+        term_synthesize(mut s, pending)?
+        let ty = whnf(mut s, elaborated, .SemiReducible)?
+        if s.terms.head(ty) == families[index] { continue }
+        if families.contains(s.terms.head(ty)) { fail command_fail(s, d, "a structure cannot extend a type of the same block") }
+        let .Const { name, .. } = s.terms.at(s.terms.head(ty)) else { fail command_fail(s, d, "the parent is not a structure") }
+        if !s.env.structures.contains(name) { fail command_fail(s, d, "the parent is not a structure") }
+        if (b.parents.any { p => p.strukt == name }) { continue }
+        let label = s.stx_arg(s.stx_arg(d, 0), 0)
+        let field = if label != 0 { term_id(s, label)? } else { s.names.str(0, "to${s.names.last(name)}") }
+        if (b.parents.any { p => p.name == field }) { fail command_fail(s, d, "parent projection already declared") }
+        let info = if b.class && s.env.classes.contains(name) { BinderInfo.InstImplicit } else { BinderInfo.Default }
+        let at = induct_add_struct(mut s, mut b, info, field, ty, .None)?
+        b.parents.push(InductParent { name: field, strukt: name, field: at, subobject: b.fields[at].kind is .Subobject { .. } })
+    }
+}
+
+/// withStruct: a parent and all its fields. `sub` stands for the embedded parent around it.
+priv fn induct_add_struct(mut s: State, mut b: InductFields, info: BinderInfo, name: u64, parent: u64, sub: Option<u64>) -> u64 fails { ElabError } {
+    s.tick()?
+    let ty = induct_reduce_projs(mut s, b.fam, whnf(mut s, parent, .SemiReducible)?)?
+    let .Const { name: strukt, .. } = s.terms.at(s.terms.head(ty)) else { fail .Message { text: "the parent is not a structure", pos: 0 } }
+    if b.index.get_cloned(name) is .Some(i) {
+        if !induct_kind_parent(b.fields[i].kind) { fail .Message { text: "a field has the name of a parent projection: ${s.names.show(name)}", pos: 0 } }
+        if !is_def_eq(mut s, induct_decl(s, b.fields[i].fvar)?.ty, ty, .SemiReducible)? {
+            fail .Message { text: "parent type mismatch: ${s.names.show(strukt)}", pos: 0 }
+        }
+        return i
+    }
+    if b.fam.names.contains(strukt) { fail .Message { text: "parent with two projection names: ${s.names.show(strukt)}", pos: 0 } }
+    command_check_new(mut s, s.names.append(b.owner, name), 0)?
+    let leaves: Vec<u64> = []
+    induct_flat_fields(s, strukt, mut leaves)?
+    let kind = InductKind.Parent { strukt }
+    let inner = sub
+    if sub.is_none() {
+        let elided = leaves.is_empty() && (b.fields.any { f => induct_kind_ctor(f.kind) })
+        if !elided && !(leaves.any { f => b.index.contains(f) }) {
+            kind = .Subobject { strukt }
+            inner = .Some(mk_mvar(mut s, ty, .Natural, 0)?)
+        }
+    }
+    let value = induct_add_struct_fields(mut s, mut b, ty, inner)?
+    for f in leaves { induct_add_offer(mut s, mut b, strukt, s.terms.args(ty), f)? }
+    let fvar = s.push_local(LocalDecl { name, info: .Default, ty, value: .Some(value) })
+    let at = induct_push_field(mut s, mut b, InductField { name, decl: s.names.append(b.owner, name), kind, info, fvar })?
+    if kind is .Subobject { .. } && inner is .Some(m) && s.terms.at(m) is .MVar(id) { meta_set_expr(mut s, id, fvar) }
+    at
+}
+
+/// withStructFields: the result is the constructor applied to the variables of the fields.
+priv fn induct_add_struct_fields(mut s: State, mut b: InductFields, ty: u64, sub: Option<u64>) -> u64 fails { ElabError } {
+    let .Const { name, levels } = s.terms.at(s.terms.head(ty)) else { fail .Unsupported("parent application") }
+    let .Some(si) = s.env.structures.get_cloned(name) else { fail .Unsupported("structure metadata") }
+    let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("unavailable structure") }
+    let .Inductive { ctors, .. } = s.env.consts[id].kind else { fail .Unsupported("structure is not inductive") }
+    if ctors.len() != 1 { fail .Unsupported("structure constructor") }
+    let params = s.terms.args(ty)
+    let out = s.terms.apps(s.terms.mk(.Const { name: ctors[0], levels }), params)
+    let rest = infer_type(mut s, out)?
+    for field in si.fields {
+        let .Pi { ty: dom, info, body, .. } = s.terms.at(rest) else { fail .Unsupported("structure constructor telescope") }
+        let v = induct_add_field(mut s, mut b, si, name, params, field, dom, info, sub)?
+        out = s.terms.apps(out, [v])
+        rest = s.terms.instantiate(body, [v])
+    }
+    for parent in si.parents {
+        if (si.fields.any { f => si.subobjects.get_cloned(f) == .Some(parent) }) { continue }
+        let .Some(proj) = si.parent_projections.get_cloned(parent) else { fail .Unsupported("parent projection metadata") }
+        let view_term = s.terms.apps(s.terms.apps(s.terms.mk(.Const { name: proj, levels }), params), [out])
+        let label = s.names.str(0, s.names.last(proj))
+        let _ = induct_add_struct(mut s, mut b, .Default, label, infer_type(mut s, view_term)?, sub)?
+    }
+    out
+}
+
+/// withStructField.
+priv fn induct_add_field(mut s: State, mut b: InductFields, si: StructInfo, strukt: u64, params: Vec<u64>, field: u64, dom: u64,
+                         info: BinderInfo, sub: Option<u64>) -> u64 fails { ElabError } {
+    let ty = term_arg_domain(mut s, instantiate_mvars(mut s, dom)?)
+    if si.subobjects.contains(field) {
+        let i = induct_add_struct(mut s, mut b, info, field, ty, sub)?
+        return b.fields[i].fvar
+    }
+    if b.index.get_cloned(field) is .Some(i) {
+        let old = b.fields[i].fvar
+        if !is_def_eq(mut s, ty, induct_decl(s, old)?.ty, .SemiReducible)? {
+            fail .Message { text: "field type mismatch: ${s.names.show(field)} of the parent ${s.names.show(strukt)}", pos: 0 }
+        }
+        induct_add_offer(mut s, mut b, strukt, params, field)?
+        return old
+    }
+    let source = si.field_projections.get_cloned(field) ?? s.names.append(strukt, field)
+    let hidden = sub.is_none() && command_project(s.names, source) == s.name("_private")
+    let decl = s.names.append(b.owner, field)
+    if hidden { decl = command_private_name(mut s, decl) }
+    command_check_new(mut s, decl, 0)?
+    if sub.is_none() && s.env.protected.contains(source) { let _ = s.env.protected.insert(decl) }
+    let fvar = s.push_local(LocalDecl { name: field, info, ty: induct_reduce_projs(mut s, b.fam, ty)? })
+    let projection: Option<u64> = if sub is .Some(m) { .Some(induct_project(mut s, m, field)?) } else { .None }
+    let kind = if sub.is_some() { InductKind.Embedded } else { InductKind.Copied }
+    let _ = induct_push_field(mut s, mut b, InductField { name: field, decl, kind, info, fvar, projection })?
+    induct_add_offer(mut s, mut b, strukt, params, field)?
+    fvar
+}
+
+/// getFieldDefault?: only what `strukt` itself declares, so that a diamond can choose.
+priv fn induct_add_offer(mut s: State, mut b: InductFields, strukt: u64, params: Vec<u64>, field: u64) fails { ElabError } {
+    let proj = s.names.append(strukt, field)
+    if s.env.structures.get_view(strukt) is .Some(si) && si.field_projections.get_cloned(field) is .Some(p) { proj = p }
+    let choice: InductChoice = {
+        if find_const(mut s, s.names.join(proj, "_default"))? is .Some(id) {
+            let .Some((_, v)) = induct_apply_default(mut s, id, .None, params, b.vars)? else { return }
+            .Value { term: v }
+        } else {
+            let auto = s.names.join(proj, "_autoParam")
+            if (find_const(mut s, auto)?).is_none() { return }
+            .Tactic { decl: s.terms.mk(.Const { name: auto, levels: 0 }) }
+        }
+    }
+    let .Some(i) = b.index.get_cloned(field) else { fail .Unsupported("default of an unknown field") }
+    b.fields[i].offers.push(InductOffer { strukt, choice })
+}
+
+// ------------------------------------------------------------ fields
+
+/// expandFields: each name of a binder is a field of its own.
+priv fn induct_field_views(mut s: State, list: u64) -> Vec<InductFieldStx> fails { ElabError } {
+    let out: Vec<InductFieldStx> = []
+    for f in term_children(s, list) {
+        let kind = term_kind(s, f)
+        let simple = kind == "Lean.Parser.Command.structSimpleBinder"
+        let info = if simple || kind == "Lean.Parser.Command.structExplicitBinder" { BinderInfo.Default }
+            else if kind == "Lean.Parser.Command.structImplicitBinder" { BinderInfo.Implicit }
+            else if kind == "Lean.Parser.Command.structInstBinder" { BinderInfo.InstImplicit }
+            else { fail .Unsupported(kind) }
+        let mods = s.stx_arg(f, 0)
+        induct_modifiers(s, mods, true, true)?
+        let ids: Vec<u64> = if simple { [s.stx_arg(f, 1)] } else { term_children(s, s.stx_arg(f, 2)) }
+        let sig = s.stx_arg(f, if simple { 2 } else { 3 })
+        let ann = if info == .Default { induct_sig_type(s, sig) } else { s.stx_arg(s.stx_arg(sig, 1), 1) }
+        let default_stx = if info == .Default { s.stx_arg(s.stx_arg(f, if simple { 3 } else { 4 }), 0) } else { 0 }
+        for id in ids {
+            let name = term_erase_scopes(s.names, command_decl_ident(s, id)?)
+            if s.names.parent(name) != 0 { fail command_fail(s, id, "a field name must be atomic") }
+            out.push(InductFieldStx { ref: id, name, info, sig, ann, default_stx,
+                private_field: term_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 2), 0), 0)) == "private",
+                protected_field: command_present(s, s.stx_arg(mods, 3)) })
+        }
+    }
+    out
+}
+
+/// withFields: the types. The default values are elaborated when all fields are known.
+priv fn induct_new_fields(mut s: State, mut b: InductFields, views: Vec<InductFieldStx>, ps: Vec<u64>) fails { ElabError } {
+    let exports = (s.scope.proof_owner, s.scope.export_unnamed)
+    defer induct_field_scope(mut s, exports, false)
+    for v in views {
+        induct_field_scope(mut s, exports, v.private_field)
+        if b.index.get_cloned(v.name) is .Some(i) {
+            let old = b.fields[i].kind
+            if old is .New || induct_kind_parent(old) || v.default_stx == 0 { fail command_fail(s, v.ref, "field already declared: ${s.names.show(v.name)}") }
+            let changes: Map<u64, BinderInfo> = Map.new()
+            let _ = induct_binder_syntax(mut s, term_children(s, s.stx_arg(v.sig, 0)), ps, mut changes)?
+            if !changes.is_empty() { fail command_fail(s, v.ref, "a new default cannot change the binders of parameters") }
+            if term_kind(s, v.default_stx) == "Lean.Parser.Term.binderTactic" && (v.ann != 0 || command_present(s, s.stx_arg(v.sig, 0))) {
+                fail command_fail(s, v.ref, "a new tactic for an inherited field takes no type and no binders")
+            }
+            continue
+        }
+        let ctx = s.ctx
+        let overrides: Map<u64, BinderInfo> = Map.new()
+        let binders = induct_binder_syntax(mut s, term_children(s, s.stx_arg(v.sig, 0)), ps, mut overrides)?
+        let (bs, ann) = elab_term_header(mut s, binders, v.ann, s.terms_elab.auto_bound_levels)?
+        let result = if ann is .Some(t) { t } else { term_fresh_type(mut s)? }
+        let ty = mk_pi(mut s, bs, instantiate_mvars(mut s, result)?)?
+        s.ctx = ctx
+        let fvar = s.push_local(LocalDecl { name: v.name, info: v.info, ty })
+        let decl = induct_visible(mut s, b.owner, v.name, v.private_field)
+        if v.protected_field { let _ = s.env.protected.insert(decl) }
+        let _ = induct_push_field(mut s, mut b, InductField { name: v.name, decl, kind: .New, info: v.info, fvar, overrides, binders: bs.len() })?
+    }
+}
+
+/// withoutExporting: the type and the default value of a private field can use private constants.
+priv fn induct_field_scope(mut s: State, exports: (u64, bool), private_field: bool) {
+    s.scope.proof_owner = if private_field { 0 } else { exports.0 }
+    s.scope.export_unnamed = !private_field && exports.1
+}
+
+priv fn induct_visible(mut s: State, owner: u64, field: u64, hidden: bool) -> u64 {
+    let n = s.names.append(owner, field)
+    if hidden { command_private_name(mut s, n) } else { n }
+}
+
+/// solveParentMVars: a metavariable whose type is a parent can only be that parent.
+priv fn induct_solve_parents(mut s: State, t: u64, start: u64) fails { ElabError } {
+    if s.inductives.ancestors.len() == 0 { return }
+    let e = instantiate_mvars(mut s, t)?
+    if !s.terms.facts_of(e).mvar { return }
+    let holes = tactic_holes(s, e, 0)
+    term_synthesis_loop(mut s, start, false, false)?
+    for id in holes {
+        let d = s.mvars[id]
+        if d.value.is_some() || d.kind != .Natural || s.meta.delayed.contains(id) { continue }
+        let ctx = s.ctx
+        s.ctx = d.ctx
+        defer s.ctx = ctx
+        let ty = whnf(mut s, d.ty, .SemiReducible)?
+        let .Const { name, .. } = s.terms.at(s.terms.head(ty)) else { continue }
+        let .Some(parent) = s.inductives.ancestors.get_cloned(name) else { continue }
+        if is_def_eq(mut s, d.ty, infer_type(mut s, parent)?, .SemiReducible)? { let _ = assign(mut s, s.terms.mk(.MVar(id)), parent)? }
+    }
+}
+
+/// elabStructFieldDefaults.
+priv fn induct_field_defaults(mut s: State, mut b: InductFields, views: Vec<InductFieldStx>, mut added: Set<u64>) fails { ElabError } {
+    let exports = (s.scope.proof_owner, s.scope.export_unnamed)
+    defer induct_field_scope(mut s, exports, false)
+    let auto = s.terms_elab.auto_bound_levels
+    defer s.terms_elab.auto_bound_levels = auto
+    s.terms_elab.auto_bound_levels = false
+    for v in views {
+        if v.default_stx == 0 { continue }
+        induct_field_scope(mut s, exports, v.private_field)
+        let .Some(i) = b.index.get_cloned(v.name) else { fail .Unsupported("default of an unknown field") }
+        if b.fields[i].own.is_some() { fail command_fail(s, v.ref, "a default value is already set") }
+        if term_kind(s, v.default_stx) == "Lean.Parser.Term.binderTactic" {
+            let n = s.names.join(induct_visible(mut s, b.owner, v.name, v.private_field), "_autoParam")
+            let value = term_quote_tactic(mut s, s.stx_arg(v.default_stx, 2), 0)?
+            induct_add(mut s, ConstInfo { name: n, params: [], ty: term_builtin(mut s, "Lean.Syntax", [])?, opaque_hint: true,
+                kind: .Definition { value, height: 0, abbreviation: false } })?
+            let _ = added.insert(n)
+            match_aux_skip(mut s, 2)
+            b.fields[i].own = .Some(InductChoice.Tactic { decl: s.terms.mk(.Const { name: n, levels: 0 }) })
+            continue
+        }
+        if term_kind(s, v.default_stx) != "Lean.Parser.Term.binderDefault" { fail .Unsupported("structure field default") }
+        let ctx = s.ctx
+        defer s.ctx = ctx
+        let start = s.terms_elab.pending.len()
+        let rhs = s.stx_arg(v.default_stx, 1)
+        let ty = induct_decl(s, b.fields[i].fvar)?.ty
+        s.ctx = induct_without(mut s, b.fields[i].fvar)?
+        let value = if b.fields[i].kind is .Embedded {
+            if v.ann != 0 { rhs = parser_type_ascribe(mut s, rhs, v.ann) }
+            let binders = term_children(s, s.stx_arg(v.sig, 0))
+            if !binders.is_empty() { rhs = parser_mlam(mut s, binders, 0, rhs) }
+            induct_elab_default(mut s, rhs, ty)?
+        } else {
+            let xs: Vec<u64> = []
+            let body = instantiate_mvars(mut s, ty)?
+            for _ in 0..b.fields[i].binders {
+                let .Pi { name, info, ty: dom, body: rest } = s.terms.at(whnf(mut s, body, .SemiReducible)?) else { break }
+                let x = induct_local(mut s, name, dom, info)
+                xs.push(x)
+                body = s.terms.instantiate(rest, [x])
+            }
+            mk_lambda(mut s, xs, induct_elab_default(mut s, rhs, body)?)?
+        }
+        induct_solve_parents(mut s, value, start)?
+        b.fields[i].own = .Some(InductChoice.Value { term: value })
+    }
+}
+
+priv fn induct_elab_default(mut s: State, stx: u64, ty: u64) -> u64 fails { ElabError } {
+    try { term_checked(mut s, stx, .Some(ty))? } catch {
+        ElabError.Postpone => term_pending(mut s, ty, .Postponed { stx })?,
+        _ => ?,
+    }
+}
+
+/// The context without a field and what depends on it: a default cannot refer to its own field.
+priv fn induct_without(mut s: State, field: u64) -> u64 fails { ElabError } {
+    let .FVar(id) = s.terms.at(field) else { fail .Unsupported("structure field variable") }
+    let tail: Vec<u64> = []
+    let c = s.ctx
+    while c != 0 && s.contexts[c].fvar != id { tail.push(s.contexts[c].fvar); c = s.contexts[c].parent }
+    if c == 0 { fail .Unsupported("structure field outside of its context") }
+    c = s.contexts[c].parent
+    tail.reverse()
+    let gone: Vec<u64> = [field]
+    for x in tail {
+        let d = s.fvars[x]
+        let dep = meta_depends_on(mut s, instantiate_mvars(mut s, d.ty)?, gone)?
+        if !dep && d.value is .Some(v) { dep = meta_depends_on(mut s, instantiate_mvars(mut s, v)?, gone)? }
+        if dep { gone.push(s.terms.mk(.FVar(x))) }
+        else { s.contexts.push(Context { parent: c, fvar: x }); c = s.contexts.len() - 1 }
+    }
+    c
+}
+
+/// resolveFieldDefaults: the own default, else the first in the resolution order.
+priv fn induct_choose_defaults(mut s: State, mut b: InductFields) fails { ElabError } {
+    // The structure is not registered yet, and its parents are all that the order needs.
+    s.env.structures.insert(b.owner, StructInfo { fields: [], parents: [p.strukt for p in b.parents], class: b.class })
+    let memo: Map<u64, Vec<u64>> = Map.new()
+    let seen: Set<u64> = Set.new()
+    let order = try term_parent_order(s, b.owner, mut memo, mut seen)
+    let _ = s.env.structures.remove(b.owner)
+    let ranks: Map<u64, u64> = Map.new()
+    match order {
+        .Ok(names) => { for i in 0..names.len() { ranks.insert(names[i], i) } },
+        .Err(e) => fail e.clone(),
+    }
+    for f in mut b.fields {
+        if f.own.is_some() { f.chosen = f.own; continue }
+        let best = std.u64.MAX
+        for o in f.offers {
+            let r = ranks.get_cloned(o.strukt) ?? std.u64.MAX
+            if r < best { best = r; f.chosen = .Some(o.choice) }
+        }
+    }
+}
+
+// ------------------------------------------------------------ constructor
+
+/// Substitute free variables by terms that do not mention them.
+priv fn induct_replace(mut s: State, t: u64, vars: Vec<u64>, values: Vec<u64>) -> u64 fails { ElabError } {
+    let e = instantiate_mvars(mut s, t)?
+    s.terms.instantiate(s.terms.abstract_over(e, vars), values)
+}
+
+/// fieldNormalizeExpr.
+priv fn induct_field_normal(mut s: State, fam: InductFamily, t: u64) -> u64 fails { ElabError } {
+    induct_eta_reduce(mut s, fam, induct_reduce_projs(mut s, fam, t)?)?
+}
+
+priv fn induct_auto_type(mut s: State, f: InductField, ty: u64) -> u64 fails { ElabError } {
+    let .Some(.Tactic { decl }) = f.chosen else { return ty }
+    let l = induct_field_level(mut s, induct_decl(s, f.fvar)?.ty)?
+    induct_builtin_app(mut s, "autoParam", [l], [ty, decl])?
+}
+
+/// mkCtor without the parameters.
+priv fn induct_struct_ctor(mut s: State, b: InductFields, result: u64) -> u64 fails { ElabError } {
+    let gone: Vec<u64> = []
+    let values: Vec<u64> = []
+    for f in b.fields {
+        if induct_kind_ctor(f.kind) { continue }
+        let v = if f.projection is .Some(p) { p } else { induct_decl(s, f.fvar)?.value ?? (fail .Unsupported("structure field without a value")) }
+        let closed = induct_replace(mut s, v, gone, values)?
+        gone.push(f.fvar)
+        values.push(closed)
+    }
+    let t = result
+    let i = b.fields.len()
+    while i > 0 {
+        i -= 1
+        let f = b.fields[i].clone()
+        if !induct_kind_ctor(f.kind) { continue }
+        let d = induct_decl(s, f.fvar)?
+        let ty = induct_auto_type(mut s, f, induct_replace(mut s, d.ty, gone, values)?)?
+        t = s.terms.mk(.Pi { name: d.name, info: f.info, ty, body: s.terms.abstract_over(t, [f.fvar]) })
+    }
+    induct_field_normal(mut s, b.fam, t)?
+}
+
+/// What the declarations of a structure need after the universe levels are known.
+priv struct InductClosing { us: Vec<u64>, params: Vec<u64>, families: Vec<u64>, types: Vec<u64>, zeta: Vec<u64>, values: Vec<u64> }
+
+priv fn induct_closing(mut s: State, b: InductFields, us: Vec<u64>, params: Vec<u64>, families: Vec<u64>, types: Vec<u64>) -> InductClosing fails { ElabError } {
+    let c = InductClosing { us: us.clone(), params: params.clone(), families: families.clone(), types: types.clone(), zeta: [], values: [] }
+    for f in b.fields {
+        if !induct_kind_parent(f.kind) { continue }
+        let v = induct_decl(s, f.fvar)?.value ?? (fail .Unsupported("parent without a value"))
+        let closed = induct_replace(mut s, v, c.zeta, c.values)?
+        c.zeta.push(f.fvar)
+        c.values.push(closed)
+    }
+    c
+}
+
+priv fn induct_close(mut s: State, c: InductClosing, t: u64) -> u64 fails { ElabError } {
+    let e = induct_replace(mut s, t, c.zeta, c.values)?
+    induct_replace(mut s, e, c.families, c.types)?
+}
+
+/// mkFlatCtor.
+priv fn induct_flat_ctor(mut s: State, b: InductFields, c: InductClosing, ctor: ConstInfo) fails { ElabError } {
+    let us = induct_levels(mut s.terms, c.us)
+    let val = s.terms.apps(s.terms.mk(.Const { name: ctor.name, levels: us }), c.params)
+    for f in b.fields { if induct_kind_ctor(f.kind) { val = s.terms.apps(val, [f.fvar]) } }
+    val = induct_close(mut s, c, val)?
+    let i = b.fields.len()
+    while i > 0 {
+        i -= 1
+        let f = b.fields[i].clone()
+        if induct_kind_parent(f.kind) { continue }
+        let d = induct_decl(s, f.fvar)?
+        let ty = induct_auto_type(mut s, f, induct_close(mut s, c, d.ty)?)?
+        val = s.terms.mk(.Lam { name: d.name, info: d.info, ty: instantiate_mvars(mut s, ty)?, body: s.terms.abstract_over(val, [f.fvar]) })
+    }
+    val = induct_field_normal(mut s, b.fam, mk_lambda(mut s, c.params, val)?)?
+    let ty = induct_infer_implicit(mut s.terms, infer_type(mut s, val)?, c.params.len(), false)
+    induct_add(mut s, ConstInfo { name: s.names.join(ctor.name, "_flat_ctor"), params: c.us.clone(), ty,
+        kind: .Definition { value: val, height: 0, abbreviation: true } })?
+}
+
+/// addDefaults. `id` marks the end of the arguments, which are the fields that the value uses.
+priv fn induct_add_defaults(mut s: State, b: InductFields, c: InductClosing) fails { ElabError } {
+    for f in b.fields {
+        let (raw, suffix) = if f.own is .Some(.Value { term }) { (term, "_default") }
+            else if f.chosen is .Some(.Value { term }) { (term, "_inherited_default") } else { continue }
+        let actual = infer_type(mut s, instantiate_mvars(mut s, raw)?)?
+        let level = term_type_level(mut s, actual)?
+        let body = induct_builtin_app(mut s, "id", [level], [induct_close(mut s, c, actual)?, induct_close(mut s, c, raw)?])?
+        let i = b.fields.len()
+        while i > 0 {
+            i -= 1
+            if induct_kind_parent(b.fields[i].kind) { continue }
+            let open = s.terms.abstract_over(body, [b.fields[i].fvar])
+            if open == body { continue }
+            let d = induct_decl(s, b.fields[i].fvar)?
+            body = s.terms.mk(.Lam { name: d.name, info: .Default, ty: induct_close(mut s, c, d.ty)?, body: open })
+        }
+        let lam = induct_set_bi(mut s.terms, mk_lambda(mut s, c.params, body)?, c.params.len(), false, .Implicit)
+        let value = induct_field_normal(mut s, b.fam, lam)?
+        let facts = s.terms.facts_of(value)
+        if facts.mvar || facts.fvar || facts.level_mvar { fail .Unsupported("unclosed structure default") }
+        induct_add(mut s, ConstInfo { name: s.names.join(f.decl, suffix), params: c.us.clone(), ty: infer_type(mut s, value)?,
+            kind: .Definition { value, height: 0, abbreviation: true } })?
+    }
+}
+
+/// mkRemainingProjections: a function to each direct parent that is not embedded.
+priv fn induct_parent_projs(mut s: State, b: InductFields, c: InductClosing) fails { ElabError } {
+    if (b.parents.all { p => p.subobject }) { return }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let us = induct_levels(mut s.terms, c.us)
+    let obj = induct_local(mut s, s.name("self"), s.terms.apps(s.terms.mk(.Const { name: b.owner, levels: us }), c.params), .Default)
+    let vars: Vec<u64> = []
+    let values: Vec<u64> = []
+    for f in b.fields {
+        if !induct_kind_ctor(f.kind) { continue }
+        vars.push(f.fvar)
+        values.push(s.terms.apps(s.terms.apps(s.terms.mk(.Const { name: f.decl, levels: us }), c.params), [obj]))
+    }
+    for f in b.fields {
+        if induct_kind_ctor(f.kind) { continue }
+        let v = if f.projection is .Some(p) { p } else { induct_decl(s, f.fvar)?.value ?? (fail .Unsupported("structure field without a value")) }
+        let e = induct_replace(mut s, induct_replace(mut s, v, vars, values)?, c.families, c.types)?
+        vars.push(f.fvar)
+        values.push(induct_field_normal(mut s, b.fam, e)?)
+    }
+    let all = c.params.clone()
+    all.push(obj)
+    for p in b.parents {
+        if p.subobject { continue }
+        let f = b.fields[p.field].clone()
+        let e = induct_replace(mut s, induct_replace(mut s, induct_decl(s, f.fvar)?.ty, vars, values)?, c.families, c.types)?
+        let ty = induct_field_normal(mut s, b.fam, e)?
+        let value = mk_lambda(mut s, all, induct_replace(mut s, f.fvar, vars, values)?)?
+        let proof = term_type_level(mut s, ty)? == 0
+        let inst = b.class && s.env.classes.contains(p.strukt)
+        let .FVar(oi) = s.terms.at(obj) else { fail .Unsupported("parent projection binder") }
+        s.fvars[oi].info = if inst { .InstImplicit } else { .Default }
+        let raw = mk_pi(mut s, all, ty)?
+        s.fvars[oi].info = .Default
+        if proof && s.inductives.is_unsafe { fail induct_unsafe_proof(s, f.decl) }
+        let kind = if proof { ConstKind.Theorem(value) } else { ConstKind.Definition { value, height: 0, abbreviation: true } }
+        induct_add(mut s, ConstInfo { name: f.decl, params: c.us.clone(), ty: induct_infer_implicit(mut s.terms, raw, c.params.len(), false), kind: move kind })?
+        if f.info != .InstImplicit && !proof { s.env.reducibility.insert(f.decl, .Reducible) }
+    }
+}
+
+/// addParentInstances, and the reducibility of embedded classes that are not direct parents.
+priv fn induct_parent_attrs(mut s: State, b: InductFields) fails { ElabError } {
+    if !b.class { return }
+    for f in b.fields {
+        if f.kind is .Subobject { strukt } && s.env.classes.contains(strukt) { s.env.reducibility.insert(f.decl, .Instances) }
+    }
+    let above: Set<u64> = Set.new()
+    for p in b.parents {
+        if !s.env.classes.contains(p.strukt) { continue }
+        let memo: Map<u64, Vec<u64>> = Map.new()
+        let seen: Set<u64> = Set.new()
+        let order = term_parent_order(s, p.strukt, mut memo, mut seen)?
+        for i in 1..order.len() { let _ = above.insert(order[i]) }
+    }
+    for p in b.parents {
+        if !s.env.classes.contains(p.strukt) || above.contains(p.strukt) { continue }
+        let proj = b.fields[p.field].decl
+        add_instance(mut s, proj, 1000)?
+        s.env.reducibility.insert(proj, .Instances)
+    }
+}
+
+/// registerStructure and setStructureParents.
+priv fn induct_register(mut s: State, b: InductFields) {
+    let si = StructInfo { fields: [], parents: [p.strukt for p in b.parents], class: b.class }
+    for f in b.fields {
+        if !induct_kind_ctor(f.kind) { continue }
+        si.fields.push(f.name)
+        si.field_projections.insert(f.name, f.decl)
+        if f.kind is .Subobject { strukt } { si.subobjects.insert(f.name, strukt); si.subobject_order.push(f.name) }
+    }
+    let nparams = if s.env.by_name.get_cloned(b.owner) is .Some(id) && s.env.consts[id].kind is .Inductive { nparams, .. } { nparams } else { 0u64 }
+    for p in b.parents {
+        let proj = b.fields[p.field].decl
+        si.parent_projections.insert(p.strukt, proj)
+        // mkCoercionToCopiedParent.
+        if !p.subobject && !s.env.projections.contains(proj) {
+            s.env.copied_parents.insert(proj, (nparams, b.class && s.env.classes.contains(p.strukt)))
+        }
+    }
+    si.subobject_order.sort_by { x, y => if x == y { .Equal } else if instance_name_lt(s, x, y) { .Less } else { .Greater } }
+    s.env.structures.insert(b.owner, move si)
+}

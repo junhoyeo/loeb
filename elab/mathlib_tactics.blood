@@ -1,0 +1,204 @@
+namespace loeb.elab
+
+// Mathlib's tactics that only combine native ones, in the order of their Lean sources.
+
+priv const MATHLIB_TACTICS: [str; 2] = ["Mathlib.Tactic.splitIfs","Mathlib.Tactic.tacticSimp_rw___"]
+
+/// What a caught exception restores. Macro scopes are not part of it.
+priv struct MathlibPoint { mark: u64, consts: u64, terms: TermElabState, frame: TacticFrame }
+
+priv fn mathlib_mark(mut s: State, f: TacticFrame) -> MathlibPoint fails { ElabError } {
+    MathlibPoint { mark: save(mut s)?,consts: s.env.consts.len(),terms: s.terms_elab.clone(),frame: f.clone() }
+}
+
+priv fn mathlib_undo(mut s: State, mut f: TacticFrame, move p: MathlibPoint) fails { ElabError } {
+    let next = s.terms_elab.next_macro_scope
+    restore(mut s,p.mark)?
+    compiled_drop_aux(mut s,p.consts)
+    s.terms_elab = p.terms.clone()
+    s.terms_elab.next_macro_scope = next
+    f = p.frame.clone()
+}
+
+/// Whether a native tactic handled the syntax. Compiled code takes over when a part is missing.
+priv fn mathlib_tactic(mut s: State, mut f: TacticFrame, stx: u64, kind: str) -> bool fails { ElabError } {
+    let known = for n in MATHLIB_TACTICS { if n == kind { break true } } else { false }
+    if !known || !s.modules.extensions.tactic_handlers.contains(s.stx_kind(stx)) { return false }
+    if !s.tactics.compiled.enabled { mathlib_run(mut s,mut f,stx,kind)?; return true }
+    let point = mathlib_mark(mut s,f)?
+    let ctx = s.ctx
+    let outcome = try mathlib_run(mut s,mut f,stx,kind)
+    let .Err(err) = outcome else { return true }
+    if !(err is .Unsupported { .. }) || s.tactics.compiled.pending.is_some() { fail err.clone() }
+    s.ctx = ctx
+    mathlib_undo(mut s,mut f,move point)?
+    false
+}
+
+/// Both tactics run in `focus`.
+priv fn mathlib_run(mut s: State, mut f: TacticFrame, stx: u64, kind: str) fails { ElabError } {
+    let g = tactic_main(s,f,stx)?
+    let tail = f.goals.slice(1,f.goals.len())
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    f.goals = [g]
+    if kind == "Mathlib.Tactic.splitIfs" {
+        let names = command_args(s,s.stx_arg(s.stx_arg(stx,2),1))
+        names.reverse()
+        ifs_split(mut s,mut f,s.stx_arg(s.stx_arg(stx,1),0),mut names,[],stx)?
+    } else { mathlib_simp_rw(mut s,mut f,stx)? }
+    tactic_prune(s,mut f)?
+    f.goals.append_move(move tail)
+}
+
+// ------------------------------------------------------------ simp_rw
+
+priv fn mathlib_simp_rw(mut s: State, mut f: TacticFrame, stx: u64) fails { ElabError } {
+    let config = s.stx_arg(stx,1)
+    let place = s.stx_arg(stx,3)
+    let none = parser_mnode(mut s,"null",[])
+    let only = parser_mnode(mut s,"null",[parser_matom(mut s,"only",stx)])
+    let tok = parser_matom(mut s,"simp",stx)
+    let field = parser_mid(mut s,s.name("failIfUnchanged"),"failIfUnchanged",[],stx)
+    let item = parser_mnode(mut s,"Lean.Parser.Tactic.negConfigItem",[parser_matom(mut s,"-",stx),field])
+    let items = command_args(s,s.stx_arg(config,0))
+    items.push(parser_mnode(mut s,"Lean.Parser.Tactic.configItem",[item]))
+    let relaxed = parser_mnode(mut s,"Lean.Parser.Tactic.optConfig",[parser_mnode(mut s,"null",move items)])
+    tactic_eval(mut s,mut f,parser_mnode(mut s,"Lean.Parser.Tactic.simp",[tok,relaxed,none,only,none,place]))?
+    let rules = s.stx_arg(s.stx_arg(stx,2),1)
+    let i = 0u64
+    while i < tactic_arity(s,rules) {
+        let rule = s.stx_arg(rules,i)
+        let lemma = parser_mnode(mut s,"Lean.Parser.Tactic.simpLemma",[none,s.stx_arg(rule,0),s.stx_arg(rule,1)])
+        let args = parser_mnode(mut s,"null",[parser_matom(mut s,"[",rule),parser_mnode(mut s,"null",[lemma]),parser_matom(mut s,"]",rule)])
+        tactic_eval(mut s,mut f,parser_mnode(mut s,"Lean.Parser.Tactic.simp",[tok,config,none,only,args,place]))?
+        i += 2
+    }
+}
+
+// ------------------------------------------------------------ split_ifs
+
+/// findIfToSplit?: the first conditional in the order of `Expr.find?`, or one inside its condition.
+priv fn ifs_condition(mut s: State, e: u64) -> Option<u64> fails { ElabError } {
+    let seen: Set<u64> = Set.new()
+    let .Some(found) = ifs_find(mut s,e,mut seen)? else { return .None }
+    let cond = s.terms.args(found)[1]
+    .Some(ifs_condition(mut s,cond)? ?? cond)
+}
+
+priv fn ifs_find(mut s: State, e: u64, mut seen: Set<u64>) -> Option<u64> fails { ElabError } {
+    s.tick()?
+    if !seen.insert(e) { return .None }
+    let parts: Vec<u64> = match s.terms.at(e) {
+        .App { fun,arg } => {
+            if tactic_is_conditional(mut s,e) {
+                let args = s.terms.args(e)
+                if args.len() == 5 && s.terms.facts_of(args[1]).loose == 0 { return .Some(e) }
+            }
+            [fun,arg]
+        },
+        .Lam { ty,body, .. } | .Pi { ty,body, .. } => [ty,body],
+        .Let { ty,value,body, .. } => [ty,value,body],
+        .Proj { value, .. } => [value],
+        _ => [],
+    }
+    for p in parts { if ifs_find(mut s,p,mut seen)? is .Some(r) { return .Some(r) } }
+    .None
+}
+
+/// findIfCondAt: the target comes first, then the hypotheses.
+priv fn ifs_condition_at(mut s: State, g: u64, place: u64) -> Option<u64> fails { ElabError } {
+    let d = s.mvars[tactic_id(s,g)?]
+    let ids: Vec<u64> = []
+    let target = true
+    if place != 0 {
+        if term_kind(s,s.stx_arg(place,1)) == "Lean.Parser.Tactic.locationWildcard" { ids = s.locals(d.ctx) }
+        else {
+            let (found,goal) = tactic_simp_location(mut s,g,place)?
+            ids = move found
+            target = goal
+        }
+    }
+    if target && ifs_condition(mut s,instantiate_mvars(mut s,d.ty)?)? is .Some(c) { return .Some(c) }
+    for id in ids {
+        if ifs_condition(mut s,instantiate_mvars(mut s,s.fvars[id].ty)?)? is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+/// reduceIfsAt on the main goal.
+priv fn ifs_reduce(mut s: State, mut f: TacticFrame, place: u64, stx: u64) fails { ElabError } {
+    let g = tactic_main(s,f,stx)?
+    s.ctx = s.mvars[tactic_id(s,g)?].ctx
+    let set = tactic_split_set(mut s)?
+    set.split_ifs = true
+    for lemma in ["ite_eq_left","ite_eq_right","dite_eq_left","dite_eq_right"] {
+        tactic_simp_add_const(mut s,s.name(lemma),false,true,1000,mut set)?
+    }
+    let proc = s.name("reduceCtorEq")
+    let path: Vec<InstanceKey> = [.Const { name: s.name("Eq"),args: 3 },.Star,.Star,.Star]
+    tactic_index_insert(mut set.pre,path,TacticIndexedRule { index: proc,scope: tactic_local_scope(),priority: 0,proc: true })
+    let (ids,target) = if place == 0 { (Vec.new<u64>(),true) } else { tactic_simp_location(mut s,g,place)? }
+    let r = tactic_simp_goal(mut s,mut f,g,ids,target,mut set,stx)?
+    tactic_replace(mut f,if r is .Some((sub,_)) { [sub] } else { [] })
+}
+
+/// valueKnown: whether a hypothesis states the condition or its negation.
+priv fn ifs_known(mut s: State, ctx: u64, cond: u64) -> bool fails { ElabError } {
+    let seen: Map<u64,u64> = Map.new()
+    let neg = tactic_constant_app(mut s,"Not",[],[cond])?
+    let yes = match_key(mut s.terms,cond,mut seen)
+    let no = match_key(mut s.terms,neg,mut seen)
+    for id in s.locals(ctx) {
+        if s.fvars[id].hidden || tactic_is_aux(s,id) { continue }
+        let ty = match_key(mut s.terms,instantiate_mvars(mut s,s.fvars[id].ty)?,mut seen)
+        if ty == yes || ty == no { return true }
+    }
+    false
+}
+
+/// splitIfsCore on the only goal of the frame. `names` is a stack that a caught failure does not
+/// restore, as Lean keeps it in a reference.
+priv fn ifs_split(mut s: State, mut f: TacticFrame, place: u64, mut names: Vec<u64>, done: Vec<u64>, stx: u64) fails { ElabError } {
+    s.tick()?
+    let g = tactic_main(s,f,stx)?
+    let d = s.mvars[tactic_id(s,g)?]
+    s.ctx = d.ctx
+    let .Some(cond) = ifs_condition_at(mut s,g,place)? else { fail tactic_err(s,stx,"no if-then-else conditions to split") }
+    if s.terms.at(s.terms.head(cond)) is .Const { name, .. } && name == s.name("Not") && s.terms.args(cond).len() == 1 { cond = s.terms.args(cond)[0] }
+    let seen: Map<u64,u64> = Map.new()
+    let key = match_key(mut s.terms,cond,mut seen)
+    if done.contains(key) { return }
+    if ifs_known(mut s,d.ctx,cond)? { ifs_reduce(mut s,mut f,place,stx)? }
+    else {
+        let named = names.pop() ?? 0
+        let name = if named != 0 {
+            let id = s.stx_arg(named,0)
+            if s.stx[id].node is .Ident { .. } { term_binder_id(s,id)? } else { s.name("_") }
+        } else { term_fresh_binder_name(mut s,"h") }
+        tactic_by_cases_on(mut s,mut f,g,cond,name,stx)?
+        let cases = std.mem.take(mut f.goals)
+        let next: Vec<u64> = []
+        for c in cases {
+            f.goals = [c]
+            ifs_reduce(mut s,mut f,place,stx)?
+            next.append_move(std.mem.take(mut f.goals))
+        }
+        f.goals = move next
+    }
+    let path = done.clone()
+    path.push(key)
+    let open = std.mem.take(mut f.goals)
+    let rest: Vec<u64> = []
+    for o in open {
+        f.goals = [o]
+        let point = mathlib_mark(mut s,f)?
+        let outcome = try ifs_split(mut s,mut f,place,mut names,path,stx)
+        if outcome is .Err(err) {
+            if !(err is .Message { .. }) { fail err.clone() }
+            mathlib_undo(mut s,mut f,move point)?
+        }
+        rest.append_move(std.mem.take(mut f.goals))
+    }
+    f.goals = move rest
+}

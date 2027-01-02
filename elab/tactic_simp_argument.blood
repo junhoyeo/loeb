@@ -1,0 +1,105 @@
+namespace loeb.elab
+
+// Close fresh implicit arguments over their dependencies once. Each matching attempt
+// opens the resulting telescope at its own metavariable depth.
+priv fn tactic_simp_abstract(mut s: State, id: u64, first: u64, mut seen: Set<u64>, mut vars: Vec<u64>) fails { ElabError } {
+    if !seen.insert(id) { return }
+    s.tick()?
+    let d = s.mvars[id]
+    // A hole under binders is lifted out of them into a context of its own with the same variables.
+    let inner = d.ctx != s.ctx && s.locals(d.ctx).any { x => !meta_ctx_has(s,s.ctx,x) }
+    if id < first || inner || s.meta.delayed.contains(id) { fail .Unsupported("simp expression metavariable scope") }
+    let ty = instantiate_mvars(mut s,d.ty)?
+    for dep in tactic_holes_in_order(s,ty,0) { tactic_simp_abstract(mut s,dep,first,mut seen,mut vars)? }
+    vars.push(s.terms.mk(.MVar {id}))
+}
+
+/// The proof, with its universe metavariables as parameters.
+priv fn tactic_simp_argument(mut s: State, stx: u64) -> (u64,Vec<u64>) fails { ElabError } {
+    let first = s.mvars.len()
+    let levels = s.level_mvars.len()
+    let pending = s.terms_elab.pending.len()
+    let named = s.terms_elab.named_holes.len()
+    defer s.terms_elab.pending.truncate(pending)
+    defer s.terms_elab.named_holes.truncate(named)
+    let v = tactic_elab(mut s,stx,.None)?
+    // Lean runs the tactics too. Only the instances that stay stuck become parameters.
+    term_synth(mut s,pending,.Partial)?
+    for i in pending..s.terms_elab.pending.len() {
+        if !(s.terms_elab.pending[i].problem is .Instance) { fail .Unsupported(term_stuck(mut s,s.terms_elab.pending[i])?) }
+    }
+    v = tactic_eta(mut s.terms,instantiate_mvars(mut s,v)?)
+    let r = tactic_abstract_mvars(mut s,v,first,levels)?
+    (r.term,move r.params)
+}
+
+/// Expr.eta: from the inner binder to the outer one.
+priv fn tactic_eta(mut ts: Terms, e: u64) -> u64 {
+    let .Lam { name,info,ty,body } = ts.at(e) else { return e }
+    let b = tactic_eta(mut ts,body)
+    if ts.at(b) is .App { fun,arg } && ts.at(arg) is .BVar { index: 0 } {
+        // Two different terms for the variable show whether it occurs in `fun`.
+        let zero = ts.mk(.Sort { level: 0 })
+        let low = ts.instantiate(fun,[zero])
+        if low == ts.instantiate(fun,[ts.mk(.Pi { name,info,ty: zero,body: zero })]) { return low }
+    }
+    ts.mk(.Lam { name,info,ty,body: b })
+}
+
+/// AbstractMVarsResult: `term` binds `count` former metavariables.
+priv struct TacticAbstracted { term: u64, count: u64, params: Vec<u64> }
+
+/// abstractMVars, for metavariables from `first` and universes from `levels` on.
+priv fn tactic_abstract_mvars(mut s: State, v: u64, first: u64, levels: u64) -> TacticAbstracted fails { ElabError } {
+    let term = instantiate_mvars(mut s,v)?
+    let vars: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for id in tactic_holes_in_order(s,term,0) { tactic_simp_abstract(mut s,id,first,mut seen,mut vars)? }
+    term = s.terms.abstract_over(term,vars)
+    let i = vars.len()
+    while i > 0 {
+        i -= 1
+        let d = s.mvars[tactic_id(s,vars[i])?]
+        let ty = s.terms.abstract_over(instantiate_mvars(mut s,d.ty)?,vars.slice(0,i))
+        term = s.terms.mk(.Lam {name: d.user,info: .Default,ty,body: term})
+    }
+    let mark = save(mut s)?
+    defer meta_rollback(mut s,mark)
+    let ps: Vec<u64> = []
+    for l in levels..s.level_mvars.len() {
+        if s.level_mvars[l].is_some() { continue }
+        let n = s.names.num(s.name("_abstMVar"),l)
+        meta_set_level(mut s,l,s.terms.level(.Param {name: n}))
+        ps.push(n)
+    }
+    term = instantiate_mvars(mut s,term)?
+    if s.terms.facts_of(term).level_mvar || s.terms.facts_of(term).mvar { fail .Unsupported("outer metavariable in simp theorem") }
+    TacticAbstracted { term,count: vars.len(),params: move ps }
+}
+
+/// elabCDotFunctionAlias?: the identifier of the function that `(· + ·)` or `(f · ·)` stands for, or 0.
+priv fn tactic_dot_alias(mut s: State, stx: u64) -> u64 fails { ElabError } {
+    if term_kind(s,stx) != "Lean.Parser.Term.paren" { return 0 }
+    let inner = s.stx_arg(stx,1)
+    let lambda = parser_cdot_expand(mut s,inner,s.stx_arg(s.stx_arg(s.stx_arg(stx,0),1),0))?
+    if lambda == inner { return 0 }
+    let fun = s.stx_arg(lambda,1)
+    let binders = term_children(s,s.stx_arg(fun,0))
+    let body = s.stx_arg(fun,3)
+    while expand_macro(mut s,body)? is .Some(next) { body = next }
+    let a = term_children(s,body)
+    let (head,args) = match term_kind(s,body) {
+        "Lean.Parser.Term.app" => (a[0],term_children(s,a[1])),
+        "Lean.Parser.Term.binop" | "Lean.Parser.Term.binop_lazy" | "Lean.Parser.Term.leftact" | "Lean.Parser.Term.rightact" |
+        "Lean.Parser.Term.binrel" | "Lean.Parser.Term.binrel_no_prop" | "Lean.Parser.Term.unop" => (a[1],a.slice(2,a.len())),
+        _ => return 0,
+    }
+    if !(s.stx[head].node is .Ident) { return 0 }
+    let wanted: Vec<u64> = []
+    for x in binders { if s.stx[x].node is .Ident { name,.. } { wanted.push(name) } }
+    let given: Vec<u64> = []
+    for x in args { if s.stx[x].node is .Ident { name,.. } { given.push(name) } else { return 0 } }
+    wanted.sort()
+    given.sort()
+    if wanted == given { head } else { 0 }
+}

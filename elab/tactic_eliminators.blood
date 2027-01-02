@@ -1,0 +1,111 @@
+namespace loeb.elab
+
+priv struct TacticEliminatorIndex {
+    images: u64 = 0, names: Map<(bool,Vec<u64>),Vec<(u64,u64)>> = Map.new(),
+}
+
+priv fn tactic_elim_image(mut s: State, mut img: ModuleImage) fails { ElabError } {
+    let ext_name = s.name("Lean.Meta.customEliminatorExt")
+    for (ext,list) in module_extension_table(mut img,mut s.names)? {
+        if ext != ext_name { continue }
+        let entries = module_array(img,list)?
+        for j in 0..module_count(img,entries) {
+            let (scope,entry) = module_scoped(mut img,mut s.names,module_item(img,entries,j)?)?
+            let key = (module_byte(img,entry,0)? != 0,module_name_array(mut img,mut s.names,module_child(img,entry,0)?)?)
+            let rec = module_named(mut img,mut s.names,entry,1)?
+            let rules = s.tactics.elims.names.remove(key) ?? []
+            rules.push((scope,rec))
+            s.tactics.elims.names.insert(key,move rules)
+        }
+    }
+}
+
+/// getCustomEliminator?: the types of the targets count as they are written. `WithZero α` has an eliminator of
+/// its own, although it unfolds to `Option α`.
+priv fn tactic_custom_elim(mut s: State, targets: Vec<u64>, cases: bool) -> Option<u64> fails { ElabError } {
+    let key: Vec<u64> = []
+    for x in targets {
+        let .Some(name) = tactic_type_head(mut s,x)? else { return .None }
+        key.push(name)
+    }
+    while s.tactics.elims.images < s.modules.images.len() {
+        let i = s.tactics.elims.images
+        let img = std.Vec.replace(mut s.modules.images,i,ModuleImage {}) ?? (fail .Unsupported("invalid eliminator image"))
+        defer s.modules.images[i] = move img
+        try { tactic_elim_image(mut s,mut img)? } catch { e => fail module_blame(img.file,e) }
+        s.tactics.elims.images += 1
+    }
+    let found = s.tactics.elims.names.get_cloned((!cases,key.clone())) ?? []
+    let rec: Option<u64> = .None
+    for rule in found { if rule.0 == 0 || s.scope.scoped.contains(rule.0) { rec = .Some(rule.1) } }
+    // The file registers its own after all imported ones.
+    let own = s.env.attributes.get_cloned(s.name(if cases { "cases_eliminator" } else { "induction_eliminator" })) ?? []
+    for name in own { if tactic_elim_key(mut s,name)? == key { rec = .Some(name) } }
+    rec
+}
+
+/// mkCustomEliminator: the type names of the targets that no later target determines.
+priv fn tactic_elim_key(mut s: State, name: u64) -> Vec<u64> fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    let rec = term_const(mut s,name,[],0)?
+    let info = match_elim_info(mut s,rec)?
+    let xs: Vec<u64> = []
+    let t = infer_type(mut s,rec)?
+    loop {
+        if !(s.terms.at(t) is .Pi { .. }) { t = whnf(mut s,t,.SemiReducible)? }
+        let .Pi { name: binder,info: kind,ty,body } = s.terms.at(t) else { break }
+        xs.push(s.push_local(LocalDecl { name: binder,info: kind,ty }))
+        t = s.terms.instantiate(body,[xs[xs.len()-1]])
+    }
+    let key: Vec<u64> = []
+    for i in 0..info.targets.len() {
+        let x = xs[info.targets[i]]
+        let implied = for j in i+1..info.targets.len() { if tactic_depends(mut s,infer_type(mut s,xs[info.targets[j]])?,[x])? { break true } } else { false }
+        if implied { continue }
+        key.push(tactic_type_head(mut s,x)? ?? (fail .Unsupported("eliminator target type")))
+    }
+    key
+}
+
+/// The constant at the head of the type of `x`, without unfolding.
+priv fn tactic_type_head(mut s: State, x: u64) -> Option<u64> fails { ElabError } {
+    let ty = instantiate_mvars(mut s,infer_type(mut s,x)?)?
+    if s.terms.at(s.terms.head(ty)) is .Lam { .. } { ty = meta_beta_apps(mut s.terms,s.terms.head(ty),s.terms.args(ty)) }
+    if s.terms.at(s.terms.head(ty)) is .Const { name, .. } { .Some(name) } else { .None }
+}
+
+// The explicit arguments not occupied by the motive or its targets are the
+// alternatives. Their binder names, not the constructors, name custom branches.
+@derive(Copy)
+priv struct TacticElimShape { fields: u64, name: u64, proves_motive: bool }
+priv fn tactic_elim_shapes(mut s: State, rec: u64, np: u64, nindices: u64, cases: bool) -> Vec<TacticElimShape> fails { ElabError } {
+    let saved = s.ctx
+    defer s.ctx = saved
+    let xs: Vec<u64> = []
+    let ds: Vec<LocalDecl> = []
+    let ty = infer_type(mut s,rec)?
+    while s.terms.at(ty) is .Pi { name,info,ty: dom,body } {
+        let d = LocalDecl { name,info,ty: dom }
+        ds.push(d)
+        let x = s.push_local(d)
+        xs.push(x)
+        ty = s.terms.instantiate(body,[x])
+    }
+    if np >= xs.len() || s.terms.head(ty) != xs[np] { fail .Unsupported("custom eliminator motive position") }
+    let args = s.terms.args(ty)
+    if args.len() != nindices+1 || xs.len() < np+nindices+2 { fail .Unsupported("custom eliminator complex arguments") }
+    let start = if cases { np+1 } else { xs.len()-args.len() }
+    for i in 0..args.len() { if args[i] != xs[start+i] { fail .Unsupported("custom eliminator target order") } }
+    let from = if cases { start+args.len() } else { np+1 }
+    let to = if cases { xs.len() } else { start }
+    let alts: Vec<TacticElimShape> = []
+    for i in from..to {
+        if ds[i].info != .Default { fail .Unsupported("auxiliary eliminator parameters") }
+        let t = ds[i].ty
+        let count = 0u64
+        while s.terms.at(t) is .Pi { body, .. } { t = body; count += 1 }
+        alts.push(TacticElimShape { fields: count,name: ds[i].name,proves_motive: s.terms.head(t) == xs[np] })
+    }
+    alts
+}

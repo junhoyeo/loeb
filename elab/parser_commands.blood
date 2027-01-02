@@ -1,0 +1,113 @@
+namespace loeb.elab
+
+/// The parsing effect of `open D in` and `set_option O V in` on the text after `in`.
+priv struct ParserScope { scoped: u64, opens: u64, option: Option<(u64,Option<str>)> = .None,
+    changed: bool = false, candidates: Map<(u64,bool,u64,u64),Vec<u64>> = Map.new(), cache: Map<ParserKey,ParserResult> = Map.new() }
+
+priv fn parser_doc_option(mut s: State, out: Vec<u64>) -> Option<(u64,str)> {
+    if out.len() < 3 { return .None }
+    let name = parser_text(s,out[out.len()-3])
+    let value = parser_text(s,out[out.len()-1])
+    if (name == "doc.verso" || name == "doc.verso.module") && (value == "true" || value == "false") { .Some((s.name(name),value)) } else { .None }
+}
+
+priv fn parser_enter_scope(mut s: State, open: u64, option: Option<(u64,str)>) -> ParserScope fails { ElabError } {
+    let scope = ParserScope {scoped:s.scope.scoped.len(),opens:s.scope.opens.len()}
+    if open != 0 {
+        // withNamespaces ignores a namespace that does not exist; `open N (x)`, `hiding`
+        // and `renaming` do not activate any syntax.
+        let decl = s.stx_arg(open,1)
+        let simple = s.stx_kind(decl) == s.name("Lean.Parser.Command.openSimple")
+        if simple || s.stx_kind(decl) == s.name("Lean.Parser.Command.openScoped") {
+            for id in parser_args(s,s.stx_arg(decl,if simple { 0 } else { 1 })) {
+                if !(s.stx[id].node is .Ident {..}) { continue }
+                let found = try { command_namespaces(mut s,id)? } catch { ElabError.Message {..} => [], _ => ?, }
+                for ns in found {
+                    command_activate(mut s,ns)
+                    if simple { s.scope.opens.push(.Simple {ns,hiding:[]}) }
+                }
+            }
+        }
+        scope.changed = s.scope.scoped.len() != scope.scoped || s.scope.opens.len() != scope.opens
+    }
+    if option is .Some((name,value)) {
+        let old: Option<str> = s.scope.options.get_cloned(name)
+        scope.option = .Some((name,move old))
+        s.scope.options.insert(name,value.clone())
+        scope.changed = true
+    }
+    if scope.changed {
+        parser_sync_scopes(mut s)
+        scope.candidates = std.mem.replace(mut s.parser.candidates,Map.new())
+        scope.cache = std.mem.replace(mut s.parser.cache,Map.new())
+    }
+    scope
+}
+
+priv fn parser_leave_scope(mut s: State, move scope: ParserScope) {
+    s.scope.scoped.truncate(scope.scoped)
+    s.scope.opens.truncate(scope.opens)
+    if scope.option is .Some((name,old)) {
+        if old is .Some(v) { s.scope.options.insert(name,v.clone()) } else { let _ = s.scope.options.remove(name) }
+    }
+    if scope.changed {
+        parser_sync_scopes(mut s)
+        s.parser.candidates = move scope.candidates
+        s.parser.cache = move scope.cache
+    }
+}
+
+priv fn parser_command_core(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>) -> bool fails { ElabError } {
+    let base = out.len()
+    let cat = s.name("command")
+    let start = c
+    if !parser_antiquot(mut s,src,mut c,mut out,cat,true)? {
+        if parser_dynamic(mut s, src, mut c, mut out, cat, 0, false, 0)?.is_some() { let _ = parser_longest_head(mut s,src,mut c,mut out,start,"commandHead",(0,0))? }
+        else if !parser_named(mut s, src, mut c, mut out, "commandHead")? { return false }
+    }
+    if src[c.tk.start..c.tk.end] == "in" {
+        let cmd = out[base]
+        let kind = s.stx_kind(cmd)
+        let open = if kind == s.name("Lean.Parser.Command.open") && s.parser.registry.scoped_tokens.len() > 0 { cmd } else { 0 }
+        let option: Option<(u64,str)> = if kind == s.name("Lean.Parser.Command.set_option") { parser_doc_option(mut s,parser_args(s,cmd)) } else { .None }
+        let scope = parser_enter_scope(mut s,open,option)?
+        let ok = parser_named(mut s, src, mut c, mut out, "inTail")?
+        parser_leave_scope(mut s,move scope)
+        if !ok { return false }
+        parser_wrap(mut s, mut out, base, s.name("Lean.Parser.Command.in"))
+    }
+    true
+}
+
+priv fn parser_new_command_head(mut s: State, src: str, id: u64, tk: ParserTok) -> bool {
+    let cmd = id
+    while s.stx_kind(cmd) == s.name("Lean.Parser.Command.in") { cmd = s.stx_arg(cmd,2) }
+    let kind = s.names.show(s.stx_kind(cmd))
+    let macro_args = kind == "Lean.Parser.Command.macro" || kind == "Lean.Parser.Command.elab"
+    if !macro_args && kind != "Lean.Parser.Command.syntax" { return false }
+    let items = s.stx_arg(cmd,7)
+    let cat = if macro_args { s.stx_arg(s.stx_arg(cmd,8),1) } else { s.stx_arg(cmd,9) }
+    if parser_text(s,cat) != "command" { return false }
+    let first = s.stx_arg(items,0)
+    let item = if macro_args { s.stx_arg(first,1) } else { first }
+    if s.stx_kind(item) != s.name("Lean.Parser.Syntax.atom") { return false }
+    let sym = parser_symbol(s,item) ?? ""
+    !sym.is_empty() && src[tk.start..tk.end] == sym
+}
+
+priv fn parser_command_start(s: State, src: str, t: ParserTok) -> bool {
+    let word = src[t.start..t.end]
+    if s.parser.registry.command_heads.contains(word) { return true }
+    let .Some(key) = s.names.texts.get_cloned_str(word) else { return false }
+    let .Some(n) = s.names.nodes.get_cloned(.Str { parent: 0, text: key }) else { return false }
+    let .Some(cid) = s.names.texts.get_cloned_str("command") else { return false }
+    let .Some(cat) = s.names.nodes.get_cloned(.Str { parent: 0, text: cid }) else { return false }
+    if s.parser.registry.by_token.contains((0, cat, false, n)) { return true }
+    for scope in s.scope.scoped { if s.parser.registry.by_token.contains((scope, cat, false, n)) { return true } }
+    false
+}
+
+/// The scope of one `local` syntax declaration, and not a namespace.
+priv fn parser_local_scope(s: State, scope: u64) -> bool {
+    s.names.node(scope) is .Num {parent,..} && s.names.last(parent) == "_loebParserLocalScope" && s.names.parent(parent) == 0
+}

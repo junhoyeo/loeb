@@ -1,0 +1,262 @@
+namespace loeb.elab
+
+test "do blocks bind actions and lift nested ones in source order" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("def f (a b : Option Nat) : Option Nat := do\n  let x ← a\n  let y := x + 1\n  return y + (← b)\ntheorem f_eq (a b : Option Nat) : f a b = a >>= fun x => let y := x + 1; b >>= fun z => pure (y + z) := rfl\n")?
+    }
+}
+
+test "a do block shares the rest of the block between branches" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("def f (a : Option Nat) (c : Bool) : Option Nat := do\n  let mut n := 1\n  if c then n ← a\n  return n + 1\ntheorem f_eq (a : Option Nat) (c : Bool) : f a c = have jp := fun (_ : Unit) (n : Nat) => (pure (n + 1) : Option Nat); if c = true then a >>= fun x => jp () x else jp () 1 := rfl\n")?
+    }
+}
+
+test "a for loop carries the reassigned variables in declaration order" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("def f (xs : List Nat) : Id Nat := do\n  let mut s := 0\n  let mut t := true\n  for x in xs do\n    t := false\n    s := s + x\n  return s\ntheorem f_eq (xs : List Nat) : f xs = (forIn xs (0, true) fun x r => pure (ForInStep.yield (r.1 + x, false))) >>= fun r => pure r.1 := rfl\n")?
+    }
+}
+
+test "break, continue and return leave a loop with their own state" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("def f (xs : List Nat) : Nat := Id.run do\n  let mut s := 0\n  for x in xs do\n    if x = 3 then continue\n    if x = 5 then break\n    if x = 7 then return 100\n    s := s + x\n  return s\nexample : f [1, 3, 2, 5, 9] = 3 := rfl\nexample : f [1, 7, 2] = 100 := rfl\nexample : f [4, 4] = 8 := rfl\n")?
+    }
+}
+
+test "try keeps the reassignments of its body and of its handler" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("def f (a : Except String Nat) : Except String Nat := do\n  let mut n := 0\n  try\n    n ← a\n    if n = 2 then return 7\n  catch _ => n := 9\n  return n\nexample : f (.ok 1) = .ok 1 := rfl\nexample : f (.ok 2) = .ok 7 := rfl\nexample : f (.error \"e\") = .ok 9 := rfl\n")?
+    }
+}
+
+test "do blocks refuse what Lean refuses" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_private_module(mut s, [path.clone()], s.name("Init.Control.Id"))?
+        s.fuel = 4000000
+        let .Some((good, _)) = parse_command(mut s, "def good : Id Nat := do\n  let mut x := 1\n  x := 2\n  return x", 0)? else { assert false; return }
+        elab_command(mut s, good)?
+        for (body, error) in [
+            ("let x := 1\n  x := 2\n  return x", "Variable `x` cannot be mutated"),
+            ("let mut x := 1\n  let x := 2\n  return x", "mutable variable `x` cannot be shadowed"),
+            ("break", "`break` must be nested inside a loop"),
+            ("return \"a\"", "type mismatch"),
+            ("let x := 1", "Type mismatch. The `do` element has monadic result type"),
+            ("let mut x := 1\n  x := \"a\"\n  return x", "type mismatch"),
+        ] {
+            let .Some((bad, _)) = parse_command(mut s, "def bad : Id Nat := do\n  $body", 0)? else { assert false; return }
+            assert (try elab_command(mut s, bad)) is .Err(.Message { text, .. }) && text.starts_with(error)
+        }
+    }
+}
+
+test "a do block needs the instances of its monad" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_private_module(mut s, [path.clone()], s.name("Init.Control.Do"))?
+        s.fuel = 4000000
+        for (source, error, open) in [
+            ("def bad : Option Nat := do\n  let x ← (Except.ok 1 : Except String Nat)\n  return x", "type mismatch", "stuck coercion"),
+            ("def bad : Id Nat := do\n  for x in (5 : Nat) do\n    pure ()\n  return 1", "failed to synthesize instance: ForIn", "stuck instance: ForIn"),
+            ("def bad : Id Nat := do\n  try return 1\n  catch _ => return 2", "failed to synthesize instance: MonadExcept", "stuck instance: MonadExcept"),
+        ] {
+            let .Some((bad, _)) = parse_command(mut s, source, 0)? else { assert false; return }
+            s.scope.gaps = false
+            assert (try elab_command(mut s, bad)) is .Err(.Message { text, .. }) && text.starts_with(error)
+            // The instance can belong to an earlier command that failed.
+            s.scope.gaps = true
+            assert (try elab_command(mut s, bad)) is .Err(.Unsupported { what }) && what.starts_with(open)
+        }
+    }
+}
+
+test "the control analysis of a do block sees jumps, exits and reassigned variables" {
+    let s = State.new()
+    s.fuel = 100000
+    let source = "def f := do\n  for x in xs do\n    if x then break else n := x\n  unless c do return n\n  m ← a\n"
+    let .Some((cmd, _)) = parse_command(mut s, source, 0)? else { assert false; return }
+    let found: Vec<u64> = []
+    let todo: Vec<u64> = [cmd]
+    while !todo.is_empty() {
+        let n = todo.pop()?
+        if s.stx_kind(n) == s.name("Lean.Parser.Term.doSeqIndent") { found.push(n) }
+        for c in term_children(s, n) { todo.push(c) }
+    }
+    let outer = for n in found { if do_seq_elems(s, n).len() == 3 { break n } } else { 0 }
+    let info = do_info_seq(mut s, outer)?
+    assert info.returns && !info.breaks && !info.continues
+    assert info.reassigns == [s.name("n"), s.name("m")]
+    let branch = do_info(mut s, do_seq_elems(s, outer)[1])?
+    assert branch.exits == 1 && branch.returns
+}
+
+test "let_expr of a do block binds the arguments of the matched application" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("import Lean.Expr\nopen Lean\ndef f (e : Expr) : Id Bool := do\n  let_expr Nat.succ a := e | return true\n  return a.isApp\n")?
+    }
+}
+
+test "a quotation can name a library parser that is a binder parser of Lean" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_module(mut s,[path],s.name("Lean.Elab.Deriving.Util"))?
+        s.parser.source = "open Lean.Elab.Deriving\ndef a := `(explicitBinderF| ($$x : Nat))\ndef b := `(implicitBinderF| {$$x : Nat})\ndef c := `(instBinderF| [$$x : Nat])\ndef d := `(explicitBinderF| {$$x : Nat})\n"
+        parser_prepare_imports(mut s)?
+        let source = s.parser.source.clone()
+        let at = 0u64
+        for _ in 0..4 {
+            let .Some((cmd,next)) = parse_command(mut s,source,at)? else { assert false; return }
+            if at == 0 { elab_command(mut s,cmd)? }
+            at = next
+        }
+        // The explicit binder parser takes no braces.
+        assert (try parse_command(mut s,source,at)) is .Err(.Unsupported { what }) && what.starts_with("command at byte")
+    }
+}
+
+test "a structure instance with a source waits for its expected type" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_private_module(mut s, [path.clone()], s.name("Init.Prelude"))?
+        s.fuel = 4000000
+        for source in ["structure St where\n  a : Nat\n  b : Bool", "def use {α : Type} (x : α) (y : α) : α := y",
+            "def f (st : St) : St := let k : Nat := 5; use { st with b := true } st", "def g (st : St) : St := { (st) with b := true }"] {
+            let .Some((cmd, _)) = parse_command(mut s, source, 0)? else { assert false; return }
+            elab_command(mut s, cmd)?
+        }
+        // The postponed instance keeps the unused `let` around it, and only an identifier is a local source.
+        for name in ["f", "g"] {
+            let .Some(id) = find_const(mut s, s.name(name))? else { assert false; return }
+            assert s.env.consts[id].kind is .Definition { value, .. } && s.terms.at(value) is .Lam { body, .. } && s.terms.at(body) is .Let { .. }
+        }
+    }
+}
+
+test "open records a namespace once for every way to find it" {
+    let s = State.new()
+    s.fuel = 1000000
+    let src = "prelude\nnamespace A.B.C\naxiom x : Prop\nend A.B.C\nnamespace A.B\nopen A B\nopen C\nopen C (x)\n"
+    let (_,at) = parse_header(mut s,src)?
+    let last: Option<ElabError> = .None
+    while parse_command(mut s,src,at)? is .Some(c) {
+        at = c.1
+        if (try elab_command(mut s,c.0)) is .Err(e) { assert last.is_none(); last = .Some(e) }
+    }
+    // `B` is found through the namespace and through `open A`, so `C` is found three times.
+    let n = s.name("A.B.C")
+    let found = 0u64
+    for o in s.scope.opens { if o is .Simple { ns, .. } && ns == n { found += 1 } }
+    assert found == 3 && [m for m in s.scope.scoped if m == n].len() == 1
+    assert last is .Some(.Message { text, .. }) && text.starts_with("unknown or ambiguous open declaration")
+}
+
+test "a named error needs a registered explanation" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_module(mut s,[path],s.name("Lean.CoreM"))?
+        parser_prepare_imports(mut s)?
+        s.fuel = 4000000
+        for source in ["def a (n : Nat) : Lean.CoreM Nat := throwNamedError lean.invalidField \"bad {n}\"",
+            "def b (r : Lean.Syntax) (m : Lean.MessageData) : Lean.CoreM Nat := throwNamedErrorAt r lean.invalidField m"] {
+            let .Some((cmd,_)) = parse_command(mut s,source,0)? else { assert false; return }
+            elab_command(mut s,cmd)?
+        }
+        let .Some((bad,_)) = parse_command(mut s,"def c : Lean.CoreM Nat := throwNamedError lean.nothing \"x\"",0)? else { assert false; return }
+        assert (try elab_command(mut s,bad)) is .Err(.Message { text, .. }) && text == "there is no explanation registered with the name lean.nothing"
+    }
+}
+
+test "a quotation of a parser alias has the kind of its parser" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_module(mut s,[path],s.name("Init.Meta"))?
+        parser_prepare_imports(mut s)?
+        s.fuel = 4000000
+        // The type names the kind, so another kind would be a type mismatch.
+        for source in ["def a : Lean.MacroM (Lean.TSyntax `ident) := `(ident| x)",
+            "def b : Lean.MacroM (Lean.TSyntax `Lean.Parser.Tactic.tacticSeq) := `(tacticSeq| skip; skip)",
+            "def c : Lean.MacroM (Lean.TSyntax `Lean.Parser.Term.letDecl) := `(letDecl| x := 1)"] {
+            let .Some((cmd,_)) = parse_command(mut s,source,0)? else { assert false; return }
+            elab_command(mut s,cmd)?
+        }
+    }
+}
+
+test "a dotted identifier of a macro is resolved without its macro scopes" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("inductive Sh | sq (n : Nat) | no\nsyntax \"mksq \" term : term\nsyntax \"mkno\" : term\nmacro_rules\n  | `(mksq $$n) => `(.sq $$n)\n  | `(mkno) => `(.no)\ndef a : List Sh := [mksq 1, mkno]\ntheorem a_eq : a = [Sh.sq 1, Sh.no] := rfl\n")?
+    }
+}
+
+test "a structure instance of field abbreviations wins against set notation" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("structure P where\n  a : Nat\n  b : Nat\ndef f (a b : Nat) : P := { a, b }\ntheorem f_eq (a b : Nat) : f a b = P.mk a b := rfl\n")?
+    }
+}
+
+test "a function with alternatives waits for the type of its argument" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("def use {α β : Type} (f : α → β) (x : α) : β := f x\ndef g (o : Option Nat) : Nat :=\n  let y := use (fun\n    | .some n => n\n    | _ => 0) o\n  y\ntheorem g_eq : g (some 1) = 1 := rfl\n")?
+    }
+}
+
+test "a local recursion takes a captured let variable as a parameter" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("def f (n : Nat) (xs : List Nat) : List Nat :=\n  let k := n + 1\n  let g (x : Nat) := x + k\n  let rec go : List Nat → List Nat\n    | [] => []\n    | x :: xs => g x :: go xs\n  go xs\ntheorem go_eq (g : Nat → Nat) (x : Nat) : f.go g [x] = [g x] := rfl\ntheorem f_eq : f 1 [1, 2] = [3, 4] := rfl\n")?
+    }
+}
+
+test "a local recursion without a result type takes the type of its value" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("def f (xs : List Nat) : Nat :=\n  let rec loop (n : Nat) (ys : List Nat) := match ys with\n    | [] => n\n    | y :: ys => loop (n + y) ys\n  loop 0 xs\ntheorem f_eq : f [1, 2, 3] = 6 := rfl\n")?
+    }
+}
+
+test "the equations of a local recursion can follow parameters" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("def f (xs : List Nat) : Nat := go 0 xs\nwhere\n  go (acc : Nat) : List Nat → Nat\n    | [] => acc\n    | y :: ys => go (acc + y) ys\ntheorem f_eq : f [1, 2, 3] = 6 := rfl\n")?
+    }
+}
+
+test "the body of a local recursion fixes the types that its equations leave open" {
+    provide { std.sys.Host, std.os.Libc, loeb.rt.ThreadId } {
+        term_source_check("def f {α : Type} (xs : List α) : List α :=\n  let rec loop\n    | [], ys => List.reverse ys\n    | x :: xs, ys => loop xs (x :: ys)\n  loop xs []\ndef g (n : Nat) (xs : List Nat) : Nat := go n xs\nwhere go (acc : Nat)\n  | [] => acc\n  | y :: ys => go (acc + y) ys\ndef h (n : Nat) : Nat := pick n\nwhere pick\n  | 0 => 1\n  | _ => 2\ntheorem f_eq : f [1, 2] = [1, 2] := rfl\ntheorem g_eq : g 3 [1, 2] = 6 := rfl\ntheorem h_eq : h 5 = 2 := rfl\n")?
+    }
+}
+
+test "a recursive helper of a partial definition is opaque and needs an inhabited result" {
+    provide { std.sys.Host } {
+        let s = State.new()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        import_private_module(mut s, [path.clone()], s.name("Init.Prelude"))?
+        s.fuel = 4000000
+        let source = "partial def f (n : Nat) : Nat := go n\nwhere\n  go (n : Nat) : Nat := go (Nat.succ n)\n  other (n : Nat) : Nat := n"
+        let .Some((cmd, _)) = parse_command(mut s, source, 0)? else { assert false; return }
+        elab_command(mut s, cmd)?
+        let .Some(go) = find_const(mut s, s.name("f.go"))? else { assert false; return }
+        assert s.env.consts[go].kind is .Opaque { .. }
+        assert find_const(mut s, s.name("f.go._unsafe_rec"))?.is_some()
+        // Only the recursive helper changes: `f` and `other` can still be unfolded.
+        for name in ["f", "f.other"] {
+            let .Some(id) = find_const(mut s, s.name(name))? else { assert false; return }
+            assert s.env.consts[id].kind is .Definition { .. }
+        }
+        let empty = "partial def g (n : Nat) : Nat := n\nwhere go (n : Nat) : Fin n := go n"
+        let .Some((bad, _)) = parse_command(mut s, empty, 0)? else { assert false; return }
+        assert (try elab_command(mut s, bad)) is .Err(.Message { text, .. }) && text.starts_with("failed to compile partial definition")
+    }
+}

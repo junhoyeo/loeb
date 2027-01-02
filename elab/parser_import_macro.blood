@@ -1,0 +1,246 @@
+namespace loeb.elab
+
+priv fn parser_macro_path(s: State, stx: u64, path: Vec<u64>) -> u64 {
+    let x = stx
+    for j in path { x = s.stx_arg(x,j) }
+    x
+}
+
+priv fn parser_quote_kind(mut s: State, stx: u64) -> u64 {
+    match s.stx[stx].node {
+        .Node { kind, .. } => kind, .Ident { .. } => s.name("ident"), .Atom(text) => s.names.str(0,text.clone()),
+        .Missing => s.name("missing"),
+    }
+}
+
+priv fn parser_import_guard(mut s: State, guard: ModuleMacroGuard, stx: u64) -> bool {
+    match guard {
+        .Kind { path,name } => parser_quote_kind(mut s,parser_macro_path(s,stx,path)) == name,
+        .Ident { path,name } => s.stx[parser_macro_path(s,stx,path)].node is .Ident { name: n, .. } && n == name,
+        .Null { path,arity } => {
+            let x = parser_macro_path(s,stx,path)
+            s.stx[x].node is .Node { kind,args } && kind == s.name("null") && args.len() == arity
+        },
+        .Literal { path,kind,text } => {
+            let x = parser_macro_path(s,stx,path)
+            s.stx_kind(x) == kind && s.stx[s.stx_arg(x,0)].node is .Atom(v) && v == text
+        },
+    }
+}
+
+priv fn parser_quote_head(s: State, t: u64) -> str {
+    if s.terms.at(s.terms.head(t)) is .Const { name, .. } { s.names.show(name) } else { "" }
+}
+
+// This is a reader for the constructors emitted by Lean.Elab.Term.quoteSyntax.
+// No user function, arbitrary bind action or arbitrary typeclass instance is run.
+priv fn parser_quoted_value(mut s: State, t: u64, inputs: Vec<u64>, ref: u64, depth: u64) -> u64 fails { ElabError } {
+    if depth > 160 { fail .Unsupported("deep imported quotation") }
+    if s.terms.at(t) is .BVar { index } {
+        if index < 3 || index-3 >= inputs.len() { fail .Unsupported("free quotation variable") }
+        return inputs[inputs.len()-1-(index-3)]
+    }
+    let h = parser_quote_head(s,t)
+    let a = s.terms.args(t)
+    if (h == "Lean.TSyntax.raw" || h == "Lean.TSyntax.mk") && a.len() == 2 {
+        return parser_quoted_value(mut s,a[1],inputs,ref,depth+1)?
+    }
+    if a.len() < 2 || !(s.terms.at(a[0]) is .BVar { index: 2 }) { fail .Unsupported("quotation expression $h") }
+    let start = 0u64
+    let end = 0u64
+    if h == "Lean.Syntax.atom" && a.len() == 2 {
+        let text = module_descr_string(s.terms,a[1])?
+        s.stx.push(SyntaxNode { node: .Atom(move text),start,end })
+        return s.stx.len()-1
+    }
+    if h == "Lean.Syntax.ident" && a.len() == 4 {
+        let raw = s.terms.args(a[1])
+        let name = s.terms.args(a[2])
+        if parser_quote_head(s,a[1]) != "String.toRawSubstring'" || raw.len() != 1 ||
+            parser_quote_head(s,a[2]) != "Lean.addMacroScope" || name.len() != 3 ||
+            !(s.terms.at(name[0]) is .BVar { index: 0 }) || !(s.terms.at(name[2]) is .BVar { index: 1 }) {
+            fail .Unsupported("computed quoted identifier")
+        }
+        let text = module_descr_string(s.terms,raw[0])?
+        let n = module_descr_name(mut s,name[1],0)?
+        let resolutions: Vec<ParserResolution> = []
+        let cur = a[3]
+        while parser_quote_head(s,cur) == "List.cons" {
+            let cell = s.terms.args(cur)
+            if cell.len() != 3 { fail .Unsupported("quotation resolution list") }
+            let entry = s.terms.args(cell[1]); let tag = parser_quote_head(s,cell[1])
+            if tag == "Lean.Syntax.Preresolved.decl" && entry.len() == 2 {
+                let fields: Vec<str> = []
+                let fs = entry[1]
+                while parser_quote_head(s,fs) == "List.cons" {
+                    let items = s.terms.args(fs)
+                    if items.len() != 3 { fail .Unsupported("quotation projection list") }
+                    fields.push(module_descr_string(s.terms,items[1])?); fs = items[2]
+                }
+                if parser_quote_head(s,fs) != "List.nil" { fail .Unsupported("quotation projections") }
+                resolutions.push(.Decl {name:module_descr_name(mut s,entry[0],0)?,fields:move fields})
+            } else if tag == "Lean.Syntax.Preresolved.namespace" && entry.len() == 1 {
+                resolutions.push(.Namespace(module_descr_name(mut s,entry[0],0)?))
+            } else { fail .Unsupported("quotation resolution entry") }
+            cur = cell[2]
+        }
+        if parser_quote_head(s,cur) != "List.nil" { fail .Unsupported("quotation resolution list") }
+        let target = parser_scoped_name(mut s.names,s.parser.registry.quot_context ?? s.scope.main_module,n,s.parser.registry.scope)
+        s.stx.push(SyntaxNode {node: .Ident {name:target,raw:move text,scopes:[s.parser.registry.scope]},start,end})
+        let id = s.stx.len()-1
+        parser_record_resolutions(mut s,id,move resolutions)
+        return id
+    }
+    let count = a.len()-2
+    if h == "Lean.Syntax.node$count" && count >= 1 && count <= 8 {
+        let kind = module_descr_name(mut s,a[1],0)?
+        let children: Vec<u64> = []
+        for j in 2..a.len() { children.push(parser_quoted_value(mut s,a[j],inputs,ref,depth+1)?) }
+        // Generated tokens have non-canonical source info. A list consisting
+        // entirely of antiquotes inherits its first and last original offsets.
+        let first = children[0]
+        let last = children[children.len()-1]
+        if s.stx[first].end != 0 && s.stx[last].end != 0 {
+            return s.stx_node(kind,move children,s.stx[first].start,s.stx[last].end)
+        }
+        return s.stx_node(kind,move children,start,end)
+    }
+    if h == "Lean.Syntax.node" && a.len() == 3 {
+        let kind = module_descr_name(mut s,a[1],0)?
+        return parser_node(mut s,kind,parser_quote_array(mut s,a[2],inputs,ref,depth+1)?)
+    }
+    fail .Unsupported("quotation expression $h")
+}
+
+priv fn parser_quote_array(mut s: State, t: u64, inputs: Vec<u64>, ref: u64, depth: u64) -> Vec<u64> fails { ElabError } {
+    if depth > 200 { fail .Unsupported("deep quotation array") }
+    let h = parser_quote_head(s,t)
+    let args = s.terms.args(t)
+    if h == "Array.empty" || h == "Array.mkArray0" { return [] }
+    if h == "Array.push" && args.len() == 3 {
+        let xs = parser_quote_array(mut s,args[1],inputs,ref,depth+1)?
+        xs.push(parser_quoted_value(mut s,args[2],inputs,ref,depth+1)?); return xs
+    }
+    if (h == "Array.append" || h == "Array.appendCore") && args.len() == 3 {
+        let xs = parser_quote_array(mut s,args[1],inputs,ref,depth+1)?
+        let ys = parser_quote_array(mut s,args[2],inputs,ref,depth+1)?
+        xs.append_move(move ys); return xs
+    }
+    if h == "List.toArray" && args.len() == 2 {
+        let xs: Vec<u64> = []; let cur = args[1]
+        while parser_quote_head(s,cur) == "List.cons" {
+            let cell = s.terms.args(cur)
+            if cell.len() != 3 { fail .Unsupported("quotation list shape") }
+            xs.push(parser_quoted_value(mut s,cell[1],inputs,ref,depth+1)?); cur = cell[2]
+        }
+        if parser_quote_head(s,cur) != "List.nil" { fail .Unsupported("computed quotation list") }
+        return xs
+    }
+    if args.len() >= 1 && h == "Array.mkArray${args.len()-1}" {
+        let xs: Vec<u64> = []
+        for j in 1..args.len() { xs.push(parser_quoted_value(mut s,args[j],inputs,ref,depth+1)?) }
+        return xs
+    }
+    fail .Unsupported("quotation array $h")
+}
+
+priv fn parser_import_quote(mut s: State, rhs: u64, paths: Vec<Vec<u64>>, stx: u64) -> u64 fails { ElabError } {
+    let t = rhs
+    let inputs: Vec<u64> = []
+    for path in paths { inputs.push(parser_macro_path(s,stx,path)) }
+    let actions: Vec<str> = ["Lean.MonadRef.mkInfoFromRefPos","Lean.MonadQuotation.getCurrMacroScope","Lean.MonadQuotation.getContext"]
+    for action in actions {
+        let args = s.terms.args(t)
+        if parser_quote_head(s,t) != "Bind.bind" || args.len() != 6 || parser_quote_head(s,args[4]) != action {
+            fail .Unsupported("non-quotation macro action")
+        }
+        let .Lam { body, .. } = s.terms.at(args[5]) else { fail .Unsupported("computed quotation continuation") }
+        t = body
+    }
+    let args = s.terms.args(t)
+    if parser_quote_head(s,t) != "Pure.pure" || args.len() != 4 { fail .Unsupported("computed quotation result") }
+    parser_quoted_value(mut s,args[3],inputs,stx,0)?
+}
+
+priv fn parser_import_expand(mut s: State, stx: u64, decl: u64) -> Option<u64> fails { ElabError } {
+    parser_register_natives(mut s)
+    if s.parser.registry.native.get_cloned(decl) is .Some(op) { return parser_apply_native(mut s,stx,op)? }
+    let .Some(root) = s.modules.extensions.macro_by_name.get_cloned(decl) else {
+        return run_lean_macro(mut s,decl,stx)?
+    }
+    let i = root
+    loop {
+        match s.modules.extensions.macro_rules[i] {
+            .Mismatch => return .None,
+            .Branch { guard, yes, no } => { i = if parser_import_guard(mut s,guard.clone(),stx) { yes } else { no } },
+            .Quote { rhs, bindings } => {
+                let paths = bindings.clone()
+                s.parser.registry.scope += 1
+                let output = try parser_import_quote(mut s,rhs,paths,stx)
+                match move output {
+                    .Ok(id) => return .Some(id),
+                    .Err(.Unsupported(_)) => { s.parser.registry.scope -= 1; return run_lean_macro(mut s,decl,stx)? },
+                    .Err(e) => fail move e,
+                }
+            },
+        }
+    }
+}
+
+// Some quotation macros end in TSyntax.raw <$> quotation. Normalize precisely
+// that representation change before passing the tree to the module guard decoder.
+priv fn parser_normalize_guard_names(mut s: State, t: u64) -> u64 {
+    let h = parser_quote_head(s,t)
+    if h == "Lean.Name.mkNum" || h == "Lean.Name.mkStr" || h == "Eq" || h == "Lean.Syntax.isOfKind" || h == "instDecidableEqBool" {
+        let a = s.terms.args(t)
+        for i in 0..a.len() { a[i] = parser_normalize_guard_names(mut s,a[i]) }
+        let head = if h == "Lean.Name.mkNum" || h == "Lean.Name.mkStr" {
+            let n = s.name(if h.ends_with("Num") { "Lean.Name.num" } else { "Lean.Name.str" })
+            s.terms.mk(.Const {name:n,levels:0})
+        } else { s.terms.head(t) }
+        return s.terms.apps(head,a)
+    }
+    t
+}
+
+priv fn parser_unwrap_tsyntax(mut s: State, t: u64, depth: u64) -> u64 fails { ElabError } {
+    if depth > 160 { fail .Unsupported("deep macro decision tree") }
+    match s.terms.at(t) {
+        .Let { name,ty,value,body, nondep } => {
+            let b = parser_unwrap_tsyntax(mut s,body,depth+1)?
+            s.terms.mk(.Let { name,ty,value,body: b, nondep })
+        },
+        _ => {
+            let h = parser_quote_head(s,t)
+            let args = s.terms.args(t)
+            if h == "Functor.map" && args.len() == 6 && parser_quote_head(s,args[4]) == "Lean.TSyntax.raw" &&
+                parser_quote_head(s,args[0]) == "Lean.MacroM" && parser_quote_head(s,args[1]) == "ReaderT.instFunctorOfMonad" {
+                return args[5]
+            }
+            if h == "ite" && args.len() == 5 {
+                args[1] = parser_normalize_guard_names(mut s,args[1]); args[2] = parser_normalize_guard_names(mut s,args[2])
+                args[3] = parser_unwrap_tsyntax(mut s,args[3],depth+1)?
+                args[4] = parser_unwrap_tsyntax(mut s,args[4],depth+1)?
+                return s.terms.apps(s.terms.head(t),args)
+            }
+            t
+        },
+    }
+}
+
+priv fn parser_load_macro(mut s: State, decl: u64) needs { std.sys.Fs } fails { ElabError } {
+    let reason = try { let _ = module_macro_rules(mut s,decl)?; return } catch {
+        ElabError.Unsupported { what } => what.clone(), _ => ?,
+    }
+    let .Some(id) = find_const(mut s,decl)? else { fail .Unsupported("unknown macro declaration") }
+    let t = module_impl_term(mut s,decl,id)?
+    let .Lam { body, .. } = s.terms.at(t) else { fail .Unsupported("macro transformer written in Lean") }
+    let normalized = parser_unwrap_tsyntax(mut s,body,0)?
+    if normalized == body { fail .Unsupported(reason) }
+    let paths: Vec<Vec<u64>> = [[]]
+    let budget = 16384u64
+    let start = s.modules.extensions.macro_rules.len()
+    errdefer s.modules.extensions.macro_rules.truncate(start)
+    let root = module_macro_tree(mut s,normalized,mut paths,0,mut budget)?
+    s.modules.extensions.macro_by_name.insert(decl,root)
+}

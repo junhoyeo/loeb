@@ -1,0 +1,214 @@
+namespace loeb.elab
+
+/// Generated matchers. Owner: match.
+pub struct MatchState {
+    /// The command owner sets and restores the fully qualified name around RHS elaboration.
+    decl_name: u64 = 0,
+    /// Auxiliary declarations in an unexposed body are private, even for a public theorem.
+    private_aux: bool = false,
+    /// Constants that `realizeConst` made on this branch. A theorem body is a branch of its own.
+    realized: Set<u64> = Set.new(),
+    /// What a realization made besides its constant, which a branch gets together with it.
+    carried: Map<u64,Vec<u64>> = Map.new(),
+    /// The splitters that a branch realizes to find the types of the equations of a definition.
+    equation_forks: Map<u64,Vec<(u64,u64)>> = Map.new(), fork_log: Option<Vec<(u64,u64)>> = .None,
+    /// The signature of a declaration numbers its auxiliaries apart from the body.
+    header: bool = false,
+    /// Lean's DeclNameGenerator.parentIdxs, innermost first, for asynchronous elaboration.
+    parent_indices: Vec<u64> = [],
+    /// Next index and the declaration that anchors it in the current branch.
+    aux_progress: Map<(u64,u64),(u64,u64,u64)> = Map.new(),
+    /// Metavariables that stand for Lean's inaccessible annotation of their value.
+    inaccessible: Set<u64> = Set.new(),
+    /// Lean's Term.Context.inPattern, which also turns implicit lambdas off.
+    in_pattern: bool = false,
+    by_value: Map<(u64, bool, bool), u64> = Map.new(),
+    /// For the next matcher: where Lean leaves annotations in it, or 0. See `MatchNotes`.
+    annotated: u64 = 0,
+    /// Matchers of commands that failed here. Lean reuses them if it accepts the command, so a new one
+    /// for the same value would take a number that Lean gives to another matcher.
+    lost: Map<(u64, bool, bool), u64> = Map.new(),
+    sparse: Map<(u64, Vec<u64>, bool), u64> = Map.new(),
+    smart: Map<u64,MatchSmart> = Map.new(),
+    rec_info: Map<u64, MatchRecInfo> = Map.new(),
+    /// The functions of this file that are compiled by well-founded recursion.
+    well_founded: Set<u64> = Set.new(),
+    /// The first function of each recursive group with more than one, which has `f.mutual_induct`.
+    group_heads: Set<u64> = Set.new(),
+    eqn_types: Option<MatchEqnTypes> = .None,
+    /// The last function that structural recursion compiled with section variables around it.
+    structural: u64 = 0,
+}
+
+/// Lean's getLevel, which mkEq uses as it is.
+priv fn match_level(mut s: State, t: u64) -> u64 fails { ElabError } {
+    let ty = infer_type(mut s, t)?
+    let red = whnf(mut s, ty, .SemiReducible)?
+    let res = instantiate_mvars(mut s, red)?
+    let .Sort { level } = s.terms.at(res) else { fail .Postpone }
+    level
+}
+
+priv fn match_sort_level(mut s: State, t: u64) -> u64 fails { ElabError } {
+    let level = match_level(mut s, t)?
+    let norm: Map<u64, u64> = Map.new()
+    meta_norm_level_core(.Some(s.names), mut s.terms, level, mut norm)
+}
+
+priv fn match_same_level(mut s: State, a: u64, b: u64) -> bool {
+    let norm: Map<u64, u64> = Map.new()
+    meta_norm_level_core(.Some(s.names), mut s.terms, a, mut norm) == meta_norm_level_core(.Some(s.names), mut s.terms, b, mut norm)
+}
+
+priv fn match_eq(mut s: State, ty: u64, a: u64, b: Option<u64>) -> u64 fails { ElabError } {
+    let u = match_level(mut s, ty)?
+    let name = s.name(if b.is_some() { "Eq" } else { "Eq.refl" })
+    let c = match_const(mut s, name, s.terms.list([u]))
+    let args: Vec<u64> = [ty, a]
+    if b is .Some(rhs) { args.push(rhs) }
+    s.terms.apps(c, args)
+}
+
+priv fn match_thunk(mut s: State, t: u64, lambda: bool) -> u64 {
+    let name = s.name("_")
+    let unit = match_const(mut s, s.name("Unit"), 0)
+    if lambda { s.terms.mk(.Lam { name, info: .Default, ty: unit, body: t }) }
+    else { s.terms.mk(.Pi { name, info: .Default, ty: unit, body: t }) }
+}
+
+/// Match.mkMatcher. `xs` are the opened discriminants, `ctx` is the context outside of them and
+/// `hs` has the names of the discriminant equations. The matcher `splitter` puts the conditions of
+/// its overlapping alternatives into their types.
+priv fn match_build(mut s: State, ctx: u64, xs: Vec<u64>, hs: Vec<u64>, alts: Vec<MatchAlt>, uelim: u64, pos: u64, splitter: Option<MatchSplitter> = .None) -> u64 fails { ElabError } {
+    let old = s.ctx
+    defer s.ctx = old
+    // A numeric name cannot collide with a universe parameter from source syntax.
+    let fresh = s.names.num(0, 0)
+    let u = if uelim == 0 { 0 } else { s.terms.level(.Param { name: fresh }) }
+    let sort = s.terms.mk(.Sort { level: u })
+    let motive = match_local(mut s, s.name("motive"), mk_pi(mut s, xs, sort)?)
+    let args: Vec<u64> = [motive]
+    args.append_copy(xs)
+    let rows: Vec<MatchRow> = []
+    let roots: Vec<u64> = []
+    for x in xs { roots.push(infer_type(mut s, x)?) }
+    let with_h = hs.any { h => h != 0 }
+    let track = match_has_let(s, ctx)
+    let marked: Vec<(u64, u64)> = []
+    let base = s.ctx
+    let excluded: Vec<u64> = []
+    for i in 0..alts.len() {
+        let alt = alts[i]
+        s.ctx = base
+        for v in alt.vars {
+            let .FVar { id } = s.terms.at(v) else { fail .Unsupported("pattern variable") }
+            roots.push(s.fvars[id].ty)
+            s.contexts.push(Context { parent: s.ctx, fvar: id })
+            s.ctx = s.contexts.len() - 1
+        }
+        let ps: Vec<u64> = []
+        for p in alt.pats { ps.push(match_pat_term(mut s, p, true)?) }
+        roots.append_copy(ps)
+        if track {
+            let point = s.ctx
+            let qs: Vec<u64> = []
+            for p in alt.pats { qs.push(match_pat_marked(mut s, p)?) }
+            marked.push((s.terms.apps(motive, qs), s.ctx))
+            s.ctx = point
+        }
+        let binders = alt.vars.clone()
+        let ty = s.terms.apps(motive, ps)
+        let conds: Vec<u64> = []
+        if splitter is .Some(sp) {
+            conds = match_conditions(mut s, excluded, sp.overlaps.get_cloned(i) ?? [], ps)?
+            excluded.push(match_not_alt(mut s, xs, alt.vars, ps)?)
+            for c in conds { binders.push(match_local(mut s, s.name("h"), c)) }
+        }
+        for j in 0..xs.len() {
+            if hs[j] != 0 { binders.push(match_local(mut s, hs[j], match_eq_and_proof(mut s, xs[j], ps[j])?.0)) }
+        }
+        let minor_ty = if binders.is_empty() { match_thunk(mut s, ty, false) } else { mk_pi(mut s, binders, ty)? }
+        s.ctx = base
+        let minor = match_local(mut s, s.name("h_${i + 1}"), minor_ty)
+        base = s.ctx
+        args.push(minor)
+        let rhs = if binders.is_empty() { s.terms.apps(minor, [match_const(mut s, s.name("Unit.unit"), 0)]) }
+            else { s.terms.apps(minor, alt.vars) }
+        rows.push(MatchRow { index: i, pos: alt.pos, pats: alt.pats.clone(), rhs, decls: alt.vars.clone(), conds: conds.len() })
+    }
+    s.ctx = base
+    let result = s.terms.apps(motive, xs)
+    let reserved = if splitter is .Some(sp) { (sp.name, 0u64) } else { match_aux_name(mut s,match_aux_owner(mut s)?.0,"match")? }
+    let run = MatchRun { pos }
+    // withCleanLCtxFor: only what the matcher mentions can take part in its case analysis.
+    let locals = match_outer_deps(mut s, ctx, roots)?
+    locals.append_copy(xs)
+    locals.push(motive)
+    let minors = args.slice(xs.len() + 1, args.len())
+    let body = if with_h {
+        let ys: Vec<u64> = []
+        for x in xs {
+            let .FVar { id } = s.terms.at(x) else { fail .Unsupported("match discriminant") }
+            let ty = match_replace_vars(mut s, s.fvars[id].ty, xs.slice(0, ys.len()), ys)
+            ys.push(match_local(mut s, s.fvars[id].name, ty))
+        }
+        let eqs: Vec<u64> = []
+        let refls: Vec<u64> = []
+        for j in 0..xs.len() {
+            if hs[j] == 0 { continue }
+            let (ty, refl) = match_eq_and_proof(mut s, xs[j], ys[j])?
+            eqs.push(match_local(mut s, hs[j], ty))
+            refls.push(refl)
+        }
+        let target = mk_pi(mut s, eqs, s.terms.apps(motive, ys))?
+        locals.append_copy(ys)
+        locals.append_copy(minors)
+        let goal = match_goal_new(mut s, move locals, target)
+        let tree = match_process(mut s, MatchProblem { goal: move goal, vars: ys.clone(), alts: move rows }, mut run)?
+        let applied = s.terms.apps(mk_lambda(mut s, ys, tree)?, xs)
+        s.terms.apps(applied, refls)
+    } else {
+        locals.append_copy(minors)
+        let goal = match_goal_new(mut s, move locals, result)
+        match_process(mut s, MatchProblem { goal: move goal, vars: xs.clone(), alts: move rows }, mut run)?
+    }
+    for i in 0..alts.len() {
+        if !run.used.contains(i) && (s.scope.options.get_cloned(s.name("match.ignoreUnusedAlts")) ?? "false") != "true" { fail .Message { text: "Redundant alternative", pos: alts[i].pos } }
+    }
+    let ty = mk_pi(mut s, args, result)?
+    let value = mk_lambda(mut s, args, body)?
+    let eq_count = hs.filter { h => h != 0 }.len()
+    let arities = [std.num.max(alt.vars.len() + eq_count, 1) for alt in alts]
+    let split = [j for j in 0..xs.len() if alts.any({ alt => match_pat_refutable(alt.pats[j]) })]
+    let forced = [[j for j in 0..xs.len() if alt.pats[j] is .Inaccessible { .. }] for alt in alts]
+    match_register(mut s,reserved,ctx,ty,value,fresh,uelim,xs.len(),move split,move arities,move forced,marked,run.overlaps,splitter.is_some())?
+}
+
+priv fn match_has_let(s: State, ctx: u64) -> bool {
+    for id in s.locals(ctx) { if s.fvars[id].value.is_some() && !s.fvars[id].nondep { return true } }
+    false
+}
+
+/// The variables of `ctx` that occur in `roots`, and what their types depend on.
+priv fn match_outer_deps(mut s: State, ctx: u64, roots: Vec<u64>) -> Vec<u64> fails { ElabError } {
+    let live = [instantiate_mvars(mut s, t)? for t in roots]
+    let out: Vec<u64> = []
+    let ids = s.locals(ctx)
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        let x = s.terms.mk(.FVar { id: ids[i] })
+        if !(for t in live { if s.terms.abstract_over(t, [x]) != t { break true } } else { false }) { continue }
+        out.push(x)
+        let d = s.fvars[ids[i]]
+        live.push(instantiate_mvars(mut s, d.ty)?)
+        if d.value is .Some(v) { live.push(instantiate_mvars(mut s, v)?) }
+    }
+    out.reverse()
+    out
+}
+
+priv fn match_checked_rhs(mut s: State, stx: u64, ty: u64) -> u64 fails { ElabError } {
+    let rhs = elab_term(mut s, stx, .Some(ty))?
+    ensure_has_type(mut s, ty, rhs, stx)?
+}

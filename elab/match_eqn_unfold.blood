@@ -1,0 +1,216 @@
+namespace loeb.elab
+
+/// How mkProof of structural recursion and mkEqnProof order their steps.
+@derive(Copy)
+priv enum MatchEqnMode { Structural, General }
+
+/// Structural.Eqns.mkProof (`unfold` is 0) and Eqns.mkEqnProof (`unfold` is the unfolding theorem)
+/// for the equation `lhs = rhs` in the current context, when `rfl` does not prove it.
+priv fn match_eqn_proof(mut s: State, name: u64, ty: u64, lhs: u64, rhs: u64, unfold: u64, recursive: bool) -> u64 fails { ElabError } {
+    let target = match_eq(mut s, ty, lhs, .Some(rhs))?
+    let main = mk_mvar(mut s, target, .SyntheticOpaque, 0)?
+    let f = TacticFrame { goals: [main] }
+    let args = s.terms.args(lhs)
+    let .Const { levels, .. } = s.terms.at(s.terms.head(lhs)) else { fail .Unsupported("equation owner head") }
+    if unfold != 0 {
+        let h = s.terms.apps(match_const(mut s, unfold, levels), args)
+        let .Some(sides) = tactic_app_of(mut s, infer_type(mut s, h)?, "Eq", 3) else { fail .Unsupported("unfolding theorem is not an equality") }
+        let g = mk_mvar(mut s, match_eq(mut s, ty, sides[2], .Some(rhs))?, .SyntheticOpaque, 0)?
+        let u = match_level(mut s, ty)?
+        tactic_assign(mut s, main, match_builtin_app(mut s, "Eq.trans", [u], [ty, lhs, sides[2], rhs, h, g])?, 0)?
+        match_eqn_steps(mut s, mut f, g, .General)?
+    } else {
+        let .Some(id) = find_const(mut s, name)? else { fail .Unsupported("equation owner") }
+        let .Definition { value, .. } = s.env.consts[id].kind else { fail .Unsupported("equations of a non-definition") }
+        let body = meta_beta_apps(mut s.terms, meta_const_inst(mut s, id, value, levels)?, args)
+        let g = tactic_retarget(mut s, main, match_eq(mut s, ty, body, .Some(rhs))?, 0)?
+        if recursive {
+            let start = match_eqn_unroll(mut s, mut f, g, body, rhs)?
+            match_eqn_steps(mut s, mut f, start, .Structural)?
+        } else { match_eqn_steps(mut s, mut f, g, .General)? }
+    }
+    tactic_close(mut s, mut f, 0)?
+    instantiate_mvars(mut s, main)?
+}
+
+/// findBRecOnLHS: the application of a `brecOn` below projections and extra arguments.
+priv fn match_brec_app(mut s: State, e: u64) -> Option<u64> fails { ElabError } {
+    let t = e
+    loop {
+        let h = s.terms.head(t)
+        if s.terms.at(h) is .Proj { value, .. } { t = value; continue }
+        let .Const { name, .. } = s.terms.at(h) else { return .None }
+        if s.names.parent(name) == 0 || !s.names.last(name).starts_with("brecOn") { return .None }
+        let ty = infer_type(mut s, h)?
+        let n = 0u64
+        while s.terms.at(ty) is .Pi { body, .. } { ty = body; n += 1 }
+        let args = s.terms.args(t)
+        return if args.len() < n { .None } else { .Some(s.terms.apps(h, args.slice(0, n))) }
+    }
+}
+
+/// goUnfold: rewrite with `brecOn.eq` and bind the dictionary, so that no later step looks into it.
+priv fn match_eqn_unroll(mut s: State, mut f: TacticFrame, g: u64, lhs: u64, rhs: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let .Some(app) = match_brec_app(mut s, lhs)? else { fail .Unsupported("equation of a definition without brecOn") }
+    let .Const { name, levels } = s.terms.at(s.terms.head(app)) else { fail .Unsupported("equation of a definition without brecOn") }
+    let thm = s.names.str(name, "eq")
+    let .Some(id) = find_const(mut s, thm)? else { fail .Unsupported("missing brecOn.eq theorem") }
+    let args = s.terms.args(app)
+    let ty = s.terms.instantiate_params(s.env.consts[id].ty, s.env.consts[id].params, s.terms.list_at(levels))
+    for a in args {
+        let .Pi { body, .. } = s.terms.at(ty) else { fail .Unsupported("brecOn.eq telescope") }
+        ty = s.terms.instantiate(body, [a])
+    }
+    let .Some(sides) = tactic_app_of(mut s, ty, "Eq", 3) else { fail .Unsupported("brecOn.eq is not an equality") }
+    let .App { fun: step, arg: dict } = s.terms.at(sides[2]) else { fail .Unsupported("brecOn.eq right-hand side") }
+    let x = match_local(mut s, s.name("x"), infer_type(mut s, app)?)
+    let hole = match_eqn_context(mut s, lhs, app, x)
+    let family = mk_lambda(mut s, [x], match_eq(mut s, infer_type(mut s, hole)?, hole, .Some(rhs))?)?
+    s.ctx = ctx
+    let goal_ty = s.mvars[tactic_id(s, g)?].ty
+    let r = s.push_local(LocalDecl { name: s.name("r"), info: .Default, ty: infer_type(mut s, dict)?, value: .Some(dict) })
+    let inner = mk_mvar(mut s, goal_ty, .SyntheticOpaque, 0)?
+    f.binders.push(TacticBinder { goal: g, body: inner, locals: [r], keep_let: true, let_value: .Some(dict) })
+    let h = s.terms.apps(match_const(mut s, thm, levels), args)
+    let hty = infer_type(mut s, h)?
+    let .Some(eq) = tactic_app_of(mut s, hty, "Eq", 3) else { fail .Unsupported("brecOn.eq is not an equality") }
+    let prop = s.terms.mk(.Sort { level: 0 })
+    let proof = match_builtin_app(mut s, "congrArg", [match_level(mut s, eq[0])?, s.terms.level(.Succ { of: 0 })], [eq[0], prop, eq[1], eq[2], family, h])?
+    let next = s.terms.apps(family, [s.terms.apps(step, [r])])
+    tactic_simp_retarget(mut s, inner, goal_ty, TacticSimpStep { expr: next, proof: .Some(proof) }, 0)?
+}
+
+priv fn match_eqn_context(mut s: State, e: u64, app: u64, x: u64) -> u64 {
+    let h = s.terms.head(e)
+    let args = s.terms.args(e)
+    let n = s.terms.args(app).len()
+    if s.terms.at(h) is .Proj { strukt, index, value } {
+        let v = match_eqn_context(mut s, value, app, x)
+        return s.terms.apps(s.terms.mk(.Proj { strukt, index, value: v }), args)
+    }
+    s.terms.apps(x, args.slice(n, args.len()))
+}
+
+/// The loop `go` of mkProof and mkEqnProof.
+priv fn match_eqn_steps(mut s: State, mut f: TacticFrame, first: u64, mode: MatchEqnMode) fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let structural = mode is .Structural
+    let todo: Vec<u64> = [first]
+    while !todo.is_empty() {
+        let g = todo.pop() ?? break
+        s.tick()?
+        let d = s.mvars[tactic_id(s, g)?]
+        s.ctx = d.ctx
+        if match_eqn_refl(mut s, g, d.ty)? { continue }
+        let goal = match_goal_new(mut s, [s.terms.mk(.FVar { id }) for id in s.locals(d.ctx)], instantiate_mvars(mut s, d.ty)?)
+        s.ctx = d.ctx
+        if match_refute(mut s, goal)? is .Some(p) { tactic_assign(mut s, g, p, 0)?; continue }
+        let next = g
+        if structural { next = match_eqn_whnf(mut s, g)? }
+        if next == g { next = match_eqn_match(mut s, g)? }
+        if next == g { next = match_eqn_if(mut s, g)? }
+        if next == g && !structural { next = match_eqn_whnf(mut s, g)? }
+        if next != g { todo.push(next); continue }
+        let .Some(simp) = match_eqn_star(mut s, g, structural)? else { continue }
+        if simp != g { todo.push(simp); continue }
+        if match_eqn_stuck(mut s, d.ty)? { fail .Unsupported("equation proof by cases on a recursor") }
+        let .Some(subs) = tactic_split_target(mut s, mut f, g, 0, true)? else { fail .Unsupported("equation proof requires cases") }
+        subs.reverse()
+        todo.append_move(move subs)
+    }
+}
+
+/// tryURefl.
+priv fn match_eqn_refl(mut s: State, g: u64, target: u64) -> bool fails { ElabError } {
+    let .Some(a) = tactic_app_of(mut s, whnf(mut s, target, .SemiReducible)?, "Eq", 3) else { return false }
+    match_eqn_same(mut s, a[1], a[2], .Some((g, match_eq(mut s, a[0], a[1], .None)?)))?
+}
+
+/// isDefEq with smart unfolding turned off. The assignment compares the types once more, so it has
+/// to run with the same setting.
+priv fn match_eqn_same(mut s: State, a: u64, b: u64, closes: Option<(u64, u64)> = .None) -> bool fails { ElabError } {
+    let key = s.name("smartUnfolding")
+    let old = s.scope.options.remove(key)
+    defer {
+        let _ = s.scope.options.remove(key)
+        if old is .Some(v) { s.scope.options.insert(key, v.clone()) }
+    }
+    s.scope.options.insert(key, "false")
+    let verdicts = std.mem.take(mut s.meta.verdicts)
+    let reductions = std.mem.take(mut s.meta.reductions)
+    defer { s.meta.verdicts = move verdicts; s.meta.reductions = move reductions }
+    if !is_def_eq(mut s, a, b, .SemiReducible)? { return false }
+    if closes is .Some((g, proof)) { tactic_assign(mut s, g, proof, 0)? }
+    true
+}
+
+/// whnfReducibleLHS?
+priv fn match_eqn_whnf(mut s: State, g: u64) -> u64 fails { ElabError } {
+    let target = whnf(mut s, s.mvars[tactic_id(s, g)?].ty, .SemiReducible)?
+    let .Some(a) = tactic_app_of(mut s, target, "Eq", 3) else { return g }
+    let lhs = match_eqn_whnf_aux(mut s, a[1])?
+    if lhs == a[1] { return g }
+    tactic_retarget(mut s, g, match_eq(mut s, infer_type(mut s, lhs)?, lhs, .Some(a[2]))?, 0)?
+}
+
+priv fn match_eqn_whnf_aux(mut s: State, e: u64) -> u64 fails { ElabError } {
+    let v = whnf(mut s, e, .Reducible)?
+    let .Proj { strukt, index, value } = s.terms.at(s.terms.head(v)) else { return v }
+    let inner = match_eqn_whnf_aux(mut s, value)?
+    s.terms.apps(s.terms.mk(.Proj { strukt, index, value: inner }), s.terms.args(v))
+}
+
+/// simpMatch?
+priv fn match_eqn_match(mut s: State, g: u64) -> u64 fails { ElabError } {
+    let target = instantiate_mvars(mut s, s.mvars[tactic_id(s, g)?].ty)?
+    let set = tactic_split_set(mut s)?
+    set.matcher = std.u64.MAX
+    tactic_simp_retarget(mut s, g, target, tactic_simp_run(mut s, target, mut set)?, 0)?
+}
+
+/// simpIf?
+priv fn match_eqn_if(mut s: State, g: u64) -> u64 fails { ElabError } {
+    let target = instantiate_mvars(mut s, s.mvars[tactic_id(s, g)?].ty)?
+    s.ctx = s.mvars[tactic_id(s, g)?].ctx
+    tactic_simp_retarget(mut s, g, target, match_simp_if(mut s, target, false)?, 0)?
+}
+
+/// simpTargetStar without other theorems: the goal itself if nothing changes, nothing if it is closed.
+priv fn match_eqn_star(mut s: State, g: u64, dsimp: bool) -> Option<u64> fails { ElabError } {
+    let set = TacticSimpSet {}
+    set.config.dsimp = dsimp
+    for id in s.locals(s.ctx) {
+        let d = s.fvars[id]
+        if d.hidden || term_type_level(mut s, d.ty)? != 0 { continue }
+        tactic_simp_add_proof(mut s, s.terms.mk(.FVar { id }), [], .Local { id }, false, true, mut set)?
+    }
+    let before = instantiate_mvars(mut s, s.mvars[tactic_id(s, g)?].ty)?
+    let point = save(mut s)?
+    let next = tactic_simp_target(mut s, g, mut set, 0)?
+    if next is .Some(n) && instantiate_mvars(mut s, s.mvars[tactic_id(s, n)?].ty)? == before { restore(mut s, point)?; return .Some(g) }
+    next
+}
+
+/// casesOnStuckLHS.findFVar?
+priv fn match_eqn_stuck(mut s: State, target: u64) -> bool fails { ElabError } {
+    let .Some(a) = tactic_app_of(mut s, whnf(mut s, target, .SemiReducible)?, "Eq", 3) else { return false }
+    let e = a[1]
+    loop {
+        let h = s.terms.head(e)
+        if s.terms.at(h) is .Proj { value, .. } { e = value; continue }
+        let .Const { name, .. } = s.terms.at(h) else { return false }
+        let args = s.terms.args(e)
+        if s.env.projections.get_cloned(name) is .Some(p) {
+            if p.nparams >= args.len() { return false }
+            e = args[p.nparams]
+            continue
+        }
+        let .Some(id) = find_const(mut s, name)? else { return false }
+        let .Recursor { nparams, nindices, nmotives, nminors, .. } = s.env.consts[id].kind else { return false }
+        let major = nparams + nmotives + nminors + nindices
+        return major < args.len() && s.terms.at(args[major]) is .FVar { .. }
+    }
+}

@@ -1,0 +1,141 @@
+namespace loeb.elab
+
+/// Collect references to the mutually defined functions, visiting each open DAG node once.
+priv fn match_dependencies(ts: Terms, root: u64, functions: Map<u64, u64>) -> Vec<u64> fails { ElabError } {
+    let pending: Vec<u64> = [root]
+    let seen: Set<u64> = Set.new()
+    let deps: Vec<u64> = []
+    while !pending.is_empty() {
+        let term = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        if ts.facts_of(term).mvar { fail .Unsupported("unresolved metavariable in predefinition") }
+        if !ts.facts_of(term).fvar || seen.contains(term) { continue }
+        seen.insert(term)
+        match ts.at(term) {
+            .FVar { .. } => {
+                if functions.get_cloned(term) is .Some(i) { deps.push(i) }
+            },
+            .Let { ty, value, body, .. } => { pending.push(body); pending.push(value); pending.push(ty) },
+            .Lam { ty, body, .. } | .Pi { ty, body, .. } => { pending.push(body); pending.push(ty) },
+            .App { fun, arg } => { pending.push(arg); pending.push(fun) },
+            .Proj { value, .. } => pending.push(value),
+            _ => {},
+        }
+    }
+    deps.reverse()
+    deps
+}
+
+/// Partition the block in Lean's foldConsts/SCC order. The command needs the
+/// resulting bodies in the original declaration order, irrespective of dependency order. `params` are
+/// the universe parameters when a block has more than its functions show.
+pub fn compile_recursion(mut s: State, names: Vec<u64>, funs: Vec<u64>, types: Vec<u64>, values: Vec<u64>, hints: Vec<MatchHint> = [], params: Option<Vec<u64>> = .None) -> Vec<u64> fails { ElabError } {
+    let functions: Map<u64,u64> = Map.new()
+    for i in 0..names.len() { functions.insert(funs[i],i) }
+    let edges: Vec<Vec<u64>> = []
+    for v in values { edges.push(match_dependencies(s.terms,v,functions)?) }
+    let c = MatchComponents { edges: move edges,discovery: [0u64 for _ in names],low: [0u64 for _ in names] }
+    for i in 0..names.len() { if c.discovery[i]==0 { match_component(mut c,i) } }
+    let results = values.clone()
+    for g in c.groups {
+        let internal: Set<u64> = Set.new()
+        for i in g { internal.insert(i) }
+        let src: Vec<u64> = []
+        for i in g {
+            let from: Vec<u64> = []
+            let to: Vec<u64> = []
+            for j in c.edges[i] {
+                if internal.contains(j) { continue }
+                let t = s.terms.facts_of(types[j])
+                let v = s.terms.facts_of(values[j])
+                if t.level_param || v.level_param || t.level_mvar || v.level_mvar {
+                    fail .Unsupported("universe arguments of mutual definitions")
+                }
+                from.push(funs[j]);to.push(match_const(mut s,names[j],0))
+            }
+            src.push(if from.is_empty() { values[i] } else { match_replace_vars(mut s,values[i],from,to) })
+        }
+        for i in g { let _ = s.matching.group_heads.remove(names[i]) }
+        if g.len() > 1 { let _ = s.matching.group_heads.insert(names[g[0]]) }
+        if g.len()==1 && !c.edges[g[0]].contains(g[0]) { results[g[0]] = src[0]; continue }
+        // ensureFunIndReservedNamesAvailable
+        for i in g { command_reserve(mut s,names[i],["induct"])? }
+        command_reserve(mut s,names[g[0]],["mutual_induct"])?
+        let own = if hints.is_empty() { Vec<MatchHint>.new() } else { [hints[i] for i in g] }
+        let vs = match match_hint_kind(s,own)? {
+            .None => match_guess_recursion(mut s,[names[i] for i in g],[funs[i] for i in g],[types[i] for i in g],src,params)?,
+            .Structural => match_structural(mut s,[names[i] for i in g],[funs[i] for i in g],[types[i] for i in g],src,own,params)?,
+            .Measure => {
+                let out = match_wf(mut s,[names[i] for i in g],[funs[i] for i in g],[types[i] for i in g],src,own,params)?
+                for i in g { command_reserve_equations(mut s,names[i])? }
+                out
+            },
+        }
+        // Structural recursion on a proposition has no equations.
+        for i in g { if term_type_level(mut s,types[i])? != 0 { command_reserve_equations(mut s,names[i])? } }
+        for j in 0..g.len() { results[g[j]] = vs[j] }
+    }
+    results
+}
+
+/// Without hints Lean tries structural recursion first, and then well-founded recursion.
+priv fn match_guess_recursion(mut s: State, names: Vec<u64>, funs: Vec<u64>, types: Vec<u64>, values: Vec<u64>, params: Option<Vec<u64>>) -> Vec<u64> fails { ElabError } {
+    let point = match_point(mut s)?
+    let first = try match_structural(mut s,names,funs,types,values,[],params)
+    let what = match first {
+        .Err(.Unsupported { what }) => what.clone(),
+        // A name that the structural compilation needs is taken.
+        .Err(.Message { text, .. }) => if text.starts_with("declaration already exists") { "recursion that is not structural: $text" } else { return first? },
+        _ => return first?,
+    }
+    if !what.starts_with("recursion that is not structural") { return first? }
+    match_rewind(mut s,point)?
+    match (try match_wf(mut s,names,funs,types,values,[MatchHint {} for _ in names],params)) {
+        .Ok(out) => { for n in names { command_reserve_equations(mut s,n)? }; out.clone() },
+        .Err(.Message { text, .. }) => fail .Unsupported("$what; $text"),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Structural.preprocess: reduce a beta redex whose function mentions a recursive function.
+priv fn match_rec_beta(mut s: State, value: u64, fs: Vec<u64>) -> u64 fails { ElabError } {
+    let memo: Map<u64,u64> = Map.new()
+    let v = instantiate_mvars(mut s,value)?
+    match_rec_beta_visit(mut s,v,fs,mut memo)
+}
+
+priv fn match_rec_beta_visit(mut s: State, e: u64, fs: Vec<u64>, mut memo: Map<u64,u64>) -> u64 {
+    if !s.terms.facts_of(e).fvar { return e }
+    if memo.get_cloned(e) is .Some(v) { return v }
+    let v = match s.terms.at(e) {
+        .App { .. } => {
+            let head = s.terms.head(e)
+            let args = s.terms.args(e)
+            if s.terms.at(head) is .Lam && s.terms.abstract_over(head,fs) != head {
+                match_rec_beta_visit(mut s,meta_beta_apps(mut s.terms,head,args),fs,mut memo)
+            } else {
+                let fun = match_rec_beta_visit(mut s,head,fs,mut memo)
+                let xs: Vec<u64> = []
+                for a in args { xs.push(match_rec_beta_visit(mut s,a,fs,mut memo)) }
+                s.terms.apps(fun,xs)
+            }
+        },
+        .Lam { name,info,ty,body } => {
+            let d = match_rec_beta_visit(mut s,ty,fs,mut memo)
+            s.terms.mk(.Lam { name,info,ty: d,body: match_rec_beta_visit(mut s,body,fs,mut memo) })
+        },
+        .Pi { name,info,ty,body } => {
+            let d = match_rec_beta_visit(mut s,ty,fs,mut memo)
+            s.terms.mk(.Pi { name,info,ty: d,body: match_rec_beta_visit(mut s,body,fs,mut memo) })
+        },
+        .Let { name,ty,value,body,nondep } => {
+            let d = match_rec_beta_visit(mut s,ty,fs,mut memo)
+            let x = match_rec_beta_visit(mut s,value,fs,mut memo)
+            s.terms.mk(.Let { name,ty: d,value: x,body: match_rec_beta_visit(mut s,body,fs,mut memo),nondep })
+        },
+        .Proj { strukt,index,value } => s.terms.mk(.Proj { strukt,index,value: match_rec_beta_visit(mut s,value,fs,mut memo) }),
+        _ => e,
+    }
+    memo.insert(e,v)
+    v
+}

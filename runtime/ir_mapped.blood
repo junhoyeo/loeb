@@ -1,0 +1,167 @@
+namespace loeb.elab
+
+// The compiled code of the imported macros. A macro can run in the middle of an elaboration, where
+// no file can be read, so every file that it can need is mapped before. A mapping costs address
+// space and no memory. The code is checked and decoded when a macro of its module first runs.
+
+/// One file, and the address of its first byte in the pointers that it saves.
+priv struct IrMapped { base: u64, data: ModuleData }
+
+pub struct IrFiles {
+    olean: str,
+    /// The IR parts in the order of their addresses, or the `.olean` file of a module without them.
+    priv parts: Vec<IrMapped> = [],
+    /// The `.olean` file of a module of Lean's string library, which exports C symbols.
+    priv library: Option<IrMapped> = .None,
+    deps: Vec<u64> = [],
+}
+
+/// `.None` when there is no such file.
+priv fn mapped_open(mut files: ModuleFiles, path: str) -> Option<IrMapped> needs { std.sys.Fs } fails { ElabError } {
+    let .Some(data) = files.find(path)? else { return .None }
+    if data.len() < 96 { fail module_bad(0) }
+    .Some(IrMapped { base:data.word(80),data: move data })
+}
+
+/// The word `i` of the object at `addr`. This reads only the list of imports, to find the files;
+/// the loader checks each file as a whole before it uses anything from it.
+priv fn mapped_word_at(parts: Vec<IrMapped>, addr: u64, i: u64) -> u64 fails { ElabError } {
+    let k = parts.len()
+    while k != 0 {
+        k -= 1
+        if addr < parts[k].base { continue }
+        let at = addr-parts[k].base
+        let end = parts[k].data.len()
+        if at%8 != 0 || at >= end || i >= (end-at)/8 { fail module_bad(addr) }
+        return parts[k].data.word(at+8*i)
+    }
+    fail module_bad(addr)
+}
+
+priv fn mapped_text(parts: Vec<IrMapped>, addr: u64) -> str fails { ElabError } {
+    let size = mapped_word_at(parts,addr,1)?
+    if size == 0 || size > 4096 { fail module_bad(addr) }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let word = 0u64
+    for j in 0..size-1 {
+        if j%8 == 0 { word = mapped_word_at(parts,addr,4+j/8)? }
+        out.push((word >> (8*(j%8))).to_u8())
+    }
+    std.text.from_utf8(out) catch { _ => fail module_bad(addr) }
+}
+
+priv fn mapped_name(parts: Vec<IrMapped>, mut ns: Names, addr: u64, depth: u64) -> u64 fails { ElabError } {
+    if addr == 1 { return 0 }
+    if depth > 64 { fail module_bad(addr) }
+    let tag = mapped_word_at(parts,addr,0)? >> 56
+    let limb = mapped_word_at(parts,addr,2)?
+    let parent = mapped_name(parts,mut ns,mapped_word_at(parts,addr,1)?,depth+1)?
+    if tag == 1 { ns.str(parent,mapped_text(parts,limb)?) }
+    else if tag == 2 { ns.num(parent,module_small(limb)?) }
+    else { fail module_bad(addr) }
+}
+
+priv fn mapped_imports(parts: Vec<IrMapped>, mut ns: Names) -> Vec<u64> fails { ElabError } {
+    let root = parts[parts.len()-1].data.word(88)
+    let list = mapped_word_at(parts,root,1)?
+    let out: Vec<u64> = []
+    for i in 0..mapped_word_at(parts,list,1)? {
+        let entry = mapped_word_at(parts,list,3+i)?
+        out.push(mapped_name(parts,mut ns,mapped_word_at(parts,entry,1)?,0)?)
+    }
+    out
+}
+
+/// Map the files of `mod` and of everything that it imports, in the order of `rt_import`. `known`
+/// has the paths that the native importer found; other modules are searched.
+pub fn rt_map(mut store: loeb.rt.IrStore, roots: Vec<str>, known: Map<u64,str>, mod: u64, mut visiting: Set<u64>) needs { std.sys.Fs } fails { ElabError } {
+    if store.visible.contains(mod) { return }
+    if !visiting.insert(mod) || visiting.len() > 512 { fail module_error("invalid IR import chain") }
+    if store.mapped.get_view(mod) is .Some(files) {
+        for dep in files.deps.clone() { rt_map(mut store,roots,known,dep,mut visiting)? }
+        let _ = store.visible.insert(mod)
+        let _ = visiting.remove(mod)
+        return
+    }
+    let olean = if known.get_cloned(mod) is .Some(path) { path } else { module_file(store.names,roots,mod)? }
+    let stem = olean[0..olean.len()-6].clone()
+    let files = IrFiles { olean:olean.clone() }
+    if mapped_open(mut store.files,"$stem.ir.sig")? is .Some(m) { files.parts.push(m) }
+    if mapped_open(mut store.files,"$stem.ir")? is .Some(m) { files.parts.push(m) }
+    let library = mapped_library(mut store.names,mod)
+    if files.parts.is_empty() || library {
+        let .Some(m) = mapped_open(mut store.files,olean)? else { fail module_error("cannot read $olean") }
+        if files.parts.is_empty() { files.parts.push(m.clone()) }
+        if library { files.library = .Some(m) }
+    }
+    files.deps = mapped_imports(files.parts,mut store.names)?
+    for dep in files.deps { rt_map(mut store,roots,known,dep,mut visiting)? }
+    store.mapped.insert(mod,move files)
+    let _ = store.visible.insert(mod)
+    let _ = visiting.remove(mod)
+}
+
+/// Some C symbols of Lean's string library are exported Lean functions.
+priv fn mapped_library(mut ns: Names, mod: u64) -> bool {
+    let lib = ns.of("Init.Data.String")
+    let n = mod
+    while n != 0 && n != lib { n = ns.parent(n) }
+    n == lib
+}
+
+/// Decode the code of `mod` and of its imports, which `rt_map` has found.
+priv fn rt_load(mut store: loeb.rt.IrStore, mod: u64) fails { ElabError } {
+    if store.loaded.contains(mod) { return }
+    let .Some(files) = store.mapped.get_cloned(mod) else { fail module_error("unmapped IR module ${store.names.show(mod)}") }
+    for dep in files.deps { rt_load(mut store,dep)? }
+    if store.tables.get_cloned(mod) is .Some(t) {
+        for (hash,p) in t.hashes {
+            let old = store.hashed.replace(hash,(t.image,p))
+            if old is .Some(loc) { store.clashes.push(loc) }
+        }
+        if t.init_part is .Some(part) { store.init_parts.push(part) }
+        for symbol in t.exports.keys_view() { store.exports.insert(symbol.clone(),t.exports.get_cloned_str(symbol) ?? 0) }
+        store.absent = Set.new()
+        store.locs = Map.new()
+        let _ = store.loaded.insert(mod)
+        return
+    }
+    let img = ModuleImage {}
+    for part in files.parts { img.add_data(part.data)? }
+    let table = rt_index(mut store,move img,mod,files.olean)?
+    if files.library is .Some(part) {
+        let olean = ModuleImage {}
+        olean.add_data(part.data)?
+        let _ = rt_builtin_entries(mut store.names,mut table.exports,mut olean)?
+        for symbol in table.exports.keys_view() { store.exports.insert(symbol.clone(),table.exports.get_cloned_str(symbol) ?? 0) }
+    }
+    store.tables.insert(mod,move table)
+}
+
+/// Forget what the names of the last file mean. Two modules that no file imports together can have a
+/// function of the same name, so a file must look up only the modules that it has mapped itself.
+pub fn rt_next_file(mut store: loeb.rt.IrStore) {
+    store.visible = Set.new()
+    store.loaded = Set.new()
+    store.hashed = Map.new()
+    store.clashes = []
+    store.index = []
+    store.locs = Map.new()
+    store.absent = Set.new()
+    store.decls = Map.new()
+    store.exports = Map.new()
+    store.init_parts = []
+    store.heap_decls = Map.new()
+}
+
+/// Make the macros of `mod` runnable. The string library comes with the first of them.
+pub fn rt_load_macros(mut store: loeb.rt.IrStore, mod: u64) fails { ElabError } {
+    if store.loaded.contains(mod) { return }
+    if store.loaded.is_empty() {
+        let visible = store.visible.items_view().to_vec()
+        for m in visible {
+            if mapped_library(mut store.names,m) { rt_load(mut store,m)? }
+        }
+    }
+    rt_load(mut store,mod)?
+}

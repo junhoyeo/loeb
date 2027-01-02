@@ -1,0 +1,140 @@
+namespace loeb.elab
+
+priv fn is_compiled_tactic(s: State,stx: u64) -> bool {
+    if s.tactics.compiled.enabled { return s.stx[stx].node is .Node {..} }
+    compiled_builtin_tactic(s.names.show(s.stx_kind(stx)))
+}
+
+/// Tactics of Lean itself that run from its compiled code. They are in no imported table.
+priv fn compiled_builtin_tactic(kind: str) -> bool {
+    match kind {
+        "Lean.Parser.Tactic.omega" | "Lean.Parser.Tactic.grind" | "Lean.Parser.Tactic.lia" | "Lean.Parser.Tactic.Conv.normCast" |
+        "Lean.Parser.Tactic.normCast0" | "Lean.Parser.Tactic.pushCast" | "Lean.modCast" => true,
+        // Macros that expand to one of these. A command is searched before its expansion.
+        "Lean.Parser.Tactic.tacticNorm_cast__" | "Lean.Parser.Tactic.tacticAssumption_mod_cast_" | "Lean.Parser.Tactic.tacticExact_mod_cast_" |
+        "Lean.Parser.Tactic.tacticApply_mod_cast_" | "Lean.Parser.Tactic.tacticRw_mod_cast___" => true,
+        _ => false,
+    }
+}
+
+pub fn run_lean_tactic(mut s: State,goal: u64,stx: u64) fails { ElabError } {
+    let pt=save(mut s)?
+    errdefer meta_rollback(mut s,pt)
+    let f = TacticFrame {goals:[goal]}
+    let rest=compiled_tactic_goals(mut s,mut f,goal,stx)?
+    if !rest.is_empty() {fail .Unsupported("compiled tactic returned remaining goals outside a tactic frame")}
+}
+
+priv fn compiled_tactic_goals(mut s:State,mut f:TacticFrame,goal:u64,stx:u64) -> Vec<u64> fails {ElabError} {
+    if !s.tactics.compiled.enabled {fail .Unsupported(s.names.show(s.stx_kind(stx)))}
+    let g = close_runtime_goal(mut s,goal)?
+    let req = dispatch_request(mut s,.Tactic,stx,g,true,0)?
+    let (proof,_,rows) = dispatch_next(mut s,move req)?
+    if rows.is_empty() {assign_runtime_goal(mut s,g,proof)?; return []}
+    runtime_residual_goals(mut s,mut f,g,proof,rows)?
+}
+
+/// Check the result in a separate kernel environment before publishing it to
+/// the tactic frame. No temporary theorem or axiom is inserted in the native state.
+priv fn compiled_kernel_check(mut s: State,mut b: Bridge,target: u64,proof: u64) fails { ElabError } {
+    let use = CommandUses {}
+    command_uses(s.terms,mut use,target)?
+    command_uses(s.terms,mut use,proof)?
+    if !use.fvars.is_empty() { fail .Unsupported("free variable in closed tactic proof") }
+    if use.nat { let _ = use.consts.insert(s.name("Nat")) }
+    if use.string { let _ = use.consts.insert(s.name("String")) }
+    for n in use.consts.items_view() {
+        if n == s.name("sorryAx") { fail .Unsupported("sorry in compiled tactic result") }
+        let .Some(id) = find_const(mut s,n)? else { fail .Unsupported("compiled tactic dependency: ${s.names.show(n)}") }
+        let visiting: Set<u64> = Set.new()
+        command_admit_tree(mut b,mut s,id,mut visiting)?
+    }
+    let l = Lowering {ranked:bridge_ranked(s.names,use.params.items_view().to_vec()),levels:Map.new(),terms:Map.new()}
+    let ty = bridge_lower(mut b,mut l,s,target)?
+    let p = bridge_lower(mut b,mut l,s,proof)?
+    let checked = try b.kernel.check(p,ty)
+    if checked is .Err(e) {fail .Kernel {name:"compiled tactic result",error:e}}
+}
+
+priv fn compiled_tactic_error(vm: loeb.rt.Vm,e: loeb.rt.RtError) -> ElabError {
+    match e {
+        .Missing {name} => .Unsupported("compiled tactic extern: $name"),
+        .Timeout => .Unsupported("compiled tactic: step limit"),
+        .Panic => .Unsupported("compiled tactic VM panic in ${vm.ir.names.show(vm.last_function)}"),
+        .Lean {value} => {
+            let msg = try { let str = vm.field(value,0)?; rt_macro_text(vm,str)? }
+            if msg is .Ok(text) { .Unsupported("compiled tactic: $text") } else { .Unsupported("compiled tactic raised a Lean exception") }
+        },
+    }
+}
+
+/// Run the caller's native goal, exporting its exact syntax (including any
+/// tactic arguments). The environment and VM belong to the same source position.
+pub fn run_lean_tactic_io(mut s: State,mut vm: loeb.rt.Vm,env: loeb.rt.Value,
+                          mut bridge: Bridge,goal: u64,stx: u64)
+    needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { ElabError } {
+    if !is_compiled_tactic(s,stx) { fail .Unsupported(s.names.show(s.stx_kind(stx))) }
+    let original = std.mem.replace(mut s.tactics.compiled,CompiledTranscript {})
+    defer s.tactics.compiled = move original
+    compiled_begin_command(mut s,1)?
+    let result = try {
+        compiled_begin_attempt(mut s,1)?
+        let first = try run_tactic(mut s,goal,stx)
+        if first is .Err(e) {
+            if !compiled_needs_service(s,e) {fail e.clone()}
+            compiled_service_request(mut s,mut vm,env,mut bridge,1)?
+            compiled_begin_attempt(mut s,1)?
+            compiled_prepare_replay(mut s,vm,1)?
+            run_tactic(mut s,goal,stx)?
+        }
+        compiled_finish_attempt(s,1)?
+    }
+    compiled_release_transcript(mut s,mut vm) ?? (fail .Unsupported("invalid compiled transcript ownership"))
+    if result is .Err(e) {fail e.clone()}
+}
+
+priv fn dispatch_vm_answer(mut s: State,mut vm: loeb.rt.Vm,env: loeb.rt.Value,
+                              req: DispatchRequest) -> (loeb.rt.Value,loeb.rt.Value,u64,loeb.rt.Value,u64,loeb.rt.Value,loeb.rt.Value,str)
+    needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { loeb.rt.RtError } {
+    let g = req.closed
+    let stx = req.syntax
+    let target = loeb.rt.expr_to_vm(mut vm,s,g.target)?
+    let source = vm.alloc(.String {text:s.parser.source.clone()})
+    let known: Map<u64,u64> = Map.new()
+    let input = rt_macro_input(mut vm,s,stx,source,mut known,0)?
+    for id in known.keys_view() { vm.dec(.Ref(id),1)? }
+    vm.dec(source,1)?
+    let flags = [loeb.rt.Value.Tagged(if h {1u64} else {0u64}) for h in g.hidden]
+    let hidden = vm.alloc(.Array {items: move flags})
+    let scope = dispatch_scope(mut vm,s,req.scope)?
+    vm.inc(env,1)?
+    let result = if req.kind==.Macro {
+        vm.dec(target,1)?; vm.dec(hidden,1)?
+        let decl = vm.lean_name(s.names,req.macro_decl)?
+        vm.call_boxed_io(vm.ir.names.of("Loeb.Runtime.runRegisteredMacro"),[env,scope,decl,input,.Tagged(0)])?
+    } else {
+        vm.call_boxed_io(vm.ir.names.of("Loeb.Runtime.runRegistered"),[env,target,hidden,scope,input,
+            .Tagged(if req.kind==.Term {1u64} else {0}),.Tagged(if req.expected {1u64} else {0}),.Tagged(0)])?
+    }
+    let pair = vm.field(result,0)?
+    if vm.tag(result)? != 0 { vm.inc(pair,1)?; vm.dec(result,1)?; fail .Lean(pair) }
+    let val = vm.field(pair,0)?
+    vm.inc(val,1)?
+    if req.kind == .Macro {
+        let next = rt_macro_nat(vm.field(pair,1)?)?
+        vm.dec(result,1)?
+        return (val,.Tagged(0),next,.Tagged(0),1,.Tagged(0),.Tagged(0),"")
+    }
+    let ty = vm.field(pair,1)?
+    let goals = vm.field(pair,2)?
+    vm.inc(goals,1)?
+    let aux = vm.field(pair,3)?
+    let index = rt_macro_nat(vm.field(pair,4)?)?
+    let levels = vm.field(pair,5)?
+    vm.inc(levels,1)?
+    let logged = rt_macro_text(vm,vm.field(pair,6)?)?
+    vm.inc(ty,1)?
+    vm.inc(aux,1)?
+    vm.dec(result,1)?
+    (val,ty,0,aux,index,goals,levels,logged)
+}

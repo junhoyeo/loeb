@@ -1,0 +1,108 @@
+namespace loeb.replay
+
+/// What the kernel said about one declaration.
+@derive(Eq)
+pub enum Verdict {
+    Accepted,
+    /// The kernel refused the declaration: Lean's kernel refuses it too.
+    Rejected { error: loeb.Error },
+    /// Löb cannot check this declaration: `what` names the reason.
+    Unsupported { what: str },
+}
+
+/// The kind of a declaration as the output names it.
+pub fn kind_of(c: loeb.elab.ConstInfo) -> str {
+    match c.kind {
+        .Axiom => "axiom",
+        .Definition { .. } => "definition",
+        .Theorem { .. } => "theorem",
+        .Opaque { .. } => "opaque",
+        .Quot => "quot",
+        .Inductive { .. } => "inductive",
+        .Constructor { .. } => "constructor",
+        .Recursor { .. } => "recursor",
+    }
+}
+
+/// A failure of the bridge. The kernel's fuel and depth limits are not a verdict, and a term
+/// that lowering cannot build is not the declaration's fault.
+pub fn classify(e: loeb.elab.ElabError) -> Verdict {
+    match e {
+        .Unsupported(what) => .Unsupported { what: what.clone() },
+        .Kernel { error: .OutOfFuel, .. } => .Unsupported { what: "kernel budget or depth exhausted" },
+        .Kernel { error: .BadTerm, .. } => .Unsupported { what: "lowering: BadTerm" },
+        .Kernel { error: .UnknownConstant, .. } => .Unsupported { what: "lowering: UnknownConstant" },
+        .Kernel { error, .. } => .Rejected { error },
+        .Message { text, pos } => .Unsupported { what: "error at $pos: $text" },
+        .Postpone | .Timeout | .Depth => .Unsupported { what: "elaborator state" },
+    }
+}
+
+/// Whether the kernel takes this constant of an import as an axiom of its type, as Lean's kernel
+/// trusts an import: a theorem or an opaque declaration, without `--deep`. One that a name which
+/// the kernel knows is made of is checked, because the kernel compares it with Lean's own.
+/// An unsafe one is always checked: a trusted axiom would be safe.
+/// The public view has an axiom for each of them, which nothing tells from a real axiom there.
+priv fn is_trusted(s: loeb.elab.State, id: u64) -> bool {
+    if s.modules.kernel_private.known.contains(id) && !(s.env.consts[id].kind is .Axiom) { return false }
+    if s.env.consts[id].safety != .Safe { return false }
+    match s.env.consts[id].kind {
+        .Theorem { .. } | .Opaque { .. } => true,
+        .Axiom => s.modules.private_root_only && !s.modules.kernel_private.originals.contains(id),
+        _ => false,
+    }
+}
+
+/// Admit one constant of the order through the bridge. `failed` says what became of the
+/// constants before it.
+priv fn admit(mut b: loeb.elab.Bridge, mut s: loeb.elab.State, g: Graph, failed: Map<u64,str>, name: u64, trusted: bool) -> Verdict {
+    if g.unreadable.get_view(name) is .Some(why) { return .Unsupported { what: why.to_owned() } }
+    if g.deps.get_view(name) is .Some(ds) {
+        for d in ds {
+            let shown = s.names.show(d)
+            if g.unreadable.get_view(d) is .Some(why) { return .Unsupported { what: "depends on $shown: $why" } }
+            if failed.get_view(d) is .Some(why) { return .Unsupported { what: "depends on $shown, which was $why" } }
+        }
+    }
+    let .Some(id) = s.env.by_name.get_cloned(name) else { return .Unsupported { what: "not decoded" } }
+    let c: loeb.elab.ConstInfo = s.env.consts[id]
+    let result = try {
+        if c.safety != .Safe { admit_unsafe(mut b, mut s, g, id)? }
+        else if c.kind is .Inductive { .. } | .Constructor { .. } | .Recursor { .. } | .Quot {
+            // The kernel makes a block, the quotient group or an inductive block with its
+            // constructors and recursors, at its first declaration.
+            let visiting: Set<u64> = Set.new()
+            loeb.elab.command_admit_tree(mut b, mut s, id, mut visiting)?
+            if !b.admitted.contains(id) { fail loeb.elab.ElabError.Unsupported("generated declaration that the kernel did not make") }
+        } else if trusted { b.admit_trusted(s, id)? } else { b.admit(s, id)? }
+    }
+    match result { .Ok(()) => .Accepted, .Err(e) => classify(e) }
+}
+
+/// Admit an `unsafe` or `partial` constant. The kernel makes a block at its first member.
+priv fn admit_unsafe(mut b: loeb.elab.Bridge, mut s: loeb.elab.State, g: Graph, id: u64) fails { loeb.elab.ElabError } {
+    if b.admitted.contains(id) { return }
+    let c: loeb.elab.ConstInfo = s.env.consts[id]
+    match c.kind {
+        .Axiom | .Opaque { .. } => b.admit_unsafe(s, id)?,
+        .Inductive { .. } => b.admit_unsafe_inductive(mut s, id)?,
+        .Definition { .. } if g.blocks.contains(c.name) => {
+            let ids: Vec<u64> = []
+            for n in g.blocks.get_cloned(c.name) ?? [] {
+                ids.push(s.env.by_name.get_cloned(n) ?? fail loeb.elab.ElabError.Unsupported("missing member of a block of definitions"))
+            }
+            b.admit_block(s, ids)?
+        },
+        _ => (),
+    }
+    if !b.admitted.contains(id) { fail loeb.elab.ElabError.Unsupported("generated declaration that the kernel did not make") }
+}
+
+/// The failures that a later constant mentions.
+pub fn failure_text(v: Verdict) -> str {
+    match v {
+        .Accepted => "",
+        .Rejected { error } => "rejected: $error",
+        .Unsupported { what } => "unsupported: $what",
+    }
+}

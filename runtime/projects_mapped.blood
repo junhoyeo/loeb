@@ -1,0 +1,328 @@
+namespace loeb.rt
+
+// Lean maps an .olean file and uses its objects where they are. The VM does the same: the id of such
+// a `Value.Ref` is not a slot but the place of the object in a region. `Vm.field`, `Vm.tag` and
+// `Vm.scalar` read constructors and arrays in the file. A string, a number or another leaf gets a
+// slot when a function first needs one, see `Vm.open` and `mapped_ready`; `Vm.peek` copies it.
+//
+// A file is not checked as a whole, because most of it is never read. Each pointer is checked when it
+// is followed: it leads to an earlier object whose size fits into the file, as in module_image.blood.
+
+/// MAPPED + (region << 32) + offset/8. The ids stay below 2^57, so that eight times an id, the
+/// address that Lean code sees, fits in 64 bits.
+priv const MAPPED: u64 = 0x100000000000000u64
+/// Set in the id of a leaf, an object that is neither a constructor nor an array.
+priv const LEAF: u64 = 0x80000000000000u64
+
+pub struct ReadRegion {
+    part: loeb.elab.ModulePart,
+    /// The regions that this one can point into, in the order of their addresses.
+    deps: Vec<u64>,
+    path: str = "",
+}
+
+@inline
+priv fn mapped_id(r: u64, at: u64) -> u64 { MAPPED + (r << 32) + at/8 }
+
+@inline
+priv fn mapped_at(id: u64) -> (u64,u64) { (((id-MAPPED) >> 32) & 0x7fffff,(id & 0xffffffff)*8) }
+
+@inline
+priv fn mapped_is_leaf(v: Value) -> bool { if v is .Ref { id } { id >= MAPPED && id < LAZY && id & LEAF != 0 } else { false } }
+
+priv fn mapped_bad(vm: Vm, r: u64, at: u64) -> RtError { .Missing { name:"malformed compacted Lean object at byte $at of ${vm.read_regions[r].path}" } }
+
+/// The value of the pointer `p`, which is in the object at byte `from` of region `r`.
+priv fn mapped_ref(vm: Vm, r: u64, from: u64, p: u64) -> Value fails { RtError } {
+    if p%2 == 1 { return .Tagged(p/2) }
+    if p >= vm.read_regions[r].part.base+from { fail mapped_bad(vm,r,from) }
+    let owner = r
+    if p < vm.read_regions[r].part.base {
+        let i = vm.read_regions[r].deps.len()
+        while true {
+            if i == 0 { fail mapped_bad(vm,r,from) }
+            i -= 1
+            owner = vm.read_regions[r].deps[i]
+            if p >= vm.read_regions[owner].part.base { break }
+        }
+    }
+    let at = p-vm.read_regions[owner].part.base
+    let Option.Some(kind) = loeb.elab.rt_object_kind(vm.read_regions[owner].part.data,at) else { fail mapped_bad(vm,r,from) }
+    let id = mapped_id(owner,at)
+    .Ref { id:if kind <= 243 || kind == 246 { id } else { id+LEAF } }
+}
+
+priv fn mapped_tag(vm: Vm, id: u64) -> u64 {
+    if id >= LAZY { return lazy_tag(id) }
+    let (r,at) = mapped_at(id)
+    vm.read_regions[r].part.data.byte(at+7).to_u64()
+}
+
+priv fn mapped_field(vm: Vm, id: u64, index: u64) -> Value fails { RtError } {
+    if id >= LAZY { return lazy_field(vm,id,index)? }
+    let (r,at) = mapped_at(id)
+    let b = vm.read_regions[r].part.data
+    let o = loeb.elab.module_words(b,at)
+    if o.head >> 56 > 243 || index >= (o.head >> 48) & 0xff { fail .Panic }
+    mapped_ref(vm,r,at,if index < o.held.to_u64() { o.w[index] } else { b.word(at+8+8*index) })?
+}
+
+priv fn mapped_scalar(vm: Vm, id: u64, word: u64, byte: u64, width: u64) -> u64 fails { RtError } {
+    if id >= LAZY { fail .Panic }
+    let (r,at) = mapped_at(id)
+    let b = vm.read_regions[r].part.data
+    let head = b.word(at)
+    if head >> 56 > 243 || word < (head >> 48) & 0xff || word > 1024 || byte > 1024 || width > 8 { fail .Panic }
+    let off = 8+8*word+byte
+    if off+width > (head >> 32) & 0xffff { fail .Panic }
+    if width != 0 && off%8+width <= 8 {
+        // Objects start at a multiple of 8 and are padded to one, so the whole word is in the file.
+        let bits = b.word(at+off-off%8) >> (8*(off%8))
+        return if width == 8 { bits } else { bits & ((1u64 << (8*width))-1) }
+    }
+    let bits: u64 = 0
+    for i in 0..width { bits |= b.byte(at+off+i).to_u64() << (8*i) }
+    bits
+}
+
+/// The number of fields of a constructor object.
+pub fn Vm.arity(vm: Vm, v: Value) -> u64 fails { RtError } {
+    let id = vm.object_id(v)?
+    let off = pool_off(id)
+    if off < vm.pool.len() { return (vm.pool[off] >> 48) & 0xff }
+    if id >= MAPPED {
+        if id >= LAZY { return if lazy_tag(id) == 1 { 3u64 } else { fail .Panic } }
+        let (r,at) = mapped_at(id)
+        if vm.read_regions[r].part.data.byte(at+7) > 243 { fail .Panic }
+        return vm.read_regions[r].part.data.byte(at+6).to_u64()
+    }
+    let .Ctor { fields, .. } = vm.heap[id].obj else { fail .Panic }
+    fields.len()
+}
+
+/// A copy of the items of an array, which stay borrowed.
+pub fn Vm.items(vm: Vm, v: Value) -> Vec<Value> fails { RtError } {
+    let id = vm.object_id(v)?
+    let aidx = arr_idx(id)
+    if aidx < vm.arrays.len() {
+        let out: Vec<Value> = Vec.with_capacity(vm.arrays[aidx].items.len())
+        for w in vm.arrays[aidx].items { out.push(aot_val(w)) }
+        return out
+    }
+    if id >= MAPPED { return mapped_items(vm,id)? }
+    let .Array { items } = vm.heap[id].obj else { fail .Panic }
+    items.clone()
+}
+
+priv fn mapped_items(vm: Vm, id: u64) -> Vec<Value> fails { RtError } {
+    if id >= LAZY { return [lazy_item(vm,id,i) for i in 0..lazy_count(vm,id)?] }
+    let n = mapped_count(vm,id)?
+    let (r,at) = mapped_at(id)
+    let words = vm.read_regions[r].part.data.copy_range(at+24,at+24+8*n)
+    let out: Vec<Value> = Vec.with_capacity(n)
+    for i in 0..n { out.push(mapped_ref(vm,r,at,std.bytes.load_u64_le(words,8*i))?) }
+    out
+}
+
+priv fn mapped_count(vm: Vm, id: u64) -> u64 fails { RtError } {
+    if id >= LAZY { return lazy_count(vm,id)? }
+    let (r,at) = mapped_at(id)
+    let b = vm.read_regions[r].part.data
+    let o = loeb.elab.module_words(b,at)
+    if o.head >> 56 != 246 { fail .Panic }
+    if o.held != 0 { o.w[0] } else { b.word(at+8) }
+}
+
+/// `i` is below `mapped_count`.
+priv fn mapped_item(vm: Vm, id: u64, i: u64) -> Value fails { RtError } {
+    if id >= LAZY { return lazy_item(vm,id,i) }
+    let (r,at) = mapped_at(id)
+    mapped_ref(vm,r,at,vm.read_regions[r].part.data.word(at+24+8*i))?
+}
+
+/// The size of an array. The array stays borrowed.
+pub fn Vm.count(vm: Vm, v: Value) -> u64 fails { RtError } {
+    let id = vm.object_id(v)?
+    let aidx = arr_idx(id)
+    if aidx < vm.arrays.len() { return vm.arrays[aidx].items.len() }
+    if id >= MAPPED { return mapped_count(vm,id)? }
+    let .Array { items } = vm.heap[id].obj else { fail .Panic }
+    items.len()
+}
+
+/// One item of an array, borrowed like the array.
+pub fn Vm.item(vm: Vm, v: Value, i: u64) -> Value fails { RtError } {
+    let id = vm.object_id(v)?
+    let aidx = arr_idx(id)
+    if aidx < vm.arrays.len() {
+        if i >= vm.arrays[aidx].items.len() { fail .Panic }
+        return aot_val(vm.arrays[aidx].items[i])
+    }
+    if id >= MAPPED {
+        if i >= mapped_count(vm,id)? { fail .Panic }
+        return mapped_item(vm,id,i)?
+    }
+    let .Array { items } = vm.heap[id].obj else { fail .Panic }
+    if i >= items.len() { fail .Panic }
+    items[i]
+}
+
+/// The scalar bytes of a constructor object across pool, mapped, lazy, and heap storage.
+pub fn Vm.ctor_scalars(vm: Vm, v: Value) -> Vec<u8> fails { RtError } {
+    let id = vm.object_id(v)?
+    let off = pool_off(id)
+    if off < vm.pool.len() { return pool_scalars_vec(vm, off)? }
+    if id >= LAZY { return [] }
+    if id >= MAPPED {
+        let (r,at) = mapped_at(id)
+        let b = vm.read_regions[r].part.data
+        return b.copy_range(at+8+8*b.byte(at+6).to_u64(),at+(b.half(at+4)&0xffff).to_u64())
+    }
+    let .Ctor { scalars, .. } = vm.heap[id].obj else { fail .Panic }
+    scalars.clone()
+}
+
+/// The slot of a heap or mapped object. A mapped object has one only after `Vm.open`;
+/// pool constructors and packed arrays never receive a heap slot.
+pub fn Vm.slot(vm: Vm, v: Value) -> u64 fails { RtError } {
+    let id = vm.object_id(v)?
+    if id < ARRAY_BASE { return id }
+    vm.opened.get_cloned(id) ?? (fail .Missing { name:"slot of a mapped object" })
+}
+
+/// The slot of a heap or mapped object; the first call for a mapped object copies it.
+/// Pool constructors and packed arrays are mutable and reused, so they are never copied into
+/// permanent `vm.heap` slots — inspect them via `Vm.tag`, `Vm.arity`, `Vm.field`, `Vm.ctor_scalars`,
+/// `Vm.count`, and `Vm.item`.
+pub fn Vm.open(mut vm: Vm, v: Value) -> u64 fails { RtError } {
+    let id = vm.object_id(v)?
+    if id < ARRAY_BASE { return id }
+    if id < MAPPED { fail .Missing { name:"slot of a pooled object" } }
+    if vm.opened.get_cloned(id) is .Some(slot) { return slot }
+    let obj = mapped_object(vm,v)?
+    let slot = mapped_slot(mut vm,move obj)
+    vm.opened.insert(id,slot)
+    slot
+}
+
+priv fn mapped_object(vm: Vm, v: Value) -> Object fails { RtError } {
+    let id = vm.object_id(v)?
+    let tag = mapped_tag(vm,id)
+    if tag == 246 { return .Array { items:mapped_items(vm,id)? } }
+    if id < LAZY && id & LEAF != 0 { return mapped_leaf(vm,mapped_at(id).0,mapped_at(id).1)? }
+    let n = vm.arity(v)?
+    let fields: Vec<Value> = Vec.with_capacity(n)
+    for i in 0..n { fields.push(mapped_field(vm,id,i)?) }
+    if id >= LAZY { return .Ctor { tag,fields:move fields,scalars:[] } }
+    let (r,at) = mapped_at(id)
+    let b = vm.read_regions[r].part.data
+    let size = (b.half(at+4) & 0xffff).to_u64()
+    .Ctor { tag,fields:move fields,scalars:b.copy_range(at+8+8*n,at+size) }
+}
+
+/// A persistent slot that does not count as an allocation of Lean's.
+priv fn mapped_slot(mut vm: Vm, move obj: Object) -> u64 {
+    vm.heap.push(Slot { rc:std.u64.MAX,obj:move obj })
+    vm.heap.len()-1
+}
+
+/// The root of region `r`.
+pub fn mapped_root(vm: Vm, r: u64) -> Value fails { RtError } { mapped_ref(vm,r,vm.read_regions[r].part.data.len(),vm.read_regions[r].part.root)? }
+
+/// A copy of an object, without a slot for it. The values in the copy stay borrowed.
+pub fn Vm.peek(vm: Vm, v: Value) -> Object fails { RtError } {
+    let id = vm.object_id(v)?
+    if id >= MAPPED { return mapped_object(vm,v)? }
+    if id < ARRAY_BASE { return vm.heap[id].obj.clone() }
+    if arr_idx(id) < vm.arrays.len() { return .Array { items:vm.items(v)? } }
+    pool_to_object(vm,pool_off(id))?
+}
+
+/// A copy of a string.
+pub fn Vm.text(vm: Vm, v: Value) -> str fails { RtError } {
+    if mapped_is_leaf(v) { let .String { text } = vm.peek(v)? else { fail .Panic }; return text.clone() }
+    extern_text(vm,v)?.to_owned()
+}
+
+/// The bytes of a mapped string or byte array: where they start and how many there are.
+priv fn leaf_span(vm: Vm, v: Value) -> (u64,u64,u64) fails { RtError } {
+    let (r,at) = mapped_at(vm.object_id(v)?)
+    let b = vm.read_regions[r].part.data
+    let head = b.word(at)
+    if head >> 56 == 249 { return (r,at+32,b.word(at+8)-1) }
+    if head >> 56 != 248 || (head >> 48) & 0xff != 1 { fail .Panic }
+    (r,at+24,b.word(at+8))
+}
+
+priv fn leaf_size(vm: Vm, v: Value) -> u64 fails { RtError } { leaf_span(vm,v)?.2 }
+
+priv fn leaf_byte(vm: Vm, v: Value, i: u64) -> u64 fails { RtError } {
+    let (r,from,n) = leaf_span(vm,v)?
+    if i >= n { fail .Panic }
+    vm.read_regions[r].part.data.byte(from+i).to_u64()
+}
+
+/// Give a slot to each leaf among the arguments of a function that is not Lean's code.
+@inline
+priv fn mapped_ready(mut vm: Vm, args: [Value]) fails { RtError } {
+    for a in args { if mapped_is_leaf(a) { let _ = vm.open(a)? } }
+}
+
+priv fn mapped_leaf(vm: Vm, r: u64, at: u64) -> Object fails { RtError } {
+    let b = vm.read_regions[r].part.data
+    let kind = b.byte(at+7)
+    let size = loeb.elab.rt_object_size(vm.read_regions[r].part,at)
+    match kind {
+        249 => {
+            let text = try { b.text(at+32,at+size-1)? } catch { _ => fail mapped_bad(vm,r,at) }
+            let chars = 0u64
+            for _ in text.chars() { chars += 1 }
+            if chars != b.word(at+24) { fail mapped_bad(vm,r,at) }
+            .String { text:move text }
+        },
+        248 => .ScalarArray { width:b.byte(at+6).to_u64(),bytes:b.copy_range(at+24,at+size) },
+        250 => {
+            let gmp = vm.read_regions[r].part.gmp
+            let h = if gmp {24u64} else {32u64}
+            let negative = if gmp { b.half(at+12).to_i32() < 0 } else { b.byte(at+8) != 0 }
+            if size < h || b.word(at+h-8) != vm.read_regions[r].part.base+at+h { fail mapped_bad(vm,r,at) }
+            let limbs = if gmp { b.half(at+8).to_u64()*2 } else { b.word(at+16) }
+            let n = (size-h)/4
+            if limbs != n { fail mapped_bad(vm,r,at) }
+            let magnitude = loeb.BigNat.zero()
+            while n != 0 {
+                n -= 1
+                magnitude = magnitude.shift_left(32).add(loeb.BigNat.from_u64(b.half(at+h+4*n).to_u64()))
+            }
+            .Big { negative,magnitude: move magnitude }
+        },
+        251 | 252 | 253 => {
+            let child = mapped_ref(vm,r,at,b.word(at+8))?
+            if kind == 251 { .Thunk { value:child,forced:true } } else if kind == 252 { .Task { result:child } } else { .Reference { value:child } }
+        },
+        _ => fail .Missing { name:"compacted promise payload" },
+    }
+}
+
+namespace loeb.elab
+
+/// The kind of the object at byte `at` when an object can be there, see `module_object_fits`.
+pub fn rt_object_kind(d: ModuleData, at: u64) -> Option<u64> {
+    if at%8 != 0 || at < 96 || at >= d.len() || d.len()-at < 8 { return .None }
+    let o = module_words(d,at)
+    let kind = o.head >> 56
+    if kind == 246 && o.held != 0 {
+        // Nearly all the other objects are constructors, which need only the first word.
+        return if o.head & 0xffffffff == 0 && (o.head >> 32) & 0xffff == 1 && o.w[0] == o.w[1] && o.w[0] <= (d.len()-at-24)/8 { .Some(kind) } else { .None }
+    }
+    if module_object_fits(d,at,o.head) { .Some(kind) } else { .None }
+}
+
+/// The size of an object that `rt_object_kind` has accepted.
+pub fn rt_object_size(part: ModulePart, at: u64) -> u64 {
+    let head = part.data.word(at)
+    let kind = head >> 56
+    if kind != 246 && kind != 248 && kind != 249 { return (head >> 32) & 0xffff }
+    let count = part.data.word(at+8)
+    if kind == 249 { 32+count } else if kind == 246 { 24+8*count } else { 24+count*((head >> 48) & 0xff) }
+}

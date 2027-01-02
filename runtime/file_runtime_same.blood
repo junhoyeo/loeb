@@ -1,0 +1,160 @@
+namespace loeb.rt
+
+// Compare a native constant with a Lean object. As in bench/elab/compare.py, metadata and binder
+// names do not count; binder annotations and the flag of `have` do. Of a theorem only the type counts:
+// nothing later in the file can see its proof. A level can be written in another way, as
+// `max (u+1) (v+1)` for `max u v + 1`: the kernel accepts one for the other everywhere.
+priv struct SameTerms { params:Vec<u64>, terms:Set<(u64,u64)> = Set.new(), levels:Set<(u64,u64)> = Set.new() }
+
+pub fn fr_same_decl(vm:Vm,s:loeb.elab.State,c:loeb.elab.ConstInfo,found:Value) -> bool fails {RtError} {
+    let k = match c.kind { .Axiom=>0u64,.Definition {..}=>1,.Theorem {..}=>2,.Opaque {..}=>3,.Quot=>4,.Inductive {..}=>5,.Constructor {..}=>6,.Recursor {..}=>7 }
+    let sf = match c.safety { .Safe=>0u64,.Unsafe=>1,.Partial=>2 }
+    if vm.field(found,0)? != .Tagged(k) || vm.field(found,1)? != .Tagged(sf) { return false }
+    let us = vm.field(found,2)?
+    for p in c.params {
+        if us == .Tagged(0) || !fr_same_name(vm,s.names,p,vm.field(us,0)?)? { return false }
+        us = vm.field(us,1)?
+    }
+    if us != .Tagged(0) { return false }
+    let seen = SameTerms {params:c.params.clone()}
+    if !fr_same(vm,s,mut seen,c.ty,vm.field(found,3)?,0)? { return false }
+    let value = vm.field(found,4)?
+    match c.kind {
+        .Theorem {..} => value != .Tagged(0),
+        .Definition {value:v,..} | .Opaque {value:v} =>
+            value != .Tagged(0) && fr_same(vm,s,mut seen,v,vm.field(value,0)?,0)?,
+        _ => value == .Tagged(0),
+    }
+}
+
+priv fn fr_same_name(vm:Vm,ns:loeb.elab.Names,name:u64,v:Value) -> bool fails {RtError} {
+    let n = name
+    let o = v
+    while n != 0 {
+        if o == .Tagged(0) { return false }
+        let tag = vm.tag(o)?
+        let limb = vm.field(o,1)?
+        match ns.node(n) {
+            .Str {parent,..} => { if tag != 1 || vm.text(limb)? != ns.last(n) { return false }; n = parent },
+            .Num {parent,value} => { if tag != 2 || limb != .Tagged(value) { return false }; n = parent },
+            .Anonymous => return false,
+        }
+        o = vm.field(o,0)?
+    }
+    o == .Tagged(0)
+}
+
+priv fn fr_same_level(vm:Vm,s:loeb.elab.State,mut seen:SameTerms,l:u64,v:Value,depth:u64) -> bool fails {RtError} {
+    if depth > 512 { fail .Timeout }
+    if v is .Ref {id} && seen.levels.contains((l,id)) { return true }
+    let tag = vm.tag(v)?
+    let same = match s.terms.level_at(l) {
+        .Zero => tag == 0,
+        .Succ {of} => tag == 1 && fr_same_level(vm,s,mut seen,of,vm.field(v,0)?,depth+1)?,
+        .Max {a,b} => tag == 2 && fr_same_level(vm,s,mut seen,a,vm.field(v,0)?,depth+1)? && fr_same_level(vm,s,mut seen,b,vm.field(v,1)?,depth+1)?,
+        .IMax {a,b} => tag == 3 && fr_same_level(vm,s,mut seen,a,vm.field(v,0)?,depth+1)? && fr_same_level(vm,s,mut seen,b,vm.field(v,1)?,depth+1)?,
+        .Param {name} => tag == 4 && fr_same_name(vm,s.names,name,vm.field(v,0)?)?,
+        .MVar {..} => false,
+    }
+    if same && v is .Ref {id} { let _ = seen.levels.insert((l,id)) }
+    same
+}
+
+priv fn fr_equal_level(vm:Vm,s:loeb.elab.State,mut seen:SameTerms,l:u64,v:Value) -> bool fails {RtError} {
+    if fr_same_level(vm,s,mut seen,l,v,0)? { return true }
+    let ls:Vec<loeb.Level> = []
+    let .Some(a) = fr_native_level(s,seen.params,mut ls,l,0)? else { return false }
+    let .Some(b) = fr_lean_level(vm,s,seen.params,mut ls,v,0)? else { return false }
+    let room = loeb.Room.new_default()
+    let eq = loeb.level_eq(mut ls,mut room,a,b)
+    !room.exhausted() && eq
+}
+
+/// A level for the kernel, where a parameter is its position in the declaration.
+priv fn fr_native_level(s:loeb.elab.State,params:Vec<u64>,mut ls:Vec<loeb.Level>,l:u64,depth:u64) -> Option<u64> fails {RtError} {
+    if depth > 512 { fail .Timeout }
+    let d = depth+1
+    match s.terms.level_at(l) {
+        .Zero => .Some(loeb.zero(mut ls)),
+        .Succ {of} => { let x = fr_native_level(s,params,mut ls,of,d)? ?? (return .None); .Some(loeb.succ(mut ls,x)) },
+        .Max {a,b} => {
+            let x = fr_native_level(s,params,mut ls,a,d)? ?? (return .None)
+            let y = fr_native_level(s,params,mut ls,b,d)? ?? (return .None)
+            .Some(loeb.raw_max(mut ls,x,y))
+        },
+        .IMax {a,b} => {
+            let x = fr_native_level(s,params,mut ls,a,d)? ?? (return .None)
+            let y = fr_native_level(s,params,mut ls,b,d)? ?? (return .None)
+            .Some(loeb.raw_imax(mut ls,x,y))
+        },
+        .Param {name} => { let i = params.find_index { p => p == name } ?? (return .None); .Some(loeb.param(mut ls,i)) },
+        .MVar {..} => .None,
+    }
+}
+
+priv fn fr_lean_level(vm:Vm,s:loeb.elab.State,params:Vec<u64>,mut ls:Vec<loeb.Level>,v:Value,depth:u64) -> Option<u64> fails {RtError} {
+    if depth > 512 { fail .Timeout }
+    let d = depth+1
+    let tag = vm.tag(v)?
+    match tag {
+        0 => .Some(loeb.zero(mut ls)),
+        1 => { let x = fr_lean_level(vm,s,params,mut ls,vm.field(v,0)?,d)? ?? (return .None); .Some(loeb.succ(mut ls,x)) },
+        2 | 3 => {
+            let x = fr_lean_level(vm,s,params,mut ls,vm.field(v,0)?,d)? ?? (return .None)
+            let y = fr_lean_level(vm,s,params,mut ls,vm.field(v,1)?,d)? ?? (return .None)
+            .Some(if tag == 2 { loeb.raw_max(mut ls,x,y) } else { loeb.raw_imax(mut ls,x,y) })
+        },
+        4 => {
+            for i in 0..params.len() { if fr_same_name(vm,s.names,params[i],vm.field(v,0)?)? { return .Some(loeb.param(mut ls,i)) } }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn fr_same(vm:Vm,s:loeb.elab.State,mut seen:SameTerms,t:u64,v:Value,depth:u64) -> bool fails {RtError} {
+    if depth > 4096 { fail .Timeout }
+    let id = vm.object_id(v)?
+    if seen.terms.contains((t,id)) { return true }
+    let tag = vm.tag(v)?
+    if tag == 10 { return fr_same(vm,s,mut seen,t,vm.field(v,1)?,depth+1)? }
+    let d = depth+1
+    let same = match s.terms.at(t) {
+        .BVar {index} => tag == 0 && vm.field(v,0)? == .Tagged(index),
+        .Sort {level} => tag == 3 && fr_equal_level(vm,s,mut seen,level,vm.field(v,0)?)?,
+        .Const {name,levels} => {
+            if tag != 4 || !fr_same_name(vm,s.names,name,vm.field(v,0)?)? { return false }
+            let us = vm.field(v,1)?
+            for l in s.terms.list_at(levels) {
+                if us == .Tagged(0) || !fr_equal_level(vm,s,mut seen,l,vm.field(us,0)?)? { return false }
+                us = vm.field(us,1)?
+            }
+            us == .Tagged(0)
+        },
+        .App {fun,arg} => tag == 5 && fr_same(vm,s,mut seen,fun,vm.field(v,0)?,d)? && fr_same(vm,s,mut seen,arg,vm.field(v,1)?,d)?,
+        .Lam {info,ty,body,..} | .Pi {info,ty,body,..} => {
+            let want = if s.terms.at(t) is .Lam {..} {6u64} else {7u64}
+            tag == want && Value.Bits(vm.scalar(v,3,8,1)?) == convert_bi(info) &&
+                fr_same(vm,s,mut seen,ty,vm.field(v,1)?,d)? && fr_same(vm,s,mut seen,body,vm.field(v,2)?,d)?
+        },
+        .Let {ty,value,body,nondep,..} =>
+            tag == 8 && (vm.scalar(v,4,8,1)? == 1) == nondep && fr_same(vm,s,mut seen,ty,vm.field(v,1)?,d)? &&
+                fr_same(vm,s,mut seen,value,vm.field(v,2)?,d)? && fr_same(vm,s,mut seen,body,vm.field(v,3)?,d)?,
+        .NatLit {id:n} => {
+            if tag != 9 { return false }
+            let lit = vm.field(v,0)?
+            vm.tag(lit)? == 0 && convert_nat_text(vm,vm.field(lit,0)?)? == s.terms.nats.keys_view()[n]
+        },
+        .StrLit {id:n} => {
+            if tag != 9 { return false }
+            let lit = vm.field(v,0)?
+            vm.tag(lit)? == 1 && vm.text(vm.field(lit,0)?)? == s.terms.strs.keys_view()[n]
+        },
+        .Proj {strukt,index,value} =>
+            tag == 11 && fr_same_name(vm,s.names,strukt,vm.field(v,0)?)? && vm.field(v,1)? == .Tagged(index) &&
+                fr_same(vm,s,mut seen,value,vm.field(v,2)?,d)?,
+        .FVar {..} | .MVar {..} => false,
+    }
+    if same { let _ = seen.terms.insert((t,id)) }
+    same
+}

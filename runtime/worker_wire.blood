@@ -1,0 +1,613 @@
+namespace loeb.elab
+
+// Little-endian binary wire codec (v1) for the OS-sandboxed native Lean tactic worker
+// (`runtime/TacticWorker.lean`). Uses DAG-shared Expr tables so large Mathlib proof terms
+// transfer in O(unique nodes) bytes, and strictly bounds every decode read.
+
+priv const WORKER_OP_BEGIN_FILE: u8 = 1
+priv const WORKER_OP_COMMIT_DIRECT: u8 = 2
+priv const WORKER_OP_COMMIT_VARS: u8 = 3
+priv const WORKER_OP_COMMIT_REPLAY: u8 = 4
+priv const WORKER_OP_RUN_REGISTERED: u8 = 5
+priv const WORKER_OP_RUN_MACRO: u8 = 6
+priv const WORKER_OP_UNDO_BEGIN: u8 = 7
+priv const WORKER_OP_UNDO_KEEP: u8 = 8
+priv const WORKER_OP_UNDO_RESTORE: u8 = 9
+priv const WORKER_OP_SHUTDOWN: u8 = 10
+
+priv const WORKER_MAX_FRAME: u64 = 268435456
+priv const WORKER_MAX_NODES: u64 = 4000000
+priv const WORKER_MAX_DEPTH: u64 = 512
+
+priv struct WireWrite { buf: Vec<u8> = [] }
+
+priv fn ww_u8(mut w: WireWrite, x: u8) { w.buf.push(x) }
+
+priv fn ww_u32(mut w: WireWrite, x: u32) {
+    w.buf.push((x & 255).to_u8())
+    w.buf.push(((x >> 8) & 255).to_u8())
+    w.buf.push(((x >> 16) & 255).to_u8())
+    w.buf.push(((x >> 24) & 255).to_u8())
+}
+
+priv fn ww_u64(mut w: WireWrite, x: u64) {
+    ww_u32(mut w, (x & 0xFFFF_FFFF).to_u32())
+    ww_u32(mut w, (x >> 32).to_u32())
+}
+
+priv fn ww_bytes(mut w: WireWrite, bs: [u8]) {
+    w.buf.reserve(bs.len())
+    for b in bs { w.buf.push(b) }
+}
+
+priv fn ww_str(mut w: WireWrite, s: str) {
+    ww_u32(mut w, s.len().to_u32())
+    for i in 0..s.len() { w.buf.push(s.byte(i)) }
+}
+
+priv fn ww_name(mut w: WireWrite, ns: Names, name: u64) {
+    let limbs: Vec<u64> = []
+    let n = name
+    while n != 0 { limbs.push(n); n = ns.parent(n) }
+    limbs.reverse()
+    ww_u32(mut w, limbs.len().to_u32())
+    for id in limbs {
+        match ns.node(id) {
+            .Str { .. } => { ww_u8(mut w, 0); ww_str(mut w, ns.last(id)) },
+            .Num { value: k, .. } => { ww_u8(mut w, 1); ww_u64(mut w, k) },
+            .Anonymous => {},
+        }
+    }
+}
+
+priv fn ww_var_name(mut w: WireWrite, prefix: str, id: u64) {
+    ww_u32(mut w, 3)
+    ww_u8(mut w, 0); ww_str(mut w, "_loeb")
+    ww_u8(mut w, 0); ww_str(mut w, prefix)
+    ww_u8(mut w, 1); ww_u64(mut w, id)
+}
+
+priv fn ww_level(mut w: WireWrite, s: State, l: u64, depth: u64) fails { ElabError } {
+    if depth > WORKER_MAX_DEPTH { fail .Unsupported("worker wire: level depth exceeded") }
+    match s.terms.level_at(l) {
+        .Zero => ww_u8(mut w, 0),
+        .Succ { of } => { ww_u8(mut w, 1); ww_level(mut w, s, of, depth + 1)? },
+        .Max { a, b } => { ww_u8(mut w, 2); ww_level(mut w, s, a, depth + 1)?; ww_level(mut w, s, b, depth + 1)? },
+        .IMax { a, b } => { ww_u8(mut w, 3); ww_level(mut w, s, a, depth + 1)?; ww_level(mut w, s, b, depth + 1)? },
+        .Param { name } => { ww_u8(mut w, 4); ww_name(mut w, s.names, name) },
+        .MVar { id } => { ww_u8(mut w, 5); ww_var_name(mut w, "uvar", id) },
+    }
+}
+
+priv fn ww_bi(info: BinderInfo) -> u8 {
+    match info { .Default => 0, .Implicit => 1, .StrictImplicit => 2, .InstImplicit => 3 }
+}
+
+priv fn ww_expr_node(s: State, mut nodes: Vec<Vec<u8>>, mut memo: Map<u64, u32>, t: u64, depth: u64) -> u32 fails { ElabError } {
+    if depth > WORKER_MAX_DEPTH { fail .Unsupported("worker wire: expr depth exceeded") }
+    if memo.get_cloned(t) is .Some(idx) { return idx }
+    let nw = WireWrite {}
+    match s.terms.at(t) {
+        .BVar { index } => { ww_u8(mut nw, 0); ww_u64(mut nw, index) },
+        .FVar { id } => { ww_u8(mut nw, 1); ww_var_name(mut nw, "fvar", id) },
+        .MVar { id } => { ww_u8(mut nw, 2); ww_var_name(mut nw, "mvar", id) },
+        .Sort { level } => { ww_u8(mut nw, 3); ww_level(mut nw, s, level, 0)? },
+        .Const { name, levels } => {
+            ww_u8(mut nw, 4)
+            ww_name(mut nw, s.names, name)
+            let us = s.terms.list_at(levels)
+            ww_u32(mut nw, us.len().to_u32())
+            for l in us { ww_level(mut nw, s, l, 0)? }
+        },
+        .App { fun, arg } => {
+            let fi = ww_expr_node(s, mut nodes, mut memo, fun, depth + 1)?
+            let ai = ww_expr_node(s, mut nodes, mut memo, arg, depth + 1)?
+            ww_u8(mut nw, 5); ww_u32(mut nw, fi); ww_u32(mut nw, ai)
+        },
+        .Lam { name, info, ty, body } => {
+            let ti = ww_expr_node(s, mut nodes, mut memo, ty, depth + 1)?
+            let bi = ww_expr_node(s, mut nodes, mut memo, body, depth + 1)?
+            ww_u8(mut nw, 6); ww_name(mut nw, s.names, name); ww_u8(mut nw, ww_bi(info)); ww_u32(mut nw, ti); ww_u32(mut nw, bi)
+        },
+        .Pi { name, info, ty, body } => {
+            let ti = ww_expr_node(s, mut nodes, mut memo, ty, depth + 1)?
+            let bi = ww_expr_node(s, mut nodes, mut memo, body, depth + 1)?
+            ww_u8(mut nw, 7); ww_name(mut nw, s.names, name); ww_u8(mut nw, ww_bi(info)); ww_u32(mut nw, ti); ww_u32(mut nw, bi)
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let ti = ww_expr_node(s, mut nodes, mut memo, ty, depth + 1)?
+            let vi = ww_expr_node(s, mut nodes, mut memo, value, depth + 1)?
+            let bi = ww_expr_node(s, mut nodes, mut memo, body, depth + 1)?
+            ww_u8(mut nw, 8); ww_name(mut nw, s.names, name); ww_u32(mut nw, ti); ww_u32(mut nw, vi); ww_u32(mut nw, bi)
+            ww_u8(mut nw, if nondep { 1 } else { 0 })
+        },
+        .NatLit { id } => { ww_u8(mut nw, 9); ww_str(mut nw, s.terms.nats.keys_view()[id]) },
+        .StrLit { id } => { ww_u8(mut nw, 10); ww_str(mut nw, s.terms.strs.keys_view()[id]) },
+        .Proj { strukt, index, value } => {
+            let si = ww_expr_node(s, mut nodes, mut memo, value, depth + 1)?
+            ww_u8(mut nw, 11); ww_name(mut nw, s.names, strukt); ww_u64(mut nw, index); ww_u32(mut nw, si)
+        },
+    }
+    let idx = nodes.len().to_u32()
+    nodes.push(move nw.buf)
+    memo.insert(t, idx)
+    idx
+}
+
+priv fn ww_expr(mut w: WireWrite, s: State, root: u64) fails { ElabError } {
+    let nodes: Vec<Vec<u8>> = []
+    let memo: Map<u64, u32> = Map.new()
+    let root_idx = ww_expr_node(s, mut nodes, mut memo, root, 0)?
+    ww_u32(mut w, nodes.len().to_u32())
+    for nb in nodes { ww_bytes(mut w, nb.view_of()) }
+    ww_u32(mut w, root_idx)
+}
+
+priv fn ww_syntax(mut w: WireWrite, s: State, id: u64, depth: u64) fails { ElabError } {
+    if depth > WORKER_MAX_DEPTH { fail .Unsupported("worker wire: syntax depth exceeded") }
+    let x = s.stx[id]
+    match x.node {
+        .Missing => ww_u8(mut w, 0),
+        .Atom(text) => {
+            ww_u8(mut w, 1)
+            ww_u64(mut w, x.start); ww_u64(mut w, x.end)
+            ww_str(mut w, text)
+        },
+        .Ident { raw, name, .. } => {
+            ww_u8(mut w, 2)
+            ww_u64(mut w, x.start); ww_u64(mut w, x.end)
+            ww_str(mut w, raw)
+            ww_name(mut w, s.names, name)
+            let refs = parser_ident_resolutions(s, id)
+            ww_u32(mut w, refs.len().to_u32())
+            for r in refs {
+                match r {
+                    .Namespace(n) => { ww_u8(mut w, 0); ww_name(mut w, s.names, n) },
+                    .Decl { name: n, fields } => {
+                        ww_u8(mut w, 1)
+                        ww_name(mut w, s.names, n)
+                        ww_u32(mut w, fields.len().to_u32())
+                        for f in fields { ww_str(mut w, f) }
+                    },
+                }
+            }
+        },
+        .Node { kind, args } => {
+            ww_u8(mut w, 3)
+            ww_u64(mut w, x.start); ww_u64(mut w, x.end)
+            ww_name(mut w, s.names, kind)
+            ww_u32(mut w, args.len().to_u32())
+            for child in args { ww_syntax(mut w, s, child, depth + 1)? }
+        },
+    }
+}
+
+priv fn ww_aux(mut w: WireWrite, s: State, a: CompiledAux) fails { ElabError } {
+    ww_name(mut w, s.names, a.info.name)
+    ww_u32(mut w, a.info.params.len().to_u32())
+    for p in a.info.params { ww_name(mut w, s.names, p) }
+    ww_expr(mut w, s, a.info.ty)?
+    ww_expr(mut w, s, a.value)?
+    ww_u64(mut w, a.cached)
+    ww_u32(mut w, a.data.len().to_u32())
+    for n in a.data { ww_u64(mut w, n) }
+}
+
+priv fn ww_scope(mut w: WireWrite, s: State, c: DispatchContext) fails { ElabError } {
+    ww_name(mut w, s.names, c.ns)
+    ww_name(mut w, s.names, c.quote)
+    // Native opens are chronological; Lean resolves newest first.
+    ww_u32(mut w, c.opens.len().to_u32())
+    let oi = c.opens.len()
+    while oi > 0 {
+        oi -= 1
+        match c.opens[oi] {
+            .Simple { ns, hiding } => {
+                ww_u8(mut w, 0)
+                ww_name(mut w, s.names, ns)
+                ww_u32(mut w, hiding.len().to_u32())
+                for h in hiding { ww_name(mut w, s.names, h) }
+            },
+            .Explicit { alias, target } => {
+                ww_u8(mut w, 1)
+                ww_name(mut w, s.names, alias)
+                ww_name(mut w, s.names, target)
+            },
+        }
+    }
+    ww_u32(mut w, c.scoped.len().to_u32())
+    for n in c.scoped { ww_name(mut w, s.names, n) }
+    ww_u32(mut w, c.options.len().to_u32())
+    for i in 0..c.options.len() {
+        ww_name(mut w, s.names, c.options.keys_view()[i])
+        ww_str(mut w, c.options.values_view()[i])
+    }
+    // Head of Lean's list is the newest universe name.
+    ww_u32(mut w, c.universes.len().to_u32())
+    let ui = c.universes.len()
+    while ui > 0 {
+        ui -= 1
+        ww_name(mut w, s.names, c.universes[ui])
+    }
+    ww_u64(mut w, c.next_scope)
+    ww_name(mut w, s.names, c.decl)
+    ww_u32(mut w, c.parents.len().to_u32())
+    for p in c.parents { ww_u64(mut w, p) }
+    ww_u64(mut w, c.aux_index)
+    ww_u64(mut w, if c.exporting { 1 } else { 0 })
+    ww_u32(mut w, c.aux.len().to_u32())
+    for a in c.aux { ww_aux(mut w, s, a)? }
+    ww_u64(mut w, if c.classical { 1 } else { 0 })
+    ww_u64(mut w, if c.lifted { 1 } else { 0 })
+}
+
+priv fn ww_decl(mut w: WireWrite, s: State, id: u64) fails { ElabError } {
+    let c = s.env.consts[id]
+    if c.safety != .Safe { fail .Unsupported("unsafe source declaration synchronization") }
+    ww_name(mut w, s.names, c.name)
+    ww_u32(mut w, c.params.len().to_u32())
+    for p in c.params { ww_name(mut w, s.names, p) }
+    ww_expr(mut w, s, c.ty)?
+    let kind: u8 = match c.kind {
+        .Axiom => 0, .Definition { .. } => 1, .Theorem { .. } => 2, .Opaque { .. } => 3,
+        _ => fail .Unsupported("unsupported direct declaration kind"),
+    }
+    ww_u8(mut w, kind)
+    match c.kind {
+        .Definition { value, .. } | .Theorem { value } | .Opaque { value } => {
+            ww_u8(mut w, 1)
+            ww_expr(mut w, s, value)?
+        },
+        _ => ww_u8(mut w, 0),
+    }
+    let height: u64 = 0
+    let hint: u64 = 0
+    if c.kind is .Definition { height: h, abbreviation, .. } {
+        height = h
+        hint = if abbreviation { 1 } else if c.opaque_hint { 2 } else { 0 }
+    }
+    ww_u64(mut w, height)
+    ww_u64(mut w, hint)
+}
+
+// ------------------------------------------------------------ reader
+
+priv struct WireRead { data: Vec<u8>, pos: u64 = 0 }
+
+priv fn wr_u8(mut r: WireRead) -> u8 fails { ElabError } {
+    if r.pos >= r.data.len() { fail .Unsupported("worker wire: unexpected EOF (u8)") }
+    let b = r.data[r.pos]
+    r.pos += 1
+    b
+}
+
+priv fn wr_u32(mut r: WireRead) -> u32 fails { ElabError } {
+    let b0 = wr_u8(mut r)?.to_u32()
+    let b1 = wr_u8(mut r)?.to_u32()
+    let b2 = wr_u8(mut r)?.to_u32()
+    let b3 = wr_u8(mut r)?.to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn wr_u64(mut r: WireRead) -> u64 fails { ElabError } {
+    let lo = wr_u32(mut r)?.to_u64()
+    let hi = wr_u32(mut r)?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn wr_str(mut r: WireRead) -> str fails { ElabError } {
+    let n = wr_u32(mut r)?.to_u64()
+    if n > WORKER_MAX_FRAME || r.pos + n > r.data.len() { fail .Unsupported("worker wire: invalid string length") }
+    let slice = r.data.slice(r.pos, r.pos + n)
+    r.pos += n
+    std.text.from_utf8(slice) catch { _ => fail .Unsupported("worker wire: invalid UTF-8") }
+}
+
+priv fn wr_name(mut r: WireRead, mut ns: Names) -> u64 fails { ElabError } {
+    let n = wr_u32(mut r)?.to_u64()
+    if n > WORKER_MAX_DEPTH { fail .Unsupported("worker wire: name depth exceeded") }
+    let acc = 0u64
+    for _ in 0..n {
+        let tag = wr_u8(mut r)?
+        if tag == 0 { acc = ns.str(acc, wr_str(mut r)?) }
+        else if tag == 1 { acc = ns.num(acc, wr_u64(mut r)?) }
+        else { fail .Unsupported("worker wire: invalid name limb tag") }
+    }
+    acc
+}
+
+priv fn wr_var_id(mut r: WireRead, prefix: str) -> u64 fails { ElabError } {
+    let n = wr_u32(mut r)?.to_u64()
+    if n != 3 { fail .Unsupported("worker wire: invalid var name") }
+    if wr_u8(mut r)? != 0 || wr_str(mut r)? != "_loeb" { fail .Unsupported("worker wire: bad var root") }
+    if wr_u8(mut r)? != 0 || wr_str(mut r)? != prefix { fail .Unsupported("worker wire: bad var prefix") }
+    if wr_u8(mut r)? != 1 { fail .Unsupported("worker wire: bad var index tag") }
+    wr_u64(mut r)?
+}
+
+priv fn wr_level(mut r: WireRead, mut names: Names, mut terms: Terms, depth: u64) -> u64 fails { ElabError } {
+    if depth > WORKER_MAX_DEPTH { fail .Unsupported("worker wire: level depth exceeded") }
+    let tag = wr_u8(mut r)?
+    let node: Level = match tag {
+        0 => .Zero,
+        1 => .Succ { of: wr_level(mut r, mut names, mut terms, depth + 1)? },
+        2 => { let a = wr_level(mut r, mut names, mut terms, depth + 1)?; let b = wr_level(mut r, mut names, mut terms, depth + 1)?; .Max { a, b } },
+        3 => { let a = wr_level(mut r, mut names, mut terms, depth + 1)?; let b = wr_level(mut r, mut names, mut terms, depth + 1)?; .IMax { a, b } },
+        4 => .Param { name: wr_name(mut r, mut names)? },
+        5 => .MVar { id: wr_var_id(mut r, "uvar")? },
+        _ => fail .Unsupported("worker wire: invalid level tag"),
+    }
+    terms.level(node)
+}
+
+priv fn wr_expr_ref(table: Vec<u64>, idx: u32) -> u64 fails { ElabError } {
+    let i = idx.to_u64()
+    if i >= table.len() { fail .Unsupported("worker wire: expr index out of bounds") }
+    table[i]
+}
+
+priv fn wr_expr(mut r: WireRead, mut names: Names, mut terms: Terms) -> u64 fails { ElabError } {
+    let count = wr_u32(mut r)?.to_u64()
+    if count == 0 || count > WORKER_MAX_NODES { fail .Unsupported("worker wire: invalid expr table size") }
+    let table: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let tag = wr_u8(mut r)?
+        let id = match tag {
+            0 => terms.mk(.BVar { index: wr_u64(mut r)? }),
+            1 => terms.mk(.FVar { id: wr_var_id(mut r, "fvar")? }),
+            2 => terms.mk(.MVar { id: wr_var_id(mut r, "mvar")? }),
+            3 => terms.mk(.Sort { level: wr_level(mut r, mut names, mut terms, 0)? }),
+            4 => {
+                let name = wr_name(mut r, mut names)?
+                let k = wr_u32(mut r)?.to_u64()
+                if k > WORKER_MAX_DEPTH { fail .Unsupported("worker wire: too many level args") }
+                let us: Vec<u64> = []
+                for _ in 0..k { us.push(wr_level(mut r, mut names, mut terms, 0)?) }
+                terms.mk(.Const { name, levels: terms.list(move us) })
+            },
+            5 => {
+                let f = wr_expr_ref(table, wr_u32(mut r)?)?
+                let a = wr_expr_ref(table, wr_u32(mut r)?)?
+                terms.mk(.App { fun: f, arg: a })
+            },
+            6 | 7 => {
+                let name = wr_name(mut r, mut names)?
+                let bi: BinderInfo = match wr_u8(mut r)? {
+                    0 => .Default, 1 => .Implicit, 2 => .StrictImplicit, 3 => .InstImplicit,
+                    _ => fail .Unsupported("worker wire: invalid binder info"),
+                }
+                let ty = wr_expr_ref(table, wr_u32(mut r)?)?
+                let body = wr_expr_ref(table, wr_u32(mut r)?)?
+                if tag == 6 { terms.mk(.Lam { name, info: bi, ty, body }) }
+                else { terms.mk(.Pi { name, info: bi, ty, body }) }
+            },
+            8 => {
+                let name = wr_name(mut r, mut names)?
+                let ty = wr_expr_ref(table, wr_u32(mut r)?)?
+                let value = wr_expr_ref(table, wr_u32(mut r)?)?
+                let body = wr_expr_ref(table, wr_u32(mut r)?)?
+                let nd = wr_u8(mut r)?
+                if nd > 1 { fail .Unsupported("worker wire: invalid nondep flag") }
+                terms.mk(.Let { name, ty, value, body, nondep: nd != 0 })
+            },
+            9 => terms.nat(wr_str(mut r)?),
+            10 => terms.string(wr_str(mut r)?),
+            11 => {
+                let strukt = wr_name(mut r, mut names)?
+                let index = wr_u64(mut r)?
+                let value = wr_expr_ref(table, wr_u32(mut r)?)?
+                terms.mk(.Proj { strukt, index, value })
+            },
+            _ => fail .Unsupported("worker wire: invalid expr tag"),
+        }
+        table.push(id)
+    }
+    let root = wr_u32(mut r)?
+    wr_expr_ref(table, root)?
+}
+
+priv fn wr_syntax(mut r: WireRead, mut s: State, depth: u64) -> u64 fails { ElabError } {
+    if depth > WORKER_MAX_DEPTH { fail .Unsupported("worker wire: syntax depth exceeded") }
+    let tag = wr_u8(mut r)?
+    match tag {
+        0 => 0,
+        1 => {
+            let a = wr_u64(mut r)?; let b = wr_u64(mut r)?
+            let text = wr_str(mut r)?
+            s.stx.push(SyntaxNode { node: .Atom(text), start: a, end: b })
+            s.stx.len() - 1
+        },
+        2 => {
+            let a = wr_u64(mut r)?; let b = wr_u64(mut r)?
+            let raw = wr_str(mut r)?
+            let n = wr_name(mut r, mut s.names)?
+            let scopes: Vec<u64> = []
+            let p = n
+            while s.names.node(p) is .Num { parent, value } { scopes.push(value); p = parent }
+            if s.names.last(p) == "_hyg" { scopes.reverse() } else { scopes.clear() }
+            let npre = wr_u32(mut r)?.to_u64()
+            if npre > WORKER_MAX_NODES { fail .Unsupported("worker wire: too many preresolved entries") }
+            let entries: Vec<ParserResolution> = []
+            for _ in 0..npre {
+                let pt = wr_u8(mut r)?
+                if pt == 0 {
+                    entries.push(.Namespace(wr_name(mut r, mut s.names)?))
+                } else if pt == 1 {
+                    let target = wr_name(mut r, mut s.names)?
+                    let nf = wr_u32(mut r)?.to_u64()
+                    if nf > WORKER_MAX_NODES { fail .Unsupported("worker wire: too many field entries") }
+                    let fields: Vec<str> = []
+                    for _ in 0..nf { fields.push(wr_str(mut r)?) }
+                    entries.push(.Decl { name: target, fields: move fields })
+                } else { fail .Unsupported("worker wire: invalid preresolved tag") }
+            }
+            s.stx.push(SyntaxNode { node: .Ident { name: n, raw, scopes: move scopes }, start: a, end: b })
+            let id = s.stx.len() - 1
+            parser_record_resolutions(mut s, id, move entries)
+            id
+        },
+        3 => {
+            let a = wr_u64(mut r)?; let b = wr_u64(mut r)?
+            let kind = wr_name(mut r, mut s.names)?
+            let argc = wr_u32(mut r)?.to_u64()
+            if argc > WORKER_MAX_NODES { fail .Unsupported("worker wire: too many syntax args") }
+            let args: Vec<u64> = []
+            for _ in 0..argc { args.push(wr_syntax(mut r, mut s, depth + 1)?) }
+            if a == 0 && b == 0 { return parser_node(mut s, kind, move args) }
+            s.stx_node(kind, move args, a, b)
+        },
+        _ => fail .Unsupported("worker wire: invalid syntax tag"),
+    }
+}
+
+priv struct WorkerAnswer {
+    term: u64 = 0,
+    ty: u64 = 0,
+    aux: Vec<CompiledAux> = [],
+    goals: Vec<RuntimeResidual> = [],
+    levels: Vec<u64> = [],
+    aux_index: u64 = 1,
+    next_scope: u64 = 0,
+    logged: str = "",
+}
+
+priv fn wr_aux(mut r: WireRead, mut s: State) -> CompiledAux fails { ElabError } {
+    let name = wr_name(mut r, mut s.names)?
+    let np = wr_u32(mut r)?.to_u64()
+    if np > WORKER_MAX_DEPTH { fail .Unsupported("worker wire: too many aux params") }
+    let params: Vec<u64> = []
+    for _ in 0..np { params.push(wr_name(mut r, mut s.names)?) }
+    let ty = wr_expr(mut r, mut s.names, mut s.terms)?
+    let value = wr_expr(mut r, mut s.names, mut s.terms)?
+    let cached = wr_u64(mut r)?
+    let nd = wr_u32(mut r)?.to_u64()
+    if nd > WORKER_MAX_NODES { fail .Unsupported("worker wire: too much aux data") }
+    let data: Vec<u64> = []
+    for _ in 0..nd { data.push(wr_u64(mut r)?) }
+    let body = if cached >= 2 { ConstKind.Definition { value, height: 0, abbreviation: true } } else { ConstKind.Theorem(value) }
+    CompiledAux { info: ConstInfo { name, params: move params, ty, kind: move body }, value, cached, data: move data }
+}
+
+priv fn wr_answer(mut r: WireRead, mut s: State) -> WorkerAnswer fails { ElabError } {
+    let term = wr_expr(mut r, mut s.names, mut s.terms)?
+    let ty = wr_expr(mut r, mut s.names, mut s.terms)?
+    let ng = wr_u32(mut r)?.to_u64()
+    if ng > 1024 { fail .Unsupported("worker wire: invalid residual goal count") }
+    let goals: Vec<RuntimeResidual> = []
+    for _ in 0..ng {
+        let pos = wr_u64(mut r)?
+        let nat = wr_u64(mut r)? != 0
+        let nl = wr_u32(mut r)?.to_u64()
+        if nl > WORKER_MAX_NODES { fail .Unsupported("worker wire: too many residual locals") }
+        let locals: Vec<u64> = []
+        for _ in 0..nl { locals.push(wr_u64(mut r)?) }
+        let nv = wr_u32(mut r)?.to_u64()
+        if nv > WORKER_MAX_NODES { fail .Unsupported("worker wire: too many residual values") }
+        let values: Vec<u64> = []
+        for _ in 0..nv { values.push(wr_expr(mut r, mut s.names, mut s.terms)?) }
+        goals.push(RuntimeResidual { position: pos, natural: nat, locals: move locals, values: move values })
+    }
+    let na = wr_u32(mut r)?.to_u64()
+    if na > WORKER_MAX_NODES { fail .Unsupported("worker wire: too many aux theorems") }
+    let aux: Vec<CompiledAux> = []
+    for _ in 0..na { aux.push(wr_aux(mut r, mut s)?) }
+    let aux_index = wr_u64(mut r)?
+    let nlv = wr_u32(mut r)?.to_u64()
+    if nlv > WORKER_MAX_DEPTH { fail .Unsupported("worker wire: too many level names") }
+    let levels: Vec<u64> = []
+    for _ in 0..nlv { levels.push(wr_name(mut r, mut s.names)?) }
+    let logged = wr_str(mut r)?
+    WorkerAnswer { term, ty, aux: move aux, goals: move goals, levels: move levels, aux_index, logged: move logged }
+}
+
+priv fn wr_macro_answer(mut r: WireRead, mut s: State) -> WorkerAnswer fails { ElabError } {
+    let has = wr_u8(mut r)?
+    let term = if has == 0 { 0u64 } else if has == 1 { wr_syntax(mut r, mut s, 0)? } else { fail .Unsupported("worker wire: invalid option tag") }
+    let next_scope = wr_u64(mut r)?
+    WorkerAnswer { term, next_scope }
+}
+
+/// Verify a `Found` returned by `COMMIT_REPLAY` matches native constant `c` (same semantics as
+/// `fr_same_decl` in `file_runtime_same.blood`, including level normalization and binder info).
+priv fn wr_check_found(mut r: WireRead, mut names: Names, mut terms: Terms, c: ConstInfo) -> bool fails { ElabError } {
+    let has = wr_u8(mut r)?
+    if has == 0 { return false }
+    if has != 1 { fail .Unsupported("worker wire: invalid found option tag") }
+    let kind = wr_u8(mut r)?.to_u64()
+    let safety = wr_u8(mut r)?.to_u64()
+    let np = wr_u32(mut r)?.to_u64()
+    if np > WORKER_MAX_DEPTH { fail .Unsupported("worker wire: too many found params") }
+    let params: Vec<u64> = []
+    for _ in 0..np { params.push(wr_name(mut r, mut names)?) }
+    let fty = wr_expr(mut r, mut names, mut terms)?
+    let has_val = wr_u8(mut r)?
+    let fval: Option<u64> = if has_val == 0 { .None } else if has_val == 1 { .Some(wr_expr(mut r, mut names, mut terms)?) } else { fail .Unsupported("worker wire: invalid found value tag") }
+    let ck = match c.kind { .Axiom=>0u64,.Definition {..}=>1,.Theorem {..}=>2,.Opaque {..}=>3,.Quot=>4,.Inductive {..}=>5,.Constructor {..}=>6,.Recursor {..}=>7 }
+    let csf = match c.safety { .Safe=>0u64,.Unsafe=>1,.Partial=>2 }
+    if kind != ck || safety != csf || params != c.params { return false }
+    let seen: Set<(u64, u64)> = Set.new()
+    if !wr_same_term(terms, c.params, c.ty, fty, mut seen, 0)? { return false }
+    match c.kind {
+        .Theorem { .. } => fval.is_some(),
+        .Definition { value: v, .. } | .Opaque { value: v } =>
+            fval is .Some(fv) && wr_same_term(terms, c.params, v, fv, mut seen, 0)?,
+        _ => fval.is_none(),
+    }
+}
+
+priv fn wr_same_level(terms: Terms, params: Vec<u64>, a: u64, b: u64) -> bool fails { ElabError } {
+    if a == b { return true }
+    let ls: Vec<loeb.Level> = []
+    let .Some(la) = wr_kernel_level(terms, params, mut ls, a, 0)? else { return false }
+    let .Some(lb) = wr_kernel_level(terms, params, mut ls, b, 0)? else { return false }
+    let room = loeb.Room.new_default()
+    let eq = loeb.level_eq(mut ls, mut room, la, lb)
+    !room.exhausted() && eq
+}
+
+priv fn wr_kernel_level(terms: Terms, params: Vec<u64>, mut ls: Vec<loeb.Level>, l: u64, d: u64) -> Option<u64> fails { ElabError } {
+    if d > WORKER_MAX_DEPTH { fail .Unsupported("worker wire: level compare depth") }
+    match terms.level_at(l) {
+        .Zero => .Some(loeb.zero(mut ls)),
+        .Succ { of } => { let x = wr_kernel_level(terms, params, mut ls, of, d + 1)? ?? (return .None); .Some(loeb.succ(mut ls, x)) },
+        .Max { a, b } => {
+            let x = wr_kernel_level(terms, params, mut ls, a, d + 1)? ?? (return .None)
+            let y = wr_kernel_level(terms, params, mut ls, b, d + 1)? ?? (return .None)
+            .Some(loeb.raw_max(mut ls, x, y))
+        },
+        .IMax { a, b } => {
+            let x = wr_kernel_level(terms, params, mut ls, a, d + 1)? ?? (return .None)
+            let y = wr_kernel_level(terms, params, mut ls, b, d + 1)? ?? (return .None)
+            .Some(loeb.raw_imax(mut ls, x, y))
+        },
+        .Param { name } => { let i = params.find_index { p => p == name } ?? (return .None); .Some(loeb.param(mut ls, i)) },
+        .MVar { .. } => .None,
+    }
+}
+
+priv fn wr_same_term(terms: Terms, params: Vec<u64>, a: u64, b: u64, mut seen: Set<(u64, u64)>, d: u64) -> bool fails { ElabError } {
+    if a == b { return true }
+    if d > 4096 { fail .Unsupported("worker wire: term compare depth") }
+    if !seen.insert((a, b)) { return true }
+    match (terms.at(a), terms.at(b)) {
+        (.Sort { level: la }, .Sort { level: lb }) => wr_same_level(terms, params, la, lb)?,
+        (.Const { name: na, levels: la }, .Const { name: nb, levels: lb }) => {
+            if na != nb { return false }
+            let ua = terms.list_at(la); let ub = terms.list_at(lb)
+            if ua.len() != ub.len() { return false }
+            for i in 0..ua.len() { if !wr_same_level(terms, params, ua[i], ub[i])? { return false } }
+            true
+        },
+        (.App { fun: fa, arg: aa }, .App { fun: fb, arg: ab }) =>
+            wr_same_term(terms, params, fa, fb, mut seen, d + 1)? && wr_same_term(terms, params, aa, ab, mut seen, d + 1)?,
+        (.Lam { info: ia, ty: ta, body: ba, .. }, .Lam { info: ib, ty: tb, body: bb, .. }) =>
+            ia == ib && wr_same_term(terms, params, ta, tb, mut seen, d + 1)? && wr_same_term(terms, params, ba, bb, mut seen, d + 1)?,
+        (.Pi { info: ia, ty: ta, body: ba, .. }, .Pi { info: ib, ty: tb, body: bb, .. }) =>
+            ia == ib && wr_same_term(terms, params, ta, tb, mut seen, d + 1)? && wr_same_term(terms, params, ba, bb, mut seen, d + 1)?,
+        (.Let { ty: ta, value: va, body: ba, nondep: na, .. }, .Let { ty: tb, value: vb, body: bb, nondep: nb, .. }) =>
+            na == nb && wr_same_term(terms, params, ta, tb, mut seen, d + 1)? && wr_same_term(terms, params, va, vb, mut seen, d + 1)? && wr_same_term(terms, params, ba, bb, mut seen, d + 1)?,
+        (.Proj { strukt: sa, index: ia, value: va }, .Proj { strukt: sb, index: ib, value: vb }) =>
+            sa == sb && ia == ib && wr_same_term(terms, params, va, vb, mut seen, d + 1)?,
+        _ => false,
+    }
+}

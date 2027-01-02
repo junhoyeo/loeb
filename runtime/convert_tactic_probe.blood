@@ -1,0 +1,111 @@
+namespace loeb.rt_probe
+
+/// Probe driver: the native environment and interpreted environment have the
+/// same sole import (Init) and no source declarations.
+pub fn tactic_probe(search: str, action: str)
+    needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { loeb.elab.ElabError } {
+    if action != "omega" && action != "grind" && action != "constructor" { fail .Unsupported("unknown compiled tactic probe") }
+    let vm = loeb.rt.Vm {}
+    vm.fuel = 1000000000
+    let roots = search.split(":")
+    let env = try {
+        vm.import_ir(roots,"TacticAdapter")?
+        vm.initialize()?
+        setup_roots(mut vm,search)?
+        let io = vm.call_boxed_io(vm.ir.names.of("Loeb.Runtime.importForProbe"),[.Tagged(0)])?
+        if vm.tag(io)? != 0 { fail loeb.rt.RtError.Lean {value:vm.field(io,0)?} }
+        let e = vm.field(io,0)?
+        vm.inc(e,1)?
+        vm.dec(io,1)?
+        e
+    } catch {
+        loeb.rt.RtError.Missing {name} => fail loeb.elab.ElabError.Unsupported("compiled environment: $name"),
+        loeb.rt.RtError.Timeout => fail loeb.elab.ElabError.Timeout,
+        _ => fail loeb.elab.ElabError.Unsupported("compiled environment failed"),
+    }
+    let s = loeb.elab.State.new()
+    s.fuel = 1000000
+    let init = s.name("Init")
+    loeb.elab.import_module(mut s,roots,init)?
+    s.parser.prepare_runtime = false
+    loeb.elab.parser_prepare_imports(mut s)?
+    let source = if action == "omega" {"example (n : Nat) : n ≤ n.succ := by omega"} else if action=="constructor" {"example (P : Prop) (h : P) : P ∧ P := by constructor"} else {"example (P : Prop) (h : P) : P := by grind"}
+    s.parser.source = source.clone()
+    let .Some((cmd,end)) = loeb.elab.parse_command(mut s,source,0)? else { fail .Unsupported("parse compiled tactic") }
+    if end != source.len() {fail .Unsupported("trailing tactic syntax")}
+    let kind = s.name("Lean.Parser.Tactic.$action")
+    let nodes: Vec<u64> = [cmd]
+    let syntax = 0u64
+    while !nodes.is_empty() {
+        let x = nodes.pop() ?? (fail loeb.elab.ElabError.Unsupported("empty syntax"))
+        if s.stx_kind(x) == kind { syntax = x; break }
+        if s.stx[x].node is .Node { args,.. } {nodes.append_copy(args)}
+    }
+    if syntax == 0 {fail .Unsupported("native tactic node not found")}
+    let target = loeb.elab.compiled_probe_header(mut s,cmd)?
+    let hole = loeb.elab.mk_mvar(mut s,target,.SyntheticOpaque,0)?
+    let b = loeb.elab.Bridge.new(1000000)
+    if action=="constructor" {loeb.elab.check_compiled_subgoals(mut s,mut vm,env,mut b,hole,syntax)?}
+    else {loeb.elab.run_lean_tactic_io(mut s,mut vm,env,mut b,hole,syntax)?}
+    let .MVar {id} = s.terms.at(hole) else {fail .Unsupported("invalid goal")}
+    if s.mvars[id].value.is_none() {fail .Unsupported("unassigned goal")}
+    std.sys.Stdio.eprintln("$action: native goal assigned, closed proof kernel-checked; ${vm.steps} dispatches")
+}
+
+namespace loeb.convert_tactic_check
+
+pub fn main() -> u8 {
+    provide {std.sys.Host,std.os.Libc,loeb.rt.ThreadId} {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let r = try loeb.rt_probe.tactic_probe(args[0],args[1])
+        match move r {
+            .Ok(_) => 0,
+            .Err(e) => {
+                let msg = match e {
+                    .Unsupported(reason) => reason.clone(), .Message {text,..} => text.clone(),
+                    .Kernel {error,..} => "kernel: $error", .Timeout => "timeout", .Depth => "recursion depth", .Postpone => "postponed",
+                }
+                std.sys.Stdio.eprintln("$msg")
+                1
+            },
+        }
+    }
+}
+
+namespace loeb.elab
+
+/// Prepare the same binder and result-type syntax used by the native example
+/// command. Keep its introduced locals alive for the tactic goal.
+pub fn compiled_probe_header(mut s: State,cmd: u64) -> u64 fails { ElabError } {
+    let decl = s.stx_arg(cmd,1)
+    if s.names.show(s.stx_kind(decl)) != "Lean.Parser.Command.example" {fail .Unsupported("expected an example declaration")}
+    let sig = s.stx_arg(decl,1)
+    let binders = command_args(s,s.stx_arg(sig,0))
+    let annotation = s.stx_arg(sig,1)
+    if s.names.show(s.stx_kind(sig)) == "Lean.Parser.Command.optDeclSig" {annotation = s.stx_arg(annotation,0)}
+    let (_,ty) = elab_term_header(mut s,binders,s.stx_arg(annotation,1),false)?
+    let .Some(target) = ty else {fail .Unsupported("expected an example result type")}
+    instantiate_mvars(mut s,target)?
+}
+
+priv fn check_compiled_subgoals(mut s: State,mut vm:loeb.rt.Vm,env:loeb.rt.Value,mut bridge:Bridge,goal:u64,stx:u64)
+    needs {std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId} fails {ElabError} {
+    let g=close_runtime_goal(mut s,goal)?
+    compiled_begin_command(mut s,1)?
+    compiled_begin_attempt(mut s,1)?
+    let f=TacticFrame {goals:[goal]}
+    let .Err(e)=try compiled_tactic_goals(mut s,mut f,goal,stx) else {fail .Unsupported("expected compiled request")}
+    if !compiled_needs_service(s,e) {fail e.clone()}
+    compiled_service_request(mut s,mut vm,env,mut bridge,1)?
+    compiled_begin_attempt(mut s,1)?
+    compiled_prepare_replay(mut s,vm,1)?
+    let rest=compiled_tactic_goals(mut s,mut f,goal,stx)?
+    if rest.len()!=2 || rest[0]==rest[1] {fail .Unsupported("constructor did not return two independent goals")}
+    let .Some(h)=g.args.get_cloned(g.args.len()-1) else {fail .Unsupported("missing hypothesis")}
+    for m in rest {if !assign(mut s,m,h)? {fail .Unsupported("could not close a returned goal")}}
+    let proof=mk_lambda(mut s,g.args,instantiate_mvars(mut s,goal)?)?
+    compiled_kernel_check(mut s,mut bridge,g.target,proof)?
+    compiled_finish_attempt(s,1)?
+    compiled_release_transcript(mut s,mut vm) ?? (fail .Unsupported("invalid retained answer"))
+}

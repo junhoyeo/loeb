@@ -1,0 +1,219 @@
+namespace loeb.elab
+
+// Lean.Elab.Command, elabCtors: the constructors of `inductive`, and the promotion of fixed
+// indices to parameters.
+
+priv fn induct_source_ctors(mut s: State, v: InductView, family: u64, families: Vec<u64>, ps: Vec<u64>, indexed: bool, header: u64)
+    -> Vec<InductCtor> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let cs: Vec<InductCtor> = []
+    for c in term_children(s, s.stx_arg(v.decl, 4)) {
+        s.ctx = ctx
+        let mods = s.stx_arg(c, 2)
+        induct_modifiers(s, mods, true, true)?
+        let hidden = term_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 2), 0), 0)) == "private"
+        let guarded = command_present(s, s.stx_arg(mods, 3))
+        if v.hidden && (hidden || guarded) { fail command_fail(s, c, "a constructor of a private type cannot be private or protected") }
+        let name = s.names.append(v.name, term_id(s, s.stx_arg(c, 3))?)
+        if hidden { name = command_private_name(mut s, name) }
+        command_check_new(mut s, name, c)?
+        if guarded { let _ = s.env.protected.insert(name) }
+        let sig = s.stx_arg(c, 4)
+        let changes: Map<u64, BinderInfo> = Map.new()
+        let binders = induct_binder_syntax(mut s, term_children(s, s.stx_arg(sig, 0)), ps, mut changes)?
+        let ann = induct_sig_type(s, sig)
+        if ann == 0 && indexed { fail command_fail(s, c, "missing resulting type for a constructor of an inductive family") }
+        s.inductives.families = families.clone()
+        s.inductives.params = ps.clone()
+        let (xs, result) = {
+            defer { s.inductives.families.clear(); s.inductives.params.clear() }
+            elab_term_header(mut s, binders, ann, s.terms_elab.auto_bound_levels)?
+        }
+        let ty = if result is .Some(t) { instantiate_mvars(mut s, t)? } else { s.terms.apps(family, ps) }
+        if result.is_some() {
+            let inner = s.ctx
+            let fields: Vec<u64> = []
+            if s.terms.head(induct_telescope(mut s, ty, mut fields)?) != family { fail command_fail(s, c, "unexpected resulting type for constructor") }
+            s.ctx = inner
+        }
+        // What the result leaves open becomes a parameter, as for `nil : Palindrome []`.
+        let all: Vec<u64> = []
+        let seen: Set<u64> = Set.new()
+        for x in xs { if s.terms.at(x) is .MVar(_) { let _ = seen.insert(x) } }
+        term_auto_dependencies(mut s, ty, mut all, mut seen)?
+        all.append_copy(xs)
+        let t = induct_reorder(mut s, mk_pi(mut s, all, ty)?, header)?
+        cs.push(InductCtor { name, ty: induct_overrides(mut s.terms, induct_bind_ctor(mut s, ps, t)?, ps.len(), changes) })
+    }
+    cs
+}
+
+/// What the elaborator of a structure or an inductive type does with the type of a field or a
+/// constructor before its automatic implicit variables become binders.
+priv fn induct_header_result(mut s: State, t: u64, start: u64) -> u64 fails { ElabError } {
+    induct_solve_parents(mut s, t, start)?
+    if s.inductives.families.is_empty() { return t }
+    term_synthesis_loop(mut s, start, false, false)?
+    let families = s.inductives.families.clone()
+    let params = s.inductives.params.clone()
+    let ty = induct_param_occs(mut s, instantiate_mvars(mut s, t)?, families, params, 0)?
+    instantiate_mvars(mut s, ty)?
+}
+
+/// checkParamOccs: an occurrence of the type has the parameters of the header, up to conversion.
+priv fn induct_param_occs(mut s: State, t: u64, families: Vec<u64>, ps: Vec<u64>, ref: u64) -> u64 fails { ElabError } {
+    if ps.is_empty() || s.terms.abstract_over(t, families) == t { return t }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let h = s.terms.head(t)
+    if families.contains(h) {
+        let args = s.terms.args(t)
+        for i in 0..std.num.min(args.len(), ps.len()) {
+            if args[i] != ps[i] && !is_def_eq(mut s, ps[i], args[i], .SemiReducible)? { fail command_fail(s, ref, "mismatched inductive type parameter") }
+            args[i] = ps[i]
+        }
+        if args.len() < ps.len() { fail command_fail(s, ref, "missing parameter in an occurrence of the inductive type") }
+        return s.terms.apps(h, args)
+    }
+    match s.terms.at(t) {
+        .App { .. } => {
+            let f = induct_param_occs(mut s, h, families, ps, ref)?
+            let args = s.terms.args(t)
+            for a in mut args { a = induct_param_occs(mut s, a, families, ps, ref)? }
+            s.terms.apps(f, args)
+        },
+        .Pi { name, info, ty, body } | .Lam { name, info, ty, body } => {
+            let d = induct_param_occs(mut s, ty, families, ps, ref)?
+            let x = induct_local(mut s, name, d, info)
+            let b = s.terms.abstract_over(induct_param_occs(mut s, s.terms.instantiate(body, [x]), families, ps, ref)?, [x])
+            if s.terms.at(t) is .Pi { .. } { s.terms.mk(.Pi { name, info, ty: d, body: b }) } else { s.terms.mk(.Lam { name, info, ty: d, body: b }) }
+        },
+        .Let { name, ty, value, body, nondep } => {
+            let d = induct_param_occs(mut s, ty, families, ps, ref)?
+            let v = induct_param_occs(mut s, value, families, ps, ref)?
+            let x = s.push_local(LocalDecl { name, info: .Default, ty: d, value: .Some(v), nondep })
+            let b = s.terms.abstract_over(induct_param_occs(mut s, s.terms.instantiate(body, [x]), families, ps, ref)?, [x])
+            s.terms.mk(.Let { name, ty: d, value: v, body: b, nondep })
+        },
+        .Proj { strukt, index, value } => {
+            let v = induct_param_occs(mut s, value, families, ps, ref)?
+            s.terms.mk(.Proj { strukt, index, value: v })
+        },
+        _ => t,
+    }
+}
+
+priv fn induct_macro_scoped(ns: Names, n: u64) -> bool {
+    let p = n
+    while p != 0 {
+        if ns.last(p) == "_@" { return true }
+        p = ns.parent(p)
+    }
+    n == 0
+}
+
+/// reorderCtorArgs: a prefix of the arguments of the result that are automatic implicit
+/// variables moves to the front, so that they can become parameters.
+priv fn induct_reorder(mut s: State, t: u64, header: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let xs: Vec<u64> = []
+    let result = induct_telescope(mut s, t, mut xs)?
+    let first: Vec<u64> = []
+    for b in s.terms.args(result) {
+        if !xs.contains(b) { break }
+        let d = induct_decl(s, b)?
+        let ty = instantiate_mvars(mut s, d.ty)?
+        if d.info == .Default || !induct_macro_scoped(s.names, d.name) || s.terms.abstract_over(ty, xs) != ty { break }
+        first.push(b)
+        xs.retain { x => x != b }
+    }
+    if first.is_empty() { return t }
+    let count = first.len()
+    first.append_copy(xs)
+    induct_rename_binders(mut s, mk_pi(mut s, first, result)?, instantiate_mvars(mut s, header)?, count)
+}
+
+priv fn induct_rename_binders(mut s: State, t: u64, names: u64, count: u64) -> u64 {
+    if count == 0 { return t }
+    let .Pi { name, info, ty, body } = s.terms.at(t) else { return t }
+    let .Pi { name: other, body: rest, .. } = s.terms.at(names) else { return t }
+    let b = induct_rename_binders(mut s, body, rest, count - 1)
+    s.terms.mk(.Pi { name: if induct_macro_scoped(s.names, name) { other } else { name }, info, ty, body: b })
+}
+
+// ------------------------------------------------------------ fixed indices
+
+/// computeFixedIndexBitMask, for the arguments after the parameters `ps`.
+priv fn induct_fixed_mask(mut s: State, spec: InductSpec, ps: Vec<u64>, families: Vec<u64>) -> Vec<bool> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let js: Vec<u64> = []
+    let _ = induct_telescope(mut s, induct_apply_pi(mut s.terms, spec.ty, ps)?, mut js)?
+    let mask = Vec.filled(js.len(), true)
+    for c in spec.ctors {
+        s.ctx = ctx
+        let xs: Vec<u64> = []
+        let args = s.terms.args(induct_telescope(mut s, induct_apply_pi(mut s.terms, c.ty, ps)?, mut xs)?)
+        for i in 0..mask.len() {
+            let at = ps.len() + i
+            if i >= xs.len() || at >= args.len() || args[at] != xs[i] { mask[i] = false }
+        }
+        for x in xs {
+            let ty = instantiate_mvars(mut s, induct_decl(s, x)?.ty)?
+            induct_mask_uses(s.terms, ty, families, args, ps.len(), mut mask)
+        }
+    }
+    mask
+}
+
+priv fn induct_mask_uses(ts: Terms, t: u64, families: Vec<u64>, args: Vec<u64>, np: u64, mut mask: Vec<bool>) {
+    if !ts.facts_of(t).fvar { return }
+    if families.contains(ts.head(t)) {
+        let own = ts.args(t)
+        for i in 0..mask.len() {
+            let at = np + i
+            if at >= own.len() || at >= args.len() || own[at] != args[at] { mask[i] = false }
+        }
+        return
+    }
+    match ts.at(t) {
+        .App { fun, arg } => { induct_mask_uses(ts, fun, families, args, np, mut mask); induct_mask_uses(ts, arg, families, args, np, mut mask) },
+        .Pi { ty, body, .. } | .Lam { ty, body, .. } => {
+            induct_mask_uses(ts, ty, families, args, np, mut mask)
+            induct_mask_uses(ts, body, families, args, np, mut mask)
+        },
+        .Let { ty, value, body, .. } => {
+            for x in [ty, value, body] { induct_mask_uses(ts, x, families, args, np, mut mask) }
+        },
+        .Proj { value, .. } => induct_mask_uses(ts, value, families, args, np, mut mask),
+        _ => {},
+    }
+}
+
+/// fixedIndicesToParams: how many indices become parameters.
+priv fn induct_fixed_indices(mut s: State, specs: Vec<InductSpec>, ps: Vec<u64>, families: Vec<u64>) -> u64 fails { ElabError } {
+    if (s.scope.options.get_cloned(s.name("inductive.autoPromoteIndices")) ?? "true") == "false" { return 0 }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let masks: Vec<Vec<bool>> = []
+    for spec in specs { masks.push(induct_fixed_mask(mut s, spec, ps, families)?) }
+    let types: Vec<u64> = []
+    for spec in specs { types.push(induct_apply_pi(mut s.terms, spec.ty, ps)?) }
+    for spec in specs { for c in spec.ctors { types.push(induct_apply_pi(mut s.terms, c.ty, ps)?) } }
+    let n: u64 = 0
+    while (masks.all { m => n < m.len() && m[n] }) {
+        let .Pi { name, info, ty: dom, .. } = s.terms.at(whnf(mut s, types[0], .SemiReducible)?) else { break }
+        let x = induct_local(mut s, name, dom, info)
+        let next: Vec<u64> = []
+        for t in types {
+            let .Pi { ty, body, .. } = s.terms.at(whnf(mut s, t, .SemiReducible)?) else { return n }
+            if ty != dom && !is_def_eq(mut s, ty, dom, .SemiReducible)? { return n }
+            next.push(s.terms.instantiate(body, [x]))
+        }
+        types = move next
+        n += 1
+    }
+    n
+}

@@ -1,0 +1,234 @@
+namespace loeb.elab
+
+/// The unexpanded attrInstance is kept even when a consumer has no implementation.
+priv fn command_attr_name(s: State, entry: u64) -> str {
+    let a = command_attr_word(s,s.stx_arg(entry,1))
+    if s.stx[a].node is .Ident { name,.. } { s.names.show(term_erase_scopes(s.names, name)) } else { command_atom(s,a) }
+}
+
+/// The first word of an attribute, which can be in a syntax category of its own, as in `stacks 09I3`.
+priv fn command_attr_word(s: State, attr: u64) -> u64 {
+    let a = s.stx_arg(attr,0)
+    while s.stx[a].node is .Node { .. } && s.stx_arg(a,0) != 0 { a = s.stx_arg(a,0) }
+    a
+}
+
+/// Mathlib's links to other databases, Mathlib/Tactic/CrossRefAttribute.lean. They only extend the documentation.
+priv fn command_cross_ref_attr(n: str) -> bool {
+    match n { "dlmf" | "kerodon" | "lmfdb" | "pibase" | "stacks" | "wikidata" => true, _ => false }
+}
+
+priv fn command_metadata_attr(n: str) -> bool {
+    match n {
+        "tagged_return" | "suggest_for" | "grind" | "grind!" | "grind?" | "grind!?" |
+        "compactness" | "compactness!" | "compactness?" | "compactness!?" |
+        "closedness" | "closedness!" | "closedness?" | "closedness!?" |
+        "aesop" | "gcongr" | "push" | "deprecated" | "nolint" |
+        "bound" | "bound_forward" | "continuity" | "measurability" | "mono" | "pp_nodot" | "pp_with_univ" |
+        "mfld_simps" | "nontriviality" | "congr" | "refl" | "trans" | "symm" |
+        "fun_prop" | "cbv_eval" | "norm_cast" | "notation_class" | "eqns" |
+        "builtin_init" | "init" | "builtin_doc" | "builtin_command_elab" | "command_elab" => true,
+        _ => command_cross_ref_attr(n) || command_printer_attr(n),
+    }
+}
+
+/// An attribute of `register_simp_attr`, which declares a parser `Parser.Attr.NAME` for it.
+priv fn command_simp_set(s: State, a: u64) -> bool {
+    let kind = term_kind(s,a)
+    kind.starts_with("Parser.Attr.") && kind == "Parser.Attr.${command_atom(s,s.stx_arg(a,0))}" &&
+        command_args(s,a).len() == 4 && (kind != "Parser.Attr.simp")
+}
+
+/// The entries of a simp set or of `cbv` are in the syntax of the attribute. Lean also adds
+/// lemmas for a statement that it has to rewrite first, and for the equations of a definition.
+priv fn command_entry_lemmas(mut s: State, n: u64, attr: str, raw: u64) fails { ElabError } {
+    let a = s.stx_arg(raw,1)
+    if attr == "congr" { let _ = own_congr_rule(mut s,n,raw)?; return }
+    if attr == "eqns" { eqns_attribute(mut s,n,a)?; return }
+    if command_is_grind_attr(attr) { command_grind_equations(mut s,n,a)?; return }
+    if attr == "norm_cast" { command_norm_cast(mut s,n,a)?; return }
+    if attr == "cbv_eval" {
+        if command_present(s,s.stx_arg(a,1)) { command_missing(mut s,n,attr,.None)? }
+        return
+    }
+    if attr == "notation_class" { simps_notation_class(mut s,n,a)?; return }
+    if attr == "push" { push_attribute(mut s,n,a)?; return }
+    if !command_simp_set(s,a) { return }
+    let .Some(id) = find_const(mut s,n)? else { fail .Message { text: "unknown declaration", pos: s.stx[raw].start } }
+    let ty = s.env.consts[id].ty
+    if term_type_level(mut s,ty)? != 0 {
+        if !(s.env.consts[id].kind is .Definition { .. }) {
+            fail .Message { text: "invalid simp theorem `${s.names.show(n)}`, expected a proposition or definition", pos: s.stx[raw].start }
+        }
+        command_missing(mut s,n,attr,.None)?
+        return
+    }
+    let inv = command_present(s,s.stx_arg(a,2))
+    // The set itself is not read natively; its lemmas are declarations of the file.
+    let _ = command_simp_lemmas(mut s,n,inv)?
+}
+
+/// Extension.addGrindEqAttr and addDeclToUnfold: `grind` reads a definition through its equations.
+priv fn command_grind_equations(mut s: State, n: u64, a: u64) fails { ElabError } {
+    let kind = term_kind(s,s.stx_arg(s.stx_arg(s.stx_arg(a,1),0),0))
+    match kind {
+        "" | "Lean.Parser.Attr.grindEq" | "Lean.Parser.Attr.grindEqRhs" | "Lean.Parser.Attr.grindEqBoth" | "Lean.Parser.Attr.grindEqBwd" |
+        "Lean.Parser.Attr.grindBwd" | "Lean.Parser.Attr.grindFwd" | "Lean.Parser.Attr.grindRL" | "Lean.Parser.Attr.grindLR" |
+        "Lean.Parser.Attr.grindDef" => for eqn in tactic_declare_equations(mut s,n,"grind")? { command_grind_pattern(mut s,eqn)? },
+        "Lean.Parser.Attr.grindUnfold" => { let _ = tactic_declare_equations(mut s,n,"grind")? },
+        _ => {},
+    }
+}
+
+/// preprocessPattern: the simplifier normalizes the left side of the equation, and so realizes the
+/// congruence theorems of its functions on the main branch.
+priv fn command_grind_pattern(mut s: State, eqn: u64) fails { ElabError } {
+    let .Some(id) = find_const(mut s,eqn)? else { return }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    s.ctx = 0
+    let (_,body) = command_simp_telescope(mut s,s.env.consts[id].ty)?
+    let .Some(sides) = tactic_app_of(mut s,body,"Eq",3) else { return }
+    let todo: Vec<u64> = [sides[1]]
+    while !todo.is_empty() {
+        let t = todo.pop() ?? break
+        let args = s.terms.args(t)
+        let f = s.terms.head(t)
+        if args.is_empty() || !(s.terms.at(f) is .Const { .. }) { continue }
+        let thm = try { tactic_simp_congr_theorem(mut s,f)? } catch { ElabError.Unsupported(_) => return, _ => ? }
+        for i in 0..args.len() {
+            if thm is .None || thm is .Some(c) && i < c.kinds.len() && c.kinds[i] == tactic_kind_eq() { todo.push(args[i]) }
+        }
+    }
+}
+
+priv fn command_generating_attr(n: str) -> bool {
+    match n { "elementwise" | "map" | "mk_iff" | "to_additive" | "to_additive_do_translate" | "to_additive_dont_translate" | "to_dual" | "to_dual_do_translate" | "to_dual_dont_translate" | "to_fun" | "reassoc" | "simps" | "simps!" | "simps?" | "simps!?" | "simps?!" | "ext" => true, _ => false }
+}
+
+@derive(std.Json)
+pub struct CommandMissing { declaration: str, attribute: str, name: Option<str>, status: str }
+
+priv fn command_missing(mut s: State, n: u64, a: str, generated: Option<u64>) fails { ElabError } {
+    let name: Option<str> = if generated is .Some(g) {
+        if find_const(mut s,g)?.is_some() { return }
+        .Some(s.names.show(g))
+    } else { .None }
+    s.scope.missing_generated.push(CommandMissing {
+        declaration:s.names.show(n), attribute:a.clone(), name:move name, status:"unsupported: $a generator",
+    })
+}
+
+priv fn command_attr_option(s: State, raw: u64) -> u64 { s.stx_arg(s.stx_arg(s.stx_arg(raw,1),1),0) }
+
+/// The name in `mk_iff name`, else that of the predicate in lower case with `_iff`.
+priv fn command_iff_name(mut s: State, n: u64, raw: u64) -> Option<u64> fails { ElabError } {
+    let arg = command_attr_option(s,raw)
+    if arg != 0 { return .Some(s.names.append(s.scope.curr_namespace,command_ident(s,arg)?)) }
+    let base = s.names.last(n)
+    if base.is_empty() { return .None }
+    let b = base.byte(0)
+    if b >= 128 { return .None }
+    let last = ""
+    last.push_byte(if b >= 65 && b <= 90 { b+32 } else { b })
+    last.push(base[1..base.len()]); last.push("_iff")
+    .Some(s.names.str(s.names.parent(n),last))
+}
+
+priv fn command_generated(mut s: State, n: u64, attr: str, raw: u64) fails { ElabError } {
+    if attr == "ext" {
+        let ext = n
+        if s.env.structures.contains(n) { ext = s.names.str(n,"ext"); command_missing(mut s,n,attr,.Some(ext))? }
+        // An ext theorem itself defaults to generating its iff variant.
+        if !command_present(s,s.stx_arg(s.stx_arg(raw,1),1)) {
+            command_missing(mut s,n,attr,.Some(s.names.str(s.names.parent(ext),"${s.names.last(ext)}_iff")))?
+        }
+    } else if attr == "mk_iff" {
+        let .Some(id) = find_const(mut s,n)? else { fail .Message { text:"unknown mk_iff declaration",pos:s.stx[raw].start } }
+        if !(s.env.consts[id].kind is .Inductive { .. }) || !(s.terms.at(induct_pi_end(s.terms,s.env.consts[id].ty)) is .Sort(0)) {
+            fail command_fail(s,raw,"mk_iff requires an inductively defined proposition")
+        }
+        command_missing(mut s,n,attr,command_iff_name(mut s,n,raw)?)?
+    } else {
+        // Number and names of generated projections/translations can depend on
+        // environment extensions. Do not invent a name in their absence.
+        command_missing(mut s,n,attr,.None)?
+    }
+}
+
+priv fn command_record_attr(mut s: State, n: u64, a: u64, raw: u64) {
+    if a == s.name("ext") || a == s.name("refl") || a == s.name("congr") { s.tactics.own_rules.push((n,a,raw)) }
+    let key = (n,a)
+    let entries = s.env.attribute_syntax.remove(key) ?? []
+    s.env.undo.push(.Syntax { key, len: entries.len() })
+    entries.push(raw)
+    s.env.attribute_syntax.insert(key,move entries)
+}
+
+priv fn command_collect_raw(mut s: State, n: u64, list: u64) fails { ElabError } {
+    for raw in command_args(s,list) {
+        if command_atom(s,raw) == "," { continue }
+        let a = command_attr_name(s,raw)
+        if a.is_empty() { continue }
+        if s.scope.strict_check && command_inert_attr(a) { command_check_inert(mut s,n,a,raw)? }
+        command_record_attr(mut s,n,s.name(a),raw)
+    }
+}
+
+
+priv fn command_inductive_attrs(mut s: State, stx: u64, structure: bool) fails { ElabError } {
+    let mods = s.stx_arg(stx,0)
+    let opt = s.stx_arg(mods,1)
+    let attrs = s.stx_arg(opt,0)
+    let list = s.stx_arg(attrs,1)
+    let native: Vec<u64> = []
+    let deferred: Vec<u64> = []
+    for raw in command_args(s,list) {
+        if command_atom(s,raw) == "," { continue }
+        let attr = command_attr_name(s,raw)
+        let simp_set = command_simp_set(s, s.stx_arg(raw, 1))
+        if s.scope.strict_check && !command_inert_attr(attr) && !simp_set && command_metadata_attr(attr) { fail .Unsupported("validation of attribute $attr") }
+        if simp_set || command_metadata_attr(attr) || command_generating_attr(attr) || command_inert_attr(attr) || attr == "weak_specialize" || attr == "export" {
+            if command_present(s,s.stx_arg(s.stx_arg(raw,0),0)) { fail .Unsupported("scoped inductive attribute") }
+            deferred.push(raw)
+        } else { native.push(raw) }
+    }
+    let cmd = stx
+    if !deferred.is_empty() {
+        let args = command_args(s,mods)
+        args[1] = 0
+        if !native.is_empty() {
+            let xs = command_args(s,attrs)
+            xs[1] = s.stx_node(s.stx_kind(list),move native,s.stx[list].start,s.stx[list].end)
+            let a = s.stx_node(s.stx_kind(attrs),move xs,s.stx[attrs].start,s.stx[attrs].end)
+            args[1] = s.stx_node(s.stx_kind(opt),[a],s.stx[opt].start,s.stx[opt].end)
+        }
+        let m = s.stx_node(s.stx_kind(mods),move args,s.stx[mods].start,s.stx[mods].end)
+        cmd = s.stx_node(s.stx_kind(stx),[m,s.stx_arg(stx,1)],s.stx[stx].start,s.stx[stx].end)
+    }
+    let before_consts = s.env.consts.len()
+    let mode = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 4), 0), 0))
+    let ind_meta = mode == "meta" || s.scope.meta_scope
+    if structure { elab_structure(mut s,cmd)? } else { elab_inductive(mut s,cmd)? }
+    if ind_meta {
+        for i in before_consts..s.env.consts.len() {
+            if s.env.consts[i].name != 0 { let _ = s.scope.meta_decls.insert(s.env.consts[i].name) }
+        }
+    }
+    let n = command_decl_name(mut s,stx)
+    for raw in deferred {
+        let attr_str = command_attr_name(s,raw)
+        let a = s.name(attr_str)
+        let parsed: Vec<u64> = if command_simp_set(s, s.stx_arg(raw, 1)) || command_metadata_attr(attr_str) || command_generating_attr(attr_str) {
+            [s.names.num(a,raw)]
+        } else if attr_str == "extern" || attr_str == "inline" || attr_str == "noinline" || attr_str == "always_inline" {
+            []
+        } else {
+            let singleton = s.stx_node(s.name("null"),[raw],s.stx[raw].start,s.stx[raw].end)
+            command_attrs(mut s,singleton)?
+        }
+        command_apply_attrs(mut s,n,parsed)?
+        if s.scope.strict_check && command_inert_attr(attr_str) { command_check_inert(mut s,n,attr_str,raw)? }
+        command_record_attr(mut s,n,a,raw)
+    }
+}

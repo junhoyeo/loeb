@@ -1,0 +1,254 @@
+namespace loeb.elab
+
+// Mathlib.Tactic.Translate.UnfoldBoundary: casts for the definitions whose translation is not the
+// translation of their value.
+
+/// An entry of UnfoldBoundaryExt: a theorem that unfolds `decl`, or if `refold` is set two functions
+/// that unfold and refold it, with their translations.
+@derive(Copy)
+pub struct TranslateBoundary { decl: u64, unfold: u64, refold: u64 = 0, dual_unfold: u64 = 0, dual_refold: u64 = 0 }
+
+priv fn translate_read_boundary(mut ns: Names, mut img: ModuleImage, p: u64) -> TranslateBoundary fails { ElabError } {
+    let o = module_obj(img,p)?
+    if o.tag == 0 {
+        module_shape(o,0,2)?
+        return TranslateBoundary { decl: module_named(mut img,mut ns,o,0)?, unfold: module_named(mut img,mut ns,o,1)? }
+    }
+    module_shape(o,1,5)?
+    TranslateBoundary {
+        decl: module_named(mut img,mut ns,o,0)?, unfold: module_named(mut img,mut ns,o,1)?, refold: module_named(mut img,mut ns,o,2)?,
+        dual_unfold: module_named(mut img,mut ns,o,3)?, dual_refold: module_named(mut img,mut ns,o,4)?,
+    }
+}
+
+priv struct TranslateBounds { list: Vec<TranslateBoundary>, set: TacticSimpSet }
+
+/// What UnfoldBoundaries.run hides: the definitions of the table do not unfold.
+priv struct TranslateSeal {
+    kinds: Vec<(u64,ConstKind)> = [],
+    inference: Map<(u64,u64),u64>, reductions: Map<(u64,u64),u64>, verdicts: Map<(u64,u64,u64),bool>, params: Map<(u64,u64),Vec<MetaParam>>,
+}
+
+priv fn translate_seal(mut s: State, list: Vec<TranslateBoundary>) -> TranslateSeal fails { ElabError } {
+    let ids: Vec<u64> = []
+    for b in list { if find_const(mut s,b.decl)? is .Some(i) && !ids.contains(i) { ids.push(i) } }
+    let seal = TranslateSeal {
+        inference: std.mem.take(mut s.meta.inference), reductions: std.mem.take(mut s.meta.reductions),
+        verdicts: std.mem.take(mut s.meta.verdicts), params: std.mem.take(mut s.meta.params),
+    }
+    for i in ids {
+        let .Definition { value,.. } = s.env.consts[i].kind else { continue }
+        seal.kinds.push((i,std.mem.replace(mut s.env.consts[i].kind,.Opaque { value })))
+    }
+    seal
+}
+
+priv fn translate_unseal(mut s: State, move seal: TranslateSeal) {
+    s.meta.inference = std.mem.take(mut seal.inference)
+    s.meta.reductions = std.mem.take(mut seal.reductions)
+    s.meta.verdicts = std.mem.take(mut seal.verdicts)
+    s.meta.params = std.mem.take(mut seal.params)
+    for (i,kind) in seal.kinds { s.env.consts[i].kind = kind.clone() }
+}
+
+/// UnfoldBoundaries.insertBoundaries, and then UnfoldBoundaries.cast if there is an expected type.
+priv fn translate_bound(mut s: State, dual: bool, e: u64, expected: Option<u64>) -> u64 fails { ElabError } {
+    let list = if dual { s.modules.extensions.dual.boundaries.clone() } else { [] }
+    if list.is_empty() { return e }
+    // The run has the default `post`, which is `.done`: a result is not simplified again.
+    let set = TacticSimpSet { config: TacticSimpConfig {
+        zeta: false, beta: false, iota: false, proj: false, zeta_unused: false, instances: true, single_pass: true,
+    } }
+    for b in list {
+        if b.refold != 0 { continue }
+        let .Some(id) = find_const(mut s,b.unfold)? else { fail .Unsupported("unfold boundary ${s.names.show(b.unfold)}") }
+        let params = s.env.consts[id].params.clone()
+        let levels = s.terms.list([s.terms.level(.Param { name: n }) for n in params])
+        let proof = s.terms.mk(.Const { name: b.unfold,levels })
+        tactic_simp_insert(mut s,mut set,TacticSimpThm { proof,params: move params,origin: .Decl { name: b.unfold,inv: false } },true,false)?
+    }
+    for i in 0..set.thms.len() { set.thms[i].rfl = false }
+    let bounds = TranslateBounds { list: list.clone(), set: move set }
+    let seal = translate_seal(mut s,list)?
+    let done: Map<u64,u64> = Map.new()
+    let result = try {
+        let r = translate_bound_visit(mut s,mut bounds,e,mut done)?
+        // UnfoldBoundaries.cast is a run of its own: the cache of `simp` ignores the kinds of binders.
+        bounds.set.cache.clear()
+        if expected is .Some(ty) { translate_cast(mut s,mut bounds,r,ty)? } else { r }
+    }
+    translate_unseal(mut s,move seal)
+    result?
+}
+
+priv fn translate_cast_of(s: State, bounds: TranslateBounds, ty: u64) -> Option<(TranslateBoundary,u64)> {
+    let .Const { name,levels } = s.terms.at(s.terms.head(ty)) else { return .None }
+    for b in bounds.list { if b.refold != 0 && b.decl == name { return .Some((b,levels)) } }
+    .None
+}
+
+/// Meta.transform with mkAppWithCast after the subterms.
+priv fn translate_bound_visit(mut s: State, mut bounds: TranslateBounds, e: u64, mut done: Map<u64,u64>) -> u64 fails { ElabError } {
+    if done.get_cloned(e) is .Some(r) { return r }
+    s.tick()?
+    let r = match s.terms.at(e) {
+        .App { .. } => {
+            let f = translate_bound_visit(mut s,mut bounds,s.terms.head(e),mut done)?
+            let args = [translate_bound_visit(mut s,mut bounds,a,mut done)? for a in s.terms.args(e)]
+            for a in args { f = translate_app_cast(mut s,mut bounds,f,a)? }
+            f
+        },
+        .Lam { .. } | .Pi { .. } | .Let { .. } => {
+            let ctx = s.ctx
+            defer s.ctx = ctx
+            let xs: Vec<u64> = []
+            let lets: Vec<(u64,u64,u64,u64,bool)> = []
+            let t = e
+            let kind = match s.terms.at(e) { .Lam { .. } => 0u64, .Pi { .. } => 1, _ => 2 }
+            while true {
+                let (name,info,ty,value,body,nondep) = match s.terms.at(t) {
+                    .Lam { name,info,ty,body } if kind == 0 => (name,info,ty,0u64,body,false),
+                    .Pi { name,info,ty,body } if kind == 1 => (name,info,ty,0u64,body,false),
+                    .Let { name,ty,value,body,nondep } if kind == 2 => (name,BinderInfo.Default,ty,value,body,nondep),
+                    _ => break,
+                }
+                let d = translate_bound_visit(mut s,mut bounds,s.terms.instantiate(ty,xs),mut done)?
+                let v: Option<u64> = if kind == 2 { .Some(translate_bound_visit(mut s,mut bounds,s.terms.instantiate(value,xs),mut done)?) } else { .None }
+                let x = s.push_local(LocalDecl { name,info,ty: d,value: v })
+                xs.push(x)
+                if v is .Some(w) { lets.push((x,name,d,w,nondep)) }
+                t = body
+            }
+            let body = translate_bound_visit(mut s,mut bounds,s.terms.instantiate(t,xs),mut done)?
+            if kind == 0 { mk_lambda(mut s,xs,body)? } else if kind == 1 { mk_pi(mut s,xs,body)? } else {
+                while !lets.is_empty() {
+                    let (x,name,ty,value,nondep) = lets.pop() ?? break
+                    body = s.terms.mk(.Let { name,ty,value,body: s.terms.abstract_over(body,[x]),nondep })
+                }
+                body
+            }
+        },
+        .Proj { strukt,index,value } => { let v = translate_bound_visit(mut s,mut bounds,value,mut done)?; s.terms.mk(.Proj { strukt,index,value: v }) },
+        _ => e,
+    }
+    done.insert(e,r)
+    r
+}
+
+/// mkAppWithCast
+priv fn translate_app_cast(mut s: State, mut bounds: TranslateBounds, f: u64, a: u64) -> u64 fails { ElabError } {
+    if s.terms.at(whnf(mut s,infer_type(mut s,f)?,.Irreducible)?) is .Pi { ty,.. } && is_def_eq(mut s,ty,infer_type(mut s,a)?,.Irreducible)? {
+        return s.terms.apps(f,[a])
+    }
+    let g = translate_unfold_consts(mut s,mut bounds,f)?
+    let .Pi { ty,.. } = s.terms.at(whnf(mut s,infer_type(mut s,g)?,.Irreducible)?) else { fail .Message { text: "cannot insert a cast: function expected", pos: 0 } }
+    let b = translate_cast(mut s,mut bounds,a,ty)?
+    s.terms.apps(g,[b])
+}
+
+/// mkCast
+priv fn translate_cast(mut s: State, mut bounds: TranslateBounds, e: u64, expected: u64) -> u64 fails { ElabError } {
+    if is_def_eq(mut s,infer_type(mut s,e)?,expected,.Irreducible)? { return e }
+    let open = translate_unfold_consts(mut s,mut bounds,e)?
+    translate_refold_consts(mut s,mut bounds,open,expected)?
+}
+
+priv fn translate_unfold_consts(mut s: State, mut bounds: TranslateBounds, e: u64) -> u64 fails { ElabError } {
+    let t = e
+    while true {
+        s.tick()?
+        let ty = infer_type(mut s,t)?
+        let r = tactic_simp_run(mut s,ty,mut bounds.set)?
+        if r.proof is .Some(h) { t = tactic_constant_app(mut s,"Eq.mp",[term_type_level(mut s,ty)?],[ty,r.expr,h,t])? }
+        let w = whnf(mut s,infer_type(mut s,t)?,.Irreducible)?
+        let .Some((b,levels)) = translate_cast_of(s,bounds,w) else { return t }
+        let f = s.terms.apps(s.terms.mk(.Const { name: b.unfold,levels }),s.terms.args(w))
+        t = s.terms.apps(f,[t])
+    }
+    t
+}
+
+priv fn translate_refold_consts(mut s: State, mut bounds: TranslateBounds, e: u64, expected: u64) -> u64 fails { ElabError } {
+    s.tick()?
+    let r = tactic_simp_run(mut s,expected,mut bounds.set)?
+    if r.proof is .Some(h) {
+        let sub = translate_refold_goal(mut s,mut bounds,e,r.expr)?
+        let hint = tactic_hint(mut s,h,match_eq(mut s,infer_type(mut s,expected)?,expected,.Some(r.expr))?)?
+        return tactic_constant_app(mut s,"Eq.mpr",[term_type_level(mut s,expected)?],[expected,r.expr,hint,sub])?
+    }
+    translate_refold_goal(mut s,mut bounds,e,expected)?
+}
+
+priv fn translate_refold_goal(mut s: State, mut bounds: TranslateBounds, e: u64, goal: u64) -> u64 fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let xs: Vec<u64> = []
+    let t = goal
+    while s.terms.at(t) is .Pi { .. } { let (x,b) = match_open_pi(mut s,t)?; xs.push(x); t = b }
+    let w = whnf(mut s,t,.Irreducible)?
+    if translate_cast_of(s,bounds,w) is .Some((b,levels)) {
+        let f = s.terms.apps(s.terms.mk(.Const { name: b.refold,levels }),s.terms.args(w))
+        let .Pi { ty,.. } = s.terms.at(infer_type(mut s,f)?) else { fail .Message { text: "a refolding cast is no function", pos: 0 } }
+        let inner = translate_refold_consts(mut s,mut bounds,meta_beta_apps(mut s.terms,e,xs),ty)?
+        return mk_lambda(mut s,xs,s.terms.apps(f,[inner]))?
+    }
+    s.ctx = ctx
+    if !is_def_eq(mut s,goal,infer_type(mut s,e)?,.Irreducible)? { fail .Message { text: "a cast does not give the expected type", pos: 0 } }
+    e
+}
+
+priv fn translate_inserted(s: State, name: u64) -> bool {
+    for b in s.modules.extensions.dual.boundaries {
+        if b.refold != 0 && (b.unfold == name || b.refold == name || b.dual_unfold == name || b.dual_refold == name) { return true }
+    }
+    false
+}
+
+/// unfoldInsertions
+priv fn translate_unbound(mut s: State, dual: bool, e: u64, mut done: Map<u64,u64>) -> u64 fails { ElabError } {
+    if !dual || s.modules.extensions.dual.boundaries.is_empty() { return e }
+    if done.get_cloned(e) is .Some(r) { return r }
+    s.tick()?
+    if s.terms.at(s.terms.head(e)) is .Const { name,.. } && translate_inserted(s,name) {
+        let open = translate_head_beta_body(mut s,translate_unfold(mut s,e)?)
+        let r = translate_unbound(mut s,dual,open,mut done)?
+        done.insert(e,r)
+        return r
+    }
+    let r = match s.terms.at(e) {
+        .App { .. } => {
+            let f = translate_unbound(mut s,dual,s.terms.head(e),mut done)?
+            let args = [translate_unbound(mut s,dual,a,mut done)? for a in s.terms.args(e)]
+            s.terms.apps(f,args)
+        },
+        .Lam { name,info,ty,body } => {
+            let d = translate_unbound(mut s,dual,ty,mut done)?
+            let b = translate_unbound(mut s,dual,body,mut done)?
+            s.terms.mk(.Lam { name,info,ty: d,body: b })
+        },
+        .Pi { name,info,ty,body } => {
+            let d = translate_unbound(mut s,dual,ty,mut done)?
+            let b = translate_unbound(mut s,dual,body,mut done)?
+            s.terms.mk(.Pi { name,info,ty: d,body: b })
+        },
+        .Let { name,ty,value,body,nondep } => {
+            let d = translate_unbound(mut s,dual,ty,mut done)?
+            let v = translate_unbound(mut s,dual,value,mut done)?
+            let b = translate_unbound(mut s,dual,body,mut done)?
+            s.terms.mk(.Let { name,ty: d,value: v,body: b,nondep })
+        },
+        .Proj { strukt,index,value } => { let v = translate_unbound(mut s,dual,value,mut done)?; s.terms.mk(.Proj { strukt,index,value: v }) },
+        _ => e,
+    }
+    done.insert(e,r)
+    r
+}
+
+priv fn translate_head_beta_body(mut s: State, e: u64) -> u64 {
+    if s.terms.at(e) is .Lam { name,info,ty,body } {
+        let b = translate_head_beta_body(mut s,body)
+        return s.terms.mk(.Lam { name,info,ty,body: b })
+    }
+    let h = s.terms.head(e)
+    if s.terms.at(h) is .Lam { .. } && h != e { let args = s.terms.args(e); meta_beta_apps(mut s.terms,h,args) } else { e }
+}

@@ -1,0 +1,632 @@
+namespace loeb.elab
+
+priv fn command_args(s: State, stx: u64) -> Vec<u64> {
+    if s.stx[stx].node is .Node { args, .. } { args.clone() } else { [] }
+}
+
+priv fn command_ident(s: State, stx: u64) -> u64 fails { ElabError } {
+    if s.terms_elab.preresolved.get_cloned(stx) is .Some(target) { return target }
+    if s.stx[stx].node is .Ident { name, scopes, .. } && scopes.is_empty() { return name }
+    fail .Unsupported("expected unhygienic identifier")
+}
+
+/// The name of a declaration. One that a macro made keeps its macro scopes, as in Lean's mkDeclName.
+priv fn command_decl_ident(s: State, stx: u64) -> u64 fails { ElabError } {
+    if s.stx[stx].node is .Ident { name, scopes, .. } && !scopes.is_empty() && !s.terms_elab.preresolved.contains(stx) { return name }
+    command_ident(s, stx)?
+}
+
+priv fn command_atom(s: State, stx: u64) -> str {
+    if s.stx[stx].node is .Atom(text) { text.clone() } else { "" }
+}
+
+priv fn command_present(s: State, stx: u64) -> bool { s.stx_arg(stx, 0) != 0 }
+
+priv fn command_fail(s: State, stx: u64, text: str) -> ElabError {
+    .Message { text: text.clone(), pos: s.stx[stx].start }
+}
+
+priv fn command_named_scope(mut s: State, key: u64, ns: bool) {
+    for limb in command_limbs(s.names, key) {
+        let h = s.names.str(0, s.names.last(limb))
+        command_push_scope(mut s, h, ns)
+    }
+}
+
+priv fn command_section(mut s: State, stx: u64) fails { ElabError } {
+    let header = s.stx_arg(stx, 0)
+    let label = s.stx_arg(s.stx_arg(stx, 2), 0)
+    let meta = command_present(s, s.stx_arg(header, 3))
+    if command_present(s, s.stx_arg(header, 0)) && command_atom(s, s.stx_arg(s.stx_arg(header, 0), 1)) != "expose" { fail .Unsupported("section attributes") }
+    if label == 0 { command_push_scope(mut s, 0, false) }
+    else { command_named_scope(mut s, command_ident(s, label)?, false) }
+    if command_present(s, s.stx_arg(header, 0)) { s.scope.expose = true }
+    if command_present(s, s.stx_arg(header, 2)) { s.scope.noncomputable = true }
+    if command_present(s, s.stx_arg(header, 1)) { s.scope.public_scope = true }
+    if meta { s.scope.meta_scope = true }
+}
+
+priv fn command_add_universes(mut s: State, ids: u64) fails { ElabError } {
+    let us: Vec<u64> = []
+    for stx in command_args(s, ids) {
+        if command_atom(s, stx) == "," { continue }
+        let id = command_ident(s, stx)?
+        if s.scope.universes.contains(id) || us.contains(id) {
+            fail command_fail(s, stx, "universe level already declared: ${s.names.show(id)}")
+        }
+        us.push(id)
+    }
+    s.scope.universes.append_move(move us)
+}
+
+priv fn command_include(mut s: State, ids: u64) fails { ElabError } {
+    let selected: Vec<u64> = []
+    for stx in command_args(s, ids) {
+        let n = command_ident(s, stx)?
+        let locals = s.locals(s.ctx)
+        let .Some(i) = locals.find_index { id => s.fvars[id].name == n } else {
+            fail command_fail(s, stx, "unknown section variable: ${s.names.show(n)}")
+        }
+        selected.push(locals[i])
+    }
+    for id in selected {
+        s.scope.omitted.retain { n => n != id }
+        if !s.scope.included.contains(id) { s.scope.included.push(id) }
+    }
+}
+
+/// elabOmit: an entry is the name of a section variable, or a class that the types of the instance
+/// variables are compared with. It omits all variables that it matches, and at least one.
+priv fn command_omit(mut s: State, entries: u64) fails { ElabError } {
+    let ctx = s.ctx
+    let point = save(mut s)?
+    let pending = s.terms_elab.pending.len()
+    defer { meta_rollback(mut s,point); s.terms_elab.pending.truncate(pending); s.ctx = ctx }
+    s.terms_elab.level_names = term_place_stars(s.terms_elab.level_names,s.scope.star_levels)
+    let items = command_args(s,entries)
+    // The name, or zero, and the type.
+    let wanted: Vec<(u64,u64)> = []
+    for stx in items {
+        let name = if term_kind(s,stx) == "Lean.Parser.Term.instBinder" { s.stx_arg(s.stx_arg(stx,1),0) } else { stx }
+        if name != 0 { wanted.push((command_ident(s,name)?,0)); continue }
+        let ty = elab_term(mut s,s.stx_arg(stx,2),.None)?
+        term_synthesize(mut s,pending)?
+        wanted.push((0,instantiate_mvars(mut s,ty)?))
+    }
+    let used: Set<u64> = Set.new()
+    let selected: Vec<u64> = []
+    for id in s.locals(ctx) {
+        for i in 0..wanted.len() {
+            let (name,ty) = wanted[i]
+            let same = if name != 0 { s.fvars[id].name == name } else {
+                let mark = save(mut s)?
+                defer { meta_rollback(mut s,mark) }
+                is_def_eq(mut s,ty,s.fvars[id].ty,.SemiReducible)?
+            }
+            if same { let _ = used.insert(i); selected.push(id); break }
+        }
+    }
+    for i in 0..items.len() {
+        if !used.contains(i) { fail command_fail(s,items[i],"the omitted entry did not match any variables in the current scope") }
+    }
+    for id in selected {
+        s.scope.included.retain { n => n != id }
+        if !s.scope.omitted.contains(id) { s.scope.omitted.push(id) }
+    }
+}
+
+/// Builtin `linter.*` options registered in Lean 4.35.0 (all Boolean).
+priv fn command_builtin_linter_option(name: str) -> bool {
+    match name {
+        "linter.all" |
+        "linter.ambiguousOpen" |
+        "linter.checkUnivs" |
+        "linter.constructorNameAsVariable" |
+        "linter.coreInternal" |
+        "linter.coreInternal.internalModule" |
+        "linter.defProp" |
+        "linter.deprecated" |
+        "linter.deprecated.arg" |
+        "linter.deprecated.deprecatedTarget" |
+        "linter.deprecated.module" |
+        "linter.deprecated.options" |
+        "linter.deprecated.syntax" |
+        "linter.deprecatedCoercions" |
+        "linter.doc.deferred" |
+        "linter.extra" |
+        "linter.extra.dupNamespace" |
+        "linter.extra.dupNamespace.consecutiveOnly" |
+        "linter.extra.unnecessarySeqFocus" |
+        "linter.extra.unreachableTactic" |
+        "linter.extra.unusedDecidableInType" |
+        "linter.indexVariables" |
+        "linter.listVariables" |
+        "linter.loopingSimpArgs" |
+        "linter.missingDocs" |
+        "linter.omit" |
+        "linter.redundantVisibility" |
+        "linter.suspiciousUnexpanderPatterns" |
+        "linter.tactic.docsOnAlt" |
+        "linter.tactic.unusedName" |
+        "linter.tacticCheckInstances" |
+        "linter.unnecessaryRwa" |
+        "linter.unnecessarySimpa" |
+        "linter.unusedSectionVars" |
+        "linter.unusedSimpArgs" |
+        "linter.unusedVariables" |
+        "linter.unusedVariables.analyzeTactics" |
+        "linter.unusedVariables.funArgs" |
+        "linter.unusedVariables.patternVars" => true,
+        _ => false,
+    }
+}
+
+priv fn command_option_nat(s: State, stx: u64, val_stx: u64) -> u64 fails { ElabError } {
+    if term_kind(s, val_stx) != "num" { fail command_fail(s, stx, "set_option value type mismatch: Nat expected") }
+    command_priority(s, val_stx)?
+}
+
+priv fn command_option_str(s: State, stx: u64, val_stx: u64) -> str fails { ElabError } {
+    if term_kind(s, val_stx) != "str" { fail command_fail(s, stx, "set_option value type mismatch: String expected") }
+    command_atom(s, s.stx_arg(val_stx, 0))
+}
+
+priv fn command_option(mut s: State, stx: u64) fails { ElabError } {
+    let n = command_ident(s, s.stx_arg(stx, 1))?
+    let name = s.names.show(n)
+    let val_stx = s.stx_arg(stx, 3)
+    let value = command_atom(s, val_stx)
+    if command_present(s, s.stx_arg(stx, 2)) { fail .Unsupported("set_option with modifier") }
+    if name == "synthInstance.maxSize" || name == "synthInstance.maxHeartbeats" || name == "maxHeartbeats" || name == "maxSynthPendingDepth" || name == "maxRecDepth" || (name.starts_with("deriving.") && name.ends_with(".linear_construction_threshold")) {
+        let nval = command_option_nat(s, stx, val_stx)?
+        s.scope.options.insert(n, "$nval")
+        return
+    }
+    if name.starts_with("linter.") {
+        let expected: Option<str> = if command_builtin_linter_option(name) { .Some("Bool") }
+            else if name == "linter.unusedDecidableInType" && s.modules.loaded.contains(s.name("Mathlib.Tactic.Linter.UnusedInstancesInType")) { .Some("Bool") }
+            else if name == "linter.overlappingInstances" && s.modules.loaded.contains(s.name("Mathlib.Tactic.Linter.OverlappingInstances")) { .Some("Bool") }
+            else {
+                scope_sync_options(mut s)?
+                s.scope.registered_options.get_cloned(name)
+            }
+        if expected is .Some(ty) {
+            let checked = if ty == "Bool" {
+                if value != "true" && value != "false" { fail command_fail(s, stx, "Boolean option expected") }
+                value.clone()
+            } else if ty == "Nat" {
+                let nval = command_option_nat(s, stx, val_stx)?
+                "$nval"
+            } else {
+                command_option_str(s, stx, val_stx)?
+            }
+            s.scope.options.insert(n, checked)
+            return
+        }
+        // In strict checking, reject unregistered linter options rather than silently accepting them.
+        if s.scope.strict_check { fail command_fail(s, stx, "Unknown option `$name`") }
+        s.scope.options.insert(n, value.clone())
+        return
+    }
+    let boolean = match name {
+        "autoImplicit" |
+        "backward.defeqAttrib.useBackward" |
+        "backward.inferInstanceAs.wrap" |
+        "backward.inferInstanceAs.wrap.data" |
+        "backward.inferInstanceAs.wrap.instances" |
+        "backward.inferInstanceAs.wrap.reuseSubInstances" |
+        "backward.isDefEq.respectTransparency" |
+        "backward.isDefEq.respectTransparency.types" |
+        "backward.privateInPublic" |
+        "backward.privateInPublic.warn" |
+        "bootstrap.genMatcherCode" |
+        "bootstrap.inductiveCheckResultingUniverse" |
+        "checkBinderAnnotations" |
+        "cleanup.letToHave" |
+        "compiler.ignoreBorrowAnnotation" |
+        "debug.rawDecreasingByGoal" |
+        "diagnostics" |
+        "doc.verso" |
+        "doc.verso.module" |
+        "Elab.async" |
+        "genCtorIdx" |
+        "genInjectivity" |
+        "genSizeOf" |
+        "genSizeOfSpec" |
+        "inductive.autoPromoteIndices" |
+        "pp.all" |
+        "pp.coercions" |
+        "pp.explicit" |
+        "pp.fieldNotation" |
+        "pp.fullNames" |
+        "pp.mvars" |
+        "pp.notation" |
+        "pp.parens" |
+        "pp.proofs" |
+        "pp.raw" |
+        "pp.unicode" |
+        "pp.universes" |
+        "quotPrecheck" |
+        "quotPrecheck.allowSectionVars" |
+        "relaxedAutoImplicit" |
+        "simprocs" => true,
+        _ => false,
+    }
+    if boolean {
+        // Lean elaborates the roles of a Verso docstring, and refuses for example an unknown name.
+        if s.scope.strict_check && value == "true" && (name == "doc.verso" || name == "doc.verso.module") { fail .Unsupported("validation of Verso docstrings") }
+        if value != "true" && value != "false" { fail command_fail(s, stx, "Boolean option expected") }
+        s.scope.options.insert(n, value.clone())
+    } else { fail .Unsupported("set_option $name") }
+}
+
+/// An option can only raise a limit: a smaller one would refuse what Lean does with fewer allocations.
+priv fn command_heartbeats(value: str, default: u64) -> u64 {
+    let n = std.num.parse_u64(value) ?? default
+    if n == 0 { 0 } else { std.num.max(n, default) }
+}
+
+/// Lean's elabCommand dispatches on the complete syntax kind, including its namespace.
+pub fn elab_command(mut s: State, stx: u64) fails { ElabError } {
+    let outermost = s.scope.top_command == 0
+    if outermost { s.scope.top_command = stx; s.scope.attr_aux = .None; s.scope.parts = [] }
+    defer { if outermost { s.scope.top_command = 0 } }
+    s.terms_elab.section_ctx = s.ctx
+    let old_size = s.classes.max_size
+    let old_budget = s.classes.max_heartbeats
+    defer s.classes.max_size = old_size
+    defer s.classes.max_heartbeats = old_budget
+    if s.scope.options.get_cloned(s.name("synthInstance.maxSize")) is .Some(v) { s.classes.max_size = std.num.parse_u64(v) ?? old_size }
+    if s.scope.options.get_cloned(s.name("synthInstance.maxHeartbeats")) is .Some(v) { s.classes.max_heartbeats = command_heartbeats(v,old_budget) }
+    if s.scope.options.get_cloned(s.name("maxHeartbeats")) is .Some(v) {
+        let beats = command_heartbeats(v,COMMAND_HEARTBEATS)
+        if beats != COMMAND_HEARTBEATS { s.command_limit(beats) }
+    }
+    let old_fo = s.meta.fo_approx
+    let old_ctx = s.meta.ctx_approx
+    defer s.meta.fo_approx = old_fo
+    defer s.meta.ctx_approx = old_ctx
+    s.meta.fo_approx = true
+    s.meta.ctx_approx = true
+    let check_annotations = s.terms_elab.check_binder_annotations
+    defer s.terms_elab.check_binder_annotations = check_annotations
+    s.terms_elab.check_binder_annotations = (s.scope.options.get_cloned(s.name("checkBinderAnnotations")) ?? "true") == "true"
+    let levels = s.terms_elab.level_names.clone()
+    defer s.terms_elab.level_names = levels
+    s.terms_elab.level_names = s.scope.universes.clone()
+    let command = stx
+    let chain = 0u64
+    let scopes: Option<ParserQuotContext> = .None
+    defer { if scopes is .Some(old) { parser_leave_quot_context(mut s,old) } }
+    loop {
+        let kind = s.names.show(s.stx_kind(command))
+        // Builtins have dedicated elaborators. Only expand quotation-backed command extensions here.
+        if (kind.starts_with("Lean.Parser.Command.") && kind != "Lean.Parser.Command.classAbbrev") || kind == "Mathlib.Notation3.notation3" || kind == "" { break }
+        // A macro names what it declares after the text of the whole command.
+        if chain == 0 { scopes = derive_enter_command(mut s,stx) }
+        let .Some(next) = expand_macro(mut s,command)? else { break }
+        chain += 1
+        if chain > 256 || next == command { fail .Unsupported("recursive command macro expansion") }
+        s.tick()?
+        command = next
+    }
+    if command != stx {
+        if stx == s.scope.top_command && term_kind(s, command) == "Lean.Parser.Command.initialize" {
+            // Top-level macros like `register_builtin_option` / `register_option` expand directly
+            // to `initialize` / `builtin_initialize`, keeping the outer source range.
+            s.stx[command].start = s.stx[stx].start
+            s.stx[command].end = s.stx[stx].end
+            let saved_top = s.scope.top_command
+            s.scope.top_command = command
+            defer s.scope.top_command = saved_top
+            elab_command(mut s, command)?
+        } else if stx == s.scope.top_command && command_has_parts(s,command) {
+            for c in command_args(s,command) { s.scope.parts.push((c,s.env.consts.len())); elab_command(mut s,c)? }
+        } else { elab_command(mut s,command)? }
+        return
+    }
+    let kind = s.names.show(s.stx_kind(stx))
+    // Lean elaborates the section variables again for every command, so a command cannot
+    // decide what they leave open for the next one.
+    let point = s.meta.trail.len()
+    let holes = (s.mvars.len(),s.level_mvars.len())
+    defer { if kind != "Lean.Parser.Command.variable" { meta_reopen(mut s,point,holes.0,holes.1) } }
+    match kind {
+        "Lean.Parser.Command.namespace" => command_named_scope(mut s, command_ident(s, s.stx_arg(stx, 1))?, true),
+        "Lean.Parser.Command.section" => command_section(mut s, stx)?,
+        "Lean.Parser.Command.end" => {
+            let opt = s.stx_arg(stx, 1)
+            let n = if command_present(s, opt) { command_ident(s, s.stx_arg(opt, 0))? } else { 0u64 }
+            if command_present(s, s.stx_arg(opt, 1)) { fail command_fail(s, stx, "unexpected trailing dot") }
+            command_end_scope(mut s, n, s.stx[stx].start)?
+        },
+        "Lean.Parser.Command.universe" => command_add_universes(mut s, s.stx_arg(stx, 1))?,
+        "Lean.Parser.Command.open" | "Lean.Parser.Command.export" => command_open(mut s, stx)?,
+        "Lean.Parser.Command.include" => command_include(mut s, s.stx_arg(stx, 1))?,
+        "Lean.Parser.Command.omit" => command_omit(mut s, s.stx_arg(stx, 1))?,
+        "Lean.Parser.Command.variable" => {
+            let ctx = s.ctx
+            errdefer s.ctx = ctx
+            s.terms_elab.level_names = term_place_stars(s.terms_elab.level_names,s.scope.star_levels)
+            let known = s.terms_elab.level_names.clone()
+            let auto = s.terms_elab.auto_bound_levels
+            defer s.terms_elab.auto_bound_levels = auto
+            s.terms_elab.auto_bound_levels = (s.scope.options.get_cloned(s.name("autoImplicit")) ?? "true") == "true"
+            // elab_term_header synthesizes the binder goals; keep their solutions
+            // in the local declarations retained by this section.
+            let point = s.scope.annotation_trail.len()
+            errdefer term_restore_annotations(mut s,point)
+            let first = s.terms_elab.next_macro_scope
+            let vars = term_variable_binders(mut s, command_args(s, s.stx_arg(stx, 1)))?
+            s.scope.variable_scopes += s.terms_elab.next_macro_scope - first
+            for x in vars {
+                let .FVar(id) = s.terms.at(x) else { fail .Unsupported("non-local section binder") }
+                s.fvars[id].ty = instantiate_mvars(mut s,s.fvars[id].ty)?
+                if s.fvars[id].value is .Some(v) { s.fvars[id].value = .Some(instantiate_mvars(mut s,v)?) }
+            }
+            for n in s.terms_elab.level_names {
+                if known.contains(n) || s.terms_elab.star_places.any({ p => p.0 == n }) { continue }
+                s.scope.star_levels.push(ScopeLevel { name:n,generated:s.terms_elab.stars.contains(n) })
+            }
+            for p in s.terms_elab.star_places {
+                if !known.contains(p.0) && s.terms_elab.level_names.contains(p.0) { s.scope.star_levels.push(ScopeLevel { name:p.0,before:p.1.clone() }) }
+            }
+            uid_variables(mut s,stx,vars.len())
+        },
+        "Lean.Parser.Command.in" => {
+            let local_cmd = s.stx_arg(stx, 0)
+            let k = s.names.show(s.stx_kind(local_cmd))
+            if k != "Lean.Parser.Command.variable" && k != "Lean.Parser.Command.set_option" && k != "Lean.Parser.Command.include" && k != "Lean.Parser.Command.omit" && k != "Lean.Parser.Command.open" && k != "Lean.Parser.Command.universe" && k != "Lean.Parser.Command.attribute" {
+                fail .Unsupported("local $k")
+            }
+            let local_ctx = s.ctx
+            defer s.ctx = local_ctx
+            let scope = s.scope.clone()
+            let point = s.scope.annotation_trail.len()
+            let inner = std.u64.MAX
+            defer {
+                term_restore_annotations(mut s,point)
+                // end_local_scope: a notation that the command declares as local stays.
+                let kept: Vec<u64> = []
+                for i in inner..s.scope.scoped.len() { if parser_local_scope(s,s.scope.scoped[i]) { kept.push(s.scope.scoped[i]) } }
+                let missing = std.mem.replace(mut s.scope.missing_generated,[])
+                let incomplete = s.scope.incomplete_aux.clone()
+                command_keep_generator_scope(mut s)
+                let generators = std.mem.replace(mut s.scope.generators,[])
+                let waiting = std.mem.replace(mut s.scope.generator_scopes,[])
+                let noncomp = std.mem.replace(mut s.scope.noncomputable_names,Set.new())
+                // These belong to Lean's environment, which `in` does not restore.
+                let cache = std.mem.replace(mut s.scope.proof_cache,Map.new())
+                let keys = std.mem.replace(mut s.scope.proof_keys,Map.new())
+                let unexposed = std.mem.replace(mut s.scope.unexposed,Set.new())
+                let docs = std.mem.replace(mut s.scope.inherited_docs,Map.new())
+                let failed = std.mem.replace(mut s.scope.failed_source,Set.new())
+                let meta_decls = std.mem.replace(mut s.scope.meta_decls,Set.new())
+                let meta_ext_loaded = s.scope.meta_ext_loaded
+                let registered_options = std.mem.replace(mut s.scope.registered_options,Map.new())
+                let options_loaded = s.scope.options_loaded
+                let error_explanations = std.mem.replace(mut s.scope.error_explanations,Set.new())
+                let error_explanations_loaded = s.scope.error_explanations_loaded
+                let deprecated_module = s.scope.deprecated_module
+                s.scope = scope
+                s.scope.proof_cache = move cache
+                s.scope.proof_keys = move keys
+                s.scope.unexposed = move unexposed
+                s.scope.inherited_docs = move docs
+                s.scope.failed_source = move failed
+                s.scope.meta_decls = move meta_decls
+                s.scope.meta_ext_loaded = meta_ext_loaded
+                s.scope.registered_options = move registered_options
+                s.scope.options_loaded = options_loaded
+                s.scope.error_explanations = move error_explanations
+                s.scope.error_explanations_loaded = error_explanations_loaded
+                s.scope.deprecated_module = deprecated_module
+                s.scope.missing_generated = move missing
+                s.scope.incomplete_aux = move incomplete
+                s.scope.generators = move generators
+                s.scope.generator_scopes = move waiting
+                s.scope.noncomputable_names = move noncomp
+                s.scope.scoped.append_move(move kept)
+                end_local_instances(mut s)
+            }
+            if k == "Lean.Parser.Command.attribute" { command_push_scope(mut s,0,false) }
+            elab_command(mut s, local_cmd)?
+            inner = s.scope.scoped.len()
+            elab_command(mut s, s.stx_arg(stx, 2))?
+        },
+        "Lean.Parser.Command.set_option" => command_option(mut s, stx)?,
+        "Lean.Parser.Command.recommended_spelling" => {
+            let targets: Vec<u64> = []
+            for id in command_args(s,s.stx_arg(stx,7)) {
+                if command_atom(s,id) != "," {
+                    let n = command_ident(s,id)?
+                    if s.parser.registry.kinds.contains(n) { targets.push(n) }
+                    else { targets.push(command_resolve_unique(mut s,id)?) }
+                }
+            }
+            s.scope.spellings.push((s.stx_arg(stx,2),s.stx_arg(stx,4),move targets))
+        },
+        "Lean.Parser.Command.assertNotExists" => {
+            for id in command_args(s,s.stx_arg(stx,1)) {
+                let matches = resolve_global(mut s,command_ident(s,id)?)?
+                if matches.len() == 1 && matches[0].1 == 0 {
+                    fail command_fail(s,id,"declaration already exists")
+                }
+            }
+        },
+        "Lean.Parser.Command.grindPattern" => {
+            let n = command_resolve_unique(mut s,s.stx_arg(stx,3))?
+            if s.scope.strict_check { fail .Unsupported("validation of grind_pattern terms") }
+            command_record_attr(mut s,n,s.name("grind_pattern"),stx)
+        },
+        "Lean.Parser.Command.genInjectiveTheorems" => command_gen_injective(mut s,command_resolve_unique(mut s,s.stx_arg(stx,1))?)?,
+        "Lean.Parser.Command.addDocString" => {
+            let id = command_ident(s, s.stx_arg(stx, 2))?
+            let candidates = resolve_global(mut s, id)?
+            if candidates.len() != 1 || candidates[0].1 != 0 { fail command_fail(s, stx, "unknown or ambiguous documentation target") }
+            if module_has(s,candidates[0].0) { fail command_fail(s, stx, "documentation target is in an imported module") }
+        },
+        "Lean.Parser.Command.init_quot" => command_init_quot(mut s, stx)?,
+        "Lean.Parser.Command.deriving" => {
+            if derive_def_command(mut s,stx)? { return }
+            let noncomputable = s.scope.noncomputable
+            defer s.scope.noncomputable = noncomputable
+            s.scope.noncomputable = noncomputable || command_present(s, s.stx_arg(stx,1))
+            let classes: Vec<InductDeriving> = []
+            for c in command_args(s,s.stx_arg(stx,3)) {
+                if command_atom(s,c) == "," { continue }
+                classes.push(InductDeriving { class: command_resolve_unique(mut s,s.stx_arg(c,1))?, expose: command_present(s,s.stx_arg(c,0)) })
+            }
+            let targets: Vec<u64> = []
+            for t in command_args(s,s.stx_arg(stx,5)) {
+                if command_atom(s,t) != "," { targets.push(command_resolve_unique(mut s,t)?) }
+            }
+            let quotation = derive_enter_command(mut s,stx)
+            defer { if quotation is .Some(old) { parser_leave_quot_context(mut s,old) } }
+            for c in classes { for t in targets { induct_derive_existing(mut s,t,[c])? } }
+        },
+        "Lean.Parser.Command.attribute" => command_attribute(mut s, stx)?,
+        "Lean.Parser.Command.initialize_simps_projections" | "Lean.Parser.Command.commandInitialize_simps_projections?_" => simps_initialize(mut s, stx)?,
+        "Lean.Parser.Command.declaration" => command_decl(mut s, stx)?,
+        "Lean.Parser.Command.initialize" => {
+            let before_consts = s.env.consts.len()
+            command_initialize(mut s, stx)?
+            command_record_initialized_options(mut s, before_consts)
+        },
+        "Lean.Linter.command_Register_linter_set_:=_" => command_register_linter_set(mut s, stx)?,
+        "Lean.Parser.Command.deprecated_module" => { s.scope.deprecated_module = true },
+        "Lean.Parser.Command.registerErrorExplanationStx" => command_register_error_explanation(mut s, stx)?,
+        "Lean.setLibrarySuggestionsCmd" => command_set_library_suggestions(mut s, stx)?,
+        "Batteries.Tactic.Alias.alias" | "Batteries.Tactic.Alias.aliasLR" => alias_command(mut s,stx)?,
+        "Mathlib.Tactic.MkIff.mkIffOfInductiveProp" => induct_iff_command(mut s,stx)?,
+        "Batteries.Util.LibraryNote.commandLibrary_note___" => command_library_note(mut s,stx)?,
+        "Lean.Elab.Command.command_Irreducible_def____" => irreducible_command(mut s,stx)?,
+        "Lean.Parser.simprocPattern" => command_simproc_pattern(mut s,stx)?,
+        "Lean.Parser.Command.mutual" => command_mutual(mut s, stx)?,
+        "Lean.Parser.Command.syntax" | "Lean.Parser.Command.macro" | "Lean.Parser.Command.macro_rules" |
+        "Lean.Parser.Command.notation" | "Lean.Parser.Command.mixfix" | "Lean.Parser.Command.syntaxCat" | "Lean.Parser.Command.syntaxAbbrev" | "Mathlib.Notation3.notation3" => { elab_syntax_command(mut s, stx)?; syntax_declare(mut s, stx)? },
+        // Mathlib's elaborator is the older copy of the built-in one.
+        "Lean.Parser.Command.withWeakNamespace" | "Lean.Elab.Command.commandWith_weak_namespace__" => {
+            let old = s.scope.curr_namespace
+            defer s.scope.curr_namespace = old
+            let id = command_ident(s,s.stx_arg(stx,1))?
+            let ns = command_replace_prefix(mut s.names,id,s.name("_root_"),0) ?? s.names.append(old,id)
+            let p = ns
+            while p != 0 { let _ = s.env.namespaces.insert(p); p = s.names.parent(p) }
+            s.scope.curr_namespace = ns
+            elab_command(mut s,s.stx_arg(stx,2))?
+        },
+        // elabChoice goes on only after unsupported syntax, which Löb does not tell apart.
+        "choice" => elab_command(mut s,s.stx_arg(stx,0))?,
+        // A macro can expand to several commands.
+        "null" => { for c in command_args(s,stx) { elab_command(mut s,c)? } },
+        "Lean.Parser.Command.eoi" | "Lean.Parser.Command.moduleDoc" => (),
+        "adaptationNoteCmd" => {
+            if !command_present(s,s.stx_arg(stx,1)) { fail command_fail(s,stx,"Adaptation notes must be followed by a /-- comment -/") }
+        },
+        _ if translate_command_kind(s,stx) => translate_command(mut s,stx)?,
+        _ => fail .Unsupported(kind.clone()),
+    }
+}
+
+priv fn command_resolve_unique(mut s: State, stx: u64) -> u64 fails { ElabError } {
+    let n = command_ident(s,stx)?
+    let matches = resolve_global(mut s,n)?
+    if matches.len() != 1 || matches[0].1 != 0 { fail command_fail(s,stx,"unknown or ambiguous declaration: ${s.names.show(n)}") }
+    matches[0].0
+}
+
+/// Record any `Lean.Option T` constant declared by `initialize` / `builtin_initialize`.
+priv fn command_record_initialized_options(mut s: State, first: u64) {
+    let lean_opt = s.name("Lean.Option")
+    for i in first..s.env.consts.len() {
+        let c = s.env.consts[i]
+        if c.name == 0 { continue }
+        let head = s.terms.head(c.ty)
+        let args = s.terms.args(c.ty)
+        if s.terms.at(head) is .Const { name: hn, .. } && hn == lean_opt && args.len() == 1 {
+            if s.terms.at(args[0]) is .Const { name: tn, .. } {
+                let tname = s.names.show(tn)
+                if tname == "Bool" || tname == "Nat" || tname == "String" {
+                    let shown = s.names.show(c.name)
+                    s.scope.registered_options.insert(shown.clone(), tname.clone())
+                    if (try shown.find(".linter.")) is .Ok(idx) {
+                        s.scope.registered_options.insert(shown[idx+1..shown.len()].clone(), tname)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Lean.Linter.elabRegisterLinterSet:
+/// `doc? "register_linter_set" name:ident " := " decl:ident*`
+/// Expands to `meta initialize $name : Lean.Option Bool ← Lean.Linter.registerSet $(quote name.getId)`.
+priv fn command_register_linter_set(mut s: State, stx: u64) fails { ElabError } {
+    let name_stx = s.stx_arg(stx, 2)
+    let id = command_ident(s, name_stx)?
+    if id == 0 { fail command_fail(s, name_stx, "invalid linter set name") }
+    for d in command_args(s, s.stx_arg(stx, 4)) { let _ = command_ident(s, d)? }
+    let none = parser_mnode(mut s, "null", [])
+    let meta = parser_mnode(mut s, "Lean.Parser.Command.meta", [parser_matom(mut s, "meta", stx)])
+    let mods = parser_mnode(mut s, "Lean.Parser.Command.declModifiers", [s.stx_arg(stx, 0), none, none, none, parser_mnode(mut s, "null", [meta]), none, none])
+    let opt_const = parser_macro_const(mut s, s.name("Lean.Option"), "Lean.Option")
+    let bool_const = parser_macro_const(mut s, s.name("Bool"), "Bool")
+    let ty = parser_mnode(mut s, "Lean.Parser.Term.typeSpec", [parser_matom(mut s, ":", stx), parser_mapp(mut s, opt_const, [bool_const])])
+    let binding = parser_mnode(mut s, "null", [name_stx, ty, parser_matom(mut s, "←", stx)])
+    let reg_fn = parser_macro_const(mut s, s.name("Lean.Linter.registerSet"), "Lean.Linter.registerSet")
+    let qname = parser_mnode(mut s, "Lean.Parser.Term.quotedName", [parser_mnode(mut s, "name", [parser_matom(mut s, "`${s.names.show(id)}", name_stx)])])
+    let call = parser_mapp(mut s, reg_fn, [qname])
+    let do_expr = parser_mnode(mut s, "Lean.Parser.Term.doExpr", [call])
+    let do_item = parser_mnode(mut s, "Lean.Parser.Term.doSeqItem", [do_expr, none])
+    let do_seq = parser_mnode(mut s, "Lean.Parser.Term.doSeqIndent", [parser_mnode(mut s, "null", [do_item])])
+    let init_kw = parser_mnode(mut s, "null", [parser_matom(mut s, "initialize", stx)])
+    let init_cmd = s.stx_node(s.name("Lean.Parser.Command.initialize"), [mods, init_kw, binding, do_seq], s.stx[stx].start, s.stx[stx].end)
+    let saved_top = s.scope.top_command
+    s.scope.top_command = init_cmd
+    defer s.scope.top_command = saved_top
+    command_initialize(mut s, init_cmd)?
+    s.scope.registered_options.insert(s.names.show(id), "Bool")
+}
+
+/// Lean.Elab.Command.elabRegisterErrorExplanation.
+priv fn command_register_error_explanation(mut s: State, stx: u64) fails { ElabError } {
+    let meta_ty_name = s.name("Lean.ErrorExplanation.Metadata")
+    if find_const(mut s, meta_ty_name)?.is_none() {
+        fail command_fail(s, stx, "To use this command, add `import Lean.ErrorExplanation` to the header of this file")
+    }
+    let id_stx = s.stx_arg(stx, 2)
+    let id = command_ident(s, id_stx)?
+    if id == 0 { fail command_fail(s, id_stx, "Invalid name for error explanation") }
+    let parent = s.names.parent(id)
+    if parent == 0 || s.names.parent(parent) != 0 {
+        fail command_fail(s, id_stx, "Invalid name `${s.names.show(id)}`: Error explanation names must have two components")
+    }
+    scope_sync_error_explanations(mut s)?
+    if s.scope.error_explanations.contains(id) {
+        fail command_fail(s, id_stx, "Cannot add explanation: An error explanation already exists for `${s.names.show(id)}`")
+    }
+    let ctx = s.ctx
+    let point = save(mut s)?
+    let pending = s.terms_elab.pending.len()
+    defer { meta_rollback(mut s, point); s.terms_elab.pending.truncate(pending); s.ctx = ctx }
+    let expected = s.terms.mk(.Const { name: meta_ty_name, levels: s.terms.list([]) })
+    let val = elab_term_and_synthesize(mut s, s.stx_arg(stx, 3), .Some(expected))?
+    if s.terms.facts_of(val).mvar { fail command_fail(s, s.stx_arg(stx, 3), "unsolved metavariable in error explanation metadata") }
+    let _ = s.scope.error_explanations.insert(id)
+}
+
+/// Lean.LibrarySuggestions.elabSetLibrarySuggestions.
+priv fn command_set_library_suggestions(mut s: State, stx: u64) fails { ElabError } {
+    let sel_name = s.name("Lean.LibrarySuggestions.Selector")
+    if find_const(mut s, sel_name)?.is_none() {
+        fail command_fail(s, stx, "unknown constant `Lean.LibrarySuggestions.Selector`")
+    }
+    let ctx = s.ctx
+    let point = save(mut s)?
+    let pending = s.terms_elab.pending.len()
+    defer { meta_rollback(mut s, point); s.terms_elab.pending.truncate(pending); s.ctx = ctx }
+    let expected = s.terms.mk(.Const { name: sel_name, levels: s.terms.list([]) })
+    let val = elab_term_and_synthesize(mut s, s.stx_arg(stx, 1), .Some(expected))?
+    if s.terms.facts_of(val).mvar { fail command_fail(s, s.stx_arg(stx, 1), "unsolved metavariable in library suggestions selector") }
+}

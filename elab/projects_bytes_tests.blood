@@ -1,0 +1,106 @@
+namespace loeb.elab
+
+test "a snapshot shares no module contents and continues with those of the state" {
+    let img = ModuleImage {}
+    img.add_part(module_fixture()?)?
+    let size = img.parts[0].data.len()
+    let s = State.new()
+    module_index(mut s, mut img)?
+    s.modules.owners.insert(0, s.name("Fixture"))
+    s.modules.images.push(move img)
+    let carrier = s.name("Carrier")
+    let before = module_snapshot(mut s)
+    assert before.modules.images.is_empty() && before.modules.constants.len() == 0
+    assert s.modules.images[0].parts[0].data.len() == size
+
+    assert find_const(mut s, carrier)?.is_some() && s.env.consts.len() == 1
+    module_continue(mut s, before.clone())?
+    assert s.env.consts.is_empty()
+    assert s.modules.marks.is_none() && s.modules.images[0].exprs.is_empty()
+    assert find_const(mut s, carrier)?.is_some()
+
+    // A snapshot of a state with other imports, or no snapshot at all, is refused.
+    let other = State.new()
+    assert (try module_continue(mut s, module_snapshot(mut other))).is_err()
+    assert (try module_continue(mut s, move other)).is_err()
+    assert s.modules.images[0].parts[0].data.len() == size
+}
+
+test "a failed command that ran a compiled macro leaves the state equal and the macro usable" {
+    provide { std.sys.Host,std.os.Libc,loeb.rt.ThreadId } {
+        let src = "prelude\nimport Init\ntheorem bad (n : Nat) : s!\"a{n}\" = \"b\" := by omega\ndef good (n : Nat) : String := s!\"a{n}\"\n"
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        let s = State.new()
+        s.fuel = 1000000
+        s.scope.main_module = s.name("Rollback")
+        let (imports,at) = parse_header(mut s,src)?
+        for m in imports { import_private_module(mut s,[path.clone()],m)? }
+        parser_prepare_imports(mut s)?
+        let .Some((bad,next)) = parse_command(mut s,src,at)? else { assert false; return }
+        let .Some((good,_)) = parse_command(mut s,src,next)? else { assert false; return }
+        let rt = file_runtime_new(s,src,"Rollback.lean",[],imports)
+        let worker: Option<NativeWorker> = .None
+        defer worker_slot_close(move worker)
+        let b = Bridge.new(10000)
+        let before = (undo_image(s),compiled_test_counters(s))
+        assert s.parser.runtime.decls.is_empty()
+        let out = try command_replay_tactics(mut s,mut b,mut rt,mut worker,bad)
+        assert out is .Err(.Unsupported(what)) && what.starts_with("file runtime")
+        assert !s.parser.runtime.decls.is_empty()
+        assert (undo_image(s),compiled_test_counters(s)) == before
+        elab_command(mut s,good)?
+        assert find_const(mut s,s.name("good"))?.is_some()
+    }
+}
+
+/// The names, keys and proofs of the first decoded simp entries, as text.
+priv fn simp_shown(s: State, count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count {
+        let (scope,entry) = s.modules.extensions.simp[i]
+        match entry {
+            .Theorem { origin,proof,keys,priority, .. } => out.push("$scope ${s.names.show(origin)} ${keys.len()} $priority ${s.names.show(if s.terms.at(s.terms.head(proof)) is .Const { name, .. } { name } else { 0 })}"),
+            .Unfold { name } => out.push("$scope unfold ${s.names.show(name)}"),
+            .UnfoldThms { name,equations } => out.push("$scope ${s.names.show(name)} ${std.text.join([s.names.show(e) for e in equations]," ")}"),
+            .Saved => out.push("saved"),
+        }
+    }
+    out
+}
+
+test "simp entries that were decoded after a snapshot are decoded again after a rollback" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let path = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+        let s = State.new()
+        import_private_module(mut s,[path],s.name("Init.Core"))?
+        let all = s.modules.extensions.simp.len()
+        assert all > 100 && s.modules.extensions.simp_saved.len() == all && s.modules.extensions.simp_ready == 0
+        assert simp_shown(s,all).all { x => x == "saved" }
+        let before = module_snapshot(mut s)
+        // Names and terms of the command that the rollback drops, so that the ids differ afterwards.
+        for i in 0..50 { let _ = s.terms.mk(.Const { name: s.name("speculative$i"),levels: 0 }) }
+        tactic_simp_index(mut s)?
+        assert s.modules.extensions.simp_ready < all
+        tactic_simp_ensure_head(mut s,.Const { name: s.name("Nat.add"), args: 2 })?
+        let after_head = s.modules.extensions.simp_ready
+        assert after_head > 0 && after_head < all
+        let partial = simp_shown(s,all)
+        module_simp_decode_all(mut s)?
+        let first = simp_shown(s,all)
+        assert s.modules.extensions.simp_ready == all && !first.contains("saved")
+        module_continue(mut s,move before)?
+        assert s.modules.extensions.simp_ready == 0 && simp_shown(s,all).all { x => x == "saved" }
+        tactic_simp_index(mut s)?
+        assert s.modules.extensions.simp_ready < all
+        tactic_simp_ensure_head(mut s,.Const { name: s.name("Nat.add"), args: 2 })?
+        assert s.modules.extensions.simp_ready == after_head && simp_shown(s,all) == partial
+        module_simp_decode_all(mut s)?
+        assert simp_shown(s,all) == first
+        // What was decoded before a snapshot stays.
+        let later = module_snapshot(mut s)
+        module_continue(mut s,move later)?
+        assert s.modules.extensions.simp_ready == all && simp_shown(s,all) == first
+    }
+}

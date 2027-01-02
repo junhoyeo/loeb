@@ -1,0 +1,109 @@
+namespace loeb.elab
+
+priv fn batch_packet_scope(mut s: State,mut img: ModuleImage,root: ModuleObj) fails { ElabError } {
+    s.scope.curr_namespace = module_named(mut img,mut s.names,root,2)?
+    s.scope.opens.clear()
+    let opens = module_list(img,module_child(img,root,3)?)?
+    opens.reverse()
+    for p in opens {
+        let o = module_obj(img,p)?
+        let n = module_named(mut img,mut s.names,o,0)?
+        if o.tag==0 { s.scope.opens.push(.Simple {ns:n,hiding:module_names(mut img,mut s.names,module_child(img,o,1)?)?}) }
+        else { s.scope.opens.push(.Explicit {alias:n,target:module_named(mut img,mut s.names,o,1)?}) }
+    }
+    s.scope.scoped = module_name_array(mut img,mut s.names,module_child(img,root,4)?)?
+    s.scope.options.clear()
+    for p in tactic_packet_items(img,root,5)? {
+        let o = module_obj(img,p)?
+        s.scope.options.insert(module_named(mut img,mut s.names,o,0)?,module_string(img,module_child(img,o,1)?)?)
+    }
+    s.terms_elab.quotation_context = module_named(mut img,mut s.names,root,6)?
+    s.parser.registry.quot_context = .Some(s.terms_elab.quotation_context)
+}
+
+pub fn batch_grind_event(mut s: State,mut vm: loeb.rt.Vm,env: loeb.rt.Value,mut bridge: Bridge,path: str)
+    needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId } fails { ElabError } {
+    s.terms_elab.next_macro_scope = 2
+    s.fuel = 5000000
+    vm.fuel = 50000000
+    vm.heartbeats = 0
+    s.ctx = 0
+    let mark = save(mut s)?
+    defer meta_rollback(mut s,mark)
+    defer s.ctx = 0
+    let img = tactic_packet(path)?
+    let root = module_obj(img,img.parts[0].root)?
+    let stx = tactic_packet_syntax(mut s,mut img,module_child(img,root,0)?)?
+    let markers: Map<u64,u64> = Map.new()
+    let goals = tactic_packet_goals(mut s,mut img,root,mut markers)?
+    batch_packet_scope(mut s,mut img,root)?
+    if goals.is_empty() {fail .Unsupported("captured call has no entry goal")}
+    s.ctx = s.mvars[tactic_id(s,goals[0])?].ctx
+    let g = close_runtime_goal(mut s,goals[0])?
+    let use = CommandUses {}
+    command_uses(s.terms,mut use,g.target)?
+    s.terms_elab.level_names = use.params.items_view().to_vec()
+    run_lean_tactic_io(mut s,mut vm,env,mut bridge,goals[0],stx)?
+}
+
+pub fn batch_grind_status(e: ElabError) -> str {command_status(e)}
+
+namespace loeb.rt_probe
+
+pub fn grind_file(dir: str,mod: str,search: str)
+    needs { std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,std.sys.Fs,loeb.rt.ThreadId }
+    fails {loeb.rt.RtError,loeb.elab.ElabError,std.sys.IoError,std.Malformed} {
+    let plan = std.sys.Fs.read_text("$dir/eligible")?
+    if plan.trim().is_empty() {return}
+    let start = std.time.Timer.start()
+    let vm = loeb.rt.Vm {}
+    vm.fuel = 1000000000
+    let roots = search.split(":")
+    vm.import_ir(roots,"TacticAdapter")?
+    let s = loeb.elab.State.new()
+    s.scope.main_module = s.name(mod)
+    let imports: Vec<loeb.rt.Value> = []
+    for line in std.sys.Fs.read_text("$dir/header")?.lines() {
+        if line.is_empty() {continue}
+        let f = line.split(" ")
+        if f.len()!=4 || f[0]==mod {fail loeb.rt.RtError.Panic}
+        let n = s.name(f[0])
+        let v = vm.lean_name(s.names,n)?
+        let imp = vm.ctor(0,[v],3)?
+        for j in 0..3 {vm.put_scalar(imp,1,j,1,if f[j+1]=="1" {1} else {0})?}
+        imports.push(imp)
+        vm.import_ir(roots,f[0])?
+        loeb.elab.import_module(mut s,roots,s.name(f[0]))?
+    }
+    vm.initialize()?
+    setup_roots(mut vm,search)?
+    let imps = vm.alloc(.Array {items:move imports})
+    let io = vm.call_boxed_io(vm.ir.names.of("Loeb.Runtime.importBatch"),[imps,.Tagged(1),.Tagged(0)])?
+    if vm.tag(io)? != 0 { fail loeb.rt.RtError.Lean {value:vm.field(io,0)?} }
+    let env = vm.field(io,0)?
+    let b = loeb.elab.Bridge.new(3000000)
+    let setup_ms = start.elapsed_ms()
+    for event in plan.lines() {
+        if event.is_empty() {continue}
+        let before = std.time.Timer.start()
+        let prev_steps = vm.steps
+        let outcome = try loeb.elab.batch_grind_event(mut s,mut vm,env,mut b,"$dir/call$event.bin")
+        let status = match move outcome { .Ok(_) => "solved",.Err(e) => loeb.elab.batch_grind_status(e) }
+        std.sys.Stdio.write_out("{\"id\":$event,\"module\":${std.json.encode(mod)},\"status\":${std.json.encode(status)},\"elapsed_ms\":${before.elapsed_ms()},\"steps\":${vm.steps-prev_steps},\"setup_ms\":$setup_ms}\n")?
+    }
+    vm.dec(io,1)?
+}
+
+namespace loeb.grind_batch
+
+pub fn main() -> u8 {
+    provide {std.sys.Host,std.os.Libc,loeb.rt.ThreadId} {
+        let args = std.os.args()
+        if args.len()!=3 {return 2}
+        try {loeb.rt_probe.grind_file(args[0],args[1],args[2])?; 0} catch {
+            loeb.rt.RtError.Missing {name} => {std.sys.Stdio.eprintln("missing: $name"); 1},
+            loeb.elab.ElabError.Unsupported {what} => {std.sys.Stdio.eprintln("unsupported: $what"); 1},
+            _ => {std.sys.Stdio.eprintln("batch setup failed"); 1},
+        }
+    }
+}

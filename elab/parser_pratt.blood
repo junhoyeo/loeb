@@ -1,0 +1,161 @@
+namespace loeb.elab
+
+@derive(Copy, Eq, Hash)
+priv struct ParserKey { at: u64, col: i64, prec: u64, level: bool, ws: bool, forbidden: u8 }
+@derive(Copy)
+priv struct ParserResult { id: u64, tk: ParserTok, prev: u64 }
+
+priv fn parser_pratt(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>, prec: u64, level: bool) -> bool fails { ElabError } {
+    let key = ParserKey { at: c.tk.start, col: c.col, prec, level, forbidden: c.forbidden, ws: c.prev != c.tk.start }
+    if s.parser.cache.get_cloned(key) is .Some(r) {
+        if r.id == 0 { return false }
+        out.push(r.id)
+        c.tk = r.tk
+        c.prev = r.prev
+        return true
+    }
+    if c.depth > 240 { fail .Unsupported("parser recursion depth") }
+    c.depth += 1
+    let base = out.len()
+    let saved = c
+    let old_prec = c.min_prec
+    c.min_prec = prec
+    let ok = parser_pratt_core(mut s, src, mut c, mut out, prec, level)?
+    if !ok { c = saved
+        out.truncate(base) }
+    let id = if ok { out[base] } else { 0 }
+    s.parser.cache.insert(key, ParserResult { id, tk: c.tk, prev: c.prev })
+    c.min_prec = old_prec
+    c.depth -= 1
+    ok
+}
+
+priv fn parser_pratt_core(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>, prec: u64, level: bool) -> bool fails { ElabError } {
+    let base = out.len()
+    let t = c.tk
+    let raw: str = src[t.start..t.end]
+    if parser_forbidden(c.forbidden,raw) { return false }
+    let (rule,lhs_prec) = parser_builtin_head(raw,level)
+    if rule.is_empty() && t.tag == .Name { rule = "T.quotedName" }
+    let cat = s.name(if level { "level" } else { "term" })
+    if !level && raw == "[" && prec <= 25 && parser_named(mut s,src,mut c,mut out,"T.depArrow")? {
+        lhs_prec = 25
+    }
+    let fixed = out.len() > base
+    if !fixed && parser_antiquot(mut s, src, mut c, mut out, cat, true)? { fixed = true; lhs_prec = 1024 }
+    let start = c
+    let dynamic = if fixed { Option.Some(lhs_prec) } else { parser_dynamic(mut s, src, mut c, mut out, cat, prec, false, 0)? }
+    if dynamic is .Some(bp) {
+        let builtin = if raw == "{" { "T.structInst" } else if raw == "(" { "termParen" } else if rule == "termBracket" { "" } else { rule }
+        lhs_prec = if fixed || level || builtin.is_empty() || lhs_prec < prec { bp }
+            else { parser_longest_head(mut s,src,mut c,mut out,start,builtin,(bp,lhs_prec))? }
+    }
+    else if parser_at_dollar(src,c) {
+        let found = parser_term_antiquot(mut s,src,mut c,mut out,prec,level)?
+        if found == 0 { return false }
+        lhs_prec = found
+    }
+    else if lhs_prec < prec { return false }
+    else if rule.is_empty() {
+        if !(t.tag is .Ident | .Num) && (level || !(t.tag is .Str | .Char | .Scientific)) { return false }
+        out.push(parser_leaf(mut s, src, t, false))
+        parser_advance(mut s, src, mut c, t.end)?
+    } else if rule == "termBracket" {
+        if prec <= 25 && parser_named(mut s, src, mut c, mut out, "T.depArrow")? { lhs_prec = 25 }
+        else if raw == "{" {
+            if !parser_named(mut s, src, mut c, mut out, "T.structInst")? { return false }
+        } else if raw != "(" || !parser_named(mut s, src, mut c, mut out, "termParen")? { return false }
+    } else if !parser_named(mut s, src, mut c, mut out, rule)? {
+        if level && t.tag == .Ident {
+            out.push(parser_leaf(mut s, src, t, false))
+            parser_advance(mut s, src, mut c, t.end)?
+        } else { return false }
+    }
+    while c.tk.tag != .Eof {
+        let before = c
+        let left = out[base]
+        if parser_dynamic(mut s, src, mut c, mut out, cat, prec, true, lhs_prec)? is .Some(bp) {
+            // An application is an unindexed trailing parser: the longest match wins.
+            if !level && lhs_prec >= 1024 && prec <= 1022 && before.prev != before.tk.start {
+                let end = c; let node = out[base]
+                c = before; out[base] = left
+                if parser_named(mut s,src,mut c,mut out,"appTail")? && c.tk.start >= end.tk.start {
+                    parser_wrap(mut s,mut out,base,s.name("Lean.Parser.Term.app"))
+                    if c.tk.start == end.tk.start { out[base] = parser_node(mut s,s.name("choice"),[node,out[base]]) }
+                    lhs_prec = if c.tk.start == end.tk.start { std.num.min(bp,1022) } else { 1022 }
+                    continue
+                }
+                c = end; out.truncate(base); out.push(node)
+            }
+            lhs_prec = bp
+            continue
+        }
+        let word: str = src[c.tk.start..c.tk.end]
+        let (tail, kind, bp) = if level {
+            if word != "+" { break }
+            ("lvAdd", "Lean.Parser.Level.addLit", 65u64)
+        } else if word == "→" || word == "->" { ("arrowTail", "Lean.Parser.Term.arrow", 25u64) }
+        else if word == "▸" { ("substTail", "Lean.Parser.Term.subst", 75u64) }
+        else if word == "|>." { ("pipeTail", "Lean.Parser.Term.pipeProj", 10u64) }
+        else if c.prev == c.tk.start && word == "." { ("projTail", "Lean.Parser.Term.proj", 1024u64) }
+        else if c.prev == c.tk.start && word == ".{" { ("univTail", "Lean.Parser.Term.explicitUniv", 1024u64) }
+        else if c.prev == c.tk.start && word == "@" && s.stx[out[base]].node is .Ident { .. } { ("patternTail", "Lean.Parser.Term.namedPattern", 1024u64) }
+        else if lhs_prec >= 1024 && c.prev != c.tk.start { ("appTail", "Lean.Parser.Term.app", 1022u64) }
+        else { break }
+        if bp < prec || !parser_named(mut s, src, mut c, mut out, tail)? { break }
+        let k = s.name(kind)
+        parser_wrap(mut s, mut out, base, k)
+        lhs_prec = bp
+    }
+    true
+}
+
+/// Run the builtin parser of a token after an extension accepted it: the longest result
+/// wins, then the higher priority, and two equal results make a choice node.
+priv fn parser_longest_head(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>, start: ParserCursor, rule: str, precs: (u64,u64)) -> u64 fails { ElabError } {
+    let trial = start
+    let extra: Vec<u64> = []
+    if !parser_named(mut s,src,mut trial,mut extra,rule)? || trial.tk.start < c.tk.start { return precs.0 }
+    let at = out.len()-1
+    let first = if s.names.last(s.stx_kind(out[at])) == "choice" { s.stx_arg(out[at],0) } else { out[at] }
+    let priority = if s.parser.registry.kinds.get_cloned(s.stx_kind(first)) is .Some(i) { s.parser.registry.rules[i].priority } else { 1000 }
+    if trial.tk.start == c.tk.start {
+        if priority > 1000 { return precs.0 }
+        if priority == 1000 {
+            let nodes: Vec<u64> = if first == out[at] { [first] } else { parser_args(s,out[at]) }
+            nodes.push(extra[0])
+            out[at] = parser_node(mut s,s.name("choice"),move nodes)
+            return std.num.min(precs.0,precs.1)
+        }
+    }
+    out[at] = extra[0]; c = trial
+    precs.1
+}
+
+/// The parsers of terms and levels that can start with an antiquotation of another kind.
+/// Returns the precedence of the longest one, or 0.
+priv fn parser_term_antiquot(mut s: State, src: str, mut c: ParserCursor, mut out: Vec<u64>, prec: u64, level: bool) -> u64 fails { ElabError } {
+    let start = c; let base = out.len()
+    let best = c; let found = 0u64; let id = 0u64
+    for i in 0..8u64 {
+        c = start; out.truncate(base)
+        let ok = match i {
+            0 => parser_antiquot(mut s,src,mut c,mut out,s.name("ident"),false)?,
+            1 => parser_antiquot(mut s,src,mut c,mut out,s.name("num"),false)?,
+            2 => !level && parser_antiquot(mut s,src,mut c,mut out,s.name("str"),false)?,
+            3 => !level && parser_antiquot(mut s,src,mut c,mut out,s.name("char"),false)?,
+            4 => !level && parser_antiquot(mut s,src,mut c,mut out,s.name("scientific"),false)?,
+            5 => !level && parser_antiquot(mut s,src,mut c,mut out,s.name("name"),false)?,
+            6 => parser_named_antiquot(mut s,src,mut c,mut out,if level { "L." } else { "T." })?,
+            _ => !level && prec <= 25 && parser_named(mut s,src,mut c,mut out,"T.depArrow")?,
+        }
+        if ok && (found == 0 || c.tk.start > best.tk.start) {
+            best = c; id = out[base]
+            found = if i == 7 { 25 } else { 1024 }
+            if i == 5 { id = parser_node(mut s,s.name("Lean.Parser.Term.quotedName"),[id]) }
+        }
+    }
+    c = best; out.truncate(base)
+    if found != 0 { out.push(id) }
+    found
+}

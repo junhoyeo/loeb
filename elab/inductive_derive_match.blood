@@ -1,0 +1,290 @@
+namespace loeb.elab
+
+priv fn induct_quote_name(ns: Names,n: u64) -> str fails { ElabError } {
+    let parts: Vec<str> = []
+    for k in command_limbs(ns,n) {
+        if !(ns.node(k) is .Str { .. }) { fail .Unsupported("numeric constructor name in deriving matcher") }
+        let limb = ns.last(k)
+        if limb.contains("»") { fail .Unsupported("quoted constructor name in deriving matcher") }
+        parts.push("«$limb»")
+    }
+    std.text.join(parts,".")
+}
+
+/// Construct the old-style BEq/DecidableEq matrix of Lean.Elab.Deriving.
+/// The shared term elaborator compiles the generated match and tactics.
+priv fn induct_derive_match(mut s: State,ind: ConstInfo,label: str,mut added: Set<u64>) fails { ElabError } {
+    let .Inductive { nparams,nindices,ctors,all,recursive,.. } = ind.kind else { fail .Unsupported("deriving target") }
+    if all.len() != 1 || nindices > 0 || recursive || ((label == "BEq" || label == "DecidableEq") && ctors.len() >= 10) { fail .Unsupported("recursive, indexed or linear-size deriving matcher") }
+    if ctors.is_empty() { fail .Unsupported("deriving empty matcher") }
+    let json = label == "Lean.ToJson" || label == "Lean.FromJson"
+    if json && !s.env.structures.contains(ind.name) { fail .Unsupported("JSON deriving for a non-record") }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    s.ctx = 0
+    // Lean makes the universe metavariables in reverse constant-argument order.
+    // Normalize the resulting sort while they are metavariables, then generalize
+    // them in first-occurrence order in the declaration header.
+    let fresh = mk_level_mvars(mut s,ind.params.len())?
+    let header = s.terms.instantiate_params(ind.ty,ind.params,fresh)
+    let result = induct_pi_end(s.terms,header)
+    let .Sort(l) = s.terms.at(result) else { fail .Unsupported("deriving sort") }
+    let normalized: Map<u64,u64> = Map.new()
+    let normalized_l = meta_norm_level_core(.Some(s.names),mut s.terms,l,mut normalized)
+    let previous = s.terms_elab.level_names.clone()
+    defer s.terms_elab.level_names = previous
+    s.terms_elab.level_names = s.scope.universes.clone()
+    let before = s.terms_elab.level_names.len()
+    let head_ty = command_generalize(mut s,header)?
+    let wrapper = s.terms_elab.level_names.slice(before,s.terms_elab.level_names.len())
+    let resolved: Map<u64,u64> = Map.new()
+    let ls: Vec<u64> = []
+    for m in fresh { ls.push(meta_level_visit(mut s,m,mut resolved)) }
+    let lvs = s.terms.list(ls.clone())
+    let sort = meta_level_visit(mut s,normalized_l,mut resolved)
+    let ps: Vec<u64> = []
+    let rest = induct_open(mut s,head_ty,mut ps,nparams)
+    if !(s.terms.at(rest) is .Sort(_)) { fail .Unsupported("deriving sort") }
+    let sort_class = label == "DecidableEq" || label == "Hashable"
+    let u = if sort_class { sort } else { induct_dec_level(mut s.terms,sort)? }
+    let dty = s.terms.apps(s.terms.mk(.Const { name:ind.name,levels:lvs }),ps)
+    let cu = if label == "DecidableEq" { sort } else { u }
+    let cl = induct_builtin_app(mut s,label,[cu],[dty])?
+    let iname = induct_instance_name(mut s,ind.name,mk_pi(mut s,ps,cl)?)?
+    let aux = s.names.str(iname,if label == "BEq" { "beq" } else if label == "Repr" { "repr" } else if label == "Hashable" { "hash" } else if label == "Lean.ToJson" { "toJson" } else if label == "Lean.FromJson" { "fromJson" } else { "decEq" })
+    let bs = ps.clone()
+    for p in ps {
+        if s.terms.at(p) is .FVar(id) { s.fvars[id].info = .Implicit }
+        let t = induct_decl(s,p)?.ty
+        if s.terms.at(t) is .Sort(l) {
+            let l1 = l
+            if !sort_class {
+                let .Succ(k) = s.terms.level_at(l) else { continue }
+                l1 = k
+            }
+            let want = induct_builtin_app(mut s,label,[l1],[p])?
+            bs.push(induct_local(mut s,term_fresh_binder_name(mut s,"inst"),want,.InstImplicit))
+        }
+    }
+    let params = bs.clone()
+    let input_ty = if label == "Lean.FromJson" { term_builtin(mut s,"Lean.Json",[])? } else { dty }
+    let x = induct_local(mut s,s.name("deriveLhs"),input_ty,.Default)
+    bs.push(x)
+    if json {
+        let decode = label == "Lean.FromJson"
+        let ret = if decode { induct_builtin_app(mut s,"Except",[0,u],[term_builtin(mut s,"String",[])?,dty])? }
+            else { term_builtin(mut s,"Lean.Json",[])? }
+        let body = if decode { induct_decode_record(mut s,ind.name,dty,x,u)? } else {
+            let code = induct_encode_record(mut s,ind.name)?
+            induct_method_body(mut s,code,ret,aux,s.scope.module_mode && !s.scope.expose,mut added)?
+        }
+        induct_finish_method(mut s,label,wrapper,iname,aux,bs,params,dty,u,cl,ret,body,mut added)?
+        return
+    }
+    if label == "Hashable" {
+        let ret = term_builtin(mut s,"UInt64",[])?
+        let code = "#check match deriveLhs with"
+        for i in 0..ctors.len() {
+            let .Some(id) = find_const(mut s,ctors[i])? else { fail .Unsupported("missing hash constructor") }
+            let .Constructor { nfields,.. } = s.env.consts[id].kind else { fail .Unsupported("invalid hash constructor") }
+            code.push("\n| @${induct_ctor_spelling(mut s,ctors[i])?}")
+            for _ in ps { code.push(" _") }
+            let rhs = "$i"
+            for j in 0..nfields { code.push(" v$j"); rhs = "(mixHash $rhs (Hashable.hash v$j))" }
+            code.push(" => $rhs")
+        }
+        let body = induct_method_body(mut s,code,ret,aux,s.scope.module_mode,mut added)?
+        induct_finish_method(mut s,label,wrapper,iname,aux,bs,params,dty,u,cl,ret,body,mut added)?
+        return
+    }
+    let nat = term_builtin(mut s,"Nat",[])?
+    let snd_ty = if label == "Repr" { nat } else { dty }
+    let y = induct_local(mut s,s.name("deriveRhs"),snd_ty,.Default)
+    bs.push(y)
+    let ret = if label == "BEq" { term_builtin(mut s,"Bool",[])? }
+        else if label == "Repr" { term_builtin(mut s,"Std.Format",[])? }
+        else { induct_builtin_app(mut s,"Decidable",[],[induct_builtin_app(mut s,"Eq",[sort],[dty,x,y])?])? }
+    if label == "DecidableEq" {
+        let unary = for c in ctors {
+            let .Some(id) = find_const(mut s,c)? else { break false }
+            if !(s.env.consts[id].kind is .Constructor { nfields,.. } && nfields <= 1) { break false }
+        } else { true }
+        if unary {
+            induct_unary_dec_eq(mut s,ind,wrapper,ps,params,bs,dty,sort,iname,aux,cl,ret,x,y,mut added)?
+            return
+        }
+    }
+    if label == "Repr" && s.env.structures.contains(ind.name) {
+        let repr = induct_record_repr(mut s,ind.name,lvs,ps,x)?
+        induct_finish_method(mut s,label,wrapper,iname,aux,bs,params,dty,u,cl,ret,repr,mut added)?
+        return
+    }
+    if label == "Repr" {
+        induct_data_repr(mut s,ind,wrapper,ps,params,bs,dty,u,iname,aux,cl,ret,x,y,mut added)?
+        return
+    }
+    let code = "#check match deriveLhs, deriveRhs with"
+    for i in 0..ctors.len() {
+        let ct = s.terms.mk(.Const { name:ctors[i],levels:lvs })
+        let fs: Vec<u64> = []
+        let _ = induct_open(mut s,infer_type(mut s,s.terms.apps(ct,ps))?,mut fs,std.u64.MAX)
+        let pat = "@${induct_ctor_spelling(mut s,ctors[i])?}"
+        for _ in ps { pat.push(" _") }
+        let left = pat.clone()
+        let right = pat.clone()
+        let rhs = "true"
+        for j in 0..fs.len() {
+            left.push(" a$j")
+            right.push(" b$j")
+            let d = induct_decl(s,fs[j])?
+            if label != "DecidableEq" && s.terms.abstract_over(d.ty,fs.slice(0,j)) != d.ty && induct_field_level(mut s,d.ty)? != 0 {
+                fail .Unsupported("dependent data field in deriving matcher")
+            }
+        }
+        if label == "BEq" {
+            let k = fs.len()
+            while k > 0 {
+                k -= 1
+                if term_type_level(mut s,induct_decl(s,fs[k])?.ty)? == 0 { continue }
+                rhs = if rhs == "true" { "(BEq.beq a$k b$k)" } else { "(and (BEq.beq a$k b$k) $rhs)" }
+            }
+            code.push("\n| $left, $right => $rhs")
+        } else {
+            rhs = "isTrue rfl"
+            let k = fs.len()
+            while k > 0 {
+                k -= 1
+                if term_type_level(mut s,induct_decl(s,fs[k])?.ty)? == 0 {
+                    rhs = "(have h$k : a$k = b$k := rfl; by subst h$k; exact $rhs)"
+                    continue
+                }
+                rhs = "(if h$k : a$k = b$k then by subst h$k; exact $rhs else isFalse (by intro hn; injection hn; apply h$k _; assumption))"
+            }
+            for j in 0..ctors.len() {
+                if i == j { code.push("\n| $left, $right => $rhs") }
+                else {
+                    let p1 = induct_ctor_spelling(mut s,ctors[i])?
+                    let p2 = induct_ctor_spelling(mut s,ctors[j])?
+                    code.push("\n| $p1 .., $p2 .. => isFalse (by intro h; injection h)")
+                }
+            }
+        }
+    }
+    let option=s.name("match.ignoreUnusedAlts")
+    let previous=s.scope.options.get_cloned(option)
+    defer {
+        if label=="BEq" {
+            let _=s.scope.options.remove(option)
+            if previous is .Some(v) { s.scope.options.insert(option,v.clone()) }
+        }
+    }
+    if label=="BEq" {
+        s.scope.options.insert(option,"true")
+        code.push("\n| _, _ => false")
+    }
+    let val = induct_method_body(mut s,code,ret,aux,s.scope.module_mode,mut added)?
+    induct_finish_method(mut s,label,wrapper,iname,aux,bs,params,dty,u,cl,ret,val,mut added)?
+}
+
+priv fn induct_method_body(mut s: State,code: str,ret: u64,aux: u64,hide: bool,mut added: Set<u64>) -> u64 fails { ElabError } {
+    let .Some((cmd,end)) = parse_command(mut s,code,0)? else { fail .Unsupported("empty generated deriving command") }
+    if end < code.len() { fail .Unsupported("incomplete deriving matcher syntax") }
+    let private_aux = s.matching.private_aux
+    defer s.matching.private_aux = private_aux
+    s.matching.private_aux = hide
+    let saved = s.matching.decl_name
+    defer s.matching.decl_name = saved
+    s.matching.decl_name = aux
+    let start = s.env.consts.len()
+    let parsed = try elab_term_and_synthesize(mut s,s.stx_arg(cmd,1),.Some(ret))
+    for j in start..s.env.consts.len() { if !module_has(s,s.env.consts[j].name) { let _ = added.insert(s.env.consts[j].name) } }
+    match parsed { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn induct_finish_method(mut s: State,label: str,wrapper: Vec<u64>,iname: u64,aux: u64,
+            bs: Vec<u64>,params: Vec<u64>,dty: u64,u: u64,cl: u64,ret: u64,val: u64,mut added: Set<u64>) fails { ElabError } {
+    let lvs = induct_levels(mut s.terms,wrapper)
+    let body = mk_lambda(mut s,bs,val)?
+    let ty = mk_pi(mut s,bs,ret)?
+    induct_add(mut s,ConstInfo { name:aux, params:wrapper.clone(),ty,kind:.Definition { value:body,height:command_height(mut s,body)?,abbreviation:false } })?
+    let _ = added.insert(aux)
+    let impl = s.terms.apps(s.terms.mk(.Const { name:aux,levels:lvs }),params)
+    let inst = if label == "DecidableEq" { impl } else { induct_builtin_app(mut s,"$label.mk",[u],[dty,impl])? }
+    let instance_val = mk_lambda(mut s,params,inst)?
+    // A non-exposed public method is an axiom in the exporting environment.
+    // Its regular height is not visible when elaborating the instance wrapper.
+    let height = if s.scope.module_mode && s.scope.public_scope && (!s.scope.expose || label == "Repr" || label == "Hashable") {
+        let uses = CommandUses {}
+        command_uses(s.terms,mut uses,instance_val)?
+        let h: u64 = 0
+        for name in uses.consts.items_view() {
+            if name != aux && find_const(mut s,name)? is .Some(id) && s.env.consts[id].kind is .Definition { height:other,abbreviation:false,.. } {
+                h = std.num.max(h,other)
+            }
+        }
+        h+1
+    } else { command_height(mut s,instance_val)? }
+    induct_add(mut s,ConstInfo { name:iname,params:wrapper.clone(),ty:mk_pi(mut s,params,cl)?,
+        kind:.Definition { value:instance_val,height,abbreviation:false } })?
+    let _ = added.insert(iname)
+    add_instance(mut s,iname,1000)?
+    s.env.reducibility.insert(iname,.Instances)
+}
+
+priv fn induct_dec_level(mut ts: Terms,l: u64) -> u64 fails { ElabError } {
+    match ts.level_at(l) {
+        .Succ(u) => u,
+        .Max { a,b } => {
+            let x = induct_dec_level(mut ts,a)?
+            let y = induct_dec_level(mut ts,b)?
+            term_level_max(mut ts,x,y,false)
+        },
+        _ => fail .Unsupported("deriving on Sort"),
+    }
+}
+
+priv fn induct_record_repr(mut s: State,name: u64,us: u64,ps: Vec<u64>,x: u64) -> u64 fails { ElabError } {
+    let .Some(si) = s.env.structures.get_cloned(name) else { fail .Unsupported("record Repr metadata") }
+    let fmt = term_builtin(mut s,"Std.Format",[])?
+    let cat_ty = induct_builtin_app(mut s,"HAppend",[0,0,0],[fmt,fmt,fmt])?
+    let .Some(cat_inst) = synth_instance(mut s,cat_ty)? else { fail .Unsupported("Format append instance") }
+    let cat = induct_builtin_app(mut s,"HAppend.hAppend",[0,0,0],[fmt,fmt,fmt,cat_inst])?
+    let txt = term_builtin(mut s,"Std.Format.text",[])?
+    let sep = s.terms.apps(txt,[s.terms.string(" := ")])
+    let fields = term_builtin(mut s,"Std.Format.nil",[])?
+    for i in 0..si.fields.len() {
+        let field = si.fields[i]
+        let label = s.names.show(field)
+        if i != 0 {
+            fields = s.terms.apps(cat,[fields,s.terms.apps(txt,[s.terms.string(",")])])
+            fields = s.terms.apps(cat,[fields,term_builtin(mut s,"Std.Format.line",[])?])
+        }
+        fields = s.terms.apps(cat,[fields,s.terms.apps(txt,[s.terms.string(label)])])
+        fields = s.terms.apps(cat,[fields,sep])
+        let proj = s.terms.mk(.Const { name:s.names.append(name,field),levels:us })
+        let arg = s.terms.apps(s.terms.apps(proj,ps),[x])
+        let ty = infer_type(mut s,arg)?
+        let lvl = term_type_level(mut s,ty)?
+        let piece = if lvl == 0 || s.terms.at(whnf(mut s,ty,.SemiReducible)?) is .Sort(_) {
+            s.terms.apps(txt,[s.terms.string("_")])
+        } else {
+            let l = induct_dec_level(mut s.terms,lvl)?
+            let inst_ty = induct_builtin_app(mut s,"Repr",[l],[ty])?
+            let .Some(inst) = synth_instance(mut s,inst_ty)? else { fail .Unsupported("field Repr instance") }
+            let v = induct_builtin_app(mut s,"repr",[l],[ty,inst,arg])?
+            let size: u64 = 4
+            for _ in label.chars() { size += 1 }
+            let n = induct_enum_num(mut s,term_builtin(mut s,"Int",[])?,size)?
+            let nest = induct_builtin_app(mut s,"Std.Format.nest",[],[n,v])?
+            let behavior = term_builtin(mut s,"Std.Format.FlattenBehavior.allOrNone",[])?
+            induct_builtin_app(mut s,"Std.Format.group",[],[nest,behavior])?
+        }
+        fields = s.terms.apps(cat,[fields,piece])
+    }
+    induct_builtin_app(mut s,"Std.Format.bracket",[],[s.terms.string("{ "),fields,s.terms.string(" }")])?
+}
+
+priv fn induct_ctor_spelling(mut s: State,n: u64) -> str fails { ElabError } {
+    let prefix = command_private_name(mut s,0)
+    induct_quote_name(s.names,module_user_name(mut s.names,n,prefix))?
+}

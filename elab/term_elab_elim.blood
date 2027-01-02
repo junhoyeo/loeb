@@ -1,0 +1,155 @@
+namespace loeb.elab
+
+priv fn term_first_order(ts: Terms, t: u64) -> bool {
+    match ts.at(t) {
+        .App { fun, arg } => ts.at(ts.head(t)) is .Const { .. } && term_first_order(ts, fun) && term_first_order(ts, arg),
+        .Lam { ty, body, .. } | .Pi { ty, body, .. } => term_first_order(ts, ty) && term_first_order(ts, body),
+        .Let { ty, value, body, .. } => term_first_order(ts, ty) && term_first_order(ts, value) && term_first_order(ts, body),
+        .Proj { value, .. } => term_first_order(ts, value),
+        _ => true,
+    }
+}
+
+/// None selects ordinary application when the user supplied the motive.
+priv fn term_elim(mut s: State, f: u64, ty: u64, positional: Vec<u64>, named_args: Map<u64,u64>, expected: Option<u64>)
+    -> Option<u64> fails { ElabError } {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    let slots: Vec<u64> = []
+    let domains: Vec<u64> = []
+    let next = ty
+    loop {
+        let w = if s.terms.at(next) is .Pi { .. } { next } else { whnf(mut s, next, .SemiReducible)? }
+        let .Pi { name, info, ty: d, body } = s.terms.at(w) else { next = w; break }
+        let x = s.push_local(LocalDecl { name, info, ty: d, hidden: true })
+        slots.push(x)
+        domains.push(d)
+        next = s.terms.instantiate(body, [x])
+    }
+    let motive_head = s.terms.head(next)
+    let motive_args = s.terms.args(next)
+    if motive_args.is_empty() { fail .Unsupported("eliminator result without motive arguments") }
+    let major = Vec.filled(slots.len(), false)
+    let used: Vec<u64> = []
+    let i = slots.len()
+    let motive_pos = i
+    while i > 0 {
+        i -= 1
+        if slots[i] == motive_head { motive_pos = i; continue }
+        let found = term_depends_on_slot(mut s, slots[i], motive_args, domains, major, i)
+        if found { major[i] = true; used.push(slots[i]) }
+    }
+    if motive_pos >= slots.len() { fail .Unsupported("eliminator motive is not a parameter") }
+    for j in 0..slots.len() {
+        if !major[j] && term_first_order(s.terms, domains[j]) && s.terms.abstract_over(domains[j], used) != domains[j] {
+            major[j] = true
+        }
+    }
+    s.ctx = ctx
+    let pos = 0u64
+    let named = named_args.clone()
+    for j in 0..=motive_pos {
+        let .FVar { id } = s.terms.at(slots[j]) else { fail .Unsupported("eliminator telescope") }
+        let d = s.fvars[id]
+        if named.remove(d.name).is_some() { if j == motive_pos { return .None } }
+        else if d.info == .Default && pos < positional.len() {
+            if j == motive_pos && term_kind(s, positional[pos]) != "Lean.Parser.Term.hole" { return .None }
+            pos += 1
+        }
+    }
+    let .Some(e) = expected else { fail .Postpone }
+    let target = instantiate_mvars(mut s, e)?
+    if s.terms.at(s.terms.head(target)) is .MVar { .. } { fail .Postpone }
+    named = named_args.clone()
+    pos = 0
+    next = ty
+    let app = f
+    let pending = s.terms_elab.pending.len()
+    let suffix: Vec<u64> = []
+    let motive: Option<u64> = .None
+    for j in 0..slots.len() {
+        let w = whnf(mut s, next, .SemiReducible)?
+        let .Pi { name, info, ty: dom, body } = s.terms.at(w) else { fail .Unsupported("eliminator telescope changed") }
+        let given = named.remove(name)
+        if given.is_none() && info == .Default && pos < positional.len() {
+            given = .Some(positional[pos])
+            pos += 1
+        }
+        let missing = j != motive_pos && given.is_none() && info == .Default
+        let val = if !suffix.is_empty() || missing {
+            if !named.is_empty() || given.is_some() || motive.is_none() { fail .Unsupported("eliminator missing an earlier argument") }
+            let .Pi { ty:want,body:res,.. } = s.terms.at(whnf(mut s,target,.SemiReducible)?) else {
+                fail .Message { text:"insufficient eliminator arguments",pos:0 }
+            }
+            if !term_elim_domain_eq(mut s,want,dom)? { fail .Message {text:"eliminator argument type mismatch",pos:0} }
+            let x = s.push_local(LocalDecl {name,info,ty:dom})
+            suffix.push(x)
+            target = s.terms.instantiate(res,[x])
+            x
+        } else if given is .Some(arg) {
+            if j == motive_pos || major[j] || s.terms_elab.references.contains(arg) { term_checked(mut s, arg, .Some(dom))? }
+            else { term_pending(mut s, dom, .Postponed { stx: arg })? }
+        } else if info == .InstImplicit { term_pending(mut s, dom, .Instance)? }
+        else { mk_mvar(mut s, dom, .Natural, 0)? }
+        if j == motive_pos { motive = .Some(val) }
+        app = s.terms.mk(.App { fun: app, arg: val })
+        next = meta_instantiate_beta(mut s.terms,body,[val])
+    }
+    if !named.is_empty() { fail .Unsupported("unmatched named eliminator argument") }
+    let j = positional.len()
+    let extras: Vec<u64> = []
+    while j > pos {
+        j -= 1
+        let value = instantiate_mvars(mut s,elab_term(mut s,positional[j],.None)?)?
+        let dom = instantiate_mvars(mut s,infer_type(mut s,value)?)?
+        let body = kabstract(mut s,target,value,.SemiReducible)?
+        target = s.terms.mk(.Pi {name:term_fresh_binder_name(mut s,"x"),info:.Default,ty:dom,body})
+        extras.push(value)
+    }
+    extras.reverse()
+    let .Some(m) = motive else { fail .Unsupported("missing eliminator motive") }
+    if s.terms.head(next) != m { fail .Unsupported("eliminator result is not motive application") }
+    let discrs = s.terms.args(next)
+    let v = target
+    let j = discrs.len()
+    while j > 0 {
+        j -= 1
+        let discr = instantiate_mvars(mut s, discrs[j])?
+        let body = kabstract(mut s, v, discr, .SemiReducible)?
+        let dom = instantiate_mvars(mut s, infer_type(mut s, discr)?)?
+        let name = term_fresh_binder_name(mut s, "x")
+        v = s.terms.mk(.Lam { name, info: .Default, ty: dom, body })
+    }
+    if !is_def_eq(mut s, m, v, .SemiReducible)? { fail .Unsupported("invalid eliminator motive") }
+    let result = s.terms.apps(app,extras)
+    if suffix.is_empty() { return .Some(result) }
+    term_synthesis_loop(mut s,pending,false,false)?
+    .Some(mk_lambda(mut s,suffix,result)?)
+}
+
+
+priv fn term_depends_on_slot(mut s: State, x: u64, args: Vec<u64>, domains: Vec<u64>, major: Vec<bool>, i: u64)
+    -> bool {
+    for arg in args { if s.terms.abstract_over(arg, [x]) != arg { return true } }
+    for j in i+1..domains.len() {
+        if major[j] && s.terms.abstract_over(domains[j], [x]) != domains[j] { return true }
+    }
+    false
+}
+
+
+priv fn term_elim_domain_eq(mut s: State, expected: u64, actual: u64) -> bool fails { ElabError } {
+    let fo = s.meta.fo_approx
+    let ctx = s.meta.ctx_approx
+    let old_const = s.meta.const_approx
+    defer s.meta.fo_approx = fo
+    defer s.meta.ctx_approx = ctx
+    let quasi = s.meta.quasi_approx
+    defer s.meta.const_approx = old_const
+    defer s.meta.quasi_approx = quasi
+    s.meta.quasi_approx = true
+    s.meta.fo_approx = true
+    s.meta.ctx_approx = true
+    s.meta.const_approx = true
+    is_def_eq(mut s,expected,actual,.SemiReducible)?
+}

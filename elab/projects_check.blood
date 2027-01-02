@@ -1,0 +1,263 @@
+namespace loeb.elab
+
+// `loeb check` of files and folders. The files of one workspace are one job, and each is checked
+// after the modules that it imports, several at the same time (project_run.blood). A module that is
+// not built is checked too, and Löb writes its module files into a temporary folder. An importer
+// sees only what Löb accepted there, never an `.olean` that is older than its source.
+
+/// A file that the user named: the name to report, its path, and its module.
+priv struct ProjectsTarget { shown: str, file: str, module: str }
+
+/// The targets of one workspace, or those outside of any with the same search path.
+/// `old` is Lake's `--old`: compare times in place of the hashes in Lake's traces. `recheck` is
+/// `--deep`: every process checks also the imported declarations that its file needs.
+priv struct ProjectsJob { workspace: Option<LakeWorkspace>, roots: Vec<str>, targets: Vec<ProjectsTarget> = [], old: bool = false, recheck: bool = false, pure: bool = false, options: Vec<(str,str)> = [] }
+
+priv struct ProjectsJobs { old: bool = false, recheck: bool = false, pure: bool = false, options: Vec<(str,str)> = [], jobs: Vec<ProjectsJob> = [], folders: Map<str,u64> = Map.new(), files: Set<str> = Set.new() }
+
+/// A module of the workspace that a target reaches. `check` is set for a target and for a module
+/// that is not built, `save` when a file that is checked imports a module that is not built.
+priv struct ProjectsStep { module: LakeModule, shown: str, check: bool, save: bool = false, error: Option<(u8,str)> = .None }
+
+priv struct ProjectsPlan {
+    /// Imports come before the modules that import them.
+    steps: Vec<ProjectsStep> = [], places: Map<str,u64> = Map.new(),
+    /// The imports of each module that are steps.
+    imports: Map<str,Vec<str>> = Map.new(),
+    targets: Map<str,u64> = Map.new(),
+    /// Follow the imports of downloaded packages: several targets can be in one of them.
+    deep: bool = false, traces: ProjectsTraces = ProjectsTraces {},
+    stale: Set<str> = Set.new(), seen: Set<str> = Set.new(), open: Vec<str> = [],
+}
+
+/// Whether Lake built the module from its source and its imports as they are now.
+priv fn projects_current(w: LakeWorkspace, mut ts: ProjectsTraces, m: LakeModule) -> bool needs { std.sys.Fs } fails { ElabError,std.sys.IoError,std.Malformed } {
+    if !projects_built(m,true)? { return false }
+    let doc = std.json.Value.parse_bytes(std.sys.Fs.read("${m.olean[0..m.olean.len()-6]}.trace")?) ?? (return false)
+    trace_current(w,mut ts,m,doc)?
+}
+
+/// Whether Lake built the module from the source as it is now. The imports are not compared.
+priv fn projects_built(m: LakeModule, edited: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    if !std.sys.Fs.exists(m.olean)? { return false }
+    if !edited { return true }
+    let trace = "${m.olean[0..m.olean.len()-6]}.trace"
+    if !std.sys.Fs.exists(trace)? { return false }
+    let doc = std.json.Value.parse_bytes(std.sys.Fs.read(trace)?) ?? (return false)
+    let .Some(inputs) = doc.get_view("inputs") else { return false }
+    if !inputs.is_array() { return false }
+    let hash = projects_hash(std.sys.Fs.read_text(m.source)?)
+    let place = "/${m.name.replace(".","/")}.lean"
+    for i in 0..inputs.len() {
+        let .Some(row) = inputs.at_view(i) else { continue }
+        if !row.is_array() || row.len() != 2 { continue }
+        let .Some(key) = row.at_view(0) else { continue }
+        let .Some(value) = row.at_view(1) else { continue }
+        if key.as_str() is .Some(k) && k.ends_with(place) { return value.as_str() == .Some(hash) }
+    }
+    false
+}
+
+/// Whether the `.olean` is not older than the source, all that Lake's `--old` compares. A Mathlib
+/// from the cache needs this: its traces do not have the hashes of the sources.
+priv fn projects_newer(m: LakeModule) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(m.source)?.modified.ns <= std.sys.Fs.stat(m.olean)?.modified.ns
+}
+
+/// Lake's `Hash.ofText`: the hash of the text with `\n` line ends, in 16 hexadecimal digits.
+priv fn projects_hash(text: str) -> str {
+    let h = loeb.rt.projects_text_hash(text.replace("\r\n","\n"))
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..16 { let d = (h >> (60-4*i)) & 15; out.push(digits[d..d+1]) }
+    out
+}
+
+/// Add a file, or every Lean file below a folder. Hidden folders, where Lake keeps its packages and
+/// results, and the configuration of Lake are not part of it.
+priv fn projects_target(mut js: ProjectsJobs, search: Vec<str>, target: str) needs { std.sys.Fs,std.sys.Env } fails { CheckProjectError,std.sys.IoError,std.Malformed } {
+    let absolute = std.sys.Fs.resolve(target)?
+    if std.sys.Fs.lstat(absolute)?.kind != .Dir { projects_file(mut js,search,target,absolute)?; return }
+    let todo: Vec<(str,str)> = [(target.clone(),move absolute)]
+    while !todo.is_empty() {
+        let (shown,dir) = todo.pop() ?? return
+        let entries = std.sys.Fs.list(dir)?
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        let below: Vec<(str,str)> = []
+        for e in entries {
+            if e.name.starts_with(".") { continue }
+            let at = std.path.join(dir,e.name)
+            let label = std.path.join(shown,e.name)
+            if e.kind == .Dir { below.push((move label,move at)) }
+            else if e.kind == .File && e.name.ends_with(".lean") && e.name != "lakefile.lean" { projects_file(mut js,search,label,at)? }
+        }
+        below.reverse()
+        todo.append_move(move below)
+    }
+}
+
+priv fn projects_file(mut js: ProjectsJobs, search: Vec<str>, shown: str, file: str) needs { std.sys.Fs,std.sys.Env } fails { CheckProjectError,std.sys.IoError,std.Malformed } {
+    if !js.files.insert(file.clone()) { return }
+    let folder = std.path.parent(file) ?? ""
+    let at = if js.folders.get_cloned_str(folder) is .Some(i) { i } else {
+        let roots = search.clone()
+        let workspace = check_search(file,mut roots)?
+        let dir = if workspace is .Some(w) { w.dir.clone() } else { "" }
+        let i = 0u64
+        while i < js.jobs.len() && !((if js.jobs[i].workspace is .Some(w) { w.dir.clone() } else { "" }) == dir && js.jobs[i].roots == roots) { i += 1 }
+        if i == js.jobs.len() { js.jobs.push(ProjectsJob { workspace: move workspace,roots: move roots,old: js.old,recheck: js.recheck,pure: js.pure,options: js.options.clone() }) }
+        js.folders.insert(folder,i)
+        i
+    }
+    let module = check_module(file,js.jobs[at].workspace,js.jobs[at].roots)?
+    js.jobs[at].targets.push(ProjectsTarget { shown:shown.clone(),file:file.clone(),module:move module })
+}
+
+/// The modules that `source` imports: names of steps, and whether one of them is not built.
+priv fn projects_visit(job: ProjectsJob, mut p: ProjectsPlan, mut s: State, file: str, source: str) -> (Vec<str>,bool) needs { std.sys.Fs } fails { ElabError,std.sys.IoError,std.Malformed } {
+    let (imports,_) = parse_header(mut s,source)?
+    let names = [s.names.show(n) for n in imports]
+    let needed = false
+    let direct: Vec<str> = []
+    for name in names {
+        let found = projects_find(job,p,name)?
+        let .Some(m) = found else {
+            // Lean itself, or a folder that the user named.
+            let _ = module_file(s.names,job.roots,s.names.of(name)) ?? (fail .Message { text:"$file imports $name, which no package of the project has",pos:0 })
+            continue
+        }
+        if p.open.contains(name) {
+            let at = p.open.find_index { x => x == name } ?? 0
+            let cycle = p.open.slice(at,p.open.len())
+            cycle.push(name.clone())
+            fail .Message { text:"import cycle: ${std.text.join(cycle," -> ")}",pos:0 }
+        }
+        if !p.seen.contains(name) { projects_module(job,mut p,mut s,file,m)? }
+        if p.stale.contains(name) { needed = true }
+        if p.places.contains(name) { direct.push(name.clone()) }
+    }
+    (move direct,needed)
+}
+
+/// A target is found also when no library builds it, or when there is no workspace.
+priv fn projects_find(job: ProjectsJob, p: ProjectsPlan, name: str) -> Option<LakeModule> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if job.workspace is .Some(w) { if w.module(name)? is .Some(m) { return .Some(m) } }
+    if p.targets.get_cloned_str(name) is .Some(i) { return .Some(projects_loose(job,job.targets[i])) }
+    .None
+}
+
+/// A file that Lake does not build has no `.olean`, except the sources of Lean itself.
+priv fn projects_loose(job: ProjectsJob, t: ProjectsTarget) -> LakeModule {
+    let olean = ""
+    for r in job.roots {
+        if projects_of_lean(r,t.file) { olean = "$r/${t.module.replace(".","/")}.olean" }
+    }
+    LakeModule { name:t.module.clone(),source:t.file.clone(),olean,package:0 }
+}
+
+/// Whether `root` is the library of a toolchain, and `file` one of its sources. Nobody edits them.
+priv fn projects_of_lean(root: str, file: str) -> bool {
+    root.ends_with("/lib/lean") && file.starts_with("${root[0..root.len()-8]}src/lean/")
+}
+
+priv fn projects_module(job: ProjectsJob, mut p: ProjectsPlan, mut s: State, file: str, m: LakeModule) needs { std.sys.Fs } fails { ElabError,std.sys.IoError,std.Malformed } {
+    let edited = if job.roots.any({ r => projects_of_lean(r,m.source) }) { false }
+        else if job.workspace is .Some(w) { w.packages[m.package].edited } else { true }
+    let target = p.targets.get_cloned_str(m.name)
+    let has_olean = !m.olean.is_empty() && std.sys.Fs.exists(m.olean)?
+    let has_source = std.sys.Fs.exists(m.source)?
+    if !has_source && !has_olean { fail .Message { text:"$file imports ${m.name}, and there is no file ${m.source}",pos:0 } }
+    if !has_source || (target.is_none() && !p.deep && !edited && has_olean) { let _ = p.seen.insert(m.name.clone()); return }
+    if p.open.len() >= 512 { fail .Unsupported("deep import chain") }
+    p.open.push(m.name.clone())
+    // An error here belongs to this module: the targets that do not need it go on.
+    let error: Option<(u8,str)> = .None
+    let source = std.sys.Fs.read_text(m.source) catch {
+        std.Malformed { .. } => {
+            let _ = p.open.pop() ?? ""
+            let _ = p.seen.insert(m.name.clone())
+            let _ = p.stale.insert(m.name.clone())
+            p.imports.insert(m.name.clone(),[])
+            let shown = projects_shown(job,m,target)
+            let step = ProjectsStep { module:m.clone(),shown:shown.clone(),check:true,error:.Some((1,"$shown:1:1: invalid UTF-8")) }
+            p.places.insert(m.name.clone(),p.steps.len())
+            p.steps.push(move step)
+            return
+        },
+        _ => ?,
+    }
+    let (direct,needed) = projects_visit(job,mut p,mut s,m.source,source) catch {
+        ElabError.Message { text, .. } => { error = .Some((1,text.clone())); (Vec.new<str>(),true) },
+        ElabError.Unsupported { what } => { error = .Some((3,"not supported yet: $what")); (Vec.new<str>(),true) },
+        ElabError.Timeout | ElabError.Postpone | ElabError.Depth | ElabError.Kernel { .. } => { error = .Some((1,"cannot read the imports of ${m.source}")); (Vec.new<str>(),true) },
+        _ => ?,
+    }
+    let _ = p.open.pop() ?? ""
+    let _ = p.seen.insert(m.name.clone())
+    let step = ProjectsStep { module:m.clone(),shown:projects_shown(job,m,target),check:target.is_some() }
+    let stale = !has_olean
+    if !stale && job.old { stale = !projects_newer(m)? }
+    else if !stale && edited { stale = if job.workspace is .Some(w) { !projects_current(w,mut p.traces,m)? } else { true } }
+    p.imports.insert(m.name.clone(),move direct)
+    if needed { stale = true }
+    step.error = move error
+    if stale { let _ = p.stale.insert(m.name.clone()); step.check = true }
+    if step.check && step.error.is_none() && m.options.unknown is .Some(what) { step.error = .Some((3,"${step.shown}: not supported yet: $what in the Lake configuration")) }
+    p.places.insert(m.name.clone(),p.steps.len())
+    p.steps.push(move step)
+}
+
+priv fn projects_shown(job: ProjectsJob, m: LakeModule, target: Option<u64>) -> str {
+    if target is .Some(i) { return job.targets[i].shown.clone() }
+    if job.workspace is .Some(w) { std.path.relative(w.dir,m.source) } else { m.source.clone() }
+}
+
+priv fn projects_plan(job: ProjectsJob) -> ProjectsPlan needs { std.sys.Fs } fails { ElabError,std.sys.IoError,std.Malformed } {
+    let p = ProjectsPlan {}
+    let s = State.new()
+    s.fuel = 1000000
+    for i in 0..job.targets.len() { p.targets.insert(job.targets[i].module.clone(),i) }
+    if job.targets.len() > 1 && job.workspace is .Some(w) {
+        for t in job.targets { if w.module(t.module)? is .Some(m) && !w.packages[m.package].edited { p.deep = true } }
+    }
+    for t in job.targets {
+        if p.seen.contains(t.module) { continue }
+        let m = projects_loose(job,t)
+        if job.workspace is .Some(w) { if w.module_of(t.file)? is .Some(known) { m = known } }
+        projects_module(job,mut p,mut s,t.file,m)?
+    }
+    for i in 0..p.steps.len() {
+        if !p.steps[i].check { continue }
+        let direct = p.imports.get_cloned_str(p.steps[i].module.name) ?? []
+        for d in direct { if p.stale.contains(d) && p.places.get_cloned_str(d) is .Some(j) { p.steps[j].save = true } }
+    }
+    p
+}
+
+priv fn projects_folder() -> str needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Env } fails { std.sys.IoError } {
+    let noise = std.sys.Random.bytes(8) ?? Vec.zeroed_u8(8)
+    let tag = projects_hash("${std.bytes.load_u64_le(noise,0)} ${std.sys.Clock.now()}")
+    let folder = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp","loeb-check-$tag")
+    std.sys.Fs.make_dir_all(folder)?
+    folder
+}
+
+/// Remove the folder of `projects_folder`.
+priv fn projects_clean(folder: str) needs { std.sys.Fs,std.sys.Stdio } {
+    if folder.is_empty() { return }
+    if (try std.sys.Fs.remove_tree(folder)) is .Err(e) { std.sys.Stdio.eprintln("cannot remove the temporary folder $folder: $e") }
+}
+
+/// Let Lean's own code write the module files of an accepted file.
+priv fn projects_publish(mut rt: FileRuntime, mut s: State, path: str)
+    needs { std.sys.Process,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.os.Libc,loeb.rt.ThreadId } fails { ElabError } {
+    if rt.session.is_none() && rt.blocked.is_none() { rt_share_files(mut rt.vm,mut s) }
+    let worker: Option<NativeWorker> = .None
+    defer worker_slot_close(move worker)
+    file_runtime_prepare(mut rt,mut worker,s)?
+    let done = try projects_save(mut rt,path)
+    if done is .Err(e) {
+        let why = match e { .Missing { name } => name.clone(), .Timeout => "timeout", .Lean { .. } => "Lean exception", .Panic => "panic" }
+        fail .Unsupported("module file: $why")
+    }
+}

@@ -1,0 +1,100 @@
+namespace loeb.rt
+
+// A file with a `module` header imports only the exported part of each module, so its kernel
+// environment can lack a private constant that an exported type mentions. Lean's kernel never looks
+// at it again; a fresh check of the dependencies does. The data comes from the `.olean.private` part.
+
+pub struct PrivateModule { module: u64, image: loeb.elab.ModuleImage, locs: Map<u64,u64> }
+
+/// The module in the name `_private.MODULE.0.NAME`, as a name of the VM.
+priv fn private_module_of(mut vm: Vm,ns: loeb.elab.Names,name: u64) -> Option<u64> fails { RtError } {
+    let hidden = vm.ir.names.of("_private")
+    let n = vm_module_name(mut vm.ir.names,ns,name)?
+    while n != 0 {
+        if vm.ir.names.node(n) is .Num {parent,value:0} {
+            let root = parent
+            while vm.ir.names.parent(root) != 0 { root = vm.ir.names.parent(root) }
+            if root == hidden { return .Some(parent) }
+        }
+        n = vm.ir.names.parent(n)
+    }
+    .None
+}
+
+/// `Missing` with a name in `private_wanted` asks the host to read that module and to try again.
+priv fn kernel_private_info(mut vm: Vm,mut s: loeb.elab.State,name: u64) -> loeb.elab.ConstInfo fails { RtError } {
+    let missing = "kernel dependency: ${s.names.show(name)}"
+    let .Some(module) = private_module_of(mut vm,s.names,name)? else { fail .Missing {name:move missing} }
+    let .Some(i) = vm.private_modules.find_index { m => m.module == module } else {
+        vm.private_wanted = module
+        fail .Missing {name:move missing}
+    }
+    let local = vm_module_name(mut vm.ir.names,s.names,name)?
+    let .Some(ptr) = vm.private_modules[i].locs.get_cloned(local) else { fail .Missing {name:move missing} }
+    try { loeb.elab.rt_private_constant(mut vm.private_modules[i].image,mut s,ptr,name)? } catch { _ => fail RtError.Missing {name:move missing} }
+}
+
+/// Read the module that the last kernel check lacked. The result is false when there is none.
+priv fn load_private_module(mut vm: Vm) -> bool needs { std.sys.Fs } {
+    let module = std.mem.replace(mut vm.private_wanted,0)
+    if module == 0 { return false }
+    let hidden = vm.ir.names.of("_private")
+    let owner = private_owner(mut vm.ir.names,hidden,module)
+    let file = ""
+    for part in vm.ir.init_parts { if part.module == owner { file = part.file.clone() } }
+    if file.is_empty() { return false }
+    let read = try loeb.elab.rt_private_module(mut vm.ir,file)
+    let .Ok((image,locs)) = move read else { return false }
+    vm.private_modules.push(PrivateModule {module,image:move image,locs:move locs})
+    true
+}
+
+/// `_private.A.B` without its first component.
+priv fn private_owner(mut ns: loeb.elab.Names,hidden: u64,name: u64) -> u64 {
+    if name == hidden || name == 0 { return 0 }
+    let parent = private_owner(mut ns,hidden,ns.parent(name))
+    ns.str(parent,ns.last(name))
+}
+
+/// The operations of Lean's kernel, with the private data of imported modules.
+priv fn kernel_with_private(mut vm: Vm,id: u64,raw: [Value]) -> Value needs { std.sys.Fs,LeanCall } fails { RtError } {
+    let fun = vm.last_function
+    loop {
+        // A failed attempt can have consumed its arguments.
+        for v in raw { vm.inc(v,1)? }
+        vm.last_function = fun
+        let r = try call_lean_extern(mut vm,id,raw)
+        match move r {
+            .Ok(v) => { for x in raw { vm.dec(x,1)? }; return v },
+            .Err(e) => { if !load_private_module(mut vm) { fail move e } },
+        }
+    }
+}
+
+namespace loeb.elab
+
+/// The private part of a module and the places of its constants.
+pub fn rt_private_module(mut store: loeb.rt.IrStore,file: str) -> (ModuleImage,Map<u64,u64>) needs { std.sys.Fs } fails { ElabError } {
+    let img = ModuleImage {}
+    module_load_part(mut img,mut store.files,file)?
+    let scratch = Terms.new()
+    module_load_private(mut img,mut store.names,mut scratch,mut store.files,file)?
+    let root = module_root(img)?
+    let names = module_array(img,module_child(img,root,1)?)?
+    let infos = module_array(img,module_child(img,root,2)?)?
+    if module_count(img,names) != module_count(img,infos) { fail module_bad(root.at) }
+    let locs: Map<u64,u64> = Map.new()
+    for i in 0..module_count(img,names) {
+        let ptr = module_item(img,names,i)?
+        locs.insert(module_name(mut img,mut store.names,ptr)?,module_item(img,infos,i)?)
+    }
+    (move img,move locs)
+}
+
+/// The caches of an image hold ids of one `State`, so each reading starts without them.
+pub fn rt_private_constant(mut img: ModuleImage,mut s: State,ptr: u64,name: u64) -> ConstInfo fails { ElabError } {
+    let fresh = ModuleImage {parts:std.mem.take(mut img.parts)}
+    let c = try module_constant(mut fresh,mut s.names,mut s.terms,ptr,name)
+    img.parts = std.mem.take(mut fresh.parts)
+    match move c { .Ok(info) => move info, .Err(e) => fail move e }
+}

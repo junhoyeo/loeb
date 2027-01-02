@@ -1,0 +1,461 @@
+namespace loeb.elab
+
+/// Lean's DefView.markDefEq: a declaration whose value is written `:= rfl` has `@[defeq]`.
+priv fn command_by_rfl(s: State, rhs: u64) -> bool {
+    if term_kind(s,rhs) != "Lean.Parser.Command.declValSimple" || command_present(s,s.stx_arg(rhs,3)) { return false }
+    let suffix = s.stx_arg(rhs,2)
+    if command_present(s,s.stx_arg(suffix,0)) || command_present(s,s.stx_arg(suffix,1)) { return false }
+    s.stx[s.stx_arg(rhs,1)].node is .Ident { name,.. } && s.names.show(name) == "rfl"
+}
+
+priv fn command_decl(mut s: State, stx: u64) fails { ElabError } {
+    let d = s.stx_arg(stx, 1)
+    let kind = s.names.show(s.stx_kind(d))
+    match kind {
+        "Lean.Parser.Command.inductive" | "Lean.Parser.Command.classInductive" => command_inductive_attrs(mut s,stx,false)?,
+        "Lean.Parser.Command.structure" | "Lean.Parser.Command.class" => command_inductive_attrs(mut s,stx,true)?,
+        "Lean.Parser.Command.definition" | "Lean.Parser.Command.abbrev" | "Lean.Parser.Command.theorem" |
+        "Lean.Parser.Command.opaque" | "Lean.Parser.Command.axiom" | "Lean.Parser.Command.example" |
+        "Lean.Parser.Command.instance" => command_def_like(mut s, s.stx_arg(stx, 0), d)?,
+        _ => fail .Unsupported(kind.clone()),
+    }
+}
+
+priv fn command_def_like(mut s: State, mods: u64, d: u64) fails { ElabError } {
+    let kind = s.names.last(s.stx_kind(d))
+    let example = kind == "example"
+    let instance = kind == "instance"
+    let theorem = kind == "theorem"
+    let sig_idx: u64 = if instance { 4 } else if example { 1 } else { 2 }
+    let decl_id = if instance { s.stx_arg(s.stx_arg(d, 3), 0) } else { s.stx_arg(d, 1) }
+    let generated = instance && decl_id == 0
+    let attr_kind = s.stx_arg(s.stx_arg(d,0),0)
+    let scoped = instance && command_present(s,attr_kind) &&
+        term_kind(s,s.stx_arg(attr_kind,0)) == "Lean.Parser.Term.scoped"
+    let local = instance && command_present(s,attr_kind) && !scoped
+    if scoped && s.scope.curr_namespace == 0 { fail command_fail(s,attr_kind,"scoped instances require a namespace") }
+    let is_unsafe = command_present(s,s.stx_arg(mods,5))
+    let rec_mode = command_atom(s,s.stx_arg(s.stx_arg(s.stx_arg(mods,6),0),0))
+    let partial = rec_mode == "partial"
+    let nonrec = rec_mode == "nonrec"
+    if is_unsafe && theorem { fail command_fail(s,d,"theorems cannot be unsafe") }
+    if theorem && command_atom(s,s.stx_arg(s.stx_arg(s.stx_arg(mods,4),0),0)) == "noncomputable" { fail command_fail(s,d,"'theorem' subsumes 'noncomputable', code is not generated for theorems") }
+    if partial && theorem { fail command_fail(s,d,"'partial' theorems are not allowed, 'partial' is a code generation directive") }
+    if partial && is_unsafe { fail command_fail(s,d,"'unsafe' subsumes 'partial'") }
+    let mode = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 4), 0), 0))
+    let meta = mode == "meta"
+    if meta && theorem { fail command_fail(s,d,"theorems cannot be meta") }
+    let is_meta = meta || (s.scope.meta_scope && !theorem && kind != "axiom" && kind != "example")
+    let vis = command_atom(s, s.stx_arg(s.stx_arg(s.stx_arg(mods, 2), 0), 0))
+    let protected_decl = command_present(s, s.stx_arg(mods, 3))
+    let stx_attrs = s.stx_arg(s.stx_arg(s.stx_arg(mods, 1), 0), 1)
+    let attrs = command_attrs(mut s, stx_attrs)?
+    if theorem || kind == "axiom" { command_check_expose(mut s,attrs,s.stx[stx_attrs].start)? }
+    let outer = s.ctx
+    let scope_count = s.scope.universes.len()
+    let namespace_id = s.scope.curr_namespace
+    defer s.ctx = outer
+    defer s.scope.curr_namespace = namespace_id
+    defer s.scope.universes.truncate(scope_count)
+    let name: u64 = 0
+    if !example && !generated {
+        let ident = command_decl_ident(s, s.stx_arg(decl_id, 0))?
+        let root = s.name("_root_")
+        let absolute = command_replace_prefix(mut s.names,ident,root,0)
+        name = absolute ?? s.names.append(namespace_id,ident)
+        if absolute.is_none() { s.scope.curr_namespace = s.names.parent(term_erase_scopes(s.names, name)) }
+        if protected_decl && s.names.parent(name) == 0 { fail command_fail(s, d, "protected declaration outside a namespace") }
+        command_check_name(mut s,ident,name,s.stx[decl_id].start)?
+        if vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public") {
+            name = command_private_name(mut s, name)
+        }
+        command_check_new(mut s, name, decl_id)?
+        command_add_universes(mut s, s.stx_arg(s.stx_arg(decl_id, 1), 1))?
+    }
+    let root = s.name("_root_")
+    let original_id = if !example && !generated { command_decl_ident(s,s.stx_arg(decl_id,0))? } else { 0u64 }
+    let public_name = command_replace_prefix(mut s.names,original_id,root,0) ?? s.names.append(namespace_id,original_id)
+    let quotation = parser_quot_context(s)
+    defer parser_leave_quot_context(mut s,quotation)
+    if !generated {
+        let id = if example { s.name("_example") } else if command_project(s.names,original_id) == root { original_id } else { term_short_name(mut s.names,original_id) }
+        let _ = parser_enter_definitions(mut s,[id])
+    }
+    let old_levels = s.terms_elab.level_names.clone()
+    let old_auto = s.terms_elab.auto_bound_levels
+    defer s.terms_elab.level_names = old_levels
+    defer s.terms_elab.auto_bound_levels = old_auto
+    // The section variables come first, so their universes stand before those of the declaration.
+    let renamed_stars = term_section_stars(mut s,scope_count)
+    defer term_restore_stars(mut s,renamed_stars)
+    term_explicit_levels(mut s,s.scope.universes.slice(scope_count,s.scope.universes.len()),s.stx[decl_id].start)?
+    s.terms_elab.auto_bound_levels = (s.scope.options.get_cloned(s.name("autoImplicit")) ?? "true") == "true"
+    let forbidden = s.terms_elab.auto_forbidden.clone()
+    defer s.terms_elab.auto_forbidden = forbidden
+    s.terms_elab.auto_forbidden = if protected_decl { [] } else { [s.names.str(0,s.names.last(original_id))] }
+    let sig = s.stx_arg(d, sig_idx)
+    let binders = command_args(s, s.stx_arg(sig, 0))
+    let spec = s.stx_arg(sig, 1)
+    if s.names.show(s.stx_kind(sig)) == "Lean.Parser.Command.optDeclSig" { spec = s.stx_arg(spec, 0) }
+    let old_aux_owner = s.terms_elab.aux_owner
+    defer s.terms_elab.aux_owner = old_aux_owner
+    s.terms_elab.aux_owner = name
+    let saved_owner = s.scope.proof_owner
+    let saved_idx = s.scope.proof_index
+    let saved_in_thm = s.tactics.compiled.in_theorem_body
+    defer s.scope.proof_owner = saved_owner
+    defer s.scope.proof_index = saved_idx
+    defer s.tactics.compiled.in_theorem_body = saved_in_thm
+    let exporting = s.scope.module_mode && vis != "private" && (vis == "public" || s.scope.public_scope)
+    s.scope.proof_index = 1
+    s.scope.proof_owner = if exporting { name } else { 0u64 }
+    s.tactics.compiled.in_theorem_body = false
+    // The name of an instance follows from its type. An example has none, and only `public` exports it.
+    let unnamed = s.scope.export_unnamed
+    defer s.scope.export_unnamed = unnamed
+    s.scope.export_unnamed = exporting && name == 0 && (!example || vis == "public")
+    let old_match_owner = s.matching.decl_name
+    defer s.matching.decl_name = old_match_owner
+    let old_private = s.matching.private_aux
+    let old_indices = s.matching.parent_indices.clone()
+    let old_header = s.matching.header
+    defer s.matching.header = old_header
+    defer s.matching.private_aux = old_private
+    defer s.matching.parent_indices = old_indices
+    // A match in the signature belongs to the declaration too.
+    if !generated && !example {
+        s.matching.decl_name = name
+        s.matching.private_aux = s.scope.module_mode && !exporting
+        s.matching.parent_indices = []
+        s.matching.header = true
+    }
+    let header_consts = s.env.consts.len()
+    let (xs, expected) = elab_term_header(mut s, binders, s.stx_arg(spec, 1), s.terms_elab.auto_bound_levels)?
+    let old_header_levels = s.terms_elab.header_levels.clone()
+    defer s.terms_elab.header_levels = old_header_levels
+    s.terms_elab.header_levels = s.terms_elab.level_names.clone()
+    if generated {
+        let .Some(t) = expected else { fail command_fail(s, sig, "instance type expected") }
+        name = command_instance_name(mut s, mk_pi(mut s, xs, t)?)?
+        public_name = name
+        let _ = parser_enter_definitions(mut s,[command_replace_prefix(mut s.names,name,namespace_id,0) ?? name])
+        if vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public") { name = command_private_name(mut s, name) }
+    }
+    if generated {
+        s.scope.pending_instance = name
+        s.terms_elab.aux_owner = name
+    }
+    s.terms_elab.auto_bound_levels = false
+    let expose = attrs.contains(s.name("expose")) || kind == "abbrev" || (kind == "definition" && s.scope.expose && (!meta || s.scope.meta_scope))
+    if instance && expected is .Some(t) { expose = expose || term_type_level(mut s, t)? != 0 }
+    if attrs.contains(s.name("no_expose")) { expose = false }
+    s.matching.private_aux = s.scope.module_mode && !expose
+    s.matching.header = false
+    s.scope.export_unnamed = false
+    s.scope.proof_owner = if exporting && expose && !theorem { name } else { 0u64 }
+    s.tactics.compiled.in_theorem_body = theorem && s.env.consts.len() == header_consts &&
+        !command_present(s, s.stx_arg(mods, 4)) && !command_present(s, s.stx_arg(mods, 5)) &&
+        !command_present(s, s.stx_arg(mods, 6)) && fr_reads_statement(s, s.stx_arg(mods, 1))
+    // Lean elaborates the body in a new scope for auxiliary names.
+    s.scope.proof_index = 1
+    s.matching.parent_indices = []
+    let matcher_count = s.matching.by_value.len()
+    let sparse_count = s.matching.sparse.len()
+    let helper_count = s.scope.local_helpers.len()
+    let letrecs = std.mem.replace(mut s.scope.letrecs,[])
+    defer s.scope.letrecs = move letrecs
+    let old_code = s.scope.no_code
+    defer s.scope.no_code = old_code
+    s.scope.no_code = mode == "noncomputable" || example || (!is_meta && s.scope.suppress_compilation)
+    let old_partial = s.scope.partial_def
+    let old_unsafe = s.scope.unsafe_def
+    defer { s.scope.partial_def = old_partial; s.scope.unsafe_def = old_unsafe }
+    s.scope.partial_def = partial
+    s.scope.unsafe_def = is_unsafe
+    errdefer s.scope.local_helpers.truncate(helper_count)
+    let realized = s.matching.realized.clone()
+    let forked_proof = false
+    let proof_count = s.scope.proof_cache.len()
+    defer { if forked_proof { command_end_proof_cache(mut s,matcher_count,sparse_count); s.matching.realized = move realized } }
+    // An initializer runs `with_decl_name%` the constant that it initializes.
+    s.matching.decl_name = if s.scope.init_target != 0 { s.scope.init_target } else { name }
+    let clean = term_clean_locals(mut s)
+    defer term_restore_locals(mut s, clean)
+    let previous_rec = s.terms_elab.rec_name
+    defer s.terms_elab.rec_name = previous_rec
+    let termination: Option<MatchHint> = .None
+    let rec_fun: Option<u64> = .None
+    let value: Option<u64> = .None
+    let selected: Vec<u64> = []
+    let header = 0u64
+    if kind != "axiom" && expected is .Some(t) && (theorem || induct_is_prop(mut s, t)?) {
+        let (closed, result) = command_generalize_header(mut s, xs, t)?
+        header = closed
+        expected = .Some(result)
+        s.terms_elab.header_levels = s.terms_elab.level_names.clone()
+    }
+    if theorem && expected.is_some() {
+        let async = (s.scope.options.get_cloned(s.name("Elab.async")) ?? "true") == "true"
+        forked_proof = async && !s.terms.facts_of(header).mvar && !s.terms.facts_of(header).level_mvar
+        if forked_proof { s.matching.parent_indices = [1]; proof_count = s.scope.proof_cache.len() }
+        selected = command_section_vars(mut s, outer, header, .None, true)?
+        command_restrict_ctx(mut s, selected, xs)
+    }
+    if kind == "opaque" && s.stx_arg(s.stx_arg(d,sig_idx+1),0) == 0 {
+        let .Some(t) = expected else { fail command_fail(s,d,"opaque declaration requires a type") }
+        value = .Some(command_default(mut s,t)?)
+    } else if kind != "axiom" {
+        let rhs = s.stx_arg(d, sig_idx + 1)
+        if kind == "opaque" { rhs = s.stx_arg(rhs, 0) }
+        let body = s.stx_arg(rhs, 1)
+        if term_kind(s, rhs) == "Lean.Parser.Command.whereStructInst" {
+            body = command_struct_inst(mut s,rhs)
+            body = command_where(mut s,s.stx_arg(rhs,2),body)?
+        } else if term_kind(s, rhs) == "Lean.Parser.Command.declValSimple" {
+            body = command_where(mut s,s.stx_arg(rhs,3),body)?
+            termination = match_hint(s,s.stx_arg(rhs,2))?
+        } else if term_kind(s, rhs) == "Lean.Parser.Command.declValEqns" {
+            let eqns = s.stx_arg(rhs, 0)
+            termination = match_hint(s,s.stx_arg(eqns,1))?
+            body = s.stx_node(s.name("Lean.Parser.Term.fun"), [0, s.stx_arg(eqns, 0)], s.stx[rhs].start, s.stx[rhs].end)
+            body = command_where(mut s,s.stx_arg(eqns,2),body)?
+        } else { fail .Unsupported("declaration body syntax") }
+        if !nonrec {
+            if !example {
+                let rec_ty = if expected is .Some(t) { mk_pi(mut s,xs,t)? } else {
+                    let u = mk_level_mvar(mut s)?
+                    let sort = s.terms.mk(.Sort { level: u })
+                    mk_pi(mut s,xs,mk_mvar(mut s,sort,.Natural,0)?)?
+                }
+                let short = term_short_name(mut s.names,name)
+                if protected_decl && s.scope.curr_namespace != 0 {
+                    let prefix = s.names.str(0,s.names.last(s.scope.curr_namespace))
+                    short = s.names.append(prefix,short)
+                }
+                // Lean installs auxDecl before opening the header telescope.
+                let locals = s.locals(s.ctx)
+                let last = locals.len() - xs.len()
+                for _ in xs { s.ctx = s.contexts[s.ctx].parent }
+                rec_fun = .Some(s.push_local(LocalDecl { name:short,info:.Default,ty:rec_ty,hidden:true }))
+                for i in last..locals.len() {
+                    s.contexts.push(Context {parent:s.ctx,fvar:locals[i]})
+                    s.ctx = s.contexts.len()-1
+                }
+                if rec_fun is .Some(f) { s.terms_elab.rec_name = .Some((public_name,f)) }
+            }
+        }
+        let untyped = expected.is_none()
+        if untyped {
+            // Lean elaborates an omitted type as a hole, which the body assigns.
+            let u = mk_level_mvar(mut s)?
+            let sort = s.terms.mk(.Sort { level: u })
+            expected = .Some(mk_mvar(mut s, sort, .Natural, 0)?)
+        }
+        let finally = command_finally(s,rhs)
+        let raw = if finally == 0 { elab_term_and_synthesize(mut s, body, expected)? } else {
+            let open = elab_open_term(mut s,body,expected)?
+            command_fill_holes(mut s,name,finally,open)?
+            instantiate_mvars(mut s,open)?
+        }
+        if s.terms.facts_of(raw).mvar { fail .Message { text: "unsolved metavariable", pos: s.stx[body].start } }
+        value = .Some(term_letrec_finish(mut s,raw,rec_fun)?)
+        if untyped && rec_fun is .Some(f) && value is .Some(v) && s.terms.abstract_over(v,[f]) != v { fail .Unsupported("recursion without a declared type") }
+    }
+    let ty = if expected is .Some(t) { instantiate_mvars(mut s, t)? }
+        else { fail command_fail(s, d, "missing declaration type") }
+    if value is .Some(v) { value = .Some(mk_lambda(mut s, xs, v)?) }
+    term_restore_locals(mut s, clean)
+    ty = mk_pi(mut s, xs, ty)?
+    let raw_rec = false
+    let recursive = false
+    let source = value
+    let views = std.mem.replace(mut s.scope.joint,[])
+    let joint: Option<LetRecJoint> = .None
+    if !views.is_empty() && rec_fun is .Some(f) && value is .Some(v) {
+        if theorem || example { fail .Unsupported("local recursion uses its enclosing declaration") }
+        let used = term_letrec_put(mut s,v,views,[h.fun for h in views])?
+        for h in views { used = s.terms.apps(used,[h.ty,h.uses]) }
+        selected = command_section_vars(mut s,outer,ty,.Some(used),false)?
+        s.ctx = outer
+        let g = term_letrec_close(mut s,views,name,f,ty,v,selected)?
+        raw_rec = partial || is_unsafe
+        recursive = !raw_rec
+        source = .Some(g.bodies[views.len()])
+        joint = .Some(move g)
+    }
+    if joint.is_none() && (partial || is_unsafe) && rec_fun is .Some(f) && value is .Some(v) { raw_rec = s.terms.abstract_over(v,[f]) != v }
+    if raw_rec && partial && kind == "abbrev" { fail command_fail(s,d,"failed to set reducibility status, `${s.names.show(name)}` is not a definition") }
+    if (kind == "opaque" || kind == "abbrev") && !raw_rec && joint.is_none() && rec_fun is .Some(f) && value is .Some(v) && s.terms.abstract_over(v,[f]) != v {
+        fail .Unsupported("recursive ${if kind == "opaque" { "opaque constant" } else { "abbreviation" }}")
+    }
+    if raw_rec && termination.is_some() { fail command_fail(s,d,"unexpected termination hint on unsafe or partial definition") }
+    s.matching.structural = 0
+    if joint.is_none() && termination is .Some(hint) && rec_fun is .Some(f) && value is .Some(v) {
+        if s.terms.abstract_over(v,[f]) != v {
+            s.ctx = outer
+            recursive = true
+            value = .Some(compile_recursion(mut s,[name],[f],[ty],[v],[match_hint_extra(s.terms,hint,xs.len(),v)])?[0])
+        }
+    } else if joint.is_none() && !raw_rec && rec_fun is .Some(f) && value is .Some(v) && s.terms.facts_of(v).fvar && s.terms.abstract_over(v,[f]) != v {
+        let defs = compile_recursion(mut s, [name], [f], [ty], [v])?
+        value = .Some(defs[0])
+        recursive = true
+    }
+    if !theorem && joint.is_none() { selected = command_section_vars(mut s, outer, ty, value, false)? }
+    ty = meta_section_pi(mut s, selected, ty)?
+    let rec_var = rec_fun
+    if joint is .Some(g) { rec_var = .Some(g.funs[views.len()]) }
+    else if (recursive || raw_rec) && source is .Some(v) && rec_fun is .Some(f) {
+        let (g,closed) = command_close_rec(mut s,name,f,induct_decl(s,f)?.ty,v,selected)?
+        rec_var = .Some(g)
+        source = .Some(closed)
+    }
+    if raw_rec || joint.is_some() { value = source } else if value is .Some(v) {
+        // Structural recursion takes its fixed parameters without `optParam` and its relatives.
+        let kept: Vec<(u64,u64)> = []
+        if s.matching.structural == name {
+            for x in selected { if s.terms.at(x) is .FVar(id) { let old = s.fvars[id].ty; kept.push((id,old)); s.fvars[id].ty = term_arg_domain(mut s,old) } }
+        }
+        value = .Some(mk_lambda(mut s, selected, v)?)
+        term_restore_locals(mut s,kept)
+    }
+    if !meta_process_postponed(mut s, true)? { fail .Unsupported("unresolved declaration constraints") }
+    ty = command_generalize(mut s, ty)?
+    if value is .Some(v) { value = .Some(instantiate_mvars(mut s, v)?) }
+    let level_uses = value
+    if joint is .Some(g) && value is .Some(v) { level_uses = .Some(s.terms.apps(s.terms.apps(v,g.types),g.bodies)) }
+    let params = command_params(s, scope_count, ty, level_uses, s.terms_elab.header_levels)?
+    if joint is .Some(g) {
+        let own = if termination is .Some(h) && source is .Some(v) { match_hint_extra(s.terms,h,selected.len() + xs.len(),v) } else { MatchHint {} }
+        let compiled = term_letrec_joint(mut s,views,g,params,own)?
+        if !partial { value = .Some(instantiate_mvars(mut s,compiled)?) }
+    }
+    command_check_helpers(mut s,helper_count,params)?
+    let code_ty = ty
+    if raw_rec && rec_var is .Some(f) && value is .Some(v) {
+        if partial { value = .Some(command_partial_witness(mut s,ty)?) } else {
+            let us = s.terms.list([s.terms.level(.Param(n)) for n in params])
+            let c = s.terms.mk(.Const { name,levels:us })
+            value = .Some(s.terms.instantiate(s.terms.abstract_over(v,[f]),[c]))
+        }
+    }
+    if theorem && term_type_level(mut s,ty)? != 0 { fail command_fail(s,d,"type of theorem is not a proposition") }
+    let prop_instance = instance && term_type_level(mut s,ty)? == 0
+    if !example && !theorem && !prop_instance && !raw_rec && value is .Some(v) && !meta_is_proof(mut s,v)? {
+        let owner = if s.matching.private_aux && command_project(s.names,name) != s.name("_private") { command_private_name(mut s,name) } else { name }
+        let memo: Map<u64,u64> = Map.new()
+        s.scope.proof_owner = 0
+        s.scope.proof_index = 1
+        value = .Some(command_proof_visit(mut s,owner,v,mut memo)?)
+    }
+    // addNonRecAux cleans the type, and the value when it is no proof and did not recurse.
+    if !example && kind != "axiom" && !(raw_rec && is_unsafe) { ty = command_cleanup_lets(mut s,ty)? }
+    if !example && !theorem && !prop_instance && !raw_rec && !recursive && kind != "opaque" && value is .Some(v) && term_type_level(mut s,ty)? != 0 {
+        value = .Some(command_cleanup_lets(mut s,v)?)
+    }
+    if !example && kind != "axiom" && !raw_rec && !recursive { command_reserve_equations(mut s,name)? }
+    let info: ConstKind = if value is .Some(v) {
+        if theorem || prop_instance { .Theorem(v) } else if raw_rec && partial || kind == "opaque" && !(raw_rec && is_unsafe) { .Opaque(v) }
+        else { .Definition { value: v, abbreviation: kind == "abbrev", height: if kind == "abbrev" || (raw_rec && is_unsafe) { 0 } else { command_height(mut s, v)? } } }
+    } else { .Axiom }
+    let id = s.add_const(ConstInfo { name, params: params.clone(), ty, kind: move info, safety: if is_unsafe { .Unsafe } else { .Safe }, opaque_hint: raw_rec && is_unsafe })
+    if is_meta && !example {
+        let _ = s.scope.meta_decls.insert(name)
+        for i in helper_count..s.scope.local_helpers.len() { let _ = s.scope.meta_decls.insert(s.scope.local_helpers[i]) }
+    }
+    let has_extern = attrs.any { a => a == s.name("extern") || (s.names.node(a) is .Num { parent, .. } && parent == s.name("extern")) }
+    let noncomp = mode == "noncomputable" || (!is_meta && (s.scope.noncomputable || s.scope.suppress_compilation))
+    let is_private_decl = vis == "private" || (s.scope.module_mode && !s.scope.public_scope && vis != "public")
+    // Lean compiles no default value for a constant that an initializer sets or `@[extern]` provides.
+    if s.scope.strict_check && !s.scope.init_opaque && !has_extern && (!(raw_rec && partial) || noncomp) { command_check_computable(mut s,id,noncomp)? }
+    if s.scope.strict_check && !s.scope.init_opaque && !example && !theorem && !prop_instance && kind != "axiom" {
+        scope_check_meta_phase(mut s, id, is_meta, is_private_decl, noncomp)?
+    }
+    if ((raw_rec && partial) || recursive) && !theorem && !example && !noncomp && source is .Some(v) && rec_var is .Some(f) {
+        if joint is .Some(g) { command_add_unsafe_rec(mut s,g.names,g.funs,g.types,g.bodies,params)? }
+        else { command_add_unsafe_rec(mut s,[name],[f],[code_ty],[v],params)? }
+    }
+    if example {
+        if s.scope.strict_check && command_present(s,s.stx_arg(mods,1)) { fail .Unsupported("attributes of an example") }
+        let _ = s.env.by_name.remove(name)
+        return
+    }
+    errdefer command_forget(mut s, id)
+    if instance {
+        let prio = s.stx_arg(s.stx_arg(d, 2), 0)
+        let p = if prio == 0 { 1000u64 } else { command_simp_priority(s, s.stx_arg(prio, 3))? }
+        if scoped { add_scoped_instance(mut s,namespace_id,name,p)? } else if local { add_local_instance(mut s,name,p)? } else { add_instance(mut s,name,p)? }
+        if !prop_instance { s.env.reducibility.insert(name, .Instances) }
+    }
+    if s.matching.private_aux && command_project(s.names,name) != s.name("_private") { let _ = s.scope.unexposed.insert(name) }
+    if value.is_some() && command_rfl_value(s,s.stx_arg(d,sig_idx+1)) { command_mark_defeq(mut s,name,exporting)? }
+    if forked_proof { command_end_aux_lemmas(mut s,proof_count) }
+    if command_by_rfl(s,s.stx_arg(d,sig_idx+1)) && !tactic_is_defeq(mut s,name) { tactic_tag(mut s,"defeq",name) }
+    if protected_decl { let _ = s.env.protected.insert(name) }
+    command_apply_attrs(mut s, name, attrs)?
+    command_collect_raw(mut s,name,s.stx_arg(s.stx_arg(s.stx_arg(mods,1),0),1))?
+    if kind == "abbrev" { s.env.reducibility.insert(name, .Reducible) }
+    let ns = s.names.parent(public_name)
+    while ns != 0 { let _ = s.env.namespaces.insert(ns); ns = s.names.parent(ns) }
+    if kind == "definition" && command_present(s,s.stx_arg(d,sig_idx+2)) { derive_def_clause(mut s,name,s.stx_arg(d,sig_idx+2))? }
+}
+
+priv fn command_forget(mut s: State, id: u64) {
+    let name = s.env.consts[id].name
+    if s.modules.kernel_private.prepared_source.contains(name) { s.modules.kernel_private.prepared_source = Map.new() }
+    let _ = s.env.by_name.remove(name)
+    let _ = s.env.protected.remove(name)
+    let _ = s.env.reducibility.remove(name)
+    let _ = s.scope.unexposed.remove(name)
+    let _ = s.scope.meta_decls.remove(name)
+    let _ = s.scope.inherited_docs.remove(name)
+    let _ = s.env.classes.remove(name)
+    let _ = s.env.structures.remove(name)
+    let _ = s.env.projections.remove(name)
+    let _ = s.env.copied_parents.remove(name)
+    forget_instance(mut s,name)
+    s.env.default_instances.retain { e => e.name != name }
+    let attrs = s.env.attributes.keys_view().to_vec()
+    for a in attrs {
+        let _ = s.env.attribute_syntax.remove((name,a))
+        if s.env.attributes.get_view(a) is .Some(xs) && xs.contains(name) {
+            let names = s.env.attributes.remove(a) ?? []
+            names.retain { n => n != name }
+            s.env.attributes.insert(a, move names)
+        }
+    }
+}
+
+/// matcherExt is local to the async proof environment (Lean.Meta.Match.Match).
+/// Keep the declarations and their reduction rules, but not new entries in the parent's lookup cache.
+/// auxLemmasExt is local to a branch: what the task of a proof adds is not visible after it.
+priv fn command_end_aux_lemmas(mut s: State, count: u64) {
+    while s.scope.proof_cache.len() > count {
+        let k = s.scope.proof_cache.keys_view()[s.scope.proof_cache.len()-1]
+        let _ = s.scope.proof_cache.remove(k)
+    }
+}
+
+priv fn command_end_proof_cache(mut s: State, matchers: u64, sparse: u64) {
+    while s.matching.by_value.len() > matchers {
+        let k = s.matching.by_value.keys_view()[s.matching.by_value.len()-1]
+        let _ = s.matching.by_value.remove(k)
+    }
+    while s.matching.sparse.len() > sparse {
+        let k = s.matching.sparse.keys_view()[s.matching.sparse.len()-1].clone()
+        let _ = s.matching.sparse.remove(k)
+    }
+}
+
+/// expandWhereStructInst: the fields of `where` as `{ f₁, f₂ }`, in the layout of the parser.
+priv fn command_struct_inst(mut s: State, rhs: u64) -> u64 {
+    let fields = s.stx_arg(rhs,1)
+    let items = term_children(s,s.stx_arg(fields,0))
+    for i in 0..items.len() { if i%2 == 1 { items[i] = parser_matom(mut s,",",rhs) } }
+    let row = parser_mnode(mut s,"null",move items)
+    let empty = parser_mnode(mut s,"null",[])
+    let list = parser_mnode(mut s,"Lean.Parser.Term.structInstFields",[row])
+    let dots = parser_mnode(mut s,"Lean.Parser.Term.optEllipsis",[empty])
+    let args: Vec<u64> = [parser_matom(mut s,"{",rhs),empty,list,dots,empty,parser_matom(mut s,"}",rhs)]
+    s.stx_node(s.name("Lean.Parser.Term.structInst"),move args,s.stx[rhs].start,s.stx[rhs].end)
+}

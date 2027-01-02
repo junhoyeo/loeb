@@ -1,0 +1,121 @@
+namespace loeb.elab
+
+/// A goal that a compiled tactic left. `position` is its place in Lean's list, and `natural` says
+/// that unification may assign it. `locals` is its context in order: an incoming local is its index
+/// plus four, a new one is zero, plus one when it is hidden, plus two when it is a let. `values`
+/// has the values of these lets as functions of the incoming locals and the new ones before.
+priv struct RuntimeResidual { position:u64, natural:bool, locals:Vec<u64>, values:Vec<u64> }
+
+priv fn runtime_residuals(mut s:State,vm:loeb.rt.Vm,rows:loeb.rt.Value) -> Vec<RuntimeResidual> fails {ElabError} {
+    let out:Vec<RuntimeResidual> = []
+    if rows == loeb.rt.Value.Tagged(0) {return out}
+    try {
+        for row in vm.items(rows)? {
+            let locals:Vec<u64> = []
+            for n in vm.items(vm.field(row,2)?)? {locals.push(rt_macro_nat(n)?)}
+            let values:Vec<u64> = []
+            for v in vm.items(vm.field(row,3)?)? {values.push(loeb.rt.expr_from_vm_for_kernel(vm,mut s,v)?)}
+            out.push(RuntimeResidual {position:rt_macro_nat(vm.field(row,0)?)?,natural:rt_macro_nat(vm.field(row,1)?)? != 0,locals:move locals,values:move values})
+        }
+    } catch { _ => fail .Unsupported("invalid compiled residual goal") }
+    out
+}
+
+/// The kernel accepted a function of the incoming locals and of one explicit argument for each
+/// goal that the tactic left. The argument is a function of the new locals of the goal, and its
+/// binder name is Lean's goal tag.
+priv fn runtime_residual_goals(mut s:State,mut f:TacticFrame,g:RuntimeGoal,builder:u64,rows:Vec<RuntimeResidual>) -> Vec<u64> fails {ElabError} {
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    s.ctx = g.ctx
+    let t = open_runtime_result(mut s,g,builder)?
+    let args:Vec<u64> = []
+    let goals:Vec<u64> = Vec.filled<u64>(rows.len(),0)
+    for r in rows {
+        let .Lam {name,ty:closed,body,info:.Default} = s.terms.at(t) else {fail .Unsupported("compiled residual goal")}
+        t = body
+        let ty = s.terms.instantiate(closed,args)
+        let kind = if r.natural {MVarKind.Natural} else {MVarKind.SyntheticOpaque}
+        if r.position >= goals.len() || goals[r.position] != 0 {fail .Unsupported("compiled residual goal")}
+        s.ctx = g.ctx
+        let same = r.locals.len() == g.locals.len()
+        for i in 0..r.locals.len() {if r.locals[i] != i+4 {same = false}}
+        if same {
+            let m = mk_mvar(mut s,ty,kind,name)?
+            args.push(m)
+            goals[r.position] = m
+            continue
+        }
+        let outer = mk_mvar(mut s,ty,.SyntheticOpaque,name)?
+        let news:Vec<u64> = []
+        runtime_residual_context(mut s,g,r,mut news,mut ty)?
+        let has_let = !r.values.is_empty()
+        let inner = mk_mvar(mut s,ty,if has_let {MVarKind.SyntheticOpaque} else {kind},name)?
+        f.binders.push(TacticBinder {goal:outer,body:inner,locals:news.clone(),open_let:has_let})
+        if has_let {
+            let plain = inner
+            let lets:Vec<u64> = []
+            runtime_let_context(mut s,g,r,news,mut lets)?
+            inner = mk_mvar(mut s,s.terms.instantiate(s.terms.abstract_over(ty,news),lets),kind,name)?
+            f.binders.push(TacticBinder {goal:plain,body:inner,locals:[],rename_old:move news,rename_new:move lets,open_let:true})
+        }
+        args.push(outer)
+        goals[r.position] = inner
+    }
+    s.ctx = g.ctx
+    let value = s.terms.instantiate(t,args)
+    unify_runtime_goal(mut s,g,builder,value)?
+    if !assign(mut s,g.mvar,value)? {fail .Unsupported("could not assign compiled proof builder")}
+    goals
+}
+
+/// Start the context of a residual goal, which keeps the reference to the enclosing recursion.
+priv fn runtime_residual_base(mut s:State,g:RuntimeGoal) {
+    let base = s.locals(g.ctx)
+    s.ctx = 0
+    for id in base {if tactic_is_aux(s,id) {s.contexts.push(Context {parent:s.ctx,fvar:id}); s.ctx = s.contexts.len()-1}}
+}
+
+priv fn runtime_residual_keep(mut s:State,g:RuntimeGoal,index:u64) fails {ElabError} {
+    if index >= g.locals.len() {fail .Unsupported("compiled residual goal")}
+    let .FVar {id} = s.terms.at(g.locals[index]) else {fail .Unsupported("invalid runtime goal local")}
+    s.contexts.push(Context {parent:s.ctx,fvar:id})
+    s.ctx = s.contexts.len()-1
+}
+
+/// The context of a residual goal, with the binders of `ty` as its new locals.
+priv fn runtime_residual_context(mut s:State,g:RuntimeGoal,r:RuntimeResidual,mut news:Vec<u64>,mut ty:u64) fails {ElabError} {
+    runtime_residual_base(mut s,g)
+    for l in r.locals {
+        if l >= 4 {runtime_residual_keep(mut s,g,l-4)?; continue}
+        let .Pi {name,info,ty:dom,body} = s.terms.at(ty) else {fail .Unsupported("compiled residual goal")}
+        let x = s.push_local(LocalDecl {name,info,ty:dom,hidden:l & 1 == 1})
+        news.push(x)
+        ty = s.terms.instantiate(body,[x])
+    }
+}
+
+/// The same context again, where the lets have their values.
+priv fn runtime_let_context(mut s:State,g:RuntimeGoal,r:RuntimeResidual,plain:Vec<u64>,mut lets:Vec<u64>) fails {ElabError} {
+    runtime_residual_base(mut s,g)
+    let next = 0u64
+    for l in r.locals {
+        if l >= 4 {runtime_residual_keep(mut s,g,l-4)?; continue}
+        let .FVar {id} = s.terms.at(plain[lets.len()]) else {fail .Unsupported("compiled residual goal")}
+        let d = s.fvars[id]
+        d.ty = s.terms.instantiate(s.terms.abstract_over(d.ty,plain.slice(0,lets.len())),lets)
+        if l >= 2 {
+            if next >= r.values.len() {fail .Unsupported("compiled residual goal")}
+            let v = s.terms.instantiate_params(r.values[next],g.params,g.levels)
+            next += 1
+            let binders = g.locals.clone()
+            binders.append_copy(lets)
+            for _ in binders {
+                let .Lam {body,..} = s.terms.at(v) else {fail .Unsupported("compiled residual goal")}
+                v = body
+            }
+            d.value = .Some(s.terms.instantiate(v,binders))
+        }
+        lets.push(s.push_local(d))
+    }
+}

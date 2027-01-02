@@ -1,0 +1,91 @@
+namespace loeb.rt
+
+priv fn lean_region_read(mut vm: Vm, args: [Value]) -> Value needs { std.sys.Fs } fails { RtError } {
+    if args.len() != 2 { fail .Panic }
+    let path = extern_text(vm,args[0])?.to_owned()
+    let items = vm.items(args[1])?
+    let deps: Vec<u64> = []
+    for v in items {
+        let .Some(id) = vm.region_handles.get_cloned(vm.object_id(v)?) else { fail .Panic }
+        deps.push(id)
+    }
+    let result = try loeb.elab.rt_read_region(mut vm,path,deps)
+    let (root,len,base,offset,id) = match move result {
+        .Ok(v) => v,
+        .Err(loeb.elab.ElabError.Unsupported {what}) => fail .Missing { name:what.clone() },
+        .Err(_) => {
+            let msg = vm.alloc(.String { text:"invalid or unreadable compacted region '$path'" })
+            let name = vm.ir.names.of("IO.userError")
+            let err = vm.call(name,[msg])?
+            return vm.ctor(1,[err],0)?
+        },
+    }
+    vm.inc(args[0],1)?
+    let handle = vm.ctor(0,[args[0],root],25)?
+    vm.put_scalar(handle,2,0,8,len)?
+    vm.put_scalar(handle,2,8,8,base)?
+    vm.put_scalar(handle,2,16,8,offset)?
+    vm.inc(handle,1)?
+    vm.region_handles.insert(vm.object_id(handle)?,id)
+    let pair = vm.ctor(0,[root,handle],0)?
+    vm.ctor(0,[pair],0)?
+}
+
+namespace loeb.elab
+
+/// Give the VM the files that the importer has mapped already.
+pub fn rt_share_files(mut vm: loeb.rt.Vm, mut s: State) {
+    rt_return_files(mut vm,mut s)
+    vm.ir.files = s.parser.runtime.files.lend()
+}
+
+/// Give the open files of the VM back to the `State`. The VM can open no file after that.
+pub fn rt_return_files(mut vm: loeb.rt.Vm, mut s: State) {
+    s.parser.runtime.files.take_back(std.mem.replace(mut vm.ir.files,ModuleFiles { room: 0 }))
+}
+
+/// The `builtin_init` entries of a module and its exported C symbols.
+pub fn rt_module_inits(mut vm: loeb.rt.Vm, path: str) -> Vec<(u64,u64)> needs { std.sys.Fs } fails { ElabError } {
+    let img = ModuleImage {}
+    img.parts.push(rt_region_part(mut vm,path,[])?)
+    rt_builtin_entries(mut vm.ir.names,mut vm.ir.exports,mut img)?
+}
+
+/// Read one file as the next region: the root value, the size, the base address, the offset of the
+/// root and the number of the region.
+pub fn rt_read_region(mut vm: loeb.rt.Vm, path: str, deps: Vec<u64>) -> (loeb.rt.Value,u64,u64,u64,u64) needs { std.sys.Fs } fails { ElabError } {
+    let seen: Set<u64> = Set.new()
+    for id in deps {
+        if id >= vm.read_regions.len() || !seen.insert(id) { fail module_bad(id) }
+    }
+    let part = rt_region_part(mut vm,path,deps)?
+    let len = part.data.len()
+    let base = part.base
+    let root = part.root
+    let id = vm.read_regions.len()
+    if id >> 23 != 0 { fail .Unsupported("more than 8388608 module files") }
+    vm.read_regions.push(loeb.rt.ReadRegion { part:move part,deps:deps.clone(),path:path.clone() })
+    let .Ok(v) = (try loeb.rt.mapped_root(vm,id)) else { fail module_bad(0) }
+    (v,len,base,rt_region_offset(root,base),id)
+}
+
+// Open a file and check its head. Its objects are checked when they are read. The parts that the new one
+// depends on are borrowed by moving them into the image.
+priv fn rt_region_part(mut vm: loeb.rt.Vm, path: str, deps: Vec<u64>) -> ModulePart needs { std.sys.Fs } fails { ElabError } {
+    let image = ModuleImage { on_read:true,file:path.clone() }
+    for id in deps {
+        let empty = ModulePart { data:.Owned { bytes:[] },starts:[],base:0,root:0,gmp:false }
+        image.parts.push(std.mem.replace(mut vm.read_regions[id].part,move empty))
+    }
+    defer {
+        for i in 0..deps.len() {
+            let empty = ModulePart { data:.Owned { bytes:[] },starts:[],base:0,root:0,gmp:false }
+            vm.read_regions[deps[i]].part = std.mem.replace(mut image.parts[i],move empty)
+        }
+    }
+    module_map_part(mut image,mut vm.ir.files,path)?
+    image.parts.pop() ?? (fail module_bad(0))
+}
+
+@overflow(wrap)
+priv fn rt_region_offset(addr: u64, base: u64) -> u64 { addr-base }

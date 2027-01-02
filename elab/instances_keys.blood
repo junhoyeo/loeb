@@ -1,0 +1,218 @@
+namespace loeb.elab
+
+priv fn instance_increment(digits: str) -> str {
+    let end = digits.len()
+    while end > 0 && digits.byte(end - 1) == 57 { end -= 1 }
+    let result = if end == 0 { "1" } else { digits[0..end - 1].clone() }
+    if end > 0 { let digit = digits.byte(end - 1) - 47; result.push("0123456789"[digit.to_u64()..digit.to_u64()+1]) }
+    for _ in end..digits.len() { result.push("0") }
+    result
+}
+
+priv fn instance_numeral(mut s: State, t: u64) -> Option<u64> {
+    if s.terms.at(t) is .NatLit { id } { return .Some(id) }
+    let .Const { name, .. } = s.terms.at(s.terms.head(t)) else { return .None }
+    let args = s.terms.args(t)
+    if name == s.name("OfNat.ofNat") && args.len() == 3 { return instance_numeral(mut s, args[1]) }
+    let lit = if name == s.name("Nat.zero") && args.is_empty() { s.terms.nat("0") }
+    else if name == s.name("Nat.succ") && args.len() == 1 {
+        let .Some(id) = instance_numeral(mut s, args[0]) else { return .None }
+        let digits = instance_increment(s.terms.nats.keys_view()[id])
+        s.terms.nat(digits)
+    } else { return .None }
+    let .NatLit { id } = s.terms.at(lit) else { return .None }
+    .Some(id)
+}
+
+/// Lean's ignoreArg. Arguments after the parameters in the type of the function have no info.
+priv fn instance_ignores(mut s: State, arg: u64, i: u64, infos: Vec<TacticParam>) -> bool fails { ElabError } {
+    if i < infos.len() {
+        if infos[i].instance { return true }
+        if infos[i].info != .Default { return !derive_is_type(mut s, arg)? }
+    }
+    meta_is_proof(mut s, arg)?
+}
+
+priv fn instance_key_args(mut s: State, head: u64, args: Vec<u64>, first: u64,
+                          pattern: bool, mut out: Vec<InstanceKey>, simp: bool = false) fails { ElabError } {
+    if args.is_empty() { return }
+    let ty = if pattern { infer_type(mut s, head)? } else { 0 }
+    for i in 0..args.len() {
+        let arg = args[i]
+        let ignore = false
+        if pattern {
+            let w = whnf(mut s, ty, .Reducible)?
+            if !(s.terms.at(w) is .Pi) { w = whnf(mut s, w, .SemiReducible)? }
+            let .Pi { info, ty: domain, body, .. } = s.terms.at(w) else {
+                let infos = tactic_fun_info(mut s, head, .Some(args.len()))?
+                for j in i..args.len() {
+                    if instance_ignores(mut s, tactic_noindex_part(mut s, args[j]) ?? args[j], j, infos)? { out.push(.Star) }
+                    else { instance_keys(mut s, args[j], first, pattern, false, mut out, simp)? }
+                }
+                return
+            }
+            ignore = match info {
+                .InstImplicit => true,
+                .Implicit | .StrictImplicit => !(s.terms.at(whnf(mut s, domain, .Reducible)?) is .Sort { .. }),
+                .Default => {
+                    if s.terms.at(domain) is .Sort { .. } { false }
+                    else {
+                        let dt = infer_type(mut s, domain)?
+                        s.terms.at(whnf(mut s, dt, .Reducible)?) is .Sort { level: l } && l == 0
+                    }
+                },
+            }
+            ty = s.terms.instantiate(body, [tactic_noindex_part(mut s, arg) ?? arg])
+        }
+        if ignore { out.push(.Star) } else { instance_keys(mut s, arg, first, pattern, false, mut out, simp)? }
+    }
+}
+
+priv fn instance_eta(ts: Terms, term: u64) -> u64 {
+    let t = term
+    let n = 0u64
+    while ts.at(t) is .Lam { body, .. } { t = body; n += 1 }
+    for i in 0..n {
+        let .App { fun, arg } = ts.at(t) else { return term }
+        if !(ts.at(arg) is .BVar { index } && index == i) { return term }
+        t = fun
+    }
+    if ts.facts_of(t).loose == 0 { t } else { term }
+}
+
+/// Lean's reduceUntilBadKey: at the root, an unfolding step whose result has no key of its own is
+/// not taken, so a partially applied definition keeps its name.
+priv fn instance_root(mut s: State, term: u64) -> u64 fails { ElabError } {
+    if whnf(mut s, term, .Reducible)? == term && !(s.terms.at(term) is .Lam) { return term }
+    meta_nest(mut s)?
+    defer s.meta.nesting -= 1
+    meta_begin(mut s)
+    defer { meta_end(mut s) }
+    let e = term
+    while true {
+        e = meta_whnf_core(mut s, e, .Reducible, false)?
+        while meta_delta_candidate(mut s, e, .Reducible)? is .Some(c) {
+            let .Some(next) = meta_unfolded(mut s, e, c, .Reducible)? else { break }
+            if s.terms.at(s.terms.head(next)) is .Lam | .Let | .Sort | .MVar | .BVar { break }
+            s.tick()?
+            e = meta_whnf_core(mut s, next, .Reducible, false)?
+        }
+        let t = instance_eta(s.terms, e)
+        if t == e { break }
+        e = t
+    }
+    e
+}
+
+/// The two functions above for the index of `simp`: a projection stays a projection of its
+/// argument, and a match or recursor reduces only in a term that is looked up.
+priv fn instance_simp_reduce(mut s: State, term: u64, root: bool, iota: bool) -> u64 fails { ElabError } {
+    let e = term
+    while s.terms.facts_of(e).loose == 0 {
+        e = tactic_ac_core(mut s, e)
+        let next = instance_eta(s.terms, e)
+        if iota && tactic_reduce_rec(mut s, e, s.terms.args(e))? is .Some(v) { next = v }
+        else if tactic_ac_unfold(mut s, e, .Reducible)? is .Some(v) {
+            if !(root && s.terms.at(s.terms.head(v)) is .Lam | .Let | .Sort | .MVar | .BVar) { next = v }
+        }
+        if next == e { break }
+        s.tick()?
+        e = next
+    }
+    e
+}
+
+priv fn instance_keys(mut s: State, term: u64, first: u64, pattern: bool,
+                      root: bool, mut out: Vec<InstanceKey>, simp: bool = false) fails { ElabError } {
+    if pattern && tactic_noindex_part(mut s, term).is_some() { out.push(.Star); return }
+    let t = if simp { instance_simp_reduce(mut s, term, root, !pattern)? } else if root { instance_root(mut s, term)? } else { whnf(mut s, term, .Reducible)? }
+    // DiscrTree.reduce: an eta reduct is reduced again.
+    while !root && !simp {
+        let e = instance_eta(s.terms, t)
+        if e == t { break }
+        t = whnf(mut s, e, .Reducible)?
+        if t == e { break }
+    }
+    let head = s.terms.head(t)
+    let args = s.terms.args(t)
+    let n = args.len()
+    match s.terms.at(head) {
+        .Const { name, .. } => {
+            if !pattern && s.meta.stuck_ex && s.terms.facts_of(t).mvar {
+                if s.env.reducibility.get_cloned(name)==.Some(.Reducible) {fail .Postpone}
+                if s.modules.extensions.matchers.get_view(name) is .Some(m) {
+                    for i in m.params+1..std.num.min(n,m.params+1+m.discrs) {
+                        if s.terms.facts_of(args[i]).mvar {fail .Postpone}
+                    }
+                } else if s.matching.rec_info.get_view(name) is .Some(m) {
+                    for i in m.captures+1..std.num.min(n,m.captures+1+m.discrs) {
+                        if s.terms.facts_of(args[i]).mvar {fail .Postpone}
+                    }
+                } else if find_const(mut s,name)? is .Some(id) && s.env.consts[id].kind is .Recursor {fail .Postpone}
+            }
+            if !root {
+                if instance_numeral(mut s, t) is .Some(id) { out.push(.Nat(id)); return }
+                if pattern {
+                    if name == s.name("Nat.succ") && n == 1 { out.push(.Star); return }
+                    let nat = if name == s.name("Nat.add") && n == 2 { true }
+                    else if (name == s.name("Add.add") && n == 4) || (name == s.name("HAdd.hAdd") && n == 6) {
+                        let nt = whnf(mut s, args[if n == 4 {0} else {1}], .Reducible)?
+                        s.terms.at(nt) is .Const { name: a, .. } && a == s.name("Nat")
+                    } else { false }
+                    if nat && instance_numeral(mut s, args[n-1]).is_some() { out.push(.Star); return }
+                }
+            }
+            out.push(.Const { name, args: n })
+            instance_key_args(mut s, head, args, first, pattern, mut out, simp)?
+        },
+        .FVar { id } => {
+            if pattern && id >= first { out.push(.Star) } else {
+                out.push(.FVar { id, args: n })
+                instance_key_args(mut s, head, args, first, pattern, mut out, simp)?
+            }
+        },
+        .Pi { ty, .. } => { out.push(.Arrow); instance_keys(mut s, ty, first, pattern, false, mut out, simp)? },
+        .Proj { strukt, index, value } => {
+            out.push(.Proj { strukt, index, args: n })
+            instance_key_args(mut s, head, args, first, pattern, mut out, simp)?
+            if pattern && s.env.classes.contains(strukt) { out.push(.Star) }
+            else { instance_keys(mut s, value, first, pattern, false, mut out, simp)? }
+        },
+        .NatLit { id } => out.push(.Nat(id)),
+        .StrLit { id } => out.push(.Str(id)),
+        .MVar { .. } => out.push(.Star),
+        _ => out.push(.Other),
+    }
+}
+
+priv fn instance_path(mut s: State, t: u64, first: u64, pattern: bool, simp: bool = false) -> Vec<InstanceKey> fails { ElabError } {
+    let out: Vec<InstanceKey> = []
+    instance_keys(mut s, t, first, pattern, true, mut out, simp)?
+    out
+}
+
+priv fn imported_instance_path(mut s: State, keys: Vec<ModuleKey>) -> Vec<InstanceKey> fails { ElabError } {
+    let path: Vec<InstanceKey> = []
+    let pending = 1u64
+    for key in keys {
+        if pending == 0 { fail .Unsupported("invalid imported instance path") }
+        let k: InstanceKey = match key {
+            .Star => .Star, .Other => .Other, .Arrow => .Arrow,
+            .Nat { digits } => {
+                let .NatLit { id } = s.terms.at(s.terms.nat(digits)) else { fail .Unsupported("instance literal") }
+                .Nat(id)
+            },
+            .String { text } => {
+                let .StrLit { id } = s.terms.at(s.terms.string(text)) else { fail .Unsupported("instance literal") }
+                .Str(id)
+            },
+            .Const { name, arity } => .Const { name, args: arity },
+            .Proj { strukt, index, arity } => .Proj { strukt, index, args: arity },
+            .FVar { .. } => fail .Unsupported("free variable in imported global instance path"),
+        }
+        pending = pending - 1 + instance_arity(k)
+        path.push(k)
+    }
+    if pending != 0 { fail .Unsupported("incomplete imported instance path") }
+    path
+}

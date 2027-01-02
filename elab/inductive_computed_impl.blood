@@ -1,0 +1,194 @@
+namespace loeb.elab
+
+priv fn induct_unsafe_cast(mut s: State,ty: u64,x: u64) -> u64 fails { ElabError } {
+    let src = infer_type(mut s,x)?
+    let u = term_type_level(mut s,src)?
+    let v = term_type_level(mut s,ty)?
+    induct_builtin_app(mut s,"unsafeCast",[u,v],[src,ty,x])?
+}
+
+priv fn induct_override(mut s: State,target: u64,params: Vec<u64>,ty: u64,value: u64,mut added: Set<u64>) fails { ElabError } {
+    let n = s.names.str(target,"_override")
+    induct_add(mut s,ConstInfo { name:n,params:params.clone(),ty,safety:.Unsafe,opaque_hint:true,
+        kind:.Definition { value,height:0,abbreviation:false } })?
+    let _ = added.insert(n)
+}
+
+/// Read a constructor-headed equation in the context of its real fields. The
+/// public recursive function remains the reference for calls on subterms.
+priv fn induct_computed_rhs(mut s: State,ind: u64,ctor: u64,cf: u64,fields: Vec<u64>,xs: Vec<u64>) -> u64 fails { ElabError } {
+    let rows = match_alts(mut s,s.stx_arg(cf,4))?
+    for row in rows {
+        if row.pats.len() != 1 { fail .Unsupported("computed field pattern arity") }
+        let head = row.pats[0]
+        let args: Vec<u64> = []
+        if term_kind(s,head) == "Lean.Parser.Term.app" {
+            args = term_children(s,s.stx_arg(head,1))
+            head = s.stx_arg(head,0)
+        }
+        let resolved = if term_kind(s,head) == "Lean.Parser.Term.dotIdent" {
+            s.names.append(ind,term_id(s,s.stx_arg(head,1))?)
+        } else if s.stx[head].node is .Ident { .. } { command_resolve_unique(mut s,head)? }
+        else { fail .Unsupported("computed field nested pattern") }
+        if resolved != ctor { continue }
+        if args.len() != xs.len() { fail .Unsupported("computed field constructor pattern binders") }
+        for j in 0..args.len() {
+            if term_kind(s,args[j]) == "Lean.Parser.Term.hole" { continue }
+            let n = term_id(s,args[j])?
+            let .FVar(id) = s.terms.at(xs[j]) else { fail .Unsupported("computed field pattern local") }
+            s.fvars[id].name = n
+        }
+        let field = s.names.append(ind,term_id(s,s.stx_arg(cf,1))?)
+        let .Some(id) = find_const(mut s,field)? else { fail .Unsupported("computed field definition missing") }
+        let fs = fields.clone()
+        let ft = induct_apply_pi(mut s.terms,s.env.consts[id].ty,fs)?
+        return elab_term_and_synthesize(mut s,row.rhs,.Some(ft))?
+    }
+    fail .Unsupported("computed field equation does not reduce")
+}
+
+priv fn induct_computed_overrides(mut s: State,ind: ConstInfo,impl: u64,ps: Vec<u64>,cfs: Vec<u64>,stxs: Vec<u64>,mut caches: Vec<InductProofCache>,mut added: Set<u64>) fails { ElabError } {
+    let .Inductive { nindices,ctors,.. } = ind.kind else { return }
+    let ctx = s.ctx
+    defer s.ctx = ctx
+    s.scope.curr_namespace = ind.name
+    let us = induct_levels(mut s.terms,ind.params)
+    let old = s.terms.mk(.Const { name:ind.name,levels:us })
+    let impl_const = s.terms.mk(.Const { name:impl,levels:us })
+    let cases = s.names.str(ind.name,"casesOn")
+    let .Some(ci) = find_const(mut s,cases)? else { fail .Unsupported("computed-field casesOn") }
+    let info = s.env.consts[ci].clone()
+    let rus = induct_levels(mut s.terms,info.params)
+    let imp_cases = s.names.str(impl,"casesOn")
+    let c = s.terms.mk(.Const { name:imp_cases,levels:rus })
+    let vs: Vec<u64> = []
+    let rest = induct_apply_pi(mut s.terms,info.ty,ps)?
+    let result = induct_open(mut s,rest,mut vs,std.u64.MAX)
+    let indices = vs.slice(1,nindices+1)
+    let major = vs[nindices+1]
+    let it = s.terms.apps(s.terms.apps(impl_const,ps),indices)
+    let a = induct_local(mut s,s.name("a"),it,.Default)
+    let mty = infer_type(mut s,result)?
+    let bind = indices.clone(); bind.push(a)
+    let m = induct_local(mut s,s.name("m"),mty,.Default)
+    let motive = mk_lambda(mut s,bind,m)?
+    let motive_let = s.terms.mk(.Let { name:s.name("m"),ty:mty,value:result,body:s.terms.abstract_over(motive,[m]),nondep:false })
+    let body = s.terms.apps(s.terms.apps(s.terms.apps(c,ps),[motive_let]),indices)
+    body = s.terms.apps(body,[induct_unsafe_cast(mut s,it,major)?])
+    for i in 0..ctors.len() {
+        let minor = vs[nindices+2+i]
+        let args: Vec<u64> = []
+        let _ = induct_open(mut s,induct_decl(s,minor)?.ty,mut args,std.u64.MAX)
+        let fs: Vec<u64> = []
+        if !args.is_empty() { fs.append_copy(cfs) }
+        fs.append_copy(args)
+        let value = induct_unsafe_cast(mut s,result,s.terms.apps(minor,args))?
+        body = s.terms.apps(body,[mk_lambda(mut s,fs,value)?])
+    }
+    let all = ps.clone()
+    all.append_copy(vs)
+    induct_override(mut s,cases,info.params,info.ty,mk_lambda(mut s,all,body)?,mut added)?
+    for ctor in ctors {
+        let f = s.terms.mk(.Const { name:ctor,levels:us })
+        let fs: Vec<u64> = []
+        let ret = induct_open(mut s,infer_type(mut s,s.terms.apps(f,ps))?,mut fs,std.u64.MAX)
+        let arg = s.terms.apps(s.terms.apps(f,ps),fs)
+        let sa = s.terms.args(ret)
+        sa.push(arg)
+        let rhs = s.terms.apps(s.terms.mk(.Const { name:s.names.str(ctor,"_impl"),levels:us }),ps)
+        if !fs.is_empty() {
+            for j in 0..stxs.len() {
+                let cf = stxs[j]
+                let saved: Vec<u64> = []
+                for x in fs { saved.push(induct_decl(s,x)?.name) }
+                let v = induct_computed_rhs(mut s,ind.name,ctor,cf,sa,fs)?
+                for j in 0..fs.len() { if s.terms.at(fs[j]) is .FVar(id) { s.fvars[id].name = saved[j] } }
+                rhs = s.terms.apps(rhs,[induct_computed_proofs(mut s,v,mut caches[j],mut added)?])
+            }
+        }
+        let b = induct_unsafe_cast(mut s,ret,s.terms.apps(rhs,fs))?
+        let bs = ps.clone(); bs.append_copy(fs)
+        induct_override(mut s,ctor,ind.params,infer_type(mut s,f)?,mk_lambda(mut s,bs,b)?,mut added)?
+    }
+    let js: Vec<u64> = []
+    let _ = induct_open(mut s,induct_apply_pi(mut s.terms,ind.ty,ps)?,mut js,std.u64.MAX)
+    let idxs = ps.clone(); idxs.append_copy(js)
+    let ty = s.terms.apps(old,idxs)
+    let target = s.terms.apps(impl_const,idxs)
+    let xname = s.name("x")
+    let x = induct_local(mut s,xname,ty,.Default)
+    let y = induct_local(mut s,xname,target,.Default)
+    let xs = js.clone(); xs.push(y)
+    let zs = idxs.clone(); zs.push(x)
+    for i in 0..cfs.len() {
+        let ft = induct_decl(s,cfs[i])?.ty
+        let u = term_type_level(mut s,ft)?
+        let levels: Vec<u64> = [u]; levels.append_copy(s.terms.list_at(us))
+        let head = s.terms.mk(.Const { name:imp_cases,levels:s.terms.list(move levels) })
+        let f = s.terms.apps(s.terms.apps(head,ps),[mk_lambda(mut s,xs,ft)?])
+        f = s.terms.apps(s.terms.apps(f,js),[induct_unsafe_cast(mut s,target,x)?])
+        for ctor in ctors {
+            let args = induct_nc_fields(mut s,ctor,us,ps)?
+            let arm = cfs[i]
+            if args.is_empty() {
+                let oc = s.terms.apps(s.terms.mk(.Const { name:ctor,levels:us }),ps)
+                let sa = s.terms.args(infer_type(mut s,oc)?); sa.push(oc)
+                let raw = induct_computed_rhs(mut s,ind.name,ctor,stxs[i],sa,args)?
+                arm = induct_computed_proofs(mut s,raw,mut caches[i],mut added)?
+            } else {
+                let all_args = cfs.clone(); all_args.append_copy(args)
+                arm = mk_lambda(mut s,all_args,cfs[i])?
+            }
+            f = s.terms.apps(f,[arm])
+        }
+        let fn_name = s.names.append(ind.name,induct_decl(s,cfs[i])?.name)
+        induct_override(mut s,fn_name,ind.params,mk_pi(mut s,zs,ft)?,mk_lambda(mut s,zs,f)?,mut added)?
+    }
+}
+
+priv struct InductProofCache { owner: u64, next: u64 = 1, terms: Map<u64,u64> = Map.new(), types: Map<u64,u64> = Map.new() }
+
+/// Share closed nontrivial proof arguments across a computed field and its overrides.
+priv fn induct_computed_proofs(mut s: State,t: u64,mut cache: InductProofCache,mut added: Set<u64>) -> u64 fails { ElabError } {
+    if cache.terms.get_cloned(t) is .Some(v) { return v }
+    let e = match s.terms.at(t) {
+        .App { .. } => {
+            let f = s.terms.head(t)
+            let args = s.terms.args(t)
+            let nontrivial = for a in args {
+                if s.terms.at(a) is .App { .. } | .Lam { .. } | .Pi { .. } | .Let { .. } | .Proj { .. } { break true }
+            } else { false }
+            if nontrivial && !s.terms.facts_of(t).fvar && !s.terms.facts_of(t).level_param && s.terms.facts_of(t).loose == 0 && meta_is_proof(mut s,t)? {
+                let ty = infer_type(mut s,t)?
+                if cache.types.get_cloned(ty) is .Some(v) { return v }
+                let n = s.names.str(cache.owner,"_proof_${cache.next}")
+                cache.next += 1
+                induct_add(mut s,ConstInfo { name:n,params:[],ty,kind:.Theorem(t) })?
+                let _ = added.insert(n)
+                let val = s.terms.mk(.Const { name:n,levels:0 })
+                cache.types.insert(ty,val)
+                val
+            } else {
+                let xs: Vec<u64> = []
+                for a in args { xs.push(induct_computed_proofs(mut s,a,mut cache,mut added)?) }
+                s.terms.apps(induct_computed_proofs(mut s,f,mut cache,mut added)?,xs)
+            }
+        },
+        .Pi { name,info,ty,body } | .Lam { name,info,ty,body } => {
+            let d = induct_computed_proofs(mut s,ty,mut cache,mut added)?
+            let b = induct_computed_proofs(mut s,body,mut cache,mut added)?
+            if s.terms.at(t) is .Pi { .. } { s.terms.mk(.Pi { name,info,ty:d,body:b }) }
+            else { s.terms.mk(.Lam { name,info,ty:d,body:b }) }
+        },
+        .Let { name,ty,value,body,nondep } => {
+            let d = induct_computed_proofs(mut s,ty,mut cache,mut added)?
+            let v = induct_computed_proofs(mut s,value,mut cache,mut added)?
+            let b = induct_computed_proofs(mut s,body,mut cache,mut added)?
+            s.terms.mk(.Let { name,ty:d,value:v,body:b,nondep })
+        },
+        .Proj { strukt,index,value } => s.terms.mk(.Proj { strukt,index,value:induct_computed_proofs(mut s,value,mut cache,mut added)? }),
+        _ => t,
+    }
+    cache.terms.insert(t,e)
+    e
+}

@@ -81,8 +81,8 @@ expression hidden behind an arbitrary definition.
   ordinary value is a match. For example, in [David Budden’s demonstration](https://x.com/davidmbudden/status/2138109272928199058),
   the right operand of `separation.identity` uses `_private.Budden.0.origin`.
   On the Lean 4.37.1 export, Löb reports index `1`, value `0`, and reduced
-  equality `0 = 0`. It does **not** report an accepted proof: `OfNat` is
-  outside the kernel’s supported families.
+  equality `0 = 0`. An accepted replay does not contradict this: the proof is
+  valid, but for that statement.
 - **Arithmetic.** Compare the selected `Add`, `Sub`, `Mul`, `Div`, `Mod`, `Pow`
   or corresponding heterogeneous operation on `Nat` arguments with standard
   natural arithmetic on the *evaluated* operands. Subtraction stops at zero,
@@ -110,14 +110,19 @@ metadata expression records, unsafe or partial definitions, mutual blocks
 outside inductives, and name segments containing spaces, dots or guillemets.
 It validates structural references, not every Lean typing condition.
 
-For replay, the importer translates the actual types and values into the same
-typed instructions as the [bundle importer](Format.md). A fresh kernel checks
-them in dependency order. Built-in signatures must agree with kernel-generated
-types. The kernel uses its own reductions, never equations supplied by the
-file. The replay does not check arbitrary inductive families, raw projections,
-projection definitions, literal expressions, opaque declarations, quotients or
-axioms. Neither success on a separate challenge nor evaluating an expression
-substitutes for replaying the original proof.
+For replay, the theorem and all declarations that it depends on go through the
+same reader, loader and kernel as `loeb import FILE.ndjson`, into a fresh
+kernel and in the order of the file. That includes inductive types, projections,
+literals, quotients and opaque declarations. The kernel generates the
+constructors, recursors and quotient constants itself, and rejects a file that
+states something else about them. It uses its own reductions, never equations
+supplied by the file. Of the axioms it admits only `propext`,
+`Classical.choice` and `Quot.sound`, each with the statement Lean gives it; any
+other axiom makes the replay `Unsupported`, and so does an unsafe or partial
+declaration. The rules are those of Lean 4.35.0, also for a file of 4.37.1. The
+other declarations of the file are not checked. Neither success on a separate
+challenge nor evaluating an expression substitutes for replaying the original
+proof.
 
 | Stage | Main bounds |
 | --- | --- |
@@ -125,7 +130,7 @@ substitutes for replaying the original proof.
 | Evaluation | Unsigned 64-bit naturals, 2,048 steps per evaluation, depth below 64, up to 16 reduction steps shown plus policy and outcome |
 | Type scan | 16,384 visits, path and application limits of 128, 64 findings plus an incomplete marker |
 | Comparison | 1,000,000 work units per pass, including incoming edges and text comparisons |
-| Replay | 256 declarations, 32 universe parameters, 128 combined nesting levels, 4,096 instructions per declaration, 65,536 work units, 100,000 steps per kernel query |
+| Replay | 1,000,000 steps per declaration, then `Inconclusive` |
 
 These are not a sandbox. Use small files from a controlled build. The kernel
 has [known resource and compatibility limits](../README.md#limits).

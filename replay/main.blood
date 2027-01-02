@@ -1,0 +1,210 @@
+namespace loeb.replay
+
+priv struct Options { module: str = "", search: Vec<str> = [], deep: bool = false, public_view: bool = false, budget: u64 = loeb.DECLARATION_BUDGET }
+
+priv fn usage() -> str {
+    std.text.join([
+        "usage: loeb-replay-olean MODULE [--search DIR]... [--deep] [--public] [--budget N]",
+        "Checks every declaration of the compiled module MODULE with Löb's kernel, as leanchecker does.",
+        "Search DIR comes before LEAN_PATH and the library of Lean 4.35.0. Without --deep, a theorem or",
+        "opaque declaration of an import is admitted as an axiom of its type, not checked, except where",
+        "a name that the kernel knows, such as Nat.gcd, depends on it. --public reads",
+        "the public parts of the imports only, which is faster: an axiom of an import is then not told",
+        "from a theorem, so only the axioms of the module and sorryAx are reported.",
+        "LOEB_REPLAY_DEBUG=1 lists the constants that could not be read on stderr.",
+    ], "\n")
+}
+
+priv fn parse(args: Vec<str>) -> Result<Options, str> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--deep" { o.deep = true; i += 1 }
+        else if args[i] == "--public" { o.public_view = true; i += 1 }
+        else if args[i] == "--budget" && i+1 < args.len() {
+            o.budget = try { std.num.parse_u64(args[i+1])? } catch { _ => return .Err("--budget needs a number") }
+            i += 2
+        } else if args[i] == "--search" && i+1 < args.len() { o.search.push(args[i+1].clone()); i += 2 }
+        else if args[i].starts_with("-") && args[i] != "-" { return .Err("unknown option ${args[i]}") }
+        else if o.module == "" { o.module = args[i].clone(); i += 1 }
+        else { return .Err("unexpected argument ${args[i]}") }
+    }
+    if o.module.is_empty() { return .Err("expected MODULE") }
+    if o.deep && o.public_view { return .Err("--deep needs the private view of the imports") }
+    .Ok(move o)
+}
+
+/// `--search` directories, then `LEAN_PATH`, then the library of Lean 4.35.0: `LOEB_LEAN_LIB`
+/// or the default elan toolchain. Later directories only fill what the earlier ones lack.
+priv fn search_path(given: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let search = given.clone()
+    if std.sys.Env.var("LEAN_PATH") is .Some(path) {
+        for root in path.split(":") { if !root.is_empty() { search.push(root.clone()) } }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let lib = std.sys.Env.var("LOEB_LEAN_LIB") ?? "$home/.elan/toolchains/leanprover--lean4---v4.35.0/lib/lean"
+    if std.sys.Fs.exists(lib)? { search.push(lib) }
+    search
+}
+
+/// One JSON line for a declaration of the module, or for an import that failed.
+priv fn report(s: loeb.elab.State, g: Graph, name: u64, v: Verdict, ms: u64, imported: bool, with_axioms: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let kind = if s.env.by_name.get_cloned(name) is .Some(id) { kind_of(s.env.consts[id]) } else { "unknown" }
+    let head = "{\"name\":${std.json.encode(s.names.show(name))},\"kind\":\"$kind\""
+    let safety = if s.env.by_name.get_cloned(name) is .Some(id) { s.env.consts[id].safety } else { loeb.elab.DeclSafety.Safe }
+    let head = match safety { .Safe => head, .Unsafe => "$head,\"safety\":\"unsafe\"", .Partial => "$head,\"safety\":\"partial\"" }
+    let head = if imported { "$head,\"imported\":true" } else { head }
+    let axioms = if with_axioms { ",\"axioms\":${std.json.encode(g.axioms_of(s.names, name))}" } else { "" }
+    match v {
+        .Accepted => std.sys.Stdio.write_out("$head,\"accepted\":true,\"ms\":$ms$axioms}\n")?,
+        .Rejected { error } => std.sys.Stdio.write_out("$head,\"rejected\":\"$error\",\"ms\":$ms}\n")?,
+        .Unsupported { what } => std.sys.Stdio.write_out("$head,\"unsupported\":${std.json.encode(what)},\"ms\":$ms}\n")?,
+    }
+}
+
+@derive(Copy)
+priv struct Totals {
+    accepted: u64 = 0, rejected: u64 = 0, unsupported: u64 = 0, trusted: u64 = 0, failed: u64 = 0,
+    /// How many of the accepted ones are unsafe and partial.
+    unsafe_accepted: u64 = 0, partial_accepted: u64 = 0,
+}
+
+priv fn count(mut t: Totals, v: Verdict, safety: loeb.elab.DeclSafety) {
+    match v {
+        .Accepted => {
+            t.accepted += 1
+            if safety is .Unsafe { t.unsafe_accepted += 1 }
+            if safety is .Partial { t.partial_accepted += 1 }
+        },
+        .Rejected { .. } => { t.rejected += 1; t.failed += 1 },
+        .Unsupported { .. } => { t.unsupported += 1; t.failed += 1 },
+    }
+}
+
+/// Check every declaration of `module` and report each one. Exit 0 only when all are accepted.
+pub fn replay(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let search = search_path(opts.search)?
+    let start = std.sys.Clock.now()
+    let s = loeb.elab.State.new()
+    // The public parts of the imports hold every type and every public definition body. The
+    // proof bodies of the imports say which axioms a proof relies on, and `--deep` checks them.
+    s.modules.private_root_only = opts.public_view
+    let b = loeb.elab.Bridge.new(opts.budget)
+    let index = loeb.elab.ModuleIndex {}
+    let loaded = try {
+        loeb.elab.import_private_module(mut s, search, s.name(opts.module))?
+        index = loeb.elab.prepare_known_names(mut s)?
+        // The public view of an import has no value for some of them; the images still do.
+        b.admit_known(mut s)?
+    }
+    if loaded is .Err(e) {
+        std.sys.Stdio.eprintln("{\"module\":${std.json.encode(opts.module)},\"error\":${std.json.encode("import: ${describe(e)}")}}")
+        return 2
+    }
+    let import_ms = (std.sys.Clock.now() - start)/1000000
+    let built = try Graph.build(mut s, s.modules.images.len()-1, !opts.public_view)
+    let g = match move built {
+        .Ok(graph) => move graph,
+        .Err(e) => { std.sys.Stdio.eprintln("{\"module\":${std.json.encode(opts.module)},\"error\":${std.json.encode("import: ${describe(e)}")}}"); return 2 },
+    }
+    if std.sys.Env.var("LOEB_REPLAY_DEBUG") is .Some(_) {
+        for n in g.unreadable.keys_view() { std.sys.Stdio.eprintln("unreadable ${s.names.show(n)}: ${g.unreadable.get_view(n) ?? "-"}") }
+    }
+    // The graph goes by name, so a name that several modules declare must mean its constant wherever it
+    // is used. When several modules prove the same theorem, combine axioms from all candidates.
+    let sorry = s.name("sorryAx")
+    let root_module = s.modules.owners.get_cloned(s.modules.images.len()-1) ?? 0
+    let combined = false
+    for n in g.order {
+        let .Some(id) = s.env.by_name.get_cloned(n) else { continue }
+        let home = s.env.consts[id].home
+        for d in g.deps.get_cloned(n) ?? [] {
+            if !s.modules.shared.contains(d) { continue }
+            let res = try loeb.elab.index_named(mut s, mut index, home, d)
+            match move res {
+                .Err(e) => g.unreadable.insert(n, describe(e)),
+                .Ok(found) => {
+                    let chosen_home = if s.env.by_name.get_cloned(d) is .Some(cid) { s.env.consts[cid].home } else { 0 }
+                    if found.len() > 1 || (chosen_home != 0 && !found.contains(chosen_home)) {
+                        let extra = try loeb.elab.index_candidate_axioms(mut s, mut index, found, d, sorry, root_module, !opts.public_view)
+                        match move extra {
+                            .Ok(axs) => if !axs.is_empty() { g.add_axioms(n, d, axs); combined = true },
+                            .Err(e) => g.unreadable.insert(n, describe(e)),
+                        }
+                    }
+                },
+            }
+        }
+    }
+    if combined { g.propagate_axioms() }
+    // The public view takes an exported axiom as it is. The private part must agree that it is one.
+    if opts.public_view {
+        for n in g.order {
+            if g.own_set.contains(n) { continue }
+            let .Some(id) = s.env.by_name.get_cloned(n) else { continue }
+            if !is_trusted(s, id) { continue }
+            if (try loeb.elab.module_check_parts(mut s, id)) is .Err(e) {
+                std.sys.Stdio.eprintln("{\"module\":${std.json.encode(opts.module)},\"error\":${std.json.encode("import: ${describe(e)}")}}")
+                return 2
+            }
+        }
+    }
+    let graph_ms = (std.sys.Clock.now() - start)/1000000 - import_ms
+    // Nothing is decoded after this point: the module bytes and the syntax extensions are not needed.
+    s.modules.constants.dropped = true
+    for i in 0..s.modules.images.len() {
+        s.modules.images[i].parts.clear()
+        s.modules.images[i].names = Map.new()
+        s.modules.images[i].levels = Map.new()
+        s.modules.images[i].exprs = Map.new()
+        s.modules.images[i].private_values = Map.new()
+    }
+    s.modules.extensions = loeb.elab.ModuleExtensions {}
+    let failed: Map<u64,str> = Map.new()
+    let own = Totals {}
+    let imports = Totals {}
+    let uses: Vec<u64> = Vec.filled(g.axioms.len(), 0u64)
+    let unchecked: Vec<str> = []
+    let check_start = std.sys.Clock.now()
+    for n in g.order {
+        let is_own = g.own_set.contains(n)
+        let before = std.sys.Clock.now()
+        let trusted = !is_own && !opts.deep && s.env.by_name.get_cloned(n) is .Some(id) && is_trusted(s, id)
+        let v = admit(mut b, mut s, g, failed, n, trusted)
+        let ms = (std.sys.Clock.now() - before)/1000000
+        if trusted && v is .Accepted { imports.trusted += 1; unchecked.push(s.names.show(n)) }
+        if is_own && v is .Accepted && g.axioms_used.get_view(n) is .Some(bits) { for i in 0..g.axioms.len() { if bits[i/64] & (1u64 << (i%64)) != 0 { uses[i] += 1 } } }
+        let safety = if s.env.by_name.get_cloned(n) is .Some(id) { s.env.consts[id].safety } else { loeb.elab.DeclSafety.Safe }
+        if is_own { count(mut own, v, safety) } else { count(mut imports, v, safety) }
+        if v is .Rejected { .. } | .Unsupported { .. } { failed.insert(n, failure_text(v)) }
+        if is_own || !(v is .Accepted) { report(s, g, n, v, ms, !is_own, is_own)? }
+    }
+    let check_ms = (std.sys.Clock.now() - check_start)/1000000
+    let axioms: Vec<str> = []
+    for i in 0..g.axioms.len() { axioms.push("\"${s.names.show(g.axioms[i])}\":${uses[i]}") }
+    // A constant of the module that is unreadable is not in the order.
+    for n in g.own {
+        if g.order_set.contains(n) { continue }
+        let v = match g.unreadable.get_view(n) {
+            .Some(why) => Verdict.Unsupported { what: why.to_owned() },
+            .None => Verdict.Unsupported { what: "not in the order" },
+        }
+        count(mut own, v, .Safe)
+        report(s, g, n, v, 0, false, false)?
+    }
+    if !unchecked.is_empty() { std.sys.Stdio.write_out("{\"trusted_imports\":${std.json.encode(unchecked)}}\n")? }
+    let totals = "{\"totals\":{\"module\":${std.json.encode(opts.module)},\"own\":${g.own.len()},\"accepted\":${own.accepted},\"rejected\":${own.rejected},\"unsupported\":${own.unsupported},\"unsafe\":${own.unsafe_accepted},\"partial\":${own.partial_accepted},\"imports\":{\"accepted\":${imports.accepted},\"trusted\":${imports.trusted},\"failed\":${imports.failed},\"unsafe\":${imports.unsafe_accepted},\"partial\":${imports.partial_accepted}},\"axioms\":{${std.text.join(axioms, ",")}},\"deep\":${opts.deep},\"public\":${opts.public_view},\"budget\":${opts.budget},\"import_ms\":$import_ms,\"graph_ms\":$graph_ms,\"check_ms\":$check_ms}}"
+    std.sys.Stdio.write_out("$totals\n")?
+    if own.rejected + own.unsupported + imports.rejected + imports.unsupported == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let opts = match parse(args) {
+            .Err(why) => { std.sys.Stdio.eprintln("$why\n${usage()}"); return 2 },
+            .Ok(o) => o,
+        }
+        replay(opts)?
+    }
+}
