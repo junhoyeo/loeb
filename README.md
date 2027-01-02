@@ -7,7 +7,9 @@
 
 > **If you want a faster Lean 4 proof checker and real semantic theorem auditing, [★ star this repo](https://github.com/junhoyeo/loeb)** — it helps more Lean, Mathlib, and AI-math builders find Löb.
 >
-> **[loeb.sh](https://loeb.sh)** / **[Compatibility Matrix](https://loeb.sh/compatibility)** / **[Releases](https://github.com/junhoyeo/loeb/releases)** / **[Audit Guide](reference/Audit.md)**
+> **[loeb.sh](https://loeb.sh)** / **[Compatibility Matrix](https://loeb.sh/compatibility)** / **[Releases](https://github.com/junhoyeo/loeb/releases)** / **[Audit Guide](reference/Audit.md)** / **[Sponsor](https://github.com/sponsors/junhoyeo)**
+>
+> **For AI-math labs & teams:** Löb is built independently. Running Lean verification at RL scale or need custom `loeb audit` / spec-checking pipelines? Open to research grants, lab sponsorships, and direct engineering engagements — [`i@junho.io`](mailto:i@junho.io).
 
 **149× faster cold starts. 79× less RAM. 1.8× faster kernel. 1.49× faster native tactics.**
 
@@ -626,6 +628,14 @@ Other limits:
   declaration is affected.
 - Term, level and declaration IDs are `u64` values of one `Kernel`. Do not mix
   them between kernels.
+
+## Labs, grants & sponsorship
+
+Löb is built independently. If your team uses Lean 4 for AI math or formal verification, I am open to research grants, lab sponsorships, and focused engineering engagements:
+
+- **RL-scale verification:** cutting cold-start latency, peak RAM, and tactic CPU on large Lean 4.35 / 4.37.1 proof-search loops, or prioritizing specific Mathlib modules and native Blood tactics.
+- **Semantic spec auditing:** custom `loeb audit` (`--against`) pipelines, axiom policies, and literal/operator integrity checks for benchmarks and AI-generated proof submissions.
+- **Sponsorship & grants:** support ongoing Lean 4 compatibility via [GitHub Sponsors](https://github.com/sponsors/junhoyeo) or reach out directly at [`i@junho.io`](mailto:i@junho.io).
 
 ## License
 
