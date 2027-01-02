@@ -36,3 +36,138 @@ test "the bridge hands on the safety of an inductive type and checks its stored 
         }
     }
 }
+
+priv fn bridge_test_elab(mut s: State, src: str) {
+    let parsed = try parse_header(mut s, src)
+    let (_, pos) = match parsed { .Ok(v) => v, .Err(e) => { assert command_status(e) == ""; return } }
+    loop {
+        let next = try parse_command(mut s, src, pos)
+        let .Ok(.Some(p)) = next else {
+            if next is .Err(e) { assert command_status(e) == "" }
+            break
+        }
+        let saved = s.terms_elab.clone()
+        let r = try elab_command(mut s, p.0)
+        s.terms_elab = move saved
+        if r is .Err(e) { assert command_status(e) == ""; return }
+        pos = p.1
+    }
+}
+
+test "bridge admits source unsafe definitions, mutual blocks, axioms, opaques, and inductives" {
+    let s = State.new()
+    s.fuel = 200000
+    let src = "prelude\ninductive MyFalse : Prop\ninductive MyNat : Type where | zero : MyNat | succ : MyNat → MyNat\nunsafe axiom uax : Prop\nunsafe def uloop : MyFalse := uloop\nmutual\n  unsafe def ueven (n : MyNat) : MyNat := uodd n\n  unsafe def uodd (n : MyNat) : MyNat := ueven n\nend\nunsafe inductive Bad : Type where | mk : (Bad → MyFalse) → Bad\n"
+    bridge_test_elab(mut s, src)
+    let b = Bridge.new(1000000)
+    let visiting: Set<u64> = Set.new()
+    for name in ["uax", "uloop", "ueven", "uodd", "Bad", "Bad.mk", "Bad.rec"] {
+        let .Some(id) = find_const(mut s, s.name(name))? else { fail ElabError.Unsupported("missing $name") }
+        assert s.env.consts[id].safety == .Unsafe
+        command_admit_tree(mut b, mut s, id, mut visiting)?
+        assert b.admitted.contains(id)
+    }
+    // Unsafe opaque whose body is safe is also admitted as unsafe.
+    let prop = s.terms.mk(.Sort(0))
+    let uopq = s.add_const(ConstInfo {
+        name: s.name("uopq"), params: [], ty: s.terms.mk(.Sort(s.terms.level(.Succ(0)))),
+        kind: .Opaque(prop), safety: .Unsafe,
+    })
+    command_admit_tree(mut b, mut s, uopq, mut visiting)?
+    assert b.admitted.contains(uopq)
+}
+
+test "bridge admits partial definition blocks and isolates them from safe and unsafe" {
+    let s = State.new()
+    s.fuel = 100000
+    let prop = s.terms.mk(.Sort(0))
+    let my_false = s.name("MyFalse")
+    let _ = s.add_const(ConstInfo {
+        name: my_false, params: [], ty: prop,
+        kind: .Inductive { nparams: 0, nindices: 0, all: [my_false], ctors: [], nested: false, recursive: false },
+    })
+    let f_tm = s.terms.mk(.Const { name: my_false, levels: 0 })
+    let _ = s.add_const(ConstInfo {
+        name: s.names.str(my_false, "rec"), params: [s.name("u")],
+        ty: s.terms.mk(.Pi { name: s.name("motive"), info: .Implicit, ty: s.terms.mk(.Pi { name: 0, info: .Default, ty: f_tm, body: s.terms.mk(.Sort(s.terms.level(.Param(s.name("u"))))) }), body: s.terms.mk(.Pi { name: s.name("t"), info: .Default, ty: f_tm, body: s.terms.mk(.App { fun: s.terms.mk(.BVar(1)), arg: s.terms.mk(.BVar(0)) }) }) }),
+        kind: .Recursor { all: [my_false], nparams: 0, nindices: 0, nmotives: 1, nminors: 0, rules: [], k: false },
+    })
+    let p_a = s.name("pa")
+    let p_b = s.name("pb")
+    let pa_tm = s.terms.mk(.Const { name: p_a, levels: 0 })
+    let pb_tm = s.terms.mk(.Const { name: p_b, levels: 0 })
+    let pa_id = s.add_const(ConstInfo { name: p_a, params: [], ty: f_tm, kind: .Definition { value: pb_tm, height: 0, abbreviation: false }, safety: .Partial, opaque_hint: true })
+    let pb_id = s.add_const(ConstInfo { name: p_b, params: [], ty: f_tm, kind: .Definition { value: pa_tm, height: 0, abbreviation: false }, safety: .Partial, opaque_hint: true })
+    let u_id = s.add_const(ConstInfo { name: s.name("u_false"), params: [], ty: f_tm, kind: .Axiom, safety: .Unsafe })
+    let u_tm = s.terms.mk(.Const { name: s.name("u_false"), levels: 0 })
+    let bad_partial = s.add_const(ConstInfo { name: s.name("p_uses_u"), params: [], ty: f_tm, kind: .Definition { value: u_tm, height: 0, abbreviation: false }, safety: .Partial, opaque_hint: true })
+    let bad_thm = s.add_const(ConstInfo { name: s.name("bad_from_partial"), params: [], ty: f_tm, kind: .Theorem(pa_tm) })
+    let b = Bridge.new(100000)
+    let visiting: Set<u64> = Set.new()
+    command_admit_tree(mut b, mut s, pa_id, mut visiting)?
+    assert b.admitted.contains(pa_id) && b.admitted.contains(pb_id)
+    // A partial definition cannot reference an unsafe constant.
+    assert (try command_admit_tree(mut b, mut s, bad_partial, mut visiting)) is .Err(.Kernel { error: .UnsafeConstant, .. })
+    assert !b.admitted.contains(bad_partial)
+    // A safe theorem cannot reference a partial definition.
+    assert (try command_admit_tree(mut b, mut s, bad_thm, mut visiting)) is .Err(.Kernel { error: .UnsafeConstant, .. })
+    assert !b.admitted.contains(bad_thm)
+    let _ = u_id
+}
+
+test "bridge rejects theorem bad : False via unsafe def, axiom, inductive, or trusted import" {
+    let s = State.new()
+    s.fuel = 200000
+    let src = "prelude\ninductive False : Prop\nunsafe axiom uax : False\nunsafe def uloop : False := uloop\nunsafe inductive Loop : Prop where | mk : (Loop → False) → Loop\n"
+    bridge_test_elab(mut s, src)
+    let false_tm = s.terms.mk(.Const { name: s.name("False"), levels: 0 })
+    let uax_tm = s.terms.mk(.Const { name: s.name("uax"), levels: 0 })
+    let uloop_tm = s.terms.mk(.Const { name: s.name("uloop"), levels: 0 })
+    let loop_ty = s.terms.mk(.Const { name: s.name("Loop"), levels: 0 })
+    let loop_mk = s.terms.mk(.Const { name: s.name("Loop.mk"), levels: 0 })
+    let loop_rec = s.terms.mk(.Const { name: s.name("Loop.rec"), levels: s.terms.list([0]) })
+    // Negative inductive paradox term of type False using unsafe Loop.
+    let self_fn = s.terms.mk(.Lam {
+        name: s.name("x"), info: .Default, ty: loop_ty,
+        body: s.terms.apps(loop_rec, [
+            s.terms.mk(.Lam { name: 0, info: .Default, ty: loop_ty, body: false_tm }),
+            s.terms.mk(.Lam { name: s.name("f"), info: .Default, ty: s.terms.mk(.Pi { name: 0, info: .Default, ty: loop_ty, body: false_tm }), body: s.terms.mk(.App { fun: s.terms.mk(.BVar(0)), arg: s.terms.mk(.App { fun: loop_mk, arg: s.terms.mk(.BVar(0)) }) }) }),
+            s.terms.mk(.BVar(0)),
+        ]),
+    })
+    let loop_false = s.terms.mk(.App { fun: self_fn, arg: s.terms.mk(.App { fun: loop_mk, arg: self_fn }) })
+    let bad_from_def = s.add_const(ConstInfo { name: s.name("bad_from_def"), params: [], ty: false_tm, kind: .Theorem(uloop_tm) })
+    let bad_from_ax = s.add_const(ConstInfo { name: s.name("bad_from_ax"), params: [], ty: false_tm, kind: .Theorem(uax_tm) })
+    let bad_from_ind = s.add_const(ConstInfo { name: s.name("bad_from_ind"), params: [], ty: false_tm, kind: .Theorem(loop_false) })
+    let bad_safe_def = s.add_const(ConstInfo { name: s.name("bad_safe_def"), params: [], ty: false_tm, kind: .Definition { value: uloop_tm, height: 1, abbreviation: false } })
+    let bad_unsafe_thm = s.add_const(ConstInfo { name: s.name("bad_unsafe_thm"), params: [], ty: false_tm, kind: .Theorem(uloop_tm), safety: .Unsafe })
+    // Also verify unsafe def can prove Loop paradox itself, while safe theorem cannot.
+    let ok_unsafe_ind = s.add_const(ConstInfo { name: s.name("ok_unsafe_ind"), params: [], ty: false_tm, kind: .Definition { value: loop_false, height: 0, abbreviation: false }, safety: .Unsafe })
+    let b = Bridge.new(1000000)
+    let visiting: Set<u64> = Set.new()
+    command_admit_tree(mut b, mut s, ok_unsafe_ind, mut visiting)?
+    assert b.admitted.contains(ok_unsafe_ind)
+    for bad in [bad_from_def, bad_from_ax, bad_from_ind, bad_safe_def] {
+        assert (try command_admit_tree(mut b, mut s, bad, mut visiting)) is .Err(.Kernel { error: .UnsafeConstant, .. })
+        assert !b.admitted.contains(bad)
+    }
+    assert (try command_admit_tree(mut b, mut s, bad_unsafe_thm, mut visiting)) is .Err(.Kernel { error: .BadDeclaration, .. })
+    assert !b.admitted.contains(bad_unsafe_thm)
+    // trust_imports NEVER trusts an imported unsafe opaque as safe.
+    let m1 = s.name("UnsafeMod")
+    let prop = s.terms.mk(.Sort(0))
+    let imp_uopq = s.add_import(ConstInfo { name: s.name("imp_uopq"), home: m1, params: [], ty: s.terms.mk(.Sort(s.terms.level(.Succ(0)))), kind: .Opaque(prop), safety: .Unsafe })
+    let imp_uopq_tm = s.terms.mk(.Const { name: s.name("imp_uopq"), levels: 0 })
+    let safe_uses_imp = s.add_const(ConstInfo { name: s.name("safe_uses_imp"), params: [], ty: s.terms.mk(.Sort(s.terms.level(.Succ(0)))), kind: .Definition { value: imp_uopq_tm, height: 1, abbreviation: false } })
+    let imp_bad_ty = s.add_import(ConstInfo { name: s.name("imp_bad_ty"), home: m1, params: [], ty: imp_uopq_tm, kind: .Theorem(prop) })
+    s.modules.listed = true
+    s.modules.below.add(m1, [])?
+    let bt = Bridge.new(1000000)
+    bt.trust_imports = true
+    assert (try bt.admit_trusted(s, imp_uopq)) is .Err(.Kernel { error: .UnsafeConstant, .. })
+    assert !bt.admitted.contains(imp_uopq) && !bt.trusted.contains(imp_uopq)
+    command_admit_tree(mut bt, mut s, imp_uopq, mut visiting)?
+    assert bt.admitted.contains(imp_uopq) && !bt.trusted.contains(imp_uopq)
+    assert (try command_admit_tree(mut bt, mut s, safe_uses_imp, mut visiting)) is .Err(.Kernel { error: .UnsafeConstant, .. })
+    assert (try command_admit_tree(mut bt, mut s, imp_bad_ty, mut visiting)) is .Err(.Kernel { error: .UnsafeConstant, .. })
+}
