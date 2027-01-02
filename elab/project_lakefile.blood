@@ -1,0 +1,765 @@
+namespace loeb.elab
+
+// Static extraction of `lakefile.lean` declarations (`package`, `lean_lib`, and helper
+// `abbrev`/`def` bindings of `LeanOption` or `String` arrays). Löb never executes arbitrary Lean
+// code in a `lakefile.lean`; if an option or argument expression cannot be evaluated statically,
+// `LakePackage.program` remains `true` so the user is notified and can supply `-D`.
+
+@derive(Copy)
+priv enum LakeTokKind {
+    Word,
+    Tick,
+    Str,
+    Num,
+    HashLBrack,
+    LBrack,
+    RBrack,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LAngle,
+    RAngle,
+    Comma,
+    ColonEq,
+    Colon,
+    PlusPlus,
+    PipeGt,
+    Arrow,
+    Dot,
+    At,
+    Other,
+}
+
+priv struct LakeTok { kind: LakeTokKind, text: str, col: u64 }
+
+priv fn lake_is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn lake_is_ident_cont(b: u8) -> bool {
+    lake_is_ident_start(b) || (b >= 48 && b <= 57) || b == 39 || b == 33 || b == 63
+}
+
+/// Read a Lean `«...»` guillemet identifier starting at `i` (at `0xc2 0xab`).
+priv fn lake_lex_guillemet(src: str, mut i: u64, mut col: u64) -> str {
+    i += 2; col += 1
+    let start = i
+    while i < src.len() {
+        if i + 1 < src.len() && src.byte(i) == 0xc2 && src.byte(i + 1) == 0xbb {
+            let out = src[start..i].clone()
+            i += 2; col += 1
+            return out
+        }
+        if src.byte(i) == 10 { col = 0 } else { col += 1 }
+        i += 1
+    }
+    src[start..i].clone()
+}
+
+/// Read a Lean string literal starting at `i` (at `"`).
+priv fn lake_lex_string(src: str, mut i: u64, mut col: u64) -> str {
+    i += 1; col += 1
+    let out = ""
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == 34 { i += 1; col += 1; break }
+        if b == 92 && i + 1 < src.len() {
+            let next = src.byte(i + 1)
+            i += 2; col += 2
+            if next == 10 {
+                col = 0
+                while i < src.len() && (src.byte(i) == 32 || src.byte(i) == 9) { i += 1; col += 1 }
+            } else if next == 110 { out.push("\n") }
+            else if next == 114 { out.push("\r") }
+            else if next == 116 { out.push("\t") }
+            else if next == 34 { out.push("\"") }
+            else if next == 92 { out.push("\\") }
+            else { out.push(src[i - 1..i].clone()) }
+            continue
+        }
+        let start = i
+        if b == 10 { col = 0 } else { col += 1 }
+        i += 1
+        while i < src.len() && src.byte(i) >= 128 && src.byte(i) < 192 { i += 1 }
+        out.push(src[start..i].clone())
+    }
+    out
+}
+
+/// Read a backtick name literal such as `` `autoImplicit `` or `` `Cache.+ ``.
+priv fn lake_lex_tick(src: str, mut i: u64, mut col: u64) -> str {
+    i += 1; col += 1
+    let parts: Vec<str> = []
+    loop {
+        if i + 1 < src.len() && src.byte(i) == 0xc2 && src.byte(i + 1) == 0xab {
+            parts.push(lake_lex_guillemet(src, mut i, mut col))
+        } else if i < src.len() && (src.byte(i) == 43 || src.byte(i) == 42) {
+            parts.push(src[i..i + 1].clone())
+            i += 1; col += 1
+        } else if i < src.len() && lake_is_ident_start(src.byte(i)) {
+            let start = i
+            while i < src.len() && lake_is_ident_cont(src.byte(i)) { i += 1; col += 1 }
+            parts.push(src[start..i].clone())
+        } else {
+            break
+        }
+        if i < src.len() && src.byte(i) == 46 {
+            let after = i + 1
+            let more = after < src.len() && (lake_is_ident_start(src.byte(after))
+                || src.byte(after) == 43 || src.byte(after) == 42
+                || (after + 1 < src.len() && src.byte(after) == 0xc2 && src.byte(after + 1) == 0xab))
+            if more { i += 1; col += 1; continue }
+        }
+        break
+    }
+    std.text.join(parts, ".")
+}
+
+priv fn lake_lex(src: str) -> Vec<LakeTok> {
+    let out: Vec<LakeTok> = []
+    let i = 0u64
+    let col = 0u64
+    let n = src.len()
+    while i < n {
+        let b = src.byte(i)
+        if b == 32 || b == 9 || b == 13 { i += 1; col += 1; continue }
+        if b == 10 { i += 1; col = 0; continue }
+        // Line comment `-- ...`
+        if b == 45 && i + 1 < n && src.byte(i + 1) == 45 {
+            while i < n && src.byte(i) != 10 { i += 1 }
+            continue
+        }
+        // Nested block comment `/- ... -/`
+        if b == 47 && i + 1 < n && src.byte(i + 1) == 45 {
+            i += 2; col += 2
+            let depth = 1u64
+            while i < n && depth > 0 {
+                if src.byte(i) == 47 && i + 1 < n && src.byte(i + 1) == 45 { depth += 1; i += 2; col += 2 }
+                else if src.byte(i) == 45 && i + 1 < n && src.byte(i + 1) == 47 { depth -= 1; i += 2; col += 2 }
+                else if src.byte(i) == 10 { i += 1; col = 0 }
+                else { i += 1; col += 1 }
+            }
+            continue
+        }
+        let start_col = col
+        if b == 34 {
+            let s = lake_lex_string(src, mut i, mut col)
+            out.push(LakeTok { kind: .Str, text: move s, col: start_col })
+            continue
+        }
+        if b == 96 {
+            let name = lake_lex_tick(src, mut i, mut col)
+            out.push(LakeTok { kind: .Tick, text: move name, col: start_col })
+            continue
+        }
+        if b == 0xc2 && i + 1 < n && src.byte(i + 1) == 0xab {
+            let id = lake_lex_guillemet(src, mut i, mut col)
+            out.push(LakeTok { kind: .Word, text: move id, col: start_col })
+            continue
+        }
+        // UTF-8 `⟨` (e2 9f a8), `⟩` (e2 9f a9), `↦` (e2 86 a6)
+        if b == 0xe2 && i + 2 < n {
+            let b1 = src.byte(i + 1)
+            let b2 = src.byte(i + 2)
+            if b1 == 0x9f && b2 == 0xa8 { out.push(LakeTok { kind: .LAngle, text: "⟨", col: start_col }); i += 3; col += 1; continue }
+            if b1 == 0x9f && b2 == 0xa9 { out.push(LakeTok { kind: .RAngle, text: "⟩", col: start_col }); i += 3; col += 1; continue }
+            if b1 == 0x86 && b2 == 0xa6 { out.push(LakeTok { kind: .Arrow, text: "↦", col: start_col }); i += 3; col += 1; continue }
+        }
+        if b == 35 && i + 1 < n && src.byte(i + 1) == 91 { out.push(LakeTok { kind: .HashLBrack, text: "#[", col: start_col }); i += 2; col += 2; continue }
+        if b == 58 && i + 1 < n && src.byte(i + 1) == 61 { out.push(LakeTok { kind: .ColonEq, text: ":=", col: start_col }); i += 2; col += 2; continue }
+        if b == 43 && i + 1 < n && src.byte(i + 1) == 43 { out.push(LakeTok { kind: .PlusPlus, text: "++", col: start_col }); i += 2; col += 2; continue }
+        if b == 124 && i + 1 < n && src.byte(i + 1) == 62 { out.push(LakeTok { kind: .PipeGt, text: "|>", col: start_col }); i += 2; col += 2; continue }
+        if b == 61 && i + 1 < n && src.byte(i + 1) == 62 { out.push(LakeTok { kind: .Arrow, text: "=>", col: start_col }); i += 2; col += 2; continue }
+        if b >= 48 && b <= 57 {
+            let start = i
+            while i < n && src.byte(i) >= 48 && src.byte(i) <= 57 { i += 1; col += 1 }
+            out.push(LakeTok { kind: .Num, text: src[start..i].clone(), col: start_col })
+            continue
+        }
+        if lake_is_ident_start(b) {
+            let start = i
+            while i < n && lake_is_ident_cont(src.byte(i)) { i += 1; col += 1 }
+            out.push(LakeTok { kind: .Word, text: src[start..i].clone(), col: start_col })
+            continue
+        }
+        let kind: LakeTokKind = match b {
+            91 => .LBrack, 93 => .RBrack, 40 => .LParen, 41 => .RParen,
+            123 => .LBrace, 125 => .RBrace, 44 => .Comma, 58 => .Colon,
+            46 => .Dot, 64 => .At, _ => .Other,
+        }
+        let start = i
+        i += 1; col += 1
+        while i < n && src.byte(i) >= 128 && src.byte(i) < 192 { i += 1 }
+        out.push(LakeTok { kind, text: src[start..i].clone(), col: start_col })
+    }
+    out
+}
+
+priv struct LakeLeanParser {
+    toks: Vec<LakeTok>,
+    at: u64 = 0,
+    opt_defs: Map<str, Vec<(str, str)>> = Map.new(),
+    str_defs: Map<str, Vec<str>> = Map.new(),
+    unresolved: bool = false,
+}
+
+priv fn LakeLeanParser.done(p: LakeLeanParser) -> bool { p.at >= p.toks.len() }
+
+priv fn LakeLeanParser.peek(p: LakeLeanParser) -> Option<LakeTok> {
+    if p.at < p.toks.len() { .Some(p.toks[p.at].clone()) } else { .None }
+}
+
+priv fn LakeLeanParser.is_word(p: LakeLeanParser, w: str) -> bool {
+    p.at < p.toks.len() && p.toks[p.at].kind is .Word && p.toks[p.at].text == w
+}
+
+priv fn LakeLeanParser.eat_word(mut p: LakeLeanParser, w: str) -> bool {
+    if p.is_word(w) { p.at += 1; true } else { false }
+}
+
+/// Read a dotted identifier like `ProofWidgets.Demos` or `BuildType.debug`.
+priv fn LakeLeanParser.read_dotted(mut p: LakeLeanParser) -> Option<str> {
+    if p.at >= p.toks.len() || !(p.toks[p.at].kind is .Word) { return .None }
+    let out = p.toks[p.at].text.clone()
+    p.at += 1
+    while p.at + 1 < p.toks.len() && p.toks[p.at].kind is .Dot && p.toks[p.at + 1].kind is .Word {
+        out.push(".")
+        out.push(p.toks[p.at + 1].text)
+        p.at += 2
+    }
+    .Some(move out)
+}
+
+/// Read a Lean option value: `true`/`false`, nat literal, string literal, or `.ofBool`/`.ofNat`/`.ofString`.
+priv fn LakeLeanParser.parse_opt_value(mut p: LakeLeanParser) -> Option<str> {
+    if p.at >= p.toks.len() { return .None }
+    if p.toks[p.at].kind is .LParen {
+        p.at += 1
+        let v = p.parse_opt_value()
+        if p.at < p.toks.len() && p.toks[p.at].kind is .RParen { p.at += 1 }
+        return v
+    }
+    if p.toks[p.at].kind is .Dot {
+        p.at += 1
+        let tag = p.read_dotted() ?? (return .None)
+        if tag == "ofBool" || tag == "ofNat" || tag == "ofString" { return p.parse_opt_value() }
+        return .None
+    }
+    match p.toks[p.at].kind {
+        .Str => { let v = p.toks[p.at].text.clone(); p.at += 1; .Some(move v) },
+        .Num => { let v = p.toks[p.at].text.clone(); p.at += 1; .Some(move v) },
+        .Word => {
+            let w = p.read_dotted() ?? (return .None)
+            if w == "true" || w == "false" { return .Some(move w) }
+            if w == "LeanOptionValue.ofBool" || w == "LeanOptionValue.ofNat" || w == "LeanOptionValue.ofString" {
+                return p.parse_opt_value()
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Parse a single `LeanOption`: `⟨`name, val⟩`, `(`name, val)`, `{ name := `name, value := val }`, or `LeanOption.mk `name val`.
+priv fn LakeLeanParser.parse_opt_entry(mut p: LakeLeanParser) -> Option<(str, str)> {
+    if p.at >= p.toks.len() { return .None }
+    let saved = p.at
+    match p.toks[p.at].kind {
+        .LAngle | .LParen => {
+            let close_angle = p.toks[p.at].kind is .LAngle
+            p.at += 1
+            let name = p.parse_tick_name() ?? { p.at = saved; return .None }
+            if p.at >= p.toks.len() || !(p.toks[p.at].kind is .Comma) { p.at = saved; return .None }
+            p.at += 1
+            let val = p.parse_opt_value() ?? { p.at = saved; return .None }
+            let ok_close = p.at < p.toks.len() && ((close_angle && p.toks[p.at].kind is .RAngle) || (!close_angle && p.toks[p.at].kind is .RParen))
+            if !ok_close { p.at = saved; return .None }
+            p.at += 1
+            .Some((move name, move val))
+        },
+        .LBrace => {
+            p.at += 1
+            let name: Option<str> = .None
+            let val: Option<str> = .None
+            while p.at < p.toks.len() && !(p.toks[p.at].kind is .RBrace) {
+                if p.toks[p.at].kind is .Comma { p.at += 1; continue }
+                let field = p.read_dotted() ?? { p.at = saved; return .None }
+                if p.at >= p.toks.len() || !(p.toks[p.at].kind is .ColonEq) { p.at = saved; return .None }
+                p.at += 1
+                if field == "name" { name = p.parse_tick_name() }
+                else if field == "value" { val = p.parse_opt_value() }
+                else { p.at = saved; return .None }
+            }
+            if p.at >= p.toks.len() || !(p.toks[p.at].kind is .RBrace) { p.at = saved; return .None }
+            p.at += 1
+            if name is .Some(n) && val is .Some(v) { .Some((move n, move v)) } else { p.at = saved; .None }
+        },
+        .Word => {
+            let w = p.read_dotted() ?? { p.at = saved; return .None }
+            if w != "LeanOption.mk" { p.at = saved; return .None }
+            let name = p.parse_tick_name() ?? { p.at = saved; return .None }
+            let val = p.parse_opt_value() ?? { p.at = saved; return .None }
+            .Some((move name, move val))
+        },
+        _ => .None,
+    }
+}
+
+priv fn LakeLeanParser.parse_tick_name(mut p: LakeLeanParser) -> Option<str> {
+    if p.at < p.toks.len() && p.toks[p.at].kind is .Tick && !p.toks[p.at].text.is_empty() {
+        let name = p.toks[p.at].text.clone()
+        p.at += 1
+        return .Some(move name)
+    }
+    .None
+}
+
+/// Parse an option-array expression (`#[...]`, identifier, `.push`, `.map`, `++`, `|>.push`).
+/// Postfix `.push`/`.map` binds tighter than `++`, which binds tighter than `|>`.
+priv fn LakeLeanParser.parse_opt_expr(mut p: LakeLeanParser) -> Option<Vec<(str, str)>> {
+    let acc = p.parse_opt_concat()?
+    while p.at + 2 < p.toks.len() && p.toks[p.at].kind is .PipeGt && p.toks[p.at + 1].kind is .Dot && p.toks[p.at + 2].kind is .Word {
+        let method = p.toks[p.at + 2].text.clone()
+        if method == "push" {
+            p.at += 3
+            let entry = p.parse_opt_entry()?
+            acc.push(move entry)
+            continue
+        }
+        if method == "map" {
+            p.at += 3
+            let prefix = p.parse_opt_map_prefix()?
+            let mapped: Vec<(str, str)> = []
+            for (n, v) in move acc { mapped.push(("$prefix.$n", move v)) }
+            acc = move mapped
+            continue
+        }
+        break
+    }
+    .Some(move acc)
+}
+
+priv fn LakeLeanParser.parse_opt_concat(mut p: LakeLeanParser) -> Option<Vec<(str, str)>> {
+    let acc = p.parse_opt_postfix()?
+    while p.at < p.toks.len() && p.toks[p.at].kind is .PlusPlus {
+        p.at += 1
+        let rhs = p.parse_opt_postfix()?
+        acc.append_move(move rhs)
+    }
+    .Some(move acc)
+}
+
+priv fn LakeLeanParser.parse_opt_postfix(mut p: LakeLeanParser) -> Option<Vec<(str, str)>> {
+    let acc = p.parse_opt_atom()?
+    while p.at + 1 < p.toks.len() && p.toks[p.at].kind is .Dot && p.toks[p.at + 1].kind is .Word {
+        let method = p.toks[p.at + 1].text.clone()
+        if method == "push" {
+            p.at += 2
+            let entry = p.parse_opt_entry()?
+            acc.push(move entry)
+            continue
+        }
+        if method == "map" {
+            p.at += 2
+            let prefix = p.parse_opt_map_prefix()?
+            let mapped: Vec<(str, str)> = []
+            for (n, v) in move acc { mapped.push(("$prefix.$n", move v)) }
+            acc = move mapped
+            continue
+        }
+        break
+    }
+    .Some(move acc)
+}
+
+/// Match `fun s (=>|↦) { s with name := `prefix ++ s.name }` (with optional outer parens).
+priv fn LakeLeanParser.parse_opt_map_prefix(mut p: LakeLeanParser) -> Option<str> {
+    let paren = false
+    if p.at < p.toks.len() && p.toks[p.at].kind is .LParen { paren = true; p.at += 1 }
+    if !p.eat_word("fun") { return .None }
+    if p.at >= p.toks.len() || !(p.toks[p.at].kind is .Word) { return .None }
+    let var = p.toks[p.at].text.clone()
+    p.at += 1
+    if p.at >= p.toks.len() || !(p.toks[p.at].kind is .Arrow) { return .None }
+    p.at += 1
+    if p.at >= p.toks.len() || !(p.toks[p.at].kind is .LBrace) { return .None }
+    p.at += 1
+    if !p.eat_word(var) || !p.eat_word("with") || !p.eat_word("name") { return .None }
+    if p.at >= p.toks.len() || !(p.toks[p.at].kind is .ColonEq) { return .None }
+    p.at += 1
+    let prefix = p.parse_tick_name()?
+    if p.at >= p.toks.len() || !(p.toks[p.at].kind is .PlusPlus) { return .None }
+    p.at += 1
+    let dotted = p.read_dotted()?
+    if dotted != "$var.name" { return .None }
+    if p.at >= p.toks.len() || !(p.toks[p.at].kind is .RBrace) { return .None }
+    p.at += 1
+    if paren {
+        if p.at >= p.toks.len() || !(p.toks[p.at].kind is .RParen) { return .None }
+        p.at += 1
+    }
+    .Some(move prefix)
+}
+
+priv fn LakeLeanParser.parse_opt_atom(mut p: LakeLeanParser) -> Option<Vec<(str, str)>> {
+    if p.at >= p.toks.len() { return .None }
+    if p.toks[p.at].kind is .LParen {
+        p.at += 1
+        let inner = p.parse_opt_expr()?
+        if p.at >= p.toks.len() || !(p.toks[p.at].kind is .RParen) { return .None }
+        p.at += 1
+        return .Some(move inner)
+    }
+    if p.toks[p.at].kind is .HashLBrack | .LBrack {
+        p.at += 1
+        let items: Vec<(str, str)> = []
+        while p.at < p.toks.len() && !(p.toks[p.at].kind is .RBrack) {
+            let entry = p.parse_opt_entry()?
+            items.push(move entry)
+            if p.at < p.toks.len() && p.toks[p.at].kind is .Comma { p.at += 1 }
+        }
+        if p.at >= p.toks.len() || !(p.toks[p.at].kind is .RBrack) { return .None }
+        p.at += 1
+        return .Some(move items)
+    }
+    if p.toks[p.at].kind is .Word {
+        let name = p.toks[p.at].text.clone()
+        if p.opt_defs.get_cloned_str(name) is .Some(known) {
+            p.at += 1
+            return .Some(move known)
+        }
+    }
+    .None
+}
+
+/// Parse a string-array expression (`#["-D..."]`, identifier, `.push`, `++`, `|>.push`).
+priv fn LakeLeanParser.parse_str_array(mut p: LakeLeanParser) -> Option<Vec<str>> {
+    let acc = p.parse_str_concat()?
+    while p.at + 2 < p.toks.len() && p.toks[p.at].kind is .PipeGt && p.toks[p.at + 1].kind is .Dot && p.toks[p.at + 2].kind is .Word && p.toks[p.at + 2].text == "push" {
+        p.at += 3
+        if p.at >= p.toks.len() || !(p.toks[p.at].kind is .Str) { return .None }
+        acc.push(p.toks[p.at].text.clone())
+        p.at += 1
+    }
+    .Some(move acc)
+}
+
+priv fn LakeLeanParser.parse_str_concat(mut p: LakeLeanParser) -> Option<Vec<str>> {
+    let acc = p.parse_str_postfix()?
+    while p.at < p.toks.len() && p.toks[p.at].kind is .PlusPlus {
+        p.at += 1
+        let rhs = p.parse_str_postfix()?
+        acc.append_move(move rhs)
+    }
+    .Some(move acc)
+}
+
+priv fn LakeLeanParser.parse_str_postfix(mut p: LakeLeanParser) -> Option<Vec<str>> {
+    let acc = p.parse_str_atom()?
+    while p.at + 1 < p.toks.len() && p.toks[p.at].kind is .Dot && p.toks[p.at + 1].kind is .Word && p.toks[p.at + 1].text == "push" {
+        p.at += 2
+        if p.at >= p.toks.len() || !(p.toks[p.at].kind is .Str) { return .None }
+        acc.push(p.toks[p.at].text.clone())
+        p.at += 1
+    }
+    .Some(move acc)
+}
+
+priv fn LakeLeanParser.parse_str_atom(mut p: LakeLeanParser) -> Option<Vec<str>> {
+    if p.at >= p.toks.len() { return .None }
+    if p.toks[p.at].kind is .LParen {
+        p.at += 1
+        let inner = p.parse_str_array()?
+        if p.at >= p.toks.len() || !(p.toks[p.at].kind is .RParen) { return .None }
+        p.at += 1
+        return .Some(move inner)
+    }
+    if p.toks[p.at].kind is .HashLBrack | .LBrack {
+        p.at += 1
+        let items: Vec<str> = []
+        while p.at < p.toks.len() && !(p.toks[p.at].kind is .RBrack) {
+            if !(p.toks[p.at].kind is .Str) { return .None }
+            items.push(p.toks[p.at].text.clone())
+            p.at += 1
+            if p.at < p.toks.len() && p.toks[p.at].kind is .Comma { p.at += 1 }
+        }
+        if p.at >= p.toks.len() || !(p.toks[p.at].kind is .RBrack) { return .None }
+        p.at += 1
+        return .Some(move items)
+    }
+    if p.toks[p.at].kind is .Word {
+        let name = p.toks[p.at].text.clone()
+        if p.str_defs.get_cloned_str(name) is .Some(known) {
+            p.at += 1
+            return .Some(move known)
+        }
+    }
+    .None
+}
+
+/// Parse `roots := #[`A, `B]`.
+priv fn LakeLeanParser.parse_roots_array(mut p: LakeLeanParser) -> Option<Vec<str>> {
+    if p.at >= p.toks.len() || !(p.toks[p.at].kind is .HashLBrack | .LBrack) { return .None }
+    p.at += 1
+    let items: Vec<str> = []
+    while p.at < p.toks.len() && !(p.toks[p.at].kind is .RBrack) {
+        let name = p.parse_tick_name()?
+        items.push(move name)
+        if p.at < p.toks.len() && p.toks[p.at].kind is .Comma { p.at += 1 }
+    }
+    if p.at >= p.toks.len() || !(p.toks[p.at].kind is .RBrack) { return .None }
+    p.at += 1
+    .Some(move items)
+}
+
+/// Parse one glob entry: `` `A ``, `` `A.+ ``, `` `A.* ``, `.submodules `A`, `.andSubmodules `A`, `.one `A`, or `Glob.*`.
+priv fn LakeLeanParser.parse_glob(mut p: LakeLeanParser) -> Option<LakeGlob> {
+    if p.at >= p.toks.len() { return .None }
+    if p.toks[p.at].kind is .LParen {
+        p.at += 1
+        let g = p.parse_glob()?
+        if p.at >= p.toks.len() || !(p.toks[p.at].kind is .RParen) { return .None }
+        p.at += 1
+        return .Some(move g)
+    }
+    if p.toks[p.at].kind is .Tick {
+        let raw = p.toks[p.at].text.clone()
+        p.at += 1
+        let kind: LakeGlobKind = if raw.ends_with(".+") { .Submodules } else if raw.ends_with(".*") { .AndSubmodules } else { .One }
+        let base = if kind == .One { raw } else { raw[0..raw.len() - 2].clone() }
+        if base.is_empty() { return .None }
+        return .Some(LakeGlob { name: move base, kind })
+    }
+    let ctor = if p.toks[p.at].kind is .Dot {
+        p.at += 1
+        p.read_dotted()?
+    } else if p.toks[p.at].kind is .Word {
+        p.read_dotted()?
+    } else { return .None }
+    let kind: LakeGlobKind = match ctor {
+        "one" | "Glob.one" | "Lake.Glob.one" => .One,
+        "submodules" | "Glob.submodules" | "Lake.Glob.submodules" => .Submodules,
+        "andSubmodules" | "Glob.andSubmodules" | "Lake.Glob.andSubmodules" => .AndSubmodules,
+        _ => return .None,
+    }
+    let base = p.parse_tick_name()?
+    .Some(LakeGlob { name: move base, kind })
+}
+
+priv fn LakeLeanParser.parse_globs_array(mut p: LakeLeanParser) -> Option<Vec<LakeGlob>> {
+    if p.at >= p.toks.len() || !(p.toks[p.at].kind is .HashLBrack | .LBrack) { return .None }
+    p.at += 1
+    let items: Vec<LakeGlob> = []
+    while p.at < p.toks.len() && !(p.toks[p.at].kind is .RBrack) {
+        let g = p.parse_glob()?
+        items.push(move g)
+        if p.at < p.toks.len() && p.toks[p.at].kind is .Comma { p.at += 1 }
+    }
+    if p.at >= p.toks.len() || !(p.toks[p.at].kind is .RBrack) { return .None }
+    p.at += 1
+    .Some(move items)
+}
+
+priv fn LakeLeanParser.parse_build_type(mut p: LakeLeanParser) -> Option<bool> {
+    if p.at >= p.toks.len() { return .None }
+    let name = if p.toks[p.at].kind is .Dot { p.at += 1; p.read_dotted()? } else { p.read_dotted()? }
+    match name {
+        "debug" | "BuildType.debug" | "Lake.BuildType.debug" => .Some(true),
+        "release" | "BuildType.release" | "Lake.BuildType.release" |
+        "relWithDebInfo" | "BuildType.relWithDebInfo" | "Lake.BuildType.relWithDebInfo" |
+        "minSizeRel" | "BuildType.minSizeRel" | "Lake.BuildType.minSizeRel" => .Some(false),
+        _ => .None,
+    }
+}
+
+/// Skip balanced tokens until the next top-level token (at column 0) or closing delimiter of a block.
+priv fn LakeLeanParser.skip_field_value(mut p: LakeLeanParser, braced: bool, field_col: u64) {
+    let depth = 0u64
+    while p.at < p.toks.len() {
+        let t = p.toks[p.at]
+        if depth == 0 {
+            if braced && (t.kind is .RBrace | .Comma) { break }
+            if !braced && t.col == 0 { break }
+            if !braced && t.col <= field_col && t.kind is .Word && p.at + 1 < p.toks.len() && p.toks[p.at + 1].kind is .ColonEq { break }
+        }
+        match t.kind {
+            .LParen | .LBrack | .HashLBrack | .LBrace | .LAngle => depth += 1,
+            .RParen | .RBrack | .RBrace | .RAngle => if depth > 0 { depth -= 1 },
+            _ => {},
+        }
+        p.at += 1
+    }
+}
+
+priv struct LeanFieldBlock {
+    src_dir: Option<str> = .None,
+    build_dir: Option<str> = .None,
+    lean_lib_dir: Option<str> = .None,
+    packages_dir: Option<str> = .None,
+    roots: Option<Vec<str>> = .None,
+    globs: Option<Vec<LakeGlob>> = .None,
+    settings: LakeSettings = LakeSettings {},
+    unresolved_opts: bool = false,
+    unresolved_layout: bool = false,
+}
+
+/// Parse the fields of a `package ... where` / `lean_lib ... where` (or `{ ... }`) block.
+priv fn LakeLeanParser.parse_block(mut p: LakeLeanParser) -> LeanFieldBlock {
+    let b = LeanFieldBlock {}
+    if p.at >= p.toks.len() { return b }
+    let braced = false
+    if p.eat_word("where") {
+        // Indented fields follow until the next column-0 token.
+    } else if p.toks[p.at].kind is .LBrace {
+        braced = true
+        p.at += 1
+    } else {
+        return b
+    }
+    let weak_args: Vec<str> = []
+    let more_args: Vec<str> = []
+    while p.at < p.toks.len() {
+        let tok = p.toks[p.at]
+        if braced {
+            if tok.kind is .RBrace { p.at += 1; break }
+            if tok.kind is .Comma { p.at += 1; continue }
+        } else if tok.col == 0 {
+            break
+        }
+        if !(tok.kind is .Word) || p.at + 1 >= p.toks.len() || !(p.toks[p.at + 1].kind is .ColonEq) {
+            p.at += 1
+            continue
+        }
+        let field = tok.text.clone()
+        let fcol = tok.col
+        p.at += 2
+        if field == "srcDir" {
+            if p.at < p.toks.len() && p.toks[p.at].kind is .Str { b.src_dir = .Some(p.toks[p.at].text.clone()); p.at += 1 }
+            else { b.unresolved_layout = true; p.skip_field_value(braced, fcol) }
+        } else if field == "buildDir" {
+            if p.at < p.toks.len() && p.toks[p.at].kind is .Str { b.build_dir = .Some(p.toks[p.at].text.clone()); p.at += 1 }
+            else { b.unresolved_layout = true; p.skip_field_value(braced, fcol) }
+        } else if field == "leanLibDir" {
+            if p.at < p.toks.len() && p.toks[p.at].kind is .Str { b.lean_lib_dir = .Some(p.toks[p.at].text.clone()); p.at += 1 }
+            else { b.unresolved_layout = true; p.skip_field_value(braced, fcol) }
+        } else if field == "packagesDir" {
+            if p.at < p.toks.len() && p.toks[p.at].kind is .Str { b.packages_dir = .Some(p.toks[p.at].text.clone()); p.at += 1 }
+            else { b.unresolved_layout = true; p.skip_field_value(braced, fcol) }
+        } else if field == "roots" {
+            if p.parse_roots_array() is .Some(rs) { b.roots = .Some(move rs) }
+            else { b.unresolved_layout = true; p.skip_field_value(braced, fcol) }
+        } else if field == "globs" {
+            if p.parse_globs_array() is .Some(gs) { b.globs = .Some(move gs) }
+            else { b.unresolved_layout = true; p.skip_field_value(braced, fcol) }
+        } else if field == "leanOptions" {
+            if p.parse_opt_expr() is .Some(opts) { b.settings.options = move opts }
+            else { b.unresolved_opts = true; p.skip_field_value(braced, fcol) }
+        } else if field == "weakLeanArgs" {
+            if p.parse_str_array() is .Some(xs) { weak_args = move xs }
+            else { b.unresolved_opts = true; p.skip_field_value(braced, fcol) }
+        } else if field == "moreLeanArgs" {
+            if p.parse_str_array() is .Some(xs) { more_args = move xs }
+            else { b.unresolved_opts = true; p.skip_field_value(braced, fcol) }
+        } else if field == "buildType" {
+            if p.parse_build_type() is .Some(dbg) { b.settings.debug = dbg }
+            else { b.unresolved_opts = true; p.skip_field_value(braced, fcol) }
+        } else {
+            p.skip_field_value(braced, fcol)
+        }
+    }
+    b.settings.args.append_move(move weak_args)
+    b.settings.args.append_move(move more_args)
+    b
+}
+
+/// Skip a top-level attribute `@[...]` if present.
+priv fn LakeLeanParser.skip_attrs(mut p: LakeLeanParser) {
+    while p.at + 1 < p.toks.len() && p.toks[p.at].kind is .At && p.toks[p.at + 1].kind is .LBrack {
+        p.at += 2
+        let depth = 1u64
+        while p.at < p.toks.len() && depth > 0 {
+            if p.toks[p.at].kind is .LBrack | .HashLBrack { depth += 1 }
+            else if p.toks[p.at].kind is .RBrack { depth -= 1 }
+            p.at += 1
+        }
+    }
+}
+
+/// Read an `abbrev` / `def` binding of option or string arrays, if it can be evaluated statically.
+priv fn LakeLeanParser.parse_binding(mut p: LakeLeanParser) {
+    let name = p.read_dotted() ?? return
+    // Skip optional type annotation up to `:=` before next column-0 token.
+    while p.at < p.toks.len() {
+        if p.toks[p.at].col == 0 { return }
+        if p.toks[p.at].kind is .ColonEq { p.at += 1; break }
+        p.at += 1
+    }
+    let start = p.at
+    if p.parse_opt_expr() is .Some(opts) {
+        p.opt_defs.insert(move name, move opts)
+        return
+    }
+    p.at = start
+    if p.parse_str_array() is .Some(strs) {
+        p.str_defs.insert(move name, move strs)
+    }
+}
+
+/// Static extraction of a `lakefile.lean` package configuration.
+priv fn lake_lean_package(name: str, dir: str, file: str) -> (LakePackage, Option<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(file)?
+    let p = LakeLeanParser { toks: lake_lex(text) }
+    let saw_decl = false
+    let pkg_block = LeanFieldBlock {}
+    let raw_libs: Vec<(str, LeanFieldBlock)> = []
+    while !p.done() {
+        if p.toks[p.at].col != 0 { p.at += 1; continue }
+        p.skip_attrs()
+        while p.eat_word("private") || p.eat_word("protected") || p.eat_word("nonrec") || p.eat_word("local") {}
+        if p.eat_word("abbrev") || p.eat_word("def") {
+            p.parse_binding()
+            continue
+        }
+        if p.eat_word("package") {
+            saw_decl = true
+            // Package name can be an identifier, dotted name, or string literal.
+            if p.at < p.toks.len() && p.toks[p.at].kind is .Str { p.at += 1 } else { let _ = p.read_dotted() }
+            pkg_block = p.parse_block()
+            continue
+        }
+        if p.eat_word("lean_lib") {
+            saw_decl = true
+            let lib_name = if p.at < p.toks.len() && p.toks[p.at].kind is .Str {
+                let s = p.toks[p.at].text.clone(); p.at += 1; s
+            } else { p.read_dotted() ?? "" }
+            let block = p.parse_block()
+            if !lib_name.is_empty() { raw_libs.push((move lib_name, move block)) }
+            continue
+        }
+        p.at += 1
+    }
+    let build = std.path.join(dir, pkg_block.build_dir ?? ".lake/build")
+    let src = std.path.join(dir, pkg_block.src_dir ?? ".")
+    let olean = std.path.normalize(std.path.join(build, pkg_block.lean_lib_dir ?? "lib/lean"))
+    let unresolved_opts = pkg_block.unresolved_opts || p.unresolved
+    let unresolved_layout = pkg_block.unresolved_layout
+    let pkg_opts = lake_options(pkg_block.settings, LakeSettings {})
+    let libs: Vec<LakeLib> = []
+    for (lib_name, block) in move raw_libs {
+        if block.unresolved_opts { unresolved_opts = true }
+        if block.unresolved_layout { unresolved_layout = true }
+        let roots = block.roots ?? [lib_name.clone()]
+        let globs = block.globs ?? [LakeGlob { name: r.clone(), kind: .One } for r in roots]
+        let lib_src = std.path.normalize(std.path.join(src, block.src_dir ?? "."))
+        let opts = lake_options(pkg_block.settings, block.settings)
+        libs.push(LakeLib { src: move lib_src, roots: move roots, globs: move globs, options: move opts })
+    }
+    let assumed = libs.is_empty() || unresolved_layout
+    let program = !saw_decl || unresolved_opts
+    let pkg = LakePackage {
+        name: name.clone(), dir: dir.clone(), olean, libs: move libs,
+        assumed, program, options: move pkg_opts,
+    }
+    (move pkg, pkg_block.packages_dir)
+}

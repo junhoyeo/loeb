@@ -37,6 +37,8 @@ pub struct ModuleStore {
     keep: bool = false,
     /// Modules that this run has to check and has not accepted yet. No file may import one.
     unchecked: Set<str> = Set.new(),
+    /// Modules published directly into this store in memory during the current run.
+    priv published: Set<u64> = Set.new(),
     priv ids: Map<(u64,bool),u64> = Map.new(),
     priv modules: Vec<StoredModule> = [],
     /// The modules of the current file, in the order of its images.
@@ -46,6 +48,10 @@ pub struct ModuleStore {
     priv code: loeb.rt.IrStore = loeb.rt.IrStore {}, priv externs: Map<str,u64> = Map.new(),
     priv descriptors: Vec<ModuleDescr> = [], priv descr_terms: Map<u64,u64> = Map.new(),
 }
+
+priv fn store_has_published(st: ModuleStore, name: u64) -> bool { st.published.contains(name) }
+
+priv fn store_has_module(st: ModuleStore, name: u64, full: bool) -> bool { st.ids.contains((name,full)) }
 
 /// The number of a module in the store. A module that cannot be read is not stored.
 priv fn store_module(mut s: State, mut st: ModuleStore, search: Vec<str>, name: u64, full: bool) -> u64 needs { std.sys.Fs } fails { ElabError } {
@@ -175,4 +181,95 @@ pub fn store_return(move s: State, mut st: ModuleStore) {
         let _ = s.terms.compact_above(m.terms,m.extra,m.big,[])
     }
     store_swap(mut s,mut st)
+}
+
+priv fn store_push_owned_part(mut img: ModuleImage, move bytes: Vec<u8>) fails { ElabError } {
+    if img.on_read {
+        let head = module_check_head(img,bytes,bytes.len()) catch { e => fail module_blame_head(img.file,e) }
+        module_push_part(mut img,.Owned { bytes: move bytes },move head)?
+        return
+    }
+    img.add_part(move bytes)?
+}
+
+priv fn store_build_image(mut ns: Names, mut ts: Terms, file: str, on_read: bool,
+    public_bytes: Vec<u8>, server_bytes: Option<Vec<u8>>, private_bytes: Option<Vec<u8>>, full: bool) -> (ModuleImage,bool) fails { ElabError } {
+    let img = ModuleImage { on_read,file: file.clone() }
+    try {
+        store_push_owned_part(mut img,public_bytes.clone())?
+        let public_root = module_root(img)?
+        let is_module = module_byte(img,public_root,0)?
+        if is_module > 1 { fail module_bad(public_root.at) }
+        if full && is_module == 1 {
+            let .Some(sb) = server_bytes else { fail module_error("missing server part for $file") }
+            let .Some(pb) = private_bytes else { fail module_error("missing private part for $file") }
+            store_push_owned_part(mut img,sb.clone())?
+            store_push_owned_part(mut img,pb.clone())?
+            module_same_parts(mut img,mut ns,mut ts,file)?
+            // `store_return` compacts terms added after `store_settle`, so clear any expr ids cached during validation.
+            img.exprs = Map.new()
+        }
+        (move img,is_module != 0)
+    } catch { e => fail module_blame(file,e) }
+}
+
+priv fn store_put_entry(mut st: ModuleStore, name: u64, full: bool, move entry: StoredModule) {
+    if st.ids.get_cloned((name,full)) is .Some(id) {
+        st.modules[id] = move entry
+        return
+    }
+    let id = st.modules.len()
+    st.modules.push(move entry)
+    st.ids.insert((name,full),id)
+}
+
+/// Publish an accepted module directly into `st` from in-memory `.olean` (and optional `.ir`) bytes.
+/// Both the public (`full = false`) and full (`full = true`) views are validated before any store state
+/// changes, so a failed or malformed publication leaves no entry in `st`.
+pub fn store_publish_bytes(mut s: State, mut st: ModuleStore, name: u64, file: str,
+    public_bytes: Vec<u8>, server_bytes: Option<Vec<u8>>, private_bytes: Option<Vec<u8>>,
+    ir_sig_bytes: Option<Vec<u8>>, ir_bytes: Option<Vec<u8>>) fails { ElabError } {
+    if !st.keep { return }
+    let (pub_img,system) = store_build_image(mut s.names,mut s.terms,file,s.modules.check_on_read,public_bytes,server_bytes,private_bytes,false)?
+    let pub_imports = module_imports(mut s,mut pub_img)?
+    let (full_img,_) = store_build_image(mut s.names,mut s.terms,file,s.modules.check_on_read,public_bytes,server_bytes,private_bytes,true)?
+    let full_imports = module_imports(mut s,mut full_img)?
+    // Make all published parts available in memory to `ModuleFiles` consumers (VM, IR loader, private loader).
+    s.parser.runtime.files.data.insert(file.clone(),.Owned { bytes: public_bytes.clone() })
+    if server_bytes is .Some(sb) { s.parser.runtime.files.data.insert("$file.server",.Owned { bytes: sb.clone() }) }
+    if private_bytes is .Some(pb) { s.parser.runtime.files.data.insert("$file.private",.Owned { bytes: pb.clone() }) }
+    if file.ends_with(".olean") {
+        let stem = file[0..file.len()-6].clone()
+        if ir_sig_bytes is .Some(sig) { s.parser.runtime.files.data.insert("$stem.ir.sig",.Owned { bytes: sig.clone() }) }
+        if ir_bytes is .Some(ir) { s.parser.runtime.files.data.insert("$stem.ir",.Owned { bytes: ir.clone() }) }
+    }
+    let pub_parts = pub_img.parts.len()
+    let full_parts = full_img.parts.len()
+    store_put_entry(mut st,name,false,StoredModule { file: file.clone(),system,parts: pub_parts,image: move pub_img,imports: move pub_imports })
+    store_put_entry(mut st,name,true,StoredModule { file: file.clone(),system,parts: full_parts,image: move full_img,imports: move full_imports })
+    let _ = st.published.insert(name)
+}
+
+priv fn store_read_optional(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { ElabError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => fail module_error("cannot access $path") }
+    if !exists { return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail module_error("cannot read $path") }
+    .Some(move bytes)
+}
+
+/// Read the module files written by `projects_publish` at `path` and publish them into `st` in memory
+/// so downstream steps in the same `ModuleStore` process import them without touching disk again.
+pub fn store_publish_file(mut s: State, mut st: ModuleStore, name: u64, path: str) needs { std.sys.Fs } fails { ElabError } {
+    if !st.keep { return }
+    let public_bytes = try { std.sys.Fs.read(path)? } catch { _ => fail module_error("cannot read $path") }
+    let server_bytes = store_read_optional("$path.server")?
+    let private_bytes = store_read_optional("$path.private")?
+    let ir_sig_bytes: Option<Vec<u8>> = .None
+    let ir_bytes: Option<Vec<u8>> = .None
+    if path.ends_with(".olean") {
+        let stem = path[0..path.len()-6].clone()
+        ir_sig_bytes = store_read_optional("$stem.ir.sig")?
+        ir_bytes = store_read_optional("$stem.ir")?
+    }
+    store_publish_bytes(mut s,mut st,name,path,public_bytes,server_bytes,private_bytes,ir_sig_bytes,ir_bytes)?
 }

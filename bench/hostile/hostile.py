@@ -1155,6 +1155,9 @@ def main():
             if not ok and args.keep:
                 args.keep.mkdir(parents=True, exist_ok=True)
                 path.rename(args.keep / f"{name}.ndjson")
+    if args.size is None:
+        import hostile_elab
+        results.update(hostile_elab.run_suite(loeb, only=args.only, seconds=args.seconds))
     bad = [name for name, r in results.items() if not r["ok"]]
     print(f"{len(results)} cases, {len(bad)} findings")
     if args.output:
