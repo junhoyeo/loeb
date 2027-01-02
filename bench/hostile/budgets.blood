@@ -3,7 +3,8 @@ namespace loeb
 // A kernel that ran out of fuel must be as good as a new one. Each declaration of an export is
 // admitted with every budget up to the first one that is enough, always by the same kernel, and
 // after each failure that kernel must give the answer of a kernel that never ran out of fuel. The
-// same goes for a wrong variant of each declaration and for the public queries.
+// same goes for a wrong variant of each declaration and for the public queries. The storage and
+// the work of the `Room` of a check are limits like the budget, and get the same test.
 
 /// Enough for each declaration and query of bench/hostile/budgets.ndjson.gz.
 priv const FULL_BUDGET: u64 = 1000000
@@ -46,10 +47,30 @@ pub fn sweep_budgets(bytes: [u8], prefix: str) -> SweepReport fails { Error } {
     SweepReport { declarations: i, runs: s.runs, faults: s.faults.clone() }
 }
 
-/// The next budget: every one up to 1,500, and then in steps of a quarter percent.
-priv fn next_budget(b: u64) -> u64 { if b < 1500 { b + 1 } else { b + b / 400 } }
+@derive(Copy, Eq, Show)
+priv enum Limit { Storage, Work, Budget }
 
-/// Admits the declaration `i` of `file` with every budget. A verdict needs fuel that is left. When it is right it stays in both
+/// The next value of a limit. A budget: every one up to 1,500, and then in steps of a quarter
+/// percent. The two others, which count in larger units, in steps of two percent.
+priv fn next_limit(which: Limit, b: u64) -> u64 {
+    if !(which is .Budget) { b + b / 50 + 1 } else if b < 1500 { b + 1 } else { b + b / 400 }
+}
+
+priv fn set_limit(mut k: Kernel, which: Limit, b: u64) {
+    match which {
+        .Storage => { k.storage = b }
+        .Work => { k.work = b }
+        .Budget => { k.budget = b }
+    }
+}
+
+priv fn full_limits(mut k: Kernel) {
+    k.storage = MAX_STORAGE
+    k.work = MAX_WORK
+    k.budget = FULL_BUDGET
+}
+
+/// Admits the declaration `i` of `file` with every value of each limit. A verdict needs fuel that is left. When it is right it stays in both
 /// kernels, and the result is the index of the next one.
 priv fn sweep_declaration(mut s: Sweep, file: NdjsonExport, i: u64) -> u64 {
     let first = s.k.env.len()
@@ -59,29 +80,39 @@ priv fn sweep_declaration(mut s: Sweep, file: NdjsonExport, i: u64) -> u64 {
     let want = try load_export_decl(mut s.fresh, file, mut fresh_state, i)
     if want.is_err() { undo(mut s.fresh, fresh_start) }
     let name = name_to_string(file, fresh_state.current)
+    let which = Limit.Storage
     let b: u64 = 1
     loop {
         s.runs += 1
-        s.k.budget = b
+        set_limit(mut s.k, which, b)
         let state = s.state.clone()
         let got = try load_export_decl(mut s.k, file, mut state, i)
+        // The loader makes terms after the verdict, and they can take the last of the storage.
+        let within = has_fuel(s.k) || !(which is .Budget)
+        full_limits(mut s.k)
         if got != Result.Err(Error.OutOfFuel) {
-            if got != want || s.k.remaining == 0 || (got.is_ok() && !same_declarations(s.k, s.fresh, first)) {
-                s.faults.push("$name, budget $b: $got, a new kernel says $want")
+            if got != want || !within || (got.is_ok() && !same_declarations(s.k, s.fresh, first)) {
+                s.faults.push("$name, $which $b: $got, a new kernel says $want")
             }
-            if got.is_err() || !s.faults.is_empty() { undo(mut s.k, start) } else { s.state = move state }
-            return got.ok() ?? i
+            if which is .Budget && got.is_ok() && s.faults.is_empty() {
+                s.state = move state
+                return got.ok() ?? i
+            }
+            undo(mut s.k, start)
+            if which is .Budget || !s.faults.is_empty() { return got.ok() ?? i }
+            which = if which is .Storage { .Work } else { .Budget }
+            b = 1
+            continue
         }
         // The kernel is used again as the failure left it.
-        s.k.budget = FULL_BUDGET
         state = s.state.clone()
         let again = try load_export_decl(mut s.k, file, mut state, i)
         if again != want || (again.is_ok() && !same_declarations(s.k, s.fresh, first)) {
-            s.faults.push("$name, after budget $b: $again, a new kernel says $want")
+            s.faults.push("$name, after $which $b: $again, a new kernel says $want")
         }
         undo(mut s.k, start)
         if !s.faults.is_empty() { return i }
-        b = next_budget(b)
+        b = next_limit(which, b)
     }
 }
 
@@ -114,29 +145,30 @@ priv enum Query { Infer, Whnf, Check, SameAsWhnf, SameAsOther }
 @derive(Copy, Show)
 priv enum Answer { Term { t: u64 }, Bool { b: bool }, Error { e: Error } }
 
-/// Asks each query about the declaration `decl` with every budget.
+/// Asks each query about the declaration `decl` with every value of each limit.
 priv fn sweep_queries(mut s: Sweep, decl: u64) {
     for q in [Query.Infer, .Whnf, .Check, .SameAsWhnf, .SameAsOther] {
         let start = mark(s.k)
         let fresh_start = mark(s.fresh)
         let want = answer(mut s.fresh, q, decl)
-        let b: u64 = 1
-        loop {
-            s.runs += 1
-            s.k.budget = b
-            let got = answer(mut s.k, q, decl)
-            let ran_out = got is .Error(.OutOfFuel)
-            if !ran_out && s.k.remaining == 0 { s.faults.push("$q of ${s.k.env[decl].name}, budget $b: an answer without fuel") }
-            if ran_out {
-                s.k.budget = FULL_BUDGET
-                got = answer(mut s.k, q, decl)
+        for which in [Limit.Storage, .Work, .Budget] {
+            let b: u64 = 1
+            loop {
+                s.runs += 1
+                set_limit(mut s.k, which, b)
+                let got = answer(mut s.k, q, decl)
+                let within = has_fuel(s.k)
+                full_limits(mut s.k)
+                let ran_out = got is .Error(.OutOfFuel)
+                if !ran_out && !within { s.faults.push("$q of ${s.k.env[decl].name}, $which $b: an answer without fuel") }
+                if ran_out { got = answer(mut s.k, q, decl) }
+                if !same_answer(s.k, got, s.fresh, want) {
+                    s.faults.push("$q of ${s.k.env[decl].name}, ${if ran_out { "after" } else { "with" }} $which $b: another answer than a new kernel")
+                }
+                rollback(mut s.k, start)
+                if !ran_out || !s.faults.is_empty() { break }
+                b = next_limit(which, b)
             }
-            if !same_answer(s.k, got, s.fresh, want) {
-                s.faults.push("$q of ${s.k.env[decl].name}, ${if ran_out { "after" } else { "with" }} budget $b: another answer than a new kernel")
-            }
-            rollback(mut s.k, start)
-            if !ran_out || !s.faults.is_empty() { break }
-            b = next_budget(b)
         }
         rollback(mut s.fresh, fresh_start)
         if !s.faults.is_empty() { return }

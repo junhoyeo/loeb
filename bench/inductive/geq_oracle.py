@@ -76,13 +76,14 @@ HEADER = """namespace loeb
 /// `V L1 L2`: `V` is Lean's `is_geq(L1, L2)`.
 priv fn oracle_geq(line: str) needs {{ std.test.Asserts }} {{
     let ls: Vec<Level> = []
+    let room = full_room()
     let own = text_params(mut ls)
     let at: u64 = 2
     let a = level_from_text(mut ls, line, mut at, own)
     at += 1
     let b = level_from_text(mut ls, line, mut at, own)
     let before = ls.len()
-    std.test.assert_eq(line, level_geq(mut ls, a, b), line.starts_with("+"))
+    std.test.assert_eq(line, level_geq(mut ls, mut room, a, b), line.starts_with("+"))
     std.test.assert_eq("the arena is as before", ls.len(), before)
 }}
 """
