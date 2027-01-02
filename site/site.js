@@ -1,3 +1,4 @@
+window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };
 document.documentElement.classList.add('js');
 
 function reveal(pages, shown) {

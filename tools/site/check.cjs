@@ -20,6 +20,14 @@ async function open(browser, errors, options = {}) {
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
   await page.route('https://loeb.sh/**', route => {
     const { pathname } = new URL(route.request().url());
+    if (pathname === '/_vercel/insights/script.js') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/javascript; charset=utf-8',
+        body: '',
+        headers: { 'Content-Security-Policy': policy },
+      });
+    }
     const file = path.join(site, pages[pathname] ?? pathname);
     if (!fs.existsSync(file)) {
       errors.push(`missing ${pathname}`);
